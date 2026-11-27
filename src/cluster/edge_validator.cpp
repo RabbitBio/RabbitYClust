@@ -204,4 +204,201 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
     return st;
 }
 
+EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
+    const BucketItem* items,
+    size_t count,
+    EdgeValidatorWorkspace& ws,
+    std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_ungapped_edges,
+    std::vector<AlignPairTask>& out_gpu_tasks) const {
+    EdgeValidationStats st{};
+    if (count <= 1) return st;
+    ++st.buckets_seen;
+
+    const LocalSeqId first_root = items[0].prior_root;
+    bool all_same_root = true;
+    for (size_t i = 1; i < count; ++i) {
+        if (items[i].prior_root != first_root) {
+            all_same_root = false;
+            break;
+        }
+    }
+    if (all_same_root) {
+        ++st.buckets_same_root_skipped;
+        return st;
+    }
+
+    ws.dedup_items.assign(items, items + count);
+    std::sort(ws.dedup_items.begin(), ws.dedup_items.end(), [&](const BucketItem& a, const BucketItem& b) {
+        if (a.prior_root != b.prior_root) return a.prior_root < b.prior_root;
+        const uint32_t la = provider_.length(a.seq_id);
+        const uint32_t lb = provider_.length(b.seq_id);
+        return (la != lb) ? (la > lb) : (a.seq_id < b.seq_id);
+    });
+
+    size_t write_idx = 0;
+    LocalSeqId cur_r = kInvalidLocalId;
+    size_t cur_r_cnt = 0;
+    for (size_t i = 0; i < ws.dedup_items.size(); ++i) {
+        if (ws.dedup_items[i].prior_root != cur_r) {
+            cur_r = ws.dedup_items[i].prior_root;
+            cur_r_cnt = 0;
+        }
+        if (cur_r_cnt < kMaxRepsPerPriorRoot) {
+            ws.dedup_items[write_idx++] = ws.dedup_items[i];
+            ++cur_r_cnt;
+        }
+    }
+    ws.dedup_items.resize(write_idx);
+    const size_t m = ws.dedup_items.size();
+    if (m <= 1) return st;
+
+    std::sort(ws.dedup_items.begin(), ws.dedup_items.end(), [&](const BucketItem& a, const BucketItem& b) {
+        const uint32_t la = provider_.length(a.seq_id);
+        const uint32_t lb = provider_.length(b.seq_id);
+        return (la != lb) ? (la > lb) : (a.seq_id < b.seq_id);
+    });
+
+    const CoverageMode basin_cov_mode = CoverageMode::Bidirectional;
+    bool any_viable_pair = false;
+    const size_t scan_pivots = std::min<size_t>(m, kMaxPivotsPerBucket);
+    for (size_t i = 0; i < scan_pivots && !any_viable_pair; ++i) {
+        const uint32_t len_i = provider_.length(ws.dedup_items[i].seq_id);
+        for (size_t j = i + 1; j < m; ++j) {
+            if (ws.dedup_items[i].prior_root == ws.dedup_items[j].prior_root) continue;
+            const uint32_t len_j = provider_.length(ws.dedup_items[j].seq_id);
+            if (!pass_length_gate(len_i, len_j, profile_.coverage, basin_cov_mode)) continue;
+            const uint32_t slack = static_cast<uint32_t>(profile_.max_indel_ratio * static_cast<float>(len_i)) + 4u;
+            if (pass_geometric_overhang(len_i, ws.dedup_items[i].pos16,
+                                        len_j, ws.dedup_items[j].pos16,
+                                        profile_.coverage, slack, basin_cov_mode)) {
+                any_viable_pair = true;
+                break;
+            }
+        }
+    }
+    if (!any_viable_pair) {
+        ++st.buckets_meta_pruned;
+        return st;
+    }
+
+    ws.arena.reset();
+    size_t total_seq_bytes = 0;
+    ws.fetch_ids.resize(m);
+    ws.local_roots.resize(m);
+    ws.settled.assign(m, 0);
+    for (size_t i = 0; i < m; ++i) {
+        ws.fetch_ids[i] = ws.dedup_items[i].seq_id;
+        ws.local_roots[i] = ws.dedup_items[i].prior_root;
+        total_seq_bytes += provider_.length(ws.dedup_items[i].seq_id);
+    }
+    ws.arena.ensure_capacity(total_seq_bytes + m * sizeof(char*) + m * sizeof(std::string_view) + 65536);
+
+    std::string_view* seq_views = ws.arena.allocate<std::string_view>(m);
+    provider_.fetch_into_arena(
+        ws.fetch_ids.data(), m, ws.arena, seq_views, ws.aastore_id_scratch, /*input_sorted=*/false);
+
+    SimilarityProfile basin_prof = profile_;
+    basin_prof.cov_mode = basin_cov_mode;
+
+    // Pass 1: CPU AVX-512 ungapped condensation first
+    size_t pivots_used = 0;
+    for (size_t i = 0; i < m; ++i) {
+        if (ws.settled[i]) continue;
+        if (pivots_used >= kMaxPivotsPerBucket) break;
+        ++pivots_used;
+
+        const uint32_t len_i = static_cast<uint32_t>(seq_views[i].size());
+        const uint16_t pos_i = ws.dedup_items[i].pos16;
+        if (pos_i >= PackedSketch::kPosOverflow) continue;
+
+        for (size_t j = i + 1; j < m; ++j) {
+            if (ws.local_roots[j] == ws.local_roots[i]) {
+                ws.settled[j] = 1;
+                continue;
+            }
+            const uint32_t len_j = static_cast<uint32_t>(seq_views[j].size());
+            if (!pass_length_gate(len_i, len_j, basin_prof.coverage, basin_cov_mode)) break;
+            const uint16_t pos_j = ws.dedup_items[j].pos16;
+            if (pos_j >= PackedSketch::kPosOverflow) continue;
+
+            const int32_t diag = static_cast<int32_t>(pos_i) - static_cast<int32_t>(pos_j);
+            const auto diag_eval = align::evaluate_anchor_diagonal(seq_views[i], seq_views[j], diag, basin_prof);
+            if (diag_eval.decision == align::DiagDecision::AcceptUngapped) {
+                ++st.pairs_diag_accepted;
+                out_ungapped_edges.emplace_back(ws.dedup_items[i].seq_id, ws.dedup_items[j].seq_id);
+                ++st.validated_edges;
+                const LocalSeqId merged_from = ws.local_roots[j];
+                const LocalSeqId merged_to   = ws.local_roots[i];
+                for (size_t k = i + 1; k < m; ++k) {
+                    if (ws.local_roots[k] == merged_from) {
+                        ws.local_roots[k] = merged_to;
+                        ws.settled[k] = 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: Emit surviving distinct-root `NeedBandedDp` pairs for GPU batch alignment
+    ws.settled.assign(m, 0);
+    pivots_used = 0;
+    for (size_t i = 0; i < m; ++i) {
+        if (ws.settled[i]) continue;
+        for (size_t k = i + 1; k < m; ++k) {
+            if (ws.local_roots[k] == ws.local_roots[i]) ws.settled[k] = 1;
+        }
+        if (pivots_used >= kMaxPivotsPerBucket) break;
+        ++pivots_used;
+
+        const uint32_t len_i = static_cast<uint32_t>(seq_views[i].size());
+        const uint16_t pos_i = ws.dedup_items[i].pos16;
+
+        for (size_t j = i + 1; j < m; ++j) {
+            if (ws.local_roots[j] == ws.local_roots[i]) continue;
+            const uint32_t len_j = static_cast<uint32_t>(seq_views[j].size());
+            if (!pass_length_gate(len_i, len_j, basin_prof.coverage, basin_cov_mode)) {
+                st.pairs_meta_rejected += (m - j);
+                break;
+            }
+            const uint16_t pos_j = ws.dedup_items[j].pos16;
+            const uint32_t slack = static_cast<uint32_t>(
+                basin_prof.max_indel_ratio * static_cast<float>(len_i)) + 4u;
+            if (!pass_geometric_overhang(len_i, pos_i, len_j, pos_j,
+                                         basin_prof.coverage, slack, basin_cov_mode)) {
+                ++st.pairs_meta_rejected;
+                continue;
+            }
+
+            const bool exact_pos = (pos_i < PackedSketch::kPosOverflow) &&
+                                   (pos_j < PackedSketch::kPosOverflow);
+            int32_t diag = exact_pos
+                               ? (static_cast<int32_t>(pos_i) - static_cast<int32_t>(pos_j))
+                               : align::estimate_best_diagonal(seq_views[i], seq_views[j], ws.arena);
+
+            if (exact_pos) {
+                const auto diag_eval = align::evaluate_anchor_diagonal(seq_views[i], seq_views[j], diag, basin_prof);
+                if (diag_eval.decision == align::DiagDecision::AcceptUngapped) {
+                    ++st.pairs_diag_accepted;
+                    out_ungapped_edges.emplace_back(ws.dedup_items[i].seq_id, ws.dedup_items[j].seq_id);
+                    ++st.validated_edges;
+                    continue;
+                }
+                if (diag_eval.decision == align::DiagDecision::Reject) {
+                    ++st.pairs_diag_rejected;
+                    continue;
+                }
+            }
+
+            ++st.pairs_banded_dp;
+            out_gpu_tasks.push_back(AlignPairTask{
+                ws.dedup_items[i].seq_id,
+                ws.dedup_items[j].seq_id,
+                static_cast<int16_t>(std::clamp(diag, -32767, 32767)),
+                basin_prof.band_width});
+        }
+    }
+
+    return st;
+}
+
 }  // namespace yclust

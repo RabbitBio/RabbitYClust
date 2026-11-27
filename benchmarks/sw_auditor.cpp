@@ -1,5 +1,6 @@
 #include "CLI11.hpp"
 #include "kseq.h"
+#include "yclust/align/cuda_aligner.hpp"
 #include "yclust/align/exact_sw.hpp"
 #include "yclust/core/arena.hpp"
 #include "yclust/core/types.hpp"
@@ -240,6 +241,7 @@ int main(int argc, char* argv[]) {
     uint32_t recall_queries = 500;
     int threads = omp_get_max_threads();
     uint64_t seed = 42;
+    bool no_gpu = false;
 
     app.add_option("-i,--input", fasta_path, "Input FASTA / FASTA.gz file")->required();
     app.add_option("-c,--clusters", clstr_path, "Evaluated clustering result file")->required();
@@ -254,6 +256,7 @@ int main(int argc, char* argv[]) {
     app.add_option("--recall-queries", recall_queries, "Stratified queries for exhaustive all-vs-all SW recall");
     app.add_option("-t,--threads", threads, "OpenMP thread count");
     app.add_option("--seed", seed, "Random seed for stratified sampling");
+    app.add_flag("--no-gpu", no_gpu, "Force CPU OpenMP execution even when CUDA GPUs are available");
 
     CLI11_PARSE(app, argc, argv);
 
@@ -309,22 +312,45 @@ int main(int argc, char* argv[]) {
         non_rep_members.resize(purity_samples);
     }
 
+    std::unique_ptr<yclust::IBatchAligner> gpu_aligner;
+#ifdef YCLUST_HAS_CUDA
+    if (!no_gpu && yclust::CudaBatchAligner::available_gpu_count() > 0) {
+        gpu_aligner = std::make_unique<yclust::CudaBatchAligner>(
+            db.seqs, similarity, coverage, cov_mode);
+        std::cout << "Audit Backend         : " << gpu_aligner->backend_name() << "\n";
+    }
+#endif
+
     uint64_t purity_passed = 0;
     double sum_member_identity = 0.0;
     const size_t eval_members = (purity_samples == 0) ? 0 : non_rep_members.size();
 
     if (eval_members > 0) {
-        #pragma omp parallel reduction(+:purity_passed, sum_member_identity)
-        {
-            yclust::ScratchArena arena(2ULL * 1024 * 1024);
-            #pragma omp for schedule(dynamic, 32)
+        if (gpu_aligner) {
+            std::vector<yclust::AlignPairTask> ptasks(eval_members);
+            std::vector<yclust::AlignPairResult> pres(eval_members);
             for (size_t idx = 0; idx < eval_members; ++idx) {
                 const uint32_t m = non_rep_members[idx];
-                const uint32_t r = rep_of[m];
-                const auto sw = yclust::align::exact_smith_waterman(
-                    db.seqs[m], db.seqs[r], similarity, coverage, cov_mode, arena);
-                sum_member_identity += sw.identity;
-                if (sw.passed) ++purity_passed;
+                ptasks[idx] = yclust::AlignPairTask{m, rep_of[m], 0, 0};  // band_width=0 -> exact unbanded SW!
+            }
+            gpu_aligner->align_batch(ptasks.data(), pres.data(), eval_members);
+            for (size_t idx = 0; idx < eval_members; ++idx) {
+                sum_member_identity += pres[idx].identity;
+                if (pres[idx].passed) ++purity_passed;
+            }
+        } else {
+            #pragma omp parallel reduction(+:purity_passed, sum_member_identity)
+            {
+                yclust::ScratchArena arena(2ULL * 1024 * 1024);
+                #pragma omp for schedule(dynamic, 32)
+                for (size_t idx = 0; idx < eval_members; ++idx) {
+                    const uint32_t m = non_rep_members[idx];
+                    const uint32_t r = rep_of[m];
+                    const auto sw = yclust::align::exact_smith_waterman(
+                        db.seqs[m], db.seqs[r], similarity, coverage, cov_mode, arena);
+                    sum_member_identity += sw.identity;
+                    if (sw.passed) ++purity_passed;
+                }
             }
         }
         std::cout << "Member->Rep Purity    : " << std::fixed << std::setprecision(3)
@@ -462,28 +488,63 @@ int main(int argc, char* argv[]) {
             q_has_longer[qi].store(0, std::memory_order_relaxed);
         }
 
-        #pragma omp parallel reduction(+:gt_homolog_pairs, recalled_same_cluster)
-        {
-            yclust::ScratchArena arena(4ULL * 1024 * 1024);
-            #pragma omp for schedule(dynamic, 16)
-            for (size_t idx = 0; idx < cand_pairs.size(); ++idx) {
-                const uint32_t qi = cand_pairs[idx].qi;
-                const uint32_t q = queries[qi];
-                const uint32_t t = cand_pairs[idx].target_id;
+        if (gpu_aligner && !cand_pairs.empty()) {
+            // Execute exact unbanded SW (`band_width = 0`) in 500k-pair batches across all GPUs!
+            constexpr size_t kGpuBatch = 524288;
+            std::vector<yclust::AlignPairTask> gtasks;
+            std::vector<yclust::AlignPairResult> gres;
+            for (size_t start = 0; start < cand_pairs.size(); start += kGpuBatch) {
+                const size_t cnt = std::min<size_t>(kGpuBatch, cand_pairs.size() - start);
+                gtasks.resize(cnt);
+                gres.resize(cnt);
+                #pragma omp parallel for schedule(static)
+                for (size_t k = 0; k < cnt; ++k) {
+                    const auto& cp = cand_pairs[start + k];
+                    gtasks[k] = yclust::AlignPairTask{queries[cp.qi], cp.target_id, 0, 0};
+                }
+                gpu_aligner->align_batch(gtasks.data(), gres.data(), cnt);
 
-                const auto sw = yclust::align::exact_smith_waterman(
-                    db.seqs[q], db.seqs[t], similarity, coverage, cov_mode, arena);
-                if (sw.passed) {
-                    ++gt_homolog_pairs;
-                    if (rep_of[q] == rep_of[t]) {
-                        ++recalled_same_cluster;
+                for (size_t k = 0; k < cnt; ++k) {
+                    if (gres[k].passed) {
+                        const uint32_t qi = cand_pairs[start + k].qi;
+                        const uint32_t q  = queries[qi];
+                        const uint32_t t  = cand_pairs[start + k].target_id;
+                        ++gt_homolog_pairs;
+                        if (rep_of[q] == rep_of[t]) ++recalled_same_cluster;
+                        if (db.seqs[t].size() > db.seqs[q].size() ||
+                            (db.seqs[t].size() == db.seqs[q].size() && t < q)) {
+                            q_has_longer[qi].store(1, std::memory_order_relaxed);
+                        }
+                        if (rep_of[q] == q && rep_of[t] == t) {
+                            q_has_other_rep[qi].store(1, std::memory_order_relaxed);
+                        }
                     }
-                    if (db.seqs[t].size() > db.seqs[q].size() ||
-                        (db.seqs[t].size() == db.seqs[q].size() && t < q)) {
-                        q_has_longer[qi].store(1, std::memory_order_relaxed);
-                    }
-                    if (rep_of[q] == q && rep_of[t] == t) {
-                        q_has_other_rep[qi].store(1, std::memory_order_relaxed);
+                }
+            }
+        } else {
+            #pragma omp parallel reduction(+:gt_homolog_pairs, recalled_same_cluster)
+            {
+                yclust::ScratchArena arena(4ULL * 1024 * 1024);
+                #pragma omp for schedule(dynamic, 16)
+                for (size_t idx = 0; idx < cand_pairs.size(); ++idx) {
+                    const uint32_t qi = cand_pairs[idx].qi;
+                    const uint32_t q = queries[qi];
+                    const uint32_t t = cand_pairs[idx].target_id;
+
+                    const auto sw = yclust::align::exact_smith_waterman(
+                        db.seqs[q], db.seqs[t], similarity, coverage, cov_mode, arena);
+                    if (sw.passed) {
+                        ++gt_homolog_pairs;
+                        if (rep_of[q] == rep_of[t]) {
+                            ++recalled_same_cluster;
+                        }
+                        if (db.seqs[t].size() > db.seqs[q].size() ||
+                            (db.seqs[t].size() == db.seqs[q].size() && t < q)) {
+                            q_has_longer[qi].store(1, std::memory_order_relaxed);
+                        }
+                        if (rep_of[q] == q && rep_of[t] == t) {
+                            q_has_other_rep[qi].store(1, std::memory_order_relaxed);
+                        }
                     }
                 }
             }

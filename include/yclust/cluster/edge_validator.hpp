@@ -1,6 +1,7 @@
 #pragma once
 
 #include "aastore/store.hpp"
+#include "yclust/align/batch_aligner.hpp"
 #include "yclust/core/arena.hpp"
 #include "yclust/core/profile.hpp"
 #include "yclust/core/types.hpp"
@@ -74,6 +75,14 @@ public:
                                         size_t count,
                                         EdgeValidatorWorkspace& ws,
                                         std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_edges) const;
+
+    // CPU-filter + SIMD-ungapped condense a collision bucket, emitting only `NeedBandedDp` pairs
+    // as compact 12-byte `AlignPairTask` requests for asynchronous Multi-GPU execution.
+    EdgeValidationStats collect_gpu_tasks(const BucketItem* items,
+                                          size_t count,
+                                          EdgeValidatorWorkspace& ws,
+                                          std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_ungapped_edges,
+                                          std::vector<AlignPairTask>& out_gpu_tasks) const;
 
 private:
     SimilarityProfile profile_;

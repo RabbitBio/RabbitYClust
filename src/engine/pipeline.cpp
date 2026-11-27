@@ -1,6 +1,7 @@
 #include "yclust/engine/pipeline.hpp"
 
 #include "ips2ra.hpp"
+#include "yclust/align/cuda_aligner.hpp"
 #include "yclust/cluster/union_find.hpp"
 #include "yclust/sketch/khf_sketcher.hpp"
 #include "yclust/sketch/kmer_blacklist.hpp"
@@ -224,6 +225,17 @@ void execute_single_pass(const SeqProvider& provider,
     std::vector<RangeSpan> collision_buckets;
 
     AnchorEdgeValidator validator(prof, provider);
+    std::unique_ptr<IBatchAligner> gpu_aligner;
+#ifdef YCLUST_HAS_CUDA
+    if (opts.use_gpu && CudaBatchAligner::available_gpu_count() > 0) {
+        gpu_aligner = std::make_unique<CudaBatchAligner>(
+            provider, prof.similarity, prof.coverage, CoverageMode::Bidirectional);
+        if (opts.verbose) {
+            std::cerr << "  [GPU] Initialized " << gpu_aligner->backend_name()
+                      << " for batch banded Gotoh edge validation\n";
+        }
+    }
+#endif
     uint64_t prev_components = sub_n;
     uint32_t stalled_streak = 0;
     const uint32_t min_rounds_before_stop = (prof.similarity >= 0.80f) ? 8u : 16u;
@@ -297,6 +309,76 @@ void execute_single_pass(const SeqProvider& provider,
                 for (uint32_t k = 1; k < span.length; ++k) {
                     sub_uf.unite(head_sub, sort_entries[span.offset + k].seq_id);
                 }
+            }
+        } else if (gpu_aligner != nullptr) {
+            std::vector<std::vector<AlignPairTask>> thread_gpu_tasks(static_cast<size_t>(nthreads));
+            #pragma omp parallel num_threads(nthreads)
+            {
+                const int tid = omp_get_thread_num();
+                auto& my_tasks = thread_gpu_tasks[static_cast<size_t>(tid)];
+                EdgeValidatorWorkspace vws;
+                std::vector<BucketItem> bucket_items;
+                std::vector<std::pair<LocalSeqId, LocalSeqId>> ungapped_edges;
+                EdgeValidationStats local_vst{};
+
+                #pragma omp for schedule(dynamic, 16)
+                for (size_t bi = 0; bi < collision_buckets.size(); ++bi) {
+                    const auto& span = collision_buckets[bi];
+                    bucket_items.resize(span.length);
+                    for (uint32_t k = 0; k < span.length; ++k) {
+                        const auto& se = sort_entries[span.offset + k];
+                        const LocalSeqId sub_idx = se.seq_id;
+                        const LocalSeqId real_seq_id = map_to_seq_id(sub_idx);
+                        bucket_items[k] = BucketItem{
+                            real_seq_id,
+                            sub_uf.find(sub_idx),
+                            provider.compact_length(real_seq_id),
+                            se.pos16};
+                    }
+
+                    ungapped_edges.clear();
+                    local_vst += validator.collect_gpu_tasks(
+                        bucket_items.data(), bucket_items.size(), vws, ungapped_edges, my_tasks);
+
+                    for (const auto& [real_u, real_v] : ungapped_edges) {
+                        const LocalSeqId su = active_ids ? global_to_sub[real_u] : real_u;
+                        const LocalSeqId sv = active_ids ? global_to_sub[real_v] : real_v;
+                        sub_uf.unite(su, sv);
+                    }
+                }
+
+                #pragma omp critical
+                {
+                    round_vst += local_vst;
+                }
+            }
+
+            size_t total_gpu_tasks = 0;
+            for (const auto& v : thread_gpu_tasks) total_gpu_tasks += v.size();
+            if (total_gpu_tasks > 0) {
+                std::vector<AlignPairTask> all_tasks;
+                all_tasks.reserve(total_gpu_tasks);
+                for (auto& v : thread_gpu_tasks) {
+                    all_tasks.insert(all_tasks.end(), v.begin(), v.end());
+                    std::vector<AlignPairTask>().swap(v);
+                }
+                std::vector<AlignPairResult> all_res(total_gpu_tasks);
+                gpu_aligner->align_batch(all_tasks.data(), all_res.data(), total_gpu_tasks);
+
+                uint64_t gpu_accepted = 0;
+                #pragma omp parallel for schedule(static) num_threads(nthreads) reduction(+:gpu_accepted)
+                for (size_t k = 0; k < total_gpu_tasks; ++k) {
+                    if (all_res[k].passed) {
+                        const LocalSeqId real_u = all_tasks[k].query_id;
+                        const LocalSeqId real_v = all_tasks[k].target_id;
+                        const LocalSeqId su = active_ids ? global_to_sub[real_u] : real_u;
+                        const LocalSeqId sv = active_ids ? global_to_sub[real_v] : real_v;
+                        sub_uf.unite(su, sv);
+                        ++gpu_accepted;
+                    }
+                }
+                round_vst.pairs_banded_accepted += gpu_accepted;
+                round_vst.validated_edges += gpu_accepted;
             }
         } else {
             #pragma omp parallel num_threads(nthreads)

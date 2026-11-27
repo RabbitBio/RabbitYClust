@@ -51,7 +51,12 @@ if(YCLUST_ENABLE_MPI)
 endif()
 
 if(YCLUST_ENABLE_CUDA)
+    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+        set(CMAKE_CUDA_ARCHITECTURES 86)
+    endif()
+    set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -allow-unsupported-compiler")
     enable_language(CUDA)
+    find_package(CUDAToolkit REQUIRED)
     set(CMAKE_CUDA_STANDARD 17)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 endif()
@@ -68,7 +73,7 @@ if(YCLUST_MARCH_NATIVE)
 endif()
 
 # ---- Core Library ----
-add_library(yclust_core STATIC
+set(YCLUST_CORE_SOURCES
     src/core/profile.cpp
     src/store/seq_provider.cpp
     src/store/sketch_store.cpp
@@ -77,6 +82,11 @@ add_library(yclust_core STATIC
     src/cluster/greedy_clusterer.cpp
     src/engine/pipeline.cpp
 )
+if(YCLUST_ENABLE_CUDA)
+    list(APPEND YCLUST_CORE_SOURCES src/align/cuda_aligner.cu)
+endif()
+
+add_library(yclust_core STATIC ${YCLUST_CORE_SOURCES})
 target_include_directories(yclust_core
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -108,6 +118,10 @@ if(YCLUST_ENABLE_MPI)
 endif()
 if(YCLUST_ENABLE_CUDA)
     target_compile_definitions(yclust_core PUBLIC YCLUST_HAS_CUDA=1)
+    target_link_libraries(yclust_core PUBLIC CUDA::cudart)
+    target_compile_options(yclust_core PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fopenmp -O3 --expt-relaxed-constexpr>
+    )
 endif()
 
 # ---- Main CLI Executable ----

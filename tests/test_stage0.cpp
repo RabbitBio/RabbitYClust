@@ -1,4 +1,6 @@
 #include "aastore/store.hpp"
+#include "yclust/align/banded_align.hpp"
+#include "yclust/align/cuda_aligner.hpp"
 #include "yclust/align/exact_sw.hpp"
 #include "yclust/core/arena.hpp"
 #include "yclust/core/profile.hpp"
@@ -152,6 +154,35 @@ void test_profiles_and_exact_sw() {
     const auto res_neg = align::exact_smith_waterman(
         seq_a, unrelated, 0.50f, 0.80f, CoverageMode::Bidirectional, arena);
     YCLUST_REQUIRE(!res_neg.passed);
+
+#ifdef YCLUST_HAS_CUDA
+    if (CudaBatchAligner::available_gpu_count() > 0) {
+        std::vector<std::string> seqs = {seq_a, seq_b, unrelated};
+        CudaBatchAligner gpu(seqs, 0.90f, 0.80f, CoverageMode::Bidirectional);
+        std::vector<AlignPairTask> tasks = {
+            AlignPairTask{0, 1, 0, 16},   // Banded SW positive pair (2-aa deletion)
+            AlignPairTask{0, 2, 0, 16},   // Banded SW negative pair
+            AlignPairTask{0, 1, 0, 0},    // Exact unbanded SW positive pair
+            AlignPairTask{0, 2, 0, 0}     // Exact unbanded SW negative pair
+        };
+        std::vector<AlignPairResult> gres(tasks.size());
+        gpu.align_batch(tasks.data(), gres.data(), tasks.size());
+
+        const auto cpu_band_pos = align::banded_smith_waterman(
+            seq_a, seq_b, 0, 16, 0.90f, 0.80f, CoverageMode::Bidirectional, arena);
+        YCLUST_REQUIRE(gres[0].passed == cpu_band_pos.passed);
+        YCLUST_REQUIRE(gres[0].score == cpu_band_pos.score);
+        YCLUST_REQUIRE(gres[0].matches == cpu_band_pos.matches);
+        YCLUST_REQUIRE(!gres[1].passed);
+
+        YCLUST_REQUIRE(gres[2].passed == res_near.passed);
+        YCLUST_REQUIRE(gres[2].score == res_near.score);
+        YCLUST_REQUIRE(gres[2].matches == res_near.matches);
+        YCLUST_REQUIRE(gres[2].aligned_cols == res_near.aligned_cols);
+        YCLUST_REQUIRE(!gres[3].passed);
+        std::cout << "[Stage0-CUDA] Verified exact bit-for-bit parity on " << gpu.backend_name() << "!\n";
+    }
+#endif
 }
 
 void test_aastore_roundtrip() {
