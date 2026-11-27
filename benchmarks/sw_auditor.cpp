@@ -354,50 +354,155 @@ int main(int argc, char* argv[]) {
             queries.push_back(all_ids[pos]);
         }
 
+        // Precompute 26-letter uppercase residue histograms (32 x uint16_t) for 100% lossless
+        // composition upper-bound pruning: in ANY alignment, exact matches <= sum_c min(cnt_q[c], cnt_t[c]).
+        struct Hist32 {
+            uint16_t c[32];
+        };
+        std::vector<Hist32> hists(n);
+        #pragma omp parallel for schedule(static)
+        for (uint32_t i = 0; i < n; ++i) {
+            Hist32 h{};
+            for (char ch : db.seqs[i]) {
+                const unsigned char u = (static_cast<unsigned char>(ch) & ~0x20u);
+                if (u >= 'A' && u <= 'Z' && u != 'X') {
+                    const size_t slot = u & 31u;
+                    if (h.c[slot] < 65535u) ++h.c[slot];
+                }
+            }
+            hists[i] = h;
+        }
+
+        // Build candidate (qi, t) pairs surviving lossless length gate + lossless composition bound,
+        // using binary search on `all_ids` (which is sorted by ascending sequence length).
+        struct AuditPair {
+            uint32_t qi;
+            uint32_t target_id;
+        };
+        std::vector<std::vector<AuditPair>> thread_cands(static_cast<size_t>( std::max(1, threads) ));
+
+        #pragma omp parallel
+        {
+            const int tid = omp_get_thread_num();
+            auto& local_out = thread_cands[static_cast<size_t>(tid)];
+
+            #pragma omp for schedule(dynamic, 1)
+            for (uint32_t qi = 0; qi < q_count; ++qi) {
+                const uint32_t q = queries[qi];
+                const uint32_t qlen = static_cast<uint32_t>(db.seqs[q].size());
+                const Hist32& hq = hists[q];
+
+                // Tight length bounds for Bidirectional / QueryRep; full range for TargetShort
+                size_t lo_idx = 0;
+                size_t hi_idx = n;
+                if (cov_mode != yclust::CoverageMode::TargetShort && coverage > 0.0f) {
+                    const uint32_t min_tlen = static_cast<uint32_t>(
+                        std::floor(static_cast<double>(qlen) * static_cast<double>(coverage) - 1e-4));
+                    const uint32_t max_tlen = static_cast<uint32_t>(
+                        std::ceil(static_cast<double>(qlen) / static_cast<double>(coverage) + 1e-4));
+                    lo_idx = static_cast<size_t>(std::lower_bound(
+                        all_ids.begin(), all_ids.end(), min_tlen,
+                        [&](uint32_t id, uint32_t val) { return db.seqs[id].size() < val; }) - all_ids.begin());
+                    hi_idx = static_cast<size_t>(std::upper_bound(
+                        all_ids.begin(), all_ids.end(), max_tlen,
+                        [&](uint32_t val, uint32_t id) { return val < db.seqs[id].size(); }) - all_ids.begin());
+                }
+
+                for (size_t pos = lo_idx; pos < hi_idx; ++pos) {
+                    const uint32_t t = all_ids[pos];
+                    if (t == q) continue;
+                    const uint32_t tlen = static_cast<uint32_t>(db.seqs[t].size());
+                    if (!yclust::pass_length_gate(qlen, tlen, coverage, cov_mode)) continue;
+
+                    uint32_t min_req_cols = 0;
+                    if (cov_mode == yclust::CoverageMode::TargetShort) {
+                        min_req_cols = static_cast<uint32_t>(
+                            std::floor(static_cast<double>(std::min(qlen, tlen)) * coverage - 1e-4));
+                    } else {
+                        min_req_cols = static_cast<uint32_t>(
+                            std::floor(static_cast<double>(std::max(qlen, tlen)) * coverage - 1e-4));
+                    }
+                    const uint32_t req_matches = static_cast<uint32_t>(
+                        std::floor(static_cast<double>(min_req_cols) * similarity - 1e-4));
+
+                    const Hist32& ht = hists[t];
+                    uint32_t max_possible_matches = 0;
+                    for (int k = 0; k < 32; ++k) {
+                        max_possible_matches += std::min(hq.c[k], ht.c[k]);
+                    }
+                    if (max_possible_matches >= req_matches) {
+                        local_out.push_back(AuditPair{qi, t});
+                    }
+                }
+            }
+        }
+
+        size_t total_cands = 0;
+        for (const auto& v : thread_cands) total_cands += v.size();
+        std::vector<AuditPair> cand_pairs;
+        cand_pairs.reserve(total_cands);
+        for (auto& v : thread_cands) {
+            cand_pairs.insert(cand_pairs.end(), v.begin(), v.end());
+            std::vector<AuditPair>().swap(v);
+        }
+
+        // Sort candidate pairs descending by `len(q) * len(t)` so longest exact SW pairs start first (zero stragglers!)
+        std::sort(cand_pairs.begin(), cand_pairs.end(), [&](const AuditPair& a, const AuditPair& b) {
+            const uint64_t wa = static_cast<uint64_t>(db.seqs[queries[a.qi]].size()) * db.seqs[a.target_id].size();
+            const uint64_t wb = static_cast<uint64_t>(db.seqs[queries[b.qi]].size()) * db.seqs[b.target_id].size();
+            return wa > wb;
+        });
+
         uint64_t gt_homolog_pairs = 0;
         uint64_t recalled_same_cluster = 0;
+        std::vector<std::atomic<uint8_t>> q_has_other_rep(q_count);
+        std::vector<std::atomic<uint8_t>> q_has_longer(q_count);
+        for (uint32_t qi = 0; qi < q_count; ++qi) {
+            q_has_other_rep[qi].store(0, std::memory_order_relaxed);
+            q_has_longer[qi].store(0, std::memory_order_relaxed);
+        }
+
+        #pragma omp parallel reduction(+:gt_homolog_pairs, recalled_same_cluster)
+        {
+            yclust::ScratchArena arena(4ULL * 1024 * 1024);
+            #pragma omp for schedule(dynamic, 16)
+            for (size_t idx = 0; idx < cand_pairs.size(); ++idx) {
+                const uint32_t qi = cand_pairs[idx].qi;
+                const uint32_t q = queries[qi];
+                const uint32_t t = cand_pairs[idx].target_id;
+
+                const auto sw = yclust::align::exact_smith_waterman(
+                    db.seqs[q], db.seqs[t], similarity, coverage, cov_mode, arena);
+                if (sw.passed) {
+                    ++gt_homolog_pairs;
+                    if (rep_of[q] == rep_of[t]) {
+                        ++recalled_same_cluster;
+                    }
+                    if (db.seqs[t].size() > db.seqs[q].size() ||
+                        (db.seqs[t].size() == db.seqs[q].size() && t < q)) {
+                        q_has_longer[qi].store(1, std::memory_order_relaxed);
+                    }
+                    if (rep_of[q] == q && rep_of[t] == t) {
+                        q_has_other_rep[qi].store(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+        }
+
         uint64_t queries_with_longer_homolog = 0;
         uint64_t queries_properly_absorbed = 0;
         uint64_t sampled_reps = 0;
         uint64_t redundant_reps = 0;
-
-        #pragma omp parallel reduction(+:gt_homolog_pairs, recalled_same_cluster, queries_with_longer_homolog, queries_properly_absorbed, sampled_reps, redundant_reps)
-        {
-            yclust::ScratchArena arena(2ULL * 1024 * 1024);
-            #pragma omp for schedule(dynamic, 1)
-            for (uint32_t qi = 0; qi < q_count; ++qi) {
-                const uint32_t q = queries[qi];
-                const bool q_is_rep = (rep_of[q] == q);
-                bool has_other_rep_homolog = false;
-                bool has_longer_homolog = false;
-
-                for (uint32_t t = 0; t < n; ++t) {
-                    if (t == q) continue;
-                    const auto sw = yclust::align::exact_smith_waterman(
-                        db.seqs[q], db.seqs[t], similarity, coverage, cov_mode, arena);
-                    if (sw.passed) {
-                        ++gt_homolog_pairs;
-                        if (rep_of[q] == rep_of[t]) {
-                            ++recalled_same_cluster;
-                        }
-                        if (db.seqs[t].size() > db.seqs[q].size() ||
-                            (db.seqs[t].size() == db.seqs[q].size() && t < q)) {
-                            has_longer_homolog = true;
-                        }
-                        if (q_is_rep && rep_of[t] == t) {
-                            has_other_rep_homolog = true;
-                        }
-                    }
-                }
-
-                if (has_longer_homolog) {
-                    ++queries_with_longer_homolog;
-                    if (!q_is_rep) ++queries_properly_absorbed;
-                }
-                if (q_is_rep) {
-                    ++sampled_reps;
-                    if (has_other_rep_homolog) ++redundant_reps;
-                }
+        for (uint32_t qi = 0; qi < q_count; ++qi) {
+            const uint32_t q = queries[qi];
+            const bool q_is_rep = (rep_of[q] == q);
+            if (q_has_longer[qi].load(std::memory_order_relaxed)) {
+                ++queries_with_longer_homolog;
+                if (!q_is_rep) ++queries_properly_absorbed;
+            }
+            if (q_is_rep) {
+                ++sampled_reps;
+                if (q_has_other_rep[qi].load(std::memory_order_relaxed)) ++redundant_reps;
             }
         }
 
