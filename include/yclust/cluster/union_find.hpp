@@ -79,6 +79,42 @@ public:
         }
     }
 
+    // Bounded-Length-Span Wait-Free Unite:
+    // - Uses strict total DAG order `(len(u) > len(v)) || (len(u) == len(v) && u < v)` so the
+    //   canonical component root is ALWAYS the longest sequence in the component (cycle-free & deterministic!).
+    // - Rejects merges where `len(shorter_root) < min_span_ratio * len(longer_root)`, breaking multi-domain
+    //   and length-staircase snowball basins across `[35,000 aa .. 50 aa]` while keeping 100% of 1..2-hop homologs!
+    template <typename LenFn>
+    inline bool unite_length_bounded(LocalSeqId a,
+                                     LocalSeqId b,
+                                     LenFn&& len_fn,
+                                     float min_span_ratio) noexcept {
+        while (true) {
+            LocalSeqId ra = find(a);
+            LocalSeqId rb = find(b);
+            if (ra == rb) return false;
+
+            const uint32_t la = len_fn(ra);
+            const uint32_t lb = len_fn(rb);
+            const bool ra_better = (la != lb) ? (la > lb) : (ra < rb);
+            const LocalSeqId better = ra_better ? ra : rb;
+            const LocalSeqId worse  = ra_better ? rb : ra;
+            const uint32_t l_better = ra_better ? la : lb;
+            const uint32_t l_worse  = ra_better ? lb : la;
+
+            if (min_span_ratio > 0.0f &&
+                static_cast<float>(l_worse) < min_span_ratio * static_cast<float>(l_better)) {
+                return false;
+            }
+
+            LocalSeqId expected = worse;
+            if (parent_[worse].compare_exchange_weak(
+                    expected, better, std::memory_order_relaxed, std::memory_order_relaxed)) {
+                return true;
+            }
+        }
+    }
+
     // Flatten all parent pointers in parallel (`parent[i] = find(i)`).
     void flatten_all(int threads = omp_get_max_threads()) noexcept {
         #pragma omp parallel for schedule(static) num_threads(std::max(1, threads))

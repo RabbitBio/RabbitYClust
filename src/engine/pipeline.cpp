@@ -667,8 +667,16 @@ void execute_single_pass(const SeqProvider& provider,
                           : static_cast<LocalSeqId>(sub_idx);
     };
 
-    // Union-Find indexed over `sub_idx in [0..sub_n-1]`
+    // Union-Find indexed over `sub_idx in [0..sub_n-1]`, rooted at longest sequence with `[cov^2 * L, L]` span bound
     WaitFreeUnionFind sub_uf(sub_n);
+    const float uf_min_span_ratio =
+        (prof.cov_mode == CoverageMode::TargetShort) ? 0.0f : (prof.coverage * prof.coverage);
+    const auto unite_sub = [&](LocalSeqId su, LocalSeqId sv) noexcept {
+        sub_uf.unite_length_bounded(
+            su, sv,
+            [&](LocalSeqId s) noexcept { return provider.length(map_to_seq_id(s)); },
+            uf_min_span_ratio);
+    };
 
     // Map back from `LocalSeqId` -> `sub_idx` only when running on a subset
     std::vector<LocalSeqId> global_to_sub;
@@ -884,7 +892,7 @@ void execute_single_pass(const SeqProvider& provider,
                     const auto& span = collision_buckets[bi];
                     const LocalSeqId head_sub = sort_entries[span.offset].seq_id;
                     for (uint32_t k = 1; k < span.length; ++k) {
-                        sub_uf.unite(head_sub, sort_entries[span.offset + k].seq_id);
+                        unite_sub(head_sub, sort_entries[span.offset + k].seq_id);
                     }
                 }
             } else if (gpu_aligner != nullptr) {
@@ -920,7 +928,7 @@ void execute_single_pass(const SeqProvider& provider,
                         for (const auto& [real_u, real_v] : ungapped_edges) {
                             const LocalSeqId su = active_ids ? global_to_sub[real_u] : real_u;
                             const LocalSeqId sv = active_ids ? global_to_sub[real_v] : real_v;
-                            sub_uf.unite(su, sv);
+                            unite_sub(su, sv);
                         }
                     }
 
@@ -950,7 +958,7 @@ void execute_single_pass(const SeqProvider& provider,
                             const LocalSeqId real_v = all_tasks[k].target_id;
                             const LocalSeqId su = active_ids ? global_to_sub[real_u] : real_u;
                             const LocalSeqId sv = active_ids ? global_to_sub[real_v] : real_v;
-                            sub_uf.unite(su, sv);
+                            unite_sub(su, sv);
                             ++gpu_accepted;
                         } else {
                             neg_cache.insert(all_tasks[k].query_id, all_tasks[k].target_id, all_tasks[k].diag_hint);
@@ -989,7 +997,7 @@ void execute_single_pass(const SeqProvider& provider,
                         for (const auto& [real_u, real_v] : validated_edges) {
                             const LocalSeqId su = active_ids ? global_to_sub[real_u] : real_u;
                             const LocalSeqId sv = active_ids ? global_to_sub[real_v] : real_v;
-                            sub_uf.unite(su, sv);
+                            unite_sub(su, sv);
                         }
                     }
 
@@ -1282,116 +1290,163 @@ PipelineStats ClusteringPipeline::run_end_to_end(
         MemorySketchSource mem_src(mat);
         execute_single_pass(provider, mem_src, target_prof, opts, /*active_ids=*/nullptr, out_rep_of, stats);
     } else {
-        // ---- Pass 1: Safe High-Identity (0.92) Micro-Core Pre-Condensation ----
-        SimilarityProfile core_prof = SimilarityProfile::from_similarity(
-            target_prof.micro_core_similarity,
-            target_prof.micro_core_coverage,
-            CoverageMode::Bidirectional);
-        const double h2_core = sample_renyi_collision_entropy(provider, nullptr, core_prof);
-        core_prof.configure_adaptive_schedule(total_n, h2_core, /*has_length_keying=*/true);
-
-        if (opts.verbose) {
-            std::cerr << "[Cascade Pass 1/2] Condensing >= " << core_prof.similarity
-                      << " micro-cores across " << total_n << " sequences...\n";
+        // ---- Multi-Stage Geometric Dimensionality-Reduction Cascade ----
+        // For large datasets at twilight similarity (s < 0.62, N >= 200k), run a 3-stage geometric
+        // ladder `0.88 -> 0.68 -> target_sim` so species & subfamily clusters are collapsed in
+        // tiny, high-specificity buckets BEFORE ever entering twilight LSH!
+        struct CascadeStage {
+            float sim;
+            float cov;
+            CoverageMode mode;
+            uint32_t max_rounds;
+        };
+        std::vector<CascadeStage> stages;
+        if (opts.similarity < 0.62f && total_n >= 200000) {
+            stages.push_back(CascadeStage{0.88f, std::max(0.86f, opts.coverage), CoverageMode::Bidirectional, 16});
+            stages.push_back(CascadeStage{0.68f, std::max(0.82f, opts.coverage), CoverageMode::Bidirectional, 24});
+            stages.push_back(CascadeStage{opts.similarity, opts.coverage, opts.cov_mode, opts.max_rounds_override});
+        } else {
+            stages.push_back(CascadeStage{0.90f, std::max(0.88f, opts.coverage), CoverageMode::Bidirectional, 16});
+            stages.push_back(CascadeStage{opts.similarity, opts.coverage, opts.cov_mode, opts.max_rounds_override});
         }
 
-        SketchBuildOptions sb1{};
-        sb1.min_seq_len = opts.min_seq_len;
-        sb1.threads = opts.threads;
-        KHFSketcher sketcher1(core_prof, sb1);
-        SketchMatrix mat1;
-        const auto sk1 = sketcher1.build_all(provider, mat1);
-        stats.sketch_seconds += sk1.elapsed_seconds;
-
-        PipelineOptions pass1_opts = opts;
-        pass1_opts.similarity = core_prof.similarity;
-        pass1_opts.coverage = core_prof.coverage;
-        pass1_opts.cov_mode = CoverageMode::Bidirectional;
-        pass1_opts.max_rounds_override = 0;
-
-        std::vector<LocalSeqId> core_rep_of;
-        {
-            MemorySketchSource src1(mat1);
-            execute_single_pass(provider, src1, core_prof, pass1_opts, /*active_ids=*/nullptr, core_rep_of, stats);
-        }
-        // Release Pass 1 SketchMatrix memory before allocating Pass 2!
-        mat1.columns.clear();
-        mat1.columns.shrink_to_fit();
-
-        // Extract unique sorted micro-core representative IDs
-        std::vector<LocalSeqId> core_reps;
-        core_reps.reserve(static_cast<size_t>(total_n / 2 + 1));
+        const int nthreads = static_cast<int>(std::max<size_t>(1, opts.threads));
+        // `direct_parent[id]` stores the immediate 1-hop representative that absorbed `id`
+        std::vector<LocalSeqId> direct_parent(static_cast<size_t>(total_n));
+        #pragma omp parallel for schedule(static) num_threads(nthreads)
         for (uint64_t i = 0; i < total_n; ++i) {
-            if (core_rep_of[static_cast<size_t>(i)] == static_cast<LocalSeqId>(i)) {
-                core_reps.push_back(static_cast<LocalSeqId>(i));
+            direct_parent[static_cast<size_t>(i)] = static_cast<LocalSeqId>(i);
+        }
+
+        std::vector<LocalSeqId> active_reps;  // empty on stage 0 -> full [0..total_n)
+
+        for (size_t si = 0; si < stages.size(); ++si) {
+            const bool is_last = (si + 1 == stages.size());
+            const auto& stg = stages[si];
+            const uint64_t cur_n = (si == 0) ? total_n : active_reps.size();
+
+            SimilarityProfile stg_prof = is_last
+                                             ? target_prof
+                                             : SimilarityProfile::from_similarity(stg.sim, stg.cov, stg.mode);
+            const double h2_stg = sample_renyi_collision_entropy(
+                provider, (si == 0) ? nullptr : &active_reps, stg_prof);
+            if (!is_last || (opts.kmer_weight_override == 0 && opts.alphabet_override == 0)) {
+                stg_prof.configure_adaptive_schedule(cur_n, h2_stg, /*has_length_keying=*/true);
+            }
+
+            if (opts.verbose) {
+                std::cerr << "[Cascade Pass " << (si + 1) << "/" << stages.size() << "] ";
+                if (si == 0) {
+                    std::cerr << "Condensing >= " << std::fixed << std::setprecision(2) << stg_prof.similarity
+                              << " across " << total_n << " sequences (k/w="
+                              << static_cast<int>(stg_prof.seed_weight)
+                              << ", alpha=" << static_cast<int>(stg_prof.alphabet_size) << ")...\n";
+                } else {
+                    std::cerr << "Condensed -> " << cur_n << " centroids ("
+                              << std::fixed << std::setprecision(1) << (100.0 * cur_n / total_n)
+                              << "%); s=" << std::setprecision(2) << stg_prof.similarity
+                              << ", H2=" << std::setprecision(3) << h2_stg
+                              << " -> k/w=" << static_cast<int>(stg_prof.seed_weight)
+                              << " (alpha=" << static_cast<int>(stg_prof.alphabet_size)
+                              << ", M=" << (stg.max_rounds > 0 ? stg.max_rounds : stg_prof.num_hashes) << ")...\n";
+                }
+            }
+
+            PipelineOptions stg_opts = opts;
+            stg_opts.similarity = stg_prof.similarity;
+            stg_opts.coverage = stg_prof.coverage;
+            stg_opts.cov_mode = stg_prof.cov_mode;
+            stg_opts.max_rounds_override = stg.max_rounds;
+            if (!is_last) stg_opts.enable_rep_consolidation = false;
+
+            KmerBlacklist stg_bl;
+            if (is_last && !opts.blacklist_path.empty()) {
+                stg_bl.load_from_file(opts.blacklist_path, stg_prof);
+            }
+
+            std::vector<LocalSeqId> stg_rep_sub;
+            if (si == 0) {
+                SketchBuildOptions sb{};
+                sb.min_seq_len = opts.min_seq_len;
+                sb.num_hashes_override = stg.max_rounds;
+                sb.threads = opts.threads;
+                KHFSketcher sketcher(stg_prof, sb);
+                SketchMatrix mat;
+                const auto sk = sketcher.build_all(provider, mat);
+                stats.sketch_seconds += sk.elapsed_seconds;
+
+                MemorySketchSource src(mat);
+                execute_single_pass(provider, src, stg_prof, stg_opts, nullptr, stg_rep_sub, stats);
+                direct_parent = std::move(stg_rep_sub);
+            } else {
+                double sk_sec = 0.0;
+                SketchMatrix mat = build_subset_sketch_matrix(
+                    provider, active_reps, stg_prof, opts.min_seq_len, stg.max_rounds,
+                    stg_bl.empty() ? nullptr : &stg_bl, opts.threads, sk_sec);
+                stats.sketch_seconds += sk_sec;
+
+                {
+                    MemorySketchSource src(mat);
+                    execute_single_pass(provider, src, stg_prof, stg_opts, &active_reps, stg_rep_sub, stats);
+                }
+                #pragma omp parallel for schedule(static) num_threads(nthreads)
+                for (size_t idx = 0; idx < active_reps.size(); ++idx) {
+                    direct_parent[active_reps[idx]] = stg_rep_sub[idx];
+                }
+            }
+
+            if (!is_last) {
+                std::vector<LocalSeqId> next_reps;
+                next_reps.reserve(static_cast<size_t>(cur_n * 3 / 4 + 1));
+                if (si == 0) {
+                    for (uint64_t i = 0; i < total_n; ++i) {
+                        if (direct_parent[static_cast<size_t>(i)] == static_cast<LocalSeqId>(i)) {
+                            next_reps.push_back(static_cast<LocalSeqId>(i));
+                        }
+                    }
+                } else {
+                    for (LocalSeqId id : active_reps) {
+                        if (direct_parent[id] == id) {
+                            next_reps.push_back(id);
+                        }
+                    }
+                }
+                active_reps = std::move(next_reps);
             }
         }
 
-        const double h2_target = sample_renyi_collision_entropy(provider, &core_reps, target_prof);
-        if (opts.kmer_weight_override == 0 && opts.alphabet_override == 0) {
-            target_prof.configure_adaptive_schedule(core_reps.size(), h2_target, /*has_length_keying=*/true);
-        }
-
-        if (opts.verbose) {
-            std::cerr << "[Cascade Pass 2/2] Condensed " << total_n << " -> " << core_reps.size()
-                      << " micro-cores (" << std::fixed << std::setprecision(1)
-                      << (100.0 * core_reps.size() / total_n)
-                      << "%); H2=" << std::setprecision(3) << h2_target
-                      << " bits/aa -> adaptive seed w=" << static_cast<int>(target_prof.seed_weight)
-                      << " (alpha=" << static_cast<int>(target_prof.alphabet_size)
-                      << ", M=" << target_prof.num_hashes << ")...\n";
-        }
-
-        // ---- Pass 2: Subset-only Sketching & Basin Clustering on Micro-Core Representatives ----
-        KmerBlacklist bl2;
-        if (!opts.blacklist_path.empty()) {
-            bl2.load_from_file(opts.blacklist_path, target_prof);
-        }
-        double sk2_sec = 0.0;
-        SketchMatrix mat2 = build_subset_sketch_matrix(
-            provider, core_reps, target_prof, opts.min_seq_len, opts.max_rounds_override,
-            bl2.empty() ? nullptr : &bl2, opts.threads, sk2_sec);
-        stats.sketch_seconds += sk2_sec;
-
-        std::vector<LocalSeqId> pass2_rep_of_sub;
-        {
-            MemorySketchSource src2(mat2);
-            execute_single_pass(provider, src2, target_prof, opts, &core_reps, pass2_rep_of_sub, stats);
-        }
-
-        // Map `core_rep_id -> final_rep_id` and compose `out_rep_of[i] = final_map[core_rep_of[i]]`
-        std::vector<LocalSeqId> core_to_final(static_cast<size_t>(total_n), kInvalidLocalId);
-        #pragma omp parallel for schedule(static) num_threads(static_cast<int>(opts.threads))
-        for (size_t idx = 0; idx < core_reps.size(); ++idx) {
-            core_to_final[core_reps[idx]] = pass2_rep_of_sub[idx];
-        }
-
+        // Compose multi-stage parent pointers `out_rep_of[i] = root(direct_parent...[i])`
+        // and identify >=2-hop members (`out_rep_of[i] != direct_parent[i]`) for exact boundary check!
         out_rep_of.resize(static_cast<size_t>(total_n));
-        const int nthreads = static_cast<int>(std::max<size_t>(1, opts.threads));
-        std::vector<LocalSeqId> two_hop_members;
+        std::vector<LocalSeqId> multi_hop_members;
         #pragma omp parallel num_threads(nthreads)
         {
-            std::vector<LocalSeqId> local_two_hop;
+            std::vector<LocalSeqId> local_mh;
             #pragma omp for schedule(static)
             for (uint64_t i = 0; i < total_n; ++i) {
                 const LocalSeqId id = static_cast<LocalSeqId>(i);
-                const LocalSeqId cr = core_rep_of[static_cast<size_t>(i)];
-                const LocalSeqId fr = core_to_final[cr];
-                out_rep_of[static_cast<size_t>(i)] = fr;
-                if (id != cr && cr != fr) {
-                    local_two_hop.push_back(id);
+                const LocalSeqId p1 = direct_parent[static_cast<size_t>(i)];
+                LocalSeqId cur = p1;
+                while (direct_parent[cur] != cur) {
+                    cur = direct_parent[cur];
+                }
+                out_rep_of[static_cast<size_t>(i)] = cur;
+                if (id != p1 && p1 != cur) {
+                    local_mh.push_back(id);
                 }
             }
-            #pragma omp critical
-            {
-                two_hop_members.insert(two_hop_members.end(), local_two_hop.begin(), local_two_hop.end());
+            if (!local_mh.empty()) {
+                #pragma omp critical
+                {
+                    multi_hop_members.insert(multi_hop_members.end(), local_mh.begin(), local_mh.end());
+                }
             }
         }
 
-        // ---- Cascade Boundary Re-Verification (eliminates 0.92 * 0.50 = 0.46 transitivity drift!) ----
-        if (opts.enable_final_clustering && !two_hop_members.empty()) {
+        // ---- End-to-End Multi-Hop Cascade Boundary Re-Verification ----
+        if (opts.enable_final_clustering && !multi_hop_members.empty()) {
             const auto t_bv0 = std::chrono::steady_clock::now();
-            std::vector<std::pair<LocalSeqId, LocalSeqId>> drifted;  // (cr, member_i)
+            std::vector<std::pair<LocalSeqId, LocalSeqId>> drifted;  // (p1, member_i)
 
             #pragma omp parallel num_threads(nthreads)
             {
@@ -1400,15 +1455,15 @@ PipelineStats ClusteringPipeline::run_end_to_end(
                 std::vector<std::pair<LocalSeqId, LocalSeqId>> local_drifted;
 
                 #pragma omp for schedule(dynamic, 32)
-                for (size_t k = 0; k < two_hop_members.size(); ++k) {
-                    const LocalSeqId m_id = two_hop_members[k];
-                    const LocalSeqId cr = core_rep_of[m_id];
+                for (size_t k = 0; k < multi_hop_members.size(); ++k) {
+                    const LocalSeqId m_id = multi_hop_members[k];
+                    const LocalSeqId p1 = direct_parent[m_id];
                     const LocalSeqId fr = out_rep_of[m_id];
 
                     const uint32_t lm = provider.length(m_id);
                     const uint32_t lfr = provider.length(fr);
                     if (!pass_length_gate(lm, lfr, target_prof.coverage, target_prof.cov_mode)) {
-                        local_drifted.emplace_back(cr, m_id);
+                        local_drifted.emplace_back(p1, m_id);
                         continue;
                     }
 
@@ -1427,20 +1482,20 @@ PipelineStats ClusteringPipeline::run_end_to_end(
                         views[0], views[1], diag, target_prof.band_width,
                         target_prof.similarity, target_prof.coverage, target_prof.cov_mode, arena);
                     if (!sw.passed) {
-                        local_drifted.emplace_back(cr, m_id);
+                        local_drifted.emplace_back(p1, m_id);
                     }
                 }
 
-                #pragma omp critical
-                {
-                    drifted.insert(drifted.end(), local_drifted.begin(), local_drifted.end());
+                if (!local_drifted.empty()) {
+                    #pragma omp critical
+                    {
+                        drifted.insert(drifted.end(), local_drifted.begin(), local_drifted.end());
+                    }
                 }
             }
 
             if (!drifted.empty()) {
-                // Group drifted members by their Pass-1 micro-core `cr` and promote the longest
-                // drifted member of each `cr` as sub-cluster representative (since all members of
-                // `cr` are >=92% identical to `cr`, their mutual identity is >=84% >> target_sim!).
+                // Sort drifted members by immediate high-identity parent `p1`, then descending length
                 std::sort(drifted.begin(), drifted.end(), [&](const auto& a, const auto& b) {
                     if (a.first != b.first) return a.first < b.first;
                     const uint32_t la = provider.length(a.second);
@@ -1448,15 +1503,35 @@ PipelineStats ClusteringPipeline::run_end_to_end(
                     return (la != lb) ? (la > lb) : (a.second < b.second);
                 });
 
-                size_t s = 0;
-                while (s < drifted.size()) {
-                    size_t e = s + 1;
-                    while (e < drifted.size() && drifted[e].first == drifted[s].first) ++e;
-                    const LocalSeqId sub_rep = drifted[s].second;
-                    for (size_t k = s; k < e; ++k) {
-                        out_rep_of[drifted[k].second] = sub_rep;
+                std::vector<RangeSpan> d_groups;
+                collect_runs_ge2(drifted, [](const auto& kv) noexcept { return kv.first; }, d_groups);
+                // Reset all drifted members to self first (disjoint by `m_id`), then greedily
+                // re-cluster each multi-member sibling group so partition idempotency & SW purity are 100%!
+                for (const auto& [p1, m_id] : drifted) {
+                    (void)p1;
+                    out_rep_of[m_id] = m_id;
+                }
+
+                LocalGreedyClusterer sub_greedy(target_prof, provider);
+                #pragma omp parallel num_threads(nthreads)
+                {
+                    GreedyClusterWorkspace gws;
+                    std::vector<LocalSeqId> grp_ids;
+                    std::vector<std::pair<LocalSeqId, LocalSeqId>> grp_assign;
+
+                    #pragma omp for schedule(dynamic, 4)
+                    for (size_t gi = 0; gi < d_groups.size(); ++gi) {
+                        const auto& sp = d_groups[gi];
+                        grp_ids.resize(sp.length);
+                        for (uint32_t k = 0; k < sp.length; ++k) {
+                            grp_ids[k] = drifted[sp.offset + k].second;
+                        }
+                        grp_assign.clear();
+                        sub_greedy.cluster_group(grp_ids.data(), grp_ids.size(), gws, grp_assign);
+                        for (const auto& [mem, rep] : grp_assign) {
+                            out_rep_of[mem] = rep;
+                        }
                     }
-                    s = e;
                 }
             }
 
@@ -1464,8 +1539,8 @@ PipelineStats ClusteringPipeline::run_end_to_end(
                 std::chrono::steady_clock::now() - t_bv0).count();
             stats.final_cluster_seconds += bv_sec;
             if (opts.verbose) {
-                std::cerr << "  [BoundaryCheck] Verified " << two_hop_members.size()
-                          << " 2-hop cascade members; re-homed " << drifted.size()
+                std::cerr << "  [BoundaryCheck] Verified " << multi_hop_members.size()
+                          << " multi-hop cascade members; re-homed " << drifted.size()
                           << " boundary-drifted sequences in " << std::fixed << std::setprecision(3)
                           << bv_sec << " s\n";
             }
