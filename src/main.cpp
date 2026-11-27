@@ -82,6 +82,7 @@ int main(int argc, char* argv[]) {
     int cl_cov_mode = 0;
     uint32_t cl_m_override = 0;
     uint32_t cl_r_override = 0;
+    uint32_t cl_radix_bits = 0;
     double cl_mem_gib = 32.0;
     size_t cl_threads = hw_threads;
     bool cl_no_edge_val = false;
@@ -97,6 +98,7 @@ int main(int argc, char* argv[]) {
     sub_cluster->add_option("--cov-mode", cl_cov_mode, "Coverage mode: 0=bidirectional, 1=short, 2=rep");
     sub_cluster->add_option("-m,--num-hashes", cl_m_override, "Max hash columns to stream (0 = all in sketch)");
     sub_cluster->add_option("-r,--band-size", cl_r_override, "Hashes per band R (default 1)");
+    sub_cluster->add_option("--radix-bits", cl_radix_bits, "MSB radix partition bits 0..8 (0 = auto)");
     sub_cluster->add_option("--memory-limit", cl_mem_gib, "Max sequence preload budget in GiB (default 32)");
     sub_cluster->add_option("-t,--threads", cl_threads, "Number of worker threads");
     sub_cluster->add_flag("--no-edge-validate", cl_no_edge_val, "Disable per-round bad-edge breaking");
@@ -114,6 +116,7 @@ int main(int argc, char* argv[]) {
     uint32_t ez_min_len = 11;
     uint32_t ez_m_override = 0;
     uint32_t ez_r_override = 0;
+    uint32_t ez_radix_bits = 0;
     double ez_mem_gib = 32.0;
     size_t ez_threads = hw_threads;
     bool ez_no_edge_val = false;
@@ -132,6 +135,7 @@ int main(int argc, char* argv[]) {
     sub_easy->add_option("--min-len", ez_min_len, "Minimum sequence length (default 11)");
     sub_easy->add_option("-m,--num-hashes", ez_m_override, "Override hash count M (0 = profile auto)");
     sub_easy->add_option("-r,--band-size", ez_r_override, "Hashes per band R (default 1)");
+    sub_easy->add_option("--radix-bits", ez_radix_bits, "MSB radix partition bits 0..8 (0 = auto)");
     sub_easy->add_option("-b,--blacklist", ez_blacklist, "Optional high-frequency k-mer blacklist file");
     sub_easy->add_option("--memory-limit", ez_mem_gib, "Max sequence preload budget in GiB (default 32)");
     sub_easy->add_option("-t,--threads", ez_threads, "Number of worker threads");
@@ -256,6 +260,7 @@ int main(int argc, char* argv[]) {
         popts.cov_mode = mode;
         popts.max_rounds_override = cl_m_override;
         popts.hashes_per_band_override = cl_r_override;
+        popts.radix_bits = cl_radix_bits;
         popts.threads = cl_threads;
         popts.memory_limit_bytes = sp_opts.memory_limit_bytes;
         popts.enable_edge_validation = !cl_no_edge_val;
@@ -319,6 +324,7 @@ int main(int argc, char* argv[]) {
         popts.min_seq_len = ez_min_len;
         popts.max_rounds_override = ez_m_override;
         popts.hashes_per_band_override = ez_r_override;
+        popts.radix_bits = ez_radix_bits;
         popts.threads = ez_threads;
         popts.memory_limit_bytes = sp_opts.memory_limit_bytes;
         popts.enable_edge_validation = !ez_no_edge_val;

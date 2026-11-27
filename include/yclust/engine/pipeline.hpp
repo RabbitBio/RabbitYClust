@@ -28,6 +28,7 @@ struct PipelineOptions {
     uint32_t min_seq_len = 11;
     uint32_t max_rounds_override = 0;   // 0 = use profile.num_hashes
     uint32_t hashes_per_band_override = 0;
+    uint32_t radix_bits = 0;            // 0 = auto from memory_limit_bytes; B > 0 streams 2^B MSB hash partitions
     size_t threads = 16;
     uint64_t memory_limit_bytes = 32ULL * 1024 * 1024 * 1024;
 

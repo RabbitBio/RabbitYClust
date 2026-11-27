@@ -219,9 +219,23 @@ void execute_single_pass(const SeqProvider& provider,
     std::vector<PackedSketch> col_buf2;
     if (r_band >= 2) col_buf2.resize(static_cast<size_t>(sub_n));
 
+    // Auto-select MSB radix streaming bits if `16 * sub_n` exceeds 25% of memory budget
+    uint32_t radix_bits = opts.radix_bits;
+    if (radix_bits == 0 && opts.memory_limit_bytes > 0) {
+        const uint64_t sort_bytes = sub_n * sizeof(RoundSortEntry);
+        const uint64_t budget = std::max<uint64_t>(64ULL * 1024 * 1024, opts.memory_limit_bytes / 4);
+        while ((sort_bytes >> radix_bits) > budget && radix_bits < 8) {
+            ++radix_bits;
+        }
+    }
+    radix_bits = std::min<uint32_t>(radix_bits, 8u);
+    const uint32_t num_partitions = 1u << radix_bits;
+    const uint32_t part_shift = 48u - radix_bits;
+
     std::vector<RoundSortEntry> sort_entries;
-    sort_entries.reserve(static_cast<size_t>(sub_n));
+    sort_entries.reserve(static_cast<size_t>((sub_n >> radix_bits) + 4096));
     std::vector<RangeSpan> collision_buckets;
+    std::vector<size_t> thread_counts(static_cast<size_t>(nthreads + 1), 0);
 
     AnchorEdgeValidator validator(prof, provider);
     uint64_t prev_components = sub_n;
@@ -238,103 +252,164 @@ void execute_single_pass(const SeqProvider& provider,
             sketch_src.load_column(col0 + 1, col_buf2.data(), sub_n, opts.threads);
         }
 
-        // Populate sort_entries (parallel two-pass count + write to skip empty short sequences cleanly)
-        sort_entries.resize(static_cast<size_t>(sub_n));
-        #pragma omp parallel for schedule(static) num_threads(nthreads)
-        for (uint64_t idx = 0; idx < sub_n; ++idx) {
-            const PackedSketch sk1 = col_buf1[static_cast<size_t>(idx)];
+        // Compute 48-bit band hash key for index `sidx` (UINT64_MAX if invalid/short)
+        auto compute_band_hkey = [&](uint64_t sidx, uint16_t& out_pos16) noexcept -> uint64_t {
+            const PackedSketch sk1 = col_buf1[static_cast<size_t>(sidx)];
             if (sk1.empty()) {
-                sort_entries[static_cast<size_t>(idx)] = RoundSortEntry{
-                    UINT64_MAX, static_cast<LocalSeqId>(idx), PackedSketch::kPosInvalid, 0};
-                continue;
+                out_pos16 = PackedSketch::kPosInvalid;
+                return UINT64_MAX;
             }
             uint64_t hkey = sk1.hash48();
             if (r_band >= 2) {
-                const PackedSketch sk2 = col_buf2[static_cast<size_t>(idx)];
+                const PackedSketch sk2 = col_buf2[static_cast<size_t>(sidx)];
                 if (sk2.empty()) {
-                    sort_entries[static_cast<size_t>(idx)] = RoundSortEntry{
-                        UINT64_MAX, static_cast<LocalSeqId>(idx), PackedSketch::kPosInvalid, 0};
-                    continue;
+                    out_pos16 = PackedSketch::kPosInvalid;
+                    return UINT64_MAX;
                 }
                 hkey = simd::murmur3_fmix64(hkey, sk2.hash48()) >> 16;
             }
-            // Note: `seq_id` field inside `RoundSortEntry` holds `sub_idx` during round sorting!
-            sort_entries[static_cast<size_t>(idx)] = RoundSortEntry{
-                hkey, static_cast<LocalSeqId>(idx), sk1.pos16(), 0};
-        }
-
-        // Parallel in-place super-scalar radix sort (IPS2Ra)
-        ips2ra::parallel::sort(
-            sort_entries.begin(),
-            sort_entries.end(),
-            [](const RoundSortEntry& e) noexcept { return e.hash_key; },
-            nthreads);
-
-        // Trim trailing UINT64_MAX empty entries
-        while (!sort_entries.empty() && sort_entries.back().hash_key == UINT64_MAX) {
-            sort_entries.pop_back();
-        }
-
-        collect_runs_ge2(
-            sort_entries,
-            [](const RoundSortEntry& e) noexcept { return e.hash_key; },
-            collision_buckets);
-
-        // LPT schedule: sort collision buckets descending by size so largest buckets start first!
-        ips2ra::parallel::sort(
-            collision_buckets.begin(),
-            collision_buckets.end(),
-            [](const RangeSpan& r) noexcept { return UINT32_MAX - r.length; },
-            nthreads);
+            out_pos16 = sk1.pos16();
+            return hkey;
+        };
 
         EdgeValidationStats round_vst{};
+        uint64_t round_bucket_count = 0;
+        uint32_t round_max_bucket = 0;
 
-        if (!opts.enable_edge_validation) {
-            #pragma omp parallel for schedule(dynamic, 64) num_threads(nthreads)
-            for (size_t bi = 0; bi < collision_buckets.size(); ++bi) {
-                const auto& span = collision_buckets[bi];
-                const LocalSeqId head_sub = sort_entries[span.offset].seq_id;
-                for (uint32_t k = 1; k < span.length; ++k) {
-                    sub_uf.unite(head_sub, sort_entries[span.offset + k].seq_id);
+        // Stream over `2^radix_bits` MSB hash partitions with pre-sort root-hash deduplication!
+        for (uint32_t part = 0; part < num_partitions; ++part) {
+            auto keep_entry = [&](uint64_t idx, uint64_t& out_hkey, uint16_t& out_pos16) noexcept -> bool {
+                const uint64_t hkey = compute_band_hkey(idx, out_pos16);
+                if (hkey == UINT64_MAX) return false;
+                if (radix_bits > 0 && ((hkey >> part_shift) != part)) return false;
+
+                // Lossless Pre-Sort Root-Collision Elision:
+                // After `flatten_all`, `direct_parent(idx)` is the current component root `r`.
+                // If `idx != r` has the EXACT SAME band hash `hkey` as `r` in this round and
+                // `len(r) >= len(idx)`, `r` itself is ALREADY entering bucket `hkey`! Skipping `idx`
+                // eliminates redundant intra-cluster copies before sorting with zero loss of recall!
+                if (round > 0) {
+                    const LocalSeqId r = sub_uf.direct_parent(static_cast<LocalSeqId>(idx));
+                    if (r != static_cast<LocalSeqId>(idx)) {
+                        uint16_t r_pos = 0;
+                        const uint64_t r_hkey = compute_band_hkey(r, r_pos);
+                        if (r_hkey == hkey &&
+                            provider.length(map_to_seq_id(r)) >= provider.length(map_to_seq_id(idx))) {
+                            return false;
+                        }
+                    }
                 }
-            }
-        } else {
+                out_hkey = hkey;
+                return true;
+            };
+
+            // Two-pass lock-free parallel count + prefix-sum scatter into compact `sort_entries`
+            std::fill(thread_counts.begin(), thread_counts.end(), 0);
             #pragma omp parallel num_threads(nthreads)
             {
-                EdgeValidatorWorkspace vws;
-                std::vector<BucketItem> bucket_items;
-                std::vector<std::pair<LocalSeqId, LocalSeqId>> validated_edges;
-                EdgeValidationStats local_vst{};
+                const int tid = omp_get_thread_num();
+                size_t my_cnt = 0;
+                #pragma omp for schedule(static)
+                for (uint64_t idx = 0; idx < sub_n; ++idx) {
+                    uint64_t hk = 0;
+                    uint16_t p16 = 0;
+                    if (keep_entry(idx, hk, p16)) ++my_cnt;
+                }
+                thread_counts[static_cast<size_t>(tid + 1)] = my_cnt;
+            }
 
-                #pragma omp for schedule(dynamic, 16)
-                for (size_t bi = 0; bi < collision_buckets.size(); ++bi) {
-                    const auto& span = collision_buckets[bi];
-                    bucket_items.resize(span.length);
-                    for (uint32_t k = 0; k < span.length; ++k) {
-                        const auto& se = sort_entries[span.offset + k];
-                        const LocalSeqId sub_idx = se.seq_id;
-                        const LocalSeqId real_seq_id = map_to_seq_id(sub_idx);
-                        bucket_items[k] = BucketItem{
-                            real_seq_id,
-                            sub_uf.find(sub_idx),
-                            provider.compact_length(real_seq_id),
-                            se.pos16};
-                    }
+            for (int t = 0; t < nthreads; ++t) {
+                thread_counts[static_cast<size_t>(t + 1)] += thread_counts[static_cast<size_t>(t)];
+            }
+            const size_t valid_cnt = thread_counts[static_cast<size_t>(nthreads)];
+            if (valid_cnt < 2) continue;
 
-                    validated_edges.clear();
-                    local_vst += validator.validate_bucket(
-                        bucket_items.data(), bucket_items.size(), vws, validated_edges);
-
-                    for (const auto& [real_u, real_v] : validated_edges) {
-                        const LocalSeqId su = active_ids ? global_to_sub[real_u] : real_u;
-                        const LocalSeqId sv = active_ids ? global_to_sub[real_v] : real_v;
-                        sub_uf.unite(su, sv);
+            sort_entries.resize(valid_cnt);
+            #pragma omp parallel num_threads(nthreads)
+            {
+                const int tid = omp_get_thread_num();
+                size_t wr = thread_counts[static_cast<size_t>(tid)];
+                #pragma omp for schedule(static)
+                for (uint64_t idx = 0; idx < sub_n; ++idx) {
+                    uint64_t hk = 0;
+                    uint16_t p16 = 0;
+                    if (keep_entry(idx, hk, p16)) {
+                        sort_entries[wr++] = RoundSortEntry{
+                            hk, static_cast<LocalSeqId>(idx), p16, 0};
                     }
                 }
+            }
 
-                #pragma omp critical
+            // Parallel in-place super-scalar radix sort (IPS2Ra) on compact non-empty partition
+            ips2ra::parallel::sort(
+                sort_entries.begin(),
+                sort_entries.end(),
+                [](const RoundSortEntry& e) noexcept { return e.hash_key; },
+                nthreads);
+
+            collect_runs_ge2(
+                sort_entries,
+                [](const RoundSortEntry& e) noexcept { return e.hash_key; },
+                collision_buckets);
+            if (collision_buckets.empty()) continue;
+
+            // LPT schedule: sort collision buckets descending by size so largest buckets start first!
+            ips2ra::parallel::sort(
+                collision_buckets.begin(),
+                collision_buckets.end(),
+                [](const RangeSpan& r) noexcept { return UINT32_MAX - r.length; },
+                nthreads);
+
+            round_bucket_count += collision_buckets.size();
+            round_max_bucket = std::max(round_max_bucket, collision_buckets[0].length);
+
+            if (!opts.enable_edge_validation) {
+                #pragma omp parallel for schedule(dynamic, 64) num_threads(nthreads)
+                for (size_t bi = 0; bi < collision_buckets.size(); ++bi) {
+                    const auto& span = collision_buckets[bi];
+                    const LocalSeqId head_sub = sort_entries[span.offset].seq_id;
+                    for (uint32_t k = 1; k < span.length; ++k) {
+                        sub_uf.unite(head_sub, sort_entries[span.offset + k].seq_id);
+                    }
+                }
+            } else {
+                #pragma omp parallel num_threads(nthreads)
                 {
-                    round_vst += local_vst;
+                    EdgeValidatorWorkspace vws;
+                    std::vector<BucketItem> bucket_items;
+                    std::vector<std::pair<LocalSeqId, LocalSeqId>> validated_edges;
+                    EdgeValidationStats local_vst{};
+
+                    #pragma omp for schedule(dynamic, 16)
+                    for (size_t bi = 0; bi < collision_buckets.size(); ++bi) {
+                        const auto& span = collision_buckets[bi];
+                        bucket_items.resize(span.length);
+                        for (uint32_t k = 0; k < span.length; ++k) {
+                            const auto& se = sort_entries[span.offset + k];
+                            const LocalSeqId sub_idx = se.seq_id;
+                            const LocalSeqId real_seq_id = map_to_seq_id(sub_idx);
+                            bucket_items[k] = BucketItem{
+                                real_seq_id,
+                                sub_uf.find(sub_idx),
+                                provider.compact_length(real_seq_id),
+                                se.pos16};
+                        }
+
+                        validated_edges.clear();
+                        local_vst += validator.validate_bucket(
+                            bucket_items.data(), bucket_items.size(), vws, validated_edges);
+
+                        for (const auto& [real_u, real_v] : validated_edges) {
+                            const LocalSeqId su = active_ids ? global_to_sub[real_u] : real_u;
+                            const LocalSeqId sv = active_ids ? global_to_sub[real_v] : real_v;
+                            sub_uf.unite(su, sv);
+                        }
+                    }
+
+                    #pragma omp critical
+                    {
+                        round_vst += local_vst;
+                    }
                 }
             }
         }
@@ -349,8 +424,8 @@ void execute_single_pass(const SeqProvider& provider,
 
         if (opts.verbose) {
             std::cerr << "  [Round " << std::setw(2) << round << "] "
-                      << "buckets=" << collision_buckets.size()
-                      << " (max=" << (collision_buckets.empty() ? 0u : collision_buckets[0].length) << ")"
+                      << "buckets=" << round_bucket_count
+                      << " (max=" << round_max_bucket << ")"
                       << ", same_root_skip=" << round_vst.buckets_same_root_skipped
                       << ", meta_prune=" << round_vst.buckets_meta_pruned
                       << ", diag_ok=" << round_vst.pairs_diag_accepted
