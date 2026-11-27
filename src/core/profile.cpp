@@ -322,59 +322,13 @@ void SimilarityProfile::configure_adaptive_schedule(uint64_t active_sequences,
         apply_seed_override(6, 15);
         return;
     }
-    if (eff_n < 4000000.0) {
+    if (eff_n < 2500000.0) {
         apply_seed_override(7, 15);
         return;
     }
-    if (eff_n >= 50000000.0) {
-        apply_seed_override(8, 15);
-        return;
-    }
-
-    const uint8_t w_coarse = 8;
-    const uint8_t w_fine = 7;
-
-    auto get_4_patterns = [](uint8_t w, uint16_t (&out)[4], uint8_t& out_max_span) {
-        if (w <= 6) {
-            out[0] = 0b011010111u; out[1] = 0b011101011u; out[2] = 0b110101011u; out[3] = 0b101101011u;
-            out_max_span = 9;
-        } else if (w == 7) {
-            out[0] = 0b00111010111u; out[1] = 0b00110110111u; out[2] = 0b01101011011u; out[3] = 0b11010101011u;
-            out_max_span = 11;
-        } else {
-            out[0] = 0b001110110111u; out[1] = 0b011011010111u; out[2] = 0b110101101101u; out[3] = 0b101101101011u;
-            out_max_span = 12;
-        }
-    };
-
-    uint16_t p_coarse[4], p_fine[4];
-    uint8_t sp_c = 11, sp_f = 9;
-    get_4_patterns(w_coarse, p_coarse, sp_c);
-    get_4_patterns(w_fine, p_fine, sp_f);
-
-    // If w_coarse == w_fine == 6 (small/medium dataset <= ~2M with length keying), use 8 distinct w=6 patterns!
-    if (w_coarse == 6 && w_fine == 6) {
-        constexpr uint16_t kAll6[8] = {
-            0b011010111u, 0b011101011u, 0b010110111u, 0b110101011u,
-            0b101101011u, 0b110011011u, 0b101100111u, 0b110110011u};
-        seed_span = 9;
-        seed_weight = 6;
-        num_seed_patterns = 8;
-        seed_pattern_bits = kAll6[0];
-        for (int b = 0; b < 8; ++b) {
-            block_seed_plans[b] = simd::make_seed_extract_plan(kAll6[b], seed_span);
-        }
-    } else {
-        seed_span = std::max(sp_c, sp_f);
-        seed_weight = w_coarse;
-        num_seed_patterns = 8;
-        seed_pattern_bits = p_coarse[0];
-        for (int b = 0; b < 4; ++b) {
-            block_seed_plans[b]     = simd::make_seed_extract_plan(p_coarse[b], seed_span);
-            block_seed_plans[b + 4] = simd::make_seed_extract_plan(p_fine[b], seed_span);
-        }
-    }
-    seed_plan = simd::make_seed_extract_plan(seed_pattern_bits, seed_span);
+    // For multi-million to billion-scale datasets (e.g., nr_10m, nr-2024), maintain 8 complementary
+    // weight-8 spaced seeds across all blocks so collision buckets never bloat in later rounds!
+    apply_seed_override(8, 15);
 }
 
 }  // namespace yclust

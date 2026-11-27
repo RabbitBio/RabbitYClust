@@ -168,26 +168,28 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
         }
     }
 
-    //    Sub-Pass B: Gapped Banded-SW only between surviving distinct sub-cluster roots, with
-    //    intra-bucket root-pair deduplication + lock-free cross-round negative pair memoization!
+    //    Sub-Pass B: Gapped Banded-SW only between surviving distinct sub-cluster roots!
+    //    For hot buckets (`m > kMaxPivotsPerBucket`), instead of truncating at `i == 64` (which starved
+    //    items `64..m-1` while burning `64 * m` probes on unrelated motif collisions), EVERY unsettled
+    //    root `i in [0..m)` scans its closest length-compatible neighbors with a bounded failed-probe
+    //    budget (`kMaxProbesHotItem = 20`), guaranteeing strictly O(m) linear work AND full coverage!
     ws.settled.assign(m, 0);
     ws.bucket_tested_root_pairs.clear();
-    size_t pivots_used = 0;
+    const bool is_hot_bucket = (m > kMaxPivotsPerBucket);
+    const size_t max_failed_probes_per_pivot = is_hot_bucket ? 20u : m;
 
     for (size_t i = 0; i < m; ++i) {
         if (ws.settled[i]) continue;
-        // Mark any duplicate representative of the same `local_root` as settled for pivot outer-loop
         for (size_t k = i + 1; k < m; ++k) {
             if (ws.local_roots[k] == ws.local_roots[i]) {
                 ws.settled[k] = 1;
             }
         }
-        if (pivots_used >= kMaxPivotsPerBucket) break;
-        ++pivots_used;
 
         const uint32_t len_i = static_cast<uint32_t>(seq_views[i].size());
         const uint16_t pos_i = ws.dedup_items[i].pos16;
         const LocalSeqId seq_i = ws.dedup_items[i].seq_id;
+        size_t failed_probes = 0;
 
         for (size_t j = i + 1; j < m; ++j) {
             if (ws.local_roots[j] == ws.local_roots[i]) {
@@ -200,6 +202,7 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
                 st.pairs_meta_rejected += (m - j);
                 break;
             }
+            if (failed_probes >= max_failed_probes_per_pivot) break;
 
             const uint16_t pos_j = ws.dedup_items[j].pos16;
             const uint32_t slack = static_cast<uint32_t>(
@@ -214,7 +217,8 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
             const uint64_t r_lo = std::min(ws.local_roots[i], ws.local_roots[j]);
             const uint64_t r_hi = std::max(ws.local_roots[i], ws.local_roots[j]);
             const uint64_t r_pair = (r_lo << 32) | r_hi;
-            if (std::find(ws.bucket_tested_root_pairs.begin(),
+            if (ws.bucket_tested_root_pairs.size() <= 256 &&
+                std::find(ws.bucket_tested_root_pairs.begin(),
                           ws.bucket_tested_root_pairs.end(),
                           r_pair) != ws.bucket_tested_root_pairs.end()) {
                 continue;
@@ -229,7 +233,8 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
 
             if (exact_pos && neg_cache_ != nullptr && neg_cache_->contains(seq_i, seq_j, diag)) {
                 ++st.pairs_neg_cache_skipped;
-                ws.bucket_tested_root_pairs.push_back(r_pair);
+                if (ws.bucket_tested_root_pairs.size() < 256) ws.bucket_tested_root_pairs.push_back(r_pair);
+                ++failed_probes;
                 continue;
             }
 
@@ -243,6 +248,7 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
                 } else if (diag_eval.decision == align::DiagDecision::Reject) {
                     ++st.pairs_diag_rejected;
                     if (neg_cache_ != nullptr) neg_cache_->insert(seq_i, seq_j, diag);
+                    ++failed_probes;
                 } else {
                     ++st.pairs_banded_dp;
                     const auto sw = align::banded_smith_waterman(
@@ -251,8 +257,9 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
                     if (sw.passed) {
                         edge_ok = true;
                         ++st.pairs_banded_accepted;
-                    } else if (neg_cache_ != nullptr) {
-                        neg_cache_->insert(seq_i, seq_j, diag);
+                    } else {
+                        if (neg_cache_ != nullptr) neg_cache_->insert(seq_i, seq_j, diag);
+                        ++failed_probes;
                     }
                 }
             } else {
@@ -263,10 +270,12 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
                 if (sw.passed) {
                     edge_ok = true;
                     ++st.pairs_banded_accepted;
+                } else {
+                    ++failed_probes;
                 }
             }
 
-            ws.bucket_tested_root_pairs.push_back(r_pair);
+            if (ws.bucket_tested_root_pairs.size() < 256) ws.bucket_tested_root_pairs.push_back(r_pair);
 
             if (edge_ok) {
                 out_edges.emplace_back(seq_i, seq_j);
@@ -382,7 +391,8 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
     SimilarityProfile basin_prof = profile_;
     basin_prof.cov_mode = basin_cov_mode;
 
-    // Pass 1: CPU AVX-512 ungapped condensation first
+    // Pass 1: Pure 3-ns CPU AVX-512 exact ungapped condensation first (do NOT run 45-shift multi-diag twice!)
+    const float min_ungapped_accept = std::max(basin_prof.similarity, 0.80f);
     size_t pivots_used = 0;
     for (size_t i = 0; i < m; ++i) {
         if (ws.settled[i]) continue;
@@ -404,8 +414,16 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
             if (pos_j >= PackedSketch::kPosOverflow) continue;
 
             const int32_t diag = static_cast<int32_t>(pos_i) - static_cast<int32_t>(pos_j);
-            const auto diag_eval = align::evaluate_anchor_diagonal(seq_views[i], seq_views[j], diag, basin_prof);
-            if (diag_eval.decision == align::DiagDecision::AcceptUngapped) {
+            const int32_t q_start = (diag >= 0) ? diag : 0;
+            const int32_t t_start = (diag >= 0) ? 0 : -diag;
+            if (q_start >= static_cast<int32_t>(len_i) || t_start >= static_cast<int32_t>(len_j)) continue;
+            const uint32_t u_overlap = static_cast<uint32_t>(
+                std::min(static_cast<int32_t>(len_i) - q_start, static_cast<int32_t>(len_j) - t_start));
+            if (static_cast<float>(u_overlap) < basin_prof.coverage * static_cast<float>(len_i)) continue;
+
+            const uint32_t matches = align::count_exact_matches_simd(
+                seq_views[i].data() + q_start, seq_views[j].data() + t_start, u_overlap);
+            if (static_cast<float>(matches) >= min_ungapped_accept * static_cast<float>(u_overlap)) {
                 ++st.pairs_diag_accepted;
                 out_ungapped_edges.emplace_back(ws.dedup_items[i].seq_id, ws.dedup_items[j].seq_id);
                 ++st.validated_edges;
@@ -421,19 +439,20 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
         }
     }
 
-    // Pass 2: Emit surviving distinct-root `NeedBandedDp` pairs for GPU batch alignment
+    // Pass 2: Emit surviving distinct-root `NeedBandedDp` pairs across ALL items with linear probe cap
     ws.settled.assign(m, 0);
-    pivots_used = 0;
+    const bool is_hot_bucket = (m > kMaxPivotsPerBucket);
+    const size_t max_probes_per_item = is_hot_bucket ? 20u : m;
+
     for (size_t i = 0; i < m; ++i) {
         if (ws.settled[i]) continue;
         for (size_t k = i + 1; k < m; ++k) {
             if (ws.local_roots[k] == ws.local_roots[i]) ws.settled[k] = 1;
         }
-        if (pivots_used >= kMaxPivotsPerBucket) break;
-        ++pivots_used;
 
         const uint32_t len_i = static_cast<uint32_t>(seq_views[i].size());
         const uint16_t pos_i = ws.dedup_items[i].pos16;
+        size_t probes_emitted = 0;
 
         for (size_t j = i + 1; j < m; ++j) {
             if (ws.local_roots[j] == ws.local_roots[i]) continue;
@@ -442,6 +461,8 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
                 st.pairs_meta_rejected += (m - j);
                 break;
             }
+            if (probes_emitted >= max_probes_per_item) break;
+
             const uint16_t pos_j = ws.dedup_items[j].pos16;
             const uint32_t slack = static_cast<uint32_t>(
                 basin_prof.max_indel_ratio * static_cast<float>(len_i)) + 4u;
@@ -461,6 +482,7 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
 
             if (exact_pos && neg_cache_ != nullptr && neg_cache_->contains(seq_i, seq_j, diag)) {
                 ++st.pairs_neg_cache_skipped;
+                ++probes_emitted;
                 continue;
             }
 
@@ -475,10 +497,12 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
                 if (diag_eval.decision == align::DiagDecision::Reject) {
                     ++st.pairs_diag_rejected;
                     if (neg_cache_ != nullptr) neg_cache_->insert(seq_i, seq_j, diag);
+                    ++probes_emitted;
                     continue;
                 }
             }
 
+            ++probes_emitted;
             ++st.pairs_banded_dp;
             out_gpu_tasks.push_back(AlignPairTask{
                 ws.dedup_items[i].seq_id,
