@@ -91,7 +91,8 @@ struct GreedyClusterStats {
 // 2. Every member satisfies exact (similarity, coverage, cov_mode) against its representative.
 class LocalGreedyClusterer {
 public:
-    static constexpr size_t kMicroGroupThreshold    = 64;
+    static constexpr size_t kMicroGroupThreshold    = 16;
+    static constexpr size_t kMicroMaxResidues       = 8192;
     static constexpr size_t kParallelBasinThreshold = 16384;
 
     LocalGreedyClusterer(const SimilarityProfile& profile, const SeqProvider& provider)

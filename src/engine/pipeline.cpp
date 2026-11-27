@@ -664,7 +664,8 @@ void execute_single_pass(const SeqProvider& provider,
                          std::vector<LocalSeqId>& out_active_rep,
                          PipelineStats& stats_accum,
                          bool is_final_pass = true,
-                         const std::string& pass_tag = "") {
+                         const std::string& pass_tag = "",
+                         IBatchAligner* external_gpu_aligner = nullptr) {
     const int nthreads = static_cast<int>(std::max<size_t>(1, opts.threads));
     const uint64_t sub_n = active_ids ? active_ids->size() : provider.num_sequences();
     out_active_rep.resize(static_cast<size_t>(sub_n));
@@ -729,11 +730,16 @@ void execute_single_pass(const SeqProvider& provider,
 
     NegativePairCache neg_cache(22);  // 4M lock-free slots = 32 MiB cross-round negative pair cache
     AnchorEdgeValidator validator(prof, provider, &neg_cache);
-    std::unique_ptr<IBatchAligner> gpu_aligner;
+    std::unique_ptr<IBatchAligner> owned_gpu_aligner;
+    IBatchAligner* gpu_aligner = external_gpu_aligner;
 #ifdef YCLUST_HAS_CUDA
-    if (opts.use_gpu && CudaBatchAligner::available_gpu_count() > 0) {
-        gpu_aligner = std::make_unique<CudaBatchAligner>(
+    if (gpu_aligner != nullptr) {
+        static_cast<CudaBatchAligner*>(gpu_aligner)->set_criteria(
+            prof.similarity, prof.coverage, CoverageMode::Bidirectional);
+    } else if (opts.use_gpu && CudaBatchAligner::available_gpu_count() > 0) {
+        owned_gpu_aligner = std::make_unique<CudaBatchAligner>(
             provider, prof.similarity, prof.coverage, CoverageMode::Bidirectional);
+        gpu_aligner = owned_gpu_aligner.get();
         if (opts.verbose) {
             std::cerr << "  [GPU] Initialized " << gpu_aligner->backend_name()
                       << " for batch banded Gotoh edge validation\n";
@@ -1314,7 +1320,7 @@ void execute_single_pass(const SeqProvider& provider,
     }
 
     if (micro_begin < basins.size()) {
-        constexpr size_t kMicroBatch = 256;
+        constexpr size_t kMicroBatch = 64;
         const size_t num_micro = basins.size() - micro_begin;
         const size_t num_batches = (num_micro + kMicroBatch - 1) / kMicroBatch;
 
@@ -1481,6 +1487,18 @@ PipelineStats ClusteringPipeline::run_end_to_end(
 
     const bool do_cascade = opts.allow_micro_core_cascade && target_prof.enable_micro_core_prepass;
 
+    std::unique_ptr<IBatchAligner> shared_gpu;
+#ifdef YCLUST_HAS_CUDA
+    if (opts.use_gpu && CudaBatchAligner::available_gpu_count() > 0) {
+        shared_gpu = std::make_unique<CudaBatchAligner>(
+            provider, target_prof.similarity, target_prof.coverage, CoverageMode::Bidirectional);
+        if (opts.verbose) {
+            std::cerr << "  [GPU] Initialized shared " << shared_gpu->backend_name()
+                      << " across pipeline stages\n";
+        }
+    }
+#endif
+
     if (!do_cascade) {
         if (opts.kmer_weight_override == 0 && opts.alphabet_override == 0) {
             const double h2 = sample_renyi_collision_entropy(provider, nullptr, target_prof);
@@ -1510,7 +1528,7 @@ PipelineStats ClusteringPipeline::run_end_to_end(
 
         MemorySketchSource mem_src(mat);
         execute_single_pass(provider, mem_src, target_prof, opts, /*active_ids=*/nullptr, out_rep_of, stats,
-                            /*is_final_pass=*/true, "");
+                            /*is_final_pass=*/true, "", shared_gpu.get());
     } else {
         // ---- Multi-Stage Geometric Dimensionality-Reduction Cascade ----
         // For large datasets at twilight similarity (s < 0.62, N >= 200k), run a 3-stage geometric
@@ -1604,7 +1622,7 @@ PipelineStats ClusteringPipeline::run_end_to_end(
 
                 MemorySketchSource src(mat);
                 execute_single_pass(provider, src, stg_prof, stg_opts, nullptr, stg_rep_sub, stats,
-                                    is_last, pass_tag);
+                                    is_last, pass_tag, shared_gpu.get());
                 direct_parent = std::move(stg_rep_sub);
             } else {
                 double sk_sec = 0.0;
@@ -1617,7 +1635,7 @@ PipelineStats ClusteringPipeline::run_end_to_end(
                 {
                     MemorySketchSource src(mat);
                     execute_single_pass(provider, src, stg_prof, stg_opts, &active_reps, stg_rep_sub, stats,
-                                        is_last, pass_tag);
+                                        is_last, pass_tag, shared_gpu.get());
                 }
                 #pragma omp parallel for schedule(static) num_threads(nthreads)
                 for (size_t idx = 0; idx < active_reps.size(); ++idx) {
@@ -1732,9 +1750,9 @@ PipelineStats ClusteringPipeline::run_end_to_end(
 #ifdef YCLUST_HAS_CUDA
             // Step 2: Multi-GPU Wave Screen (accepts ~80-85% of multi-hop pairs in seconds with exact Gotoh SW,
             // leaving only GPU-rejected pairs for 100% lossless wide-band/off-diagonal CPU verification!)
-            if (opts.use_gpu && CudaBatchAligner::available_gpu_count() > 0 && verify_pairs.size() >= 4096) {
-                CudaBatchAligner bv_gpu(
-                    provider, target_prof.similarity, target_prof.coverage, target_prof.cov_mode);
+            if (shared_gpu != nullptr && verify_pairs.size() >= 4096) {
+                auto* bv_gpu = static_cast<CudaBatchAligner*>(shared_gpu.get());
+                bv_gpu->set_criteria(target_prof.similarity, target_prof.coverage, target_prof.cov_mode);
                 constexpr size_t kBvWave = 2097152;
                 std::vector<AlignPairTask> wave_tasks;
                 std::vector<AlignPairResult> wave_res;
@@ -1756,7 +1774,7 @@ PipelineStats ClusteringPipeline::run_end_to_end(
                         wave_tasks[k] = AlignPairTask{bp.m_id, bp.fr, d_hint, 64};
                     }
 
-                    bv_gpu.align_batch(wave_tasks.data(), wave_res.data(), wn);
+                    bv_gpu->align_batch(wave_tasks.data(), wave_res.data(), wn);
 
                     size_t wave_passed = 0;
                     for (size_t k = 0; k < wn; ++k) {

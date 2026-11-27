@@ -44,6 +44,13 @@ public:
     int num_gpus() const noexcept { return num_gpus_; }
     bool is_streaming() const noexcept { return streaming_mode_; }
 
+    // Update alignment thresholds between cascade stages without re-uploading VRAM resident buffers!
+    void set_criteria(float min_similarity, float min_coverage, CoverageMode cov_mode) noexcept {
+        min_similarity_ = min_similarity;
+        min_coverage_ = min_coverage;
+        cov_mode_ = cov_mode;
+    }
+
     void align_batch(const AlignPairTask* tasks,
                      AlignPairResult* results,
                      size_t count) override;

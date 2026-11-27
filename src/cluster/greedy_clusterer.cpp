@@ -82,7 +82,7 @@ GreedyClusterStats LocalGreedyClusterer::cluster_group(
     st.groups_clustered = 1;
     st.sequences_clustered = count;
 
-    if (count <= kMicroGroupThreshold) {
+    if (count <= kMicroGroupThreshold && total_chars <= kMicroMaxResidues) {
         cluster_micro_group(ws.sorted_ids.data(), views, count, ws, st, out_assignments);
     } else {
         cluster_macro_group(ws.sorted_ids.data(), views, count, ws, st, out_assignments);
@@ -111,7 +111,12 @@ GreedyClusterStats LocalGreedyClusterer::cluster_predecoded(
     st.groups_clustered = 1;
     st.sequences_clustered = count;
 
+    size_t total_chars = 0;
     if (count <= kMicroGroupThreshold) {
+        for (size_t i = 0; i < count; ++i) total_chars += views[i].size();
+    }
+
+    if (count <= kMicroGroupThreshold && total_chars <= kMicroMaxResidues) {
         cluster_micro_group(sorted_ids, views, count, ws, st, out_assignments);
     } else {
         cluster_macro_group(sorted_ids, views, count, ws, st, out_assignments);
