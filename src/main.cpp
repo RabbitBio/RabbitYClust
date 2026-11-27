@@ -88,6 +88,7 @@ int main(int argc, char* argv[]) {
     bool cl_no_edge_val = false;
     bool cl_no_final = false;
     bool cl_mmseqs_fmt = false;
+    bool cl_use_gpu = false;
 
     auto* sub_cluster = app.add_subcommand("cluster", "Run percolation-controlled streaming LSH clustering");
     sub_cluster->add_option("-i,--input,-d,--db", cl_db, "Input .aastore database directory")->required();
@@ -104,6 +105,7 @@ int main(int argc, char* argv[]) {
     sub_cluster->add_flag("--no-edge-validate", cl_no_edge_val, "Disable per-round bad-edge breaking");
     sub_cluster->add_flag("-f,--no-final-cluster", cl_no_final, "Disable Phase 4 intra-basin greedy refinement");
     sub_cluster->add_flag("--mmseqs-tsv", cl_mmseqs_fmt, "Output `<rep>\\t<member>` order instead of `<member>\\t<rep>`");
+    sub_cluster->add_flag("--gpu", cl_use_gpu, "Use CUDA Multi-GPU batch Smith-Waterman edge validation");
 
     // ---- Subcommand: easy-cluster (One-shot FASTA or .aastore -> cluster TSV) ----
     std::string ez_in;
@@ -124,6 +126,7 @@ int main(int argc, char* argv[]) {
     bool ez_no_cascade = false;
     bool ez_mmseqs_fmt = false;
     bool ez_keep_db = false;
+    bool ez_use_gpu = false;
 
     auto* sub_easy = app.add_subcommand("easy-cluster", "End-to-end FASTA/.aastore -> sketch -> cluster pipeline");
     sub_easy->add_option("-i,--input", ez_in, "Input FASTA file OR prebuilt .aastore directory")->required();
@@ -144,6 +147,7 @@ int main(int argc, char* argv[]) {
     sub_easy->add_flag("--no-cascade", ez_no_cascade, "Disable automatic 0.92 micro-core prepass for s < 0.75");
     sub_easy->add_flag("--mmseqs-tsv", ez_mmseqs_fmt, "Output `<rep>\\t<member>` order instead of `<member>\\t<rep>`");
     sub_easy->add_flag("--keep-db", ez_keep_db, "Keep generated .aastore directory when input is FASTA");
+    sub_easy->add_flag("--gpu", ez_use_gpu, "Use CUDA Multi-GPU batch Smith-Waterman edge validation");
 
     CLI11_PARSE(app, argc, argv);
 
@@ -265,6 +269,7 @@ int main(int argc, char* argv[]) {
         popts.memory_limit_bytes = sp_opts.memory_limit_bytes;
         popts.enable_edge_validation = !cl_no_edge_val;
         popts.enable_final_clustering = !cl_no_final;
+        popts.use_gpu = cl_use_gpu;
         popts.output_format = cl_mmseqs_fmt ? yclust::OutputFormat::MmseqsRepMember
                                             : yclust::OutputFormat::YClustMemberRep;
 
@@ -330,6 +335,7 @@ int main(int argc, char* argv[]) {
         popts.enable_edge_validation = !ez_no_edge_val;
         popts.enable_final_clustering = !ez_no_final;
         popts.allow_micro_core_cascade = !ez_no_cascade;
+        popts.use_gpu = ez_use_gpu;
         popts.blacklist_path = ez_blacklist;
         popts.output_format = ez_mmseqs_fmt ? yclust::OutputFormat::MmseqsRepMember
                                             : yclust::OutputFormat::YClustMemberRep;

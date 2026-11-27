@@ -35,6 +35,7 @@ struct PipelineOptions {
     bool enable_edge_validation = true;
     bool enable_final_clustering = true;
     bool allow_micro_core_cascade = true;
+    bool use_gpu = false;
     bool verbose = true;
 
     std::string blacklist_path;
