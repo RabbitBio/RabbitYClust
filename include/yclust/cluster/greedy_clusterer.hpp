@@ -50,6 +50,7 @@ struct GreedyClusterWorkspace {
     std::vector<uint32_t> dirty_slots;
     std::vector<PostingNode> posting_nodes;
     std::vector<uint16_t> rep_hit_counts;
+    std::vector<uint16_t> rep_diag_votes;
     std::vector<int32_t> rep_anchor_diag;
     std::vector<uint32_t> touched_reps;
     std::vector<CandHit> candidates;

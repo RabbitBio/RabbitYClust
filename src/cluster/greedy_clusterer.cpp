@@ -177,17 +177,23 @@ void LocalGreedyClusterer::cluster_macro_group(
     ws.posting_nodes.clear();
     ws.rep_indices.clear();
     ws.rep_hit_counts.assign(count, 0);
+    ws.rep_diag_votes.assign(count, 0);
     ws.rep_anchor_diag.assign(count, 0);
 
-    // Use 5-mers in profile's alphabet (20-AA for >=0.75, 13-AA reduced alphabet for 0.50..0.75!)
-    constexpr uint8_t kIndexK = 5;
-    constexpr uint32_t kMask5 = (1u << (kIndexK * 5)) - 1u;
+    // Adaptive k-mer length matching alphabet entropy:
+    // - 20-AA alphabet (s >= 0.75): 5-mer * 5 bits = 25 bits (20^5 = 3.2M space)
+    // - 12-AA reduced alphabet (s < 0.75): 7-mer * 4 bits = 28 bits (12^7 = 35.8M space!)
+    // Eliminates [ILVM]^5 hydrophobic explosion on giant multi-domain basins at s=0.50!
+    const uint8_t index_k = (profile_.alphabet_size <= 16) ? 7 : 5;
+    const uint8_t bits_per_aa = (profile_.alphabet_size <= 16) ? 4 : 5;
+    const uint32_t kmer_mask = (1u << (index_k * bits_per_aa)) - 1u;
+    const int32_t colinear_tol = std::max<int32_t>(16, profile_.band_width);
     const uint8_t* lut = profile_.alphabet_lut;
 
     auto insert_representative = [&](uint32_t rep_slot_idx, std::string_view seq) {
         uint32_t win = 0;
         uint32_t run = 0;
-        // Stride 1 for short/medium proteins, stride 2 for >1000aa to cap posting list growth
+        // Stride 1 for normal proteins, stride 2 for >1024aa, stride 4 for >4096aa giant proteins
         for (size_t p = 0; p < seq.size(); ++p) {
             const uint8_t c = lut[static_cast<unsigned char>(seq[p])];
             if (c == kInvalidResidue) {
@@ -195,9 +201,10 @@ void LocalGreedyClusterer::cluster_macro_group(
                 win = 0;
                 continue;
             }
-            win = ((win << 5) | c) & kMask5;
-            if (++run >= kIndexK) {
-                const size_t start_pos = p + 1 - kIndexK;
+            win = ((win << bits_per_aa) | c) & kmer_mask;
+            if (++run >= index_k) {
+                const size_t start_pos = p + 1 - index_k;
+                if (seq.size() > 4096 && (start_pos & 3u) != 0) continue;
                 if (seq.size() > 1024 && (start_pos & 1u) != 0) continue;
 
                 size_t h = ((static_cast<uint64_t>(win) * 11400714819323198485ULL) >> 32) & tab_mask;
@@ -209,7 +216,6 @@ void LocalGreedyClusterer::cluster_macro_group(
                     ws.index_table[h].kmer_key = win;
                     ws.dirty_slots.push_back(static_cast<uint32_t>(h));
                 }
-                // Avoid duplicate consecutive postings for identical tandem k-mers in same rep
                 const uint32_t cur_head = ws.index_table[h].head;
                 if (cur_head != UINT32_MAX && ws.posting_nodes[cur_head].rep_idx == rep_slot_idx) {
                     continue;
@@ -230,7 +236,7 @@ void LocalGreedyClusterer::cluster_macro_group(
         const uint32_t len_i = static_cast<uint32_t>(seq_i.size());
         LocalSeqId assigned_rep = kInvalidLocalId;
 
-        if (!ws.rep_indices.empty() && len_i >= kIndexK) {
+        if (!ws.rep_indices.empty() && len_i >= index_k) {
             ws.touched_reps.clear();
             uint32_t win = 0;
             uint32_t run = 0;
@@ -242,26 +248,39 @@ void LocalGreedyClusterer::cluster_macro_group(
                     win = 0;
                     continue;
                 }
-                win = ((win << 5) | c) & kMask5;
-                if (++run >= kIndexK) {
-                    const int32_t q_pos = static_cast<int32_t>(p + 1 - kIndexK);
+                win = ((win << bits_per_aa) | c) & kmer_mask;
+                if (++run >= index_k) {
+                    const int32_t q_pos = static_cast<int32_t>(p + 1 - index_k);
+                    if (len_i > 2048 && (q_pos & 1) != 0) continue;
+
                     size_t h = ((static_cast<uint64_t>(win) * 11400714819323198485ULL) >> 32) & tab_mask;
                     while (ws.index_table[h].kmer_key != UINT32_MAX) {
                         if (ws.index_table[h].kmer_key == win) {
                             uint32_t node_idx = ws.index_table[h].head;
-                            // Cap traversal depth on ultra-repetitive k-mers
                             int steps = 0;
-                            while (node_idx != UINT32_MAX && steps < 256) {
+                            while (node_idx != UINT32_MAX && steps < 128) {
                                 const auto& nd = ws.posting_nodes[node_idx];
                                 const uint32_t r_slot = nd.rep_idx;
                                 const uint32_t len_r = static_cast<uint32_t>(views[r_slot].size());
                                 if (pass_length_gate(len_i, len_r, profile_.coverage, profile_.cov_mode)) {
+                                    const int32_t d = q_pos - static_cast<int32_t>(nd.pos16);
                                     if (ws.rep_hit_counts[r_slot] == 0) {
                                         ws.touched_reps.push_back(r_slot);
-                                        ws.rep_anchor_diag[r_slot] = q_pos - static_cast<int32_t>(nd.pos16);
-                                    }
-                                    if (ws.rep_hit_counts[r_slot] < 65535) {
-                                        ++ws.rep_hit_counts[r_slot];
+                                        ws.rep_anchor_diag[r_slot] = d;
+                                        ws.rep_diag_votes[r_slot] = 1;
+                                        ws.rep_hit_counts[r_slot] = 1;
+                                    } else {
+                                        // Boyer-Moore co-linear diagonal majority tracker:
+                                        // Locks onto the true homologous diagonal even if N-terminal repeats hit first!
+                                        if (std::abs(d - ws.rep_anchor_diag[r_slot]) <= colinear_tol) {
+                                            if (ws.rep_diag_votes[r_slot] < 65535) ++ws.rep_diag_votes[r_slot];
+                                            if (ws.rep_hit_counts[r_slot] < 65535) ++ws.rep_hit_counts[r_slot];
+                                        } else if (ws.rep_diag_votes[r_slot] <= 1) {
+                                            ws.rep_anchor_diag[r_slot] = d;
+                                            ws.rep_diag_votes[r_slot] = 1;
+                                        } else {
+                                            --ws.rep_diag_votes[r_slot];
+                                        }
                                     }
                                 }
                                 node_idx = nd.next;
@@ -274,29 +293,29 @@ void LocalGreedyClusterer::cluster_macro_group(
                 }
             }
 
-            // Minimum k-mer hits required to consider a candidate representative
+            // Minimum co-linear k-mer hits required to consider a candidate representative
             const uint16_t min_hits = (profile_.similarity >= 0.85f)
-                                          ? static_cast<uint16_t>(std::max<int>(1, static_cast<int>(len_i) / 25))
+                                          ? static_cast<uint16_t>(std::max<int>(1, static_cast<int>(len_i) / 30))
                                           : uint16_t{2};
 
             ws.candidates.clear();
             for (uint32_t r_slot : ws.touched_reps) {
                 const uint16_t hits = ws.rep_hit_counts[r_slot];
                 ws.rep_hit_counts[r_slot] = 0;
+                ws.rep_diag_votes[r_slot] = 0;
                 if (hits >= min_hits) {
                     ws.candidates.push_back(GreedyClusterWorkspace::CandHit{
                         r_slot, hits, static_cast<int16_t>(std::clamp(ws.rep_anchor_diag[r_slot], -32767, 32767))});
                 }
             }
 
-            // Test candidates with highest shared k-mer evidence first (tie-broken by longest rep!)
             std::sort(ws.candidates.begin(), ws.candidates.end(),
                       [](const GreedyClusterWorkspace::CandHit& a,
                          const GreedyClusterWorkspace::CandHit& b) {
                           return (a.hits != b.hits) ? (a.hits > b.hits) : (a.rep_idx < b.rep_idx);
                       });
 
-            const size_t max_cands = std::min<size_t>(ws.candidates.size(), 16);
+            const size_t max_cands = std::min<size_t>(ws.candidates.size(), 8);
             for (size_t ci = 0; ci < max_cands; ++ci) {
                 const uint32_t r_slot = ws.candidates[ci].rep_idx;
                 const std::string_view seq_r = views[r_slot];
@@ -306,6 +325,9 @@ void LocalGreedyClusterer::cluster_macro_group(
                 if (diag_eval.decision == align::DiagDecision::AcceptUngapped) {
                     assigned_rep = ws.sorted_ids[r_slot];
                     break;
+                }
+                if (diag_eval.decision == align::DiagDecision::Reject && ws.candidates[ci].hits < 5) {
+                    continue;
                 }
                 ++st.banded_alignments;
                 const auto sw = align::banded_smith_waterman(
