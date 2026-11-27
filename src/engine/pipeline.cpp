@@ -5,6 +5,7 @@
 #include "yclust/align/cuda_aligner.hpp"
 #include "yclust/align/diag_filter.hpp"
 #include "yclust/cluster/union_find.hpp"
+#include "yclust/core/progress.hpp"
 #include "yclust/sketch/khf_sketcher.hpp"
 #include "yclust/sketch/kmer_blacklist.hpp"
 
@@ -588,6 +589,8 @@ SketchMatrix build_subset_sketch_matrix(const SeqProvider& provider,
                                         uint32_t m_override,
                                         const KmerBlacklist* bl,
                                         size_t threads,
+                                        bool show_progress,
+                                        const std::string& progress_label,
                                         double& out_sec) {
     const auto t0 = std::chrono::steady_clock::now();
     SketchBuildOptions sb_opts{};
@@ -612,6 +615,7 @@ SketchMatrix build_subset_sketch_matrix(const SeqProvider& provider,
     constexpr size_t kBatchSize = 4096;
     const size_t num_batches = (sub_n + kBatchSize - 1) / kBatchSize;
     const int nthreads = static_cast<int>(std::max<size_t>(1, threads));
+    ProgressBar pbar(progress_label, sub_n, show_progress);
 
     #pragma omp parallel num_threads(nthreads)
     {
@@ -640,8 +644,10 @@ SketchMatrix build_subset_sketch_matrix(const SeqProvider& provider,
                     mat.columns[c][dst_idx] = sk_row[c];
                 }
             }
+            pbar.add(cnt);
         }
     }
+    pbar.finish();
 
     out_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return mat;
@@ -656,7 +662,9 @@ void execute_single_pass(const SeqProvider& provider,
                          const PipelineOptions& opts,
                          const std::vector<LocalSeqId>* active_ids,
                          std::vector<LocalSeqId>& out_active_rep,
-                         PipelineStats& stats_accum) {
+                         PipelineStats& stats_accum,
+                         bool is_final_pass = true,
+                         const std::string& pass_tag = "") {
     const int nthreads = static_cast<int>(std::max<size_t>(1, opts.threads));
     const uint64_t sub_n = active_ids ? active_ids->size() : provider.num_sequences();
     out_active_rep.resize(static_cast<size_t>(sub_n));
@@ -739,9 +747,16 @@ void execute_single_pass(const SeqProvider& provider,
     const bool interleave_seed_blocks = (r_band == 1 && num_blocks8 >= 2 && (avail_cols % 8u == 0));
 
     const auto t_group_start = std::chrono::steady_clock::now();
+    const std::string lsh_label = pass_tag.empty() ? "LSH Grouping" : ("LSH " + pass_tag);
+    ProgressBar lsh_bar(lsh_label,
+                        static_cast<uint64_t>(target_rounds) * static_cast<uint64_t>(num_partitions),
+                        opts.verbose && opts.show_progress);
 
     for (uint32_t round = 0; round < target_rounds; ++round) {
         const auto t_r0 = std::chrono::steady_clock::now();
+        double round_filter_s = 0.0;
+        double round_align_s = 0.0;
+
         // Round-robin across 8-lane spaced-seed blocks (`0, 8, 16, 24, ...`) so all complementary
         // spaced-seed templates fire in the very first rounds for 2x faster convergence & full diversity!
         const uint32_t col0 = interleave_seed_blocks
@@ -847,7 +862,10 @@ void execute_single_pass(const SeqProvider& provider,
                 thread_counts[static_cast<size_t>(t + 1)] += thread_counts[static_cast<size_t>(t)];
             }
             const size_t valid_cnt = thread_counts[static_cast<size_t>(nthreads)];
-            if (valid_cnt < 2) continue;
+            if (valid_cnt < 2) {
+                lsh_bar.add(1);
+                continue;
+            }
 
             sort_entries.resize(valid_cnt);
             #pragma omp parallel num_threads(nthreads)
@@ -876,7 +894,10 @@ void execute_single_pass(const SeqProvider& provider,
                 sort_entries,
                 [](const RoundSortEntry& e) noexcept { return e.hash_key; },
                 collision_buckets);
-            if (collision_buckets.empty()) continue;
+            if (collision_buckets.empty()) {
+                lsh_bar.add(1);
+                continue;
+            }
 
             // LPT schedule: sort collision buckets descending by size so largest buckets start first!
             ips2ra::parallel::sort(
@@ -902,6 +923,7 @@ void execute_single_pass(const SeqProvider& provider,
                     }
                 }
             } else if (gpu_aligner != nullptr) {
+                const auto t_ef0 = std::chrono::steady_clock::now();
                 std::vector<std::vector<AlignPairTask>> thread_gpu_tasks(static_cast<size_t>(nthreads));
                 #pragma omp parallel num_threads(nthreads)
                 {
@@ -943,7 +965,10 @@ void execute_single_pass(const SeqProvider& provider,
                         round_vst += local_vst;
                     }
                 }
+                round_filter_s += std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - t_ef0).count();
 
+                const auto t_ea0 = std::chrono::steady_clock::now();
                 size_t total_gpu_tasks = 0;
                 for (const auto& v : thread_gpu_tasks) total_gpu_tasks += v.size();
                 if (total_gpu_tasks > 0) {
@@ -973,7 +998,11 @@ void execute_single_pass(const SeqProvider& provider,
                     round_vst.pairs_banded_accepted += gpu_accepted;
                     round_vst.validated_edges += gpu_accepted;
                 }
+                round_align_s += std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - t_ea0).count();
             } else {
+                const auto t_ev0 = std::chrono::steady_clock::now();
+                const uint64_t dp_ns_before = round_vst.banded_dp_ns;
                 #pragma omp parallel num_threads(nthreads)
                 {
                     EdgeValidatorWorkspace vws;
@@ -1012,7 +1041,16 @@ void execute_single_pass(const SeqProvider& provider,
                         round_vst += local_vst;
                     }
                 }
+                const double val_wall_s = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - t_ev0).count();
+                const double est_dp_s = std::min(
+                    val_wall_s,
+                    static_cast<double>(round_vst.banded_dp_ns - dp_ns_before) /
+                        (1e9 * static_cast<double>(std::max(1, nthreads))));
+                round_align_s += est_dp_s;
+                round_filter_s += (val_wall_s - est_dp_s);
             }
+            lsh_bar.add(1);
         }
 
         sub_uf.flatten_all(nthreads);
@@ -1022,8 +1060,22 @@ void execute_single_pass(const SeqProvider& provider,
                                           : 0;
         const double r_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_r0).count();
+        const double r_sec = r_ms * 1e-3;
+
+        stats_accum.edge_filter_seconds += round_filter_s;
+        stats_accum.edge_align_seconds += round_align_s;
+        stats_accum.lsh_sort_scan_seconds += std::max(0.0, r_sec - round_filter_s - round_align_s);
+        stats_accum.lsh_buckets_evaluated += round_vst.buckets_seen;
+        stats_accum.lsh_ungapped_accepted += round_vst.pairs_diag_accepted;
+        stats_accum.lsh_diag_rejected += round_vst.pairs_diag_rejected;
+        stats_accum.lsh_banded_dp_calls += round_vst.pairs_banded_dp;
+        if (round_vst.pairs_banded_dp >= round_vst.pairs_banded_accepted) {
+            stats_accum.lsh_banded_dp_rejected +=
+                (round_vst.pairs_banded_dp - round_vst.pairs_banded_accepted);
+        }
 
         if (opts.verbose) {
+            lsh_bar.clear_line();
             std::cerr << "  [Round " << std::setw(2) << round << "] "
                       << "buckets=" << round_bucket_count
                       << " (max=" << round_max_bucket << ", >128=" << round_large_buckets << ")"
@@ -1053,7 +1105,11 @@ void execute_single_pass(const SeqProvider& provider,
             }
             break;
         }
+        if (opts.verbose) {
+            lsh_bar.redraw();
+        }
     }
+    lsh_bar.finish();
 
     stats_accum.grouping_seconds += std::chrono::duration<double>(
         std::chrono::steady_clock::now() - t_group_start).count();
@@ -1127,16 +1183,42 @@ void execute_single_pass(const SeqProvider& provider,
         [](const RangeSpan& r) noexcept { return UINT32_MAX - r.length; },
         nthreads);
 
-    if (opts.verbose) {
-        size_t large_basins = 0;
-        for (const auto& b : basins) {
-            if (b.length <= 1024) break;
-            ++large_basins;
+    uint64_t total_basin_seqs = 0;
+    uint64_t large_basins_1k = 0;
+    uint64_t large_basins_10k = 0;
+    uint64_t large_basins_100k = 0;
+    for (const auto& b : basins) {
+        total_basin_seqs += b.length;
+        if (b.length > 1024) ++large_basins_1k;
+        if (b.length > 10000) ++large_basins_10k;
+        if (b.length > 100000) ++large_basins_100k;
+    }
+
+    if (is_final_pass) {
+        stats_accum.non_singleton_basins = basins.size();
+        stats_accum.sequences_in_basins = total_basin_seqs;
+        stats_accum.basins_gt_1k = large_basins_1k;
+        stats_accum.basins_gt_10k = large_basins_10k;
+        stats_accum.basins_gt_100k = large_basins_100k;
+        if (!basins.empty()) {
+            const size_t nb = basins.size();
+            stats_accum.basin_max = basins[0].length;
+            stats_accum.basin_p50 = basins[(nb - 1) - static_cast<size_t>(0.50 * static_cast<double>(nb - 1))].length;
+            stats_accum.basin_p90 = basins[(nb - 1) - static_cast<size_t>(0.90 * static_cast<double>(nb - 1))].length;
+            stats_accum.basin_p99 = basins[(nb - 1) - static_cast<size_t>(0.99 * static_cast<double>(nb - 1))].length;
+            for (size_t k = 0; k < std::min<size_t>(5, nb); ++k) {
+                stats_accum.basin_top5[k] = basins[k].length;
+            }
         }
+    }
+
+    if (opts.verbose) {
         std::cerr << "  [FinalCluster] Refining " << basins.size()
-                  << " non-singleton homology basins (max_basin="
-                  << (basins.empty() ? 0u : basins[0].length)
-                  << ", >1024=" << large_basins << ", top5=[";
+                  << " non-singleton homology basins (seqs=" << total_basin_seqs
+                  << ", max_basin=" << (basins.empty() ? 0u : basins[0].length)
+                  << ", >1k=" << large_basins_1k
+                  << ", >10k=" << large_basins_10k
+                  << ", top5=[";
         for (size_t k = 0; k < std::min<size_t>(5, basins.size()); ++k) {
             if (k > 0) std::cerr << ",";
             std::cerr << basins[k].length;
@@ -1147,13 +1229,22 @@ void execute_single_pass(const SeqProvider& provider,
     LocalGreedyClusterer greedy(prof, provider);
     uint64_t total_dp = 0;
     double max_single_basin_ms = 0.0;
+    const std::string fc_label = pass_tag.empty() ? "FinalCluster" : ("FinalCluster " + pass_tag);
+    ProgressBar fc_bar(fc_label, total_basin_seqs, opts.verbose && opts.show_progress);
 
-    // 1. Solve giant basins (`length >= 512`) collaboratively across ALL `nthreads` so zero single-core
-    //    Amdahl tail stragglers occur even when superfamily basins reach 10^4..10^6 sequences!
+    // 3-Tier Basin Execution Schedule (`basins` is sorted descending by `length`):
+    // Tier 1 (`>= 16384`): Collaborative 64-thread solver on monster superfamily basins (zero Amdahl tail!)
+    // Tier 2 (`65..16383`): 64-way basin-parallel `cluster_group` (zero intra-basin OpenMP barrier overhead!)
+    // Tier 3 (`2..64`)    : 256-basin batched `fetch_into_arena` + `cluster_predecoded` (zero tiny-batch overhead!)
     size_t giant_end = 0;
     while (giant_end < basins.size() &&
            basins[giant_end].length >= LocalGreedyClusterer::kParallelBasinThreshold) {
         ++giant_end;
+    }
+    size_t micro_begin = giant_end;
+    while (micro_begin < basins.size() &&
+           basins[micro_begin].length > LocalGreedyClusterer::kMicroGroupThreshold) {
+        ++micro_begin;
     }
 
     if (giant_end > 0) {
@@ -1172,7 +1263,7 @@ void execute_single_pass(const SeqProvider& provider,
 
             giant_assign.clear();
             const auto gst = greedy.cluster_group_parallel(
-                giant_ids.data(), giant_ids.size(), opts.threads, giant_ws, giant_assign);
+                giant_ids.data(), giant_ids.size(), opts.threads, giant_ws, giant_assign, &fc_bar);
             total_dp += gst.banded_alignments;
 
             #pragma omp parallel for schedule(static) num_threads(nthreads)
@@ -1188,49 +1279,130 @@ void execute_single_pass(const SeqProvider& provider,
         }
     }
 
-    // 2. Solve remaining small/medium basins (`length < 512`) in parallel across workers
-    #pragma omp parallel num_threads(nthreads) reduction(+:total_dp) reduction(max:max_single_basin_ms)
-    {
-        GreedyClusterWorkspace gws;
-        std::vector<LocalSeqId> basin_real_ids;
-        std::vector<std::pair<LocalSeqId, LocalSeqId>> assignments;
+    if (micro_begin > giant_end) {
+        #pragma omp parallel num_threads(nthreads) reduction(+:total_dp) reduction(max:max_single_basin_ms)
+        {
+            GreedyClusterWorkspace gws;
+            std::vector<LocalSeqId> basin_real_ids;
+            std::vector<std::pair<LocalSeqId, LocalSeqId>> assignments;
 
-        #pragma omp for schedule(dynamic, 1)
-        for (size_t bi = giant_end; bi < basins.size(); ++bi) {
-            const auto tb0 = std::chrono::steady_clock::now();
-            const auto& span = basins[bi];
-            basin_real_ids.resize(span.length);
-            for (uint32_t k = 0; k < span.length; ++k) {
-                basin_real_ids[k] = map_to_seq_id(root_pairs[span.offset + k].seq_id);
+            #pragma omp for schedule(dynamic, 1)
+            for (size_t bi = giant_end; bi < micro_begin; ++bi) {
+                const auto tb0 = std::chrono::steady_clock::now();
+                const auto& span = basins[bi];
+                basin_real_ids.resize(span.length);
+                for (uint32_t k = 0; k < span.length; ++k) {
+                    basin_real_ids[k] = map_to_seq_id(root_pairs[span.offset + k].seq_id);
+                }
+
+                assignments.clear();
+                const auto gst = greedy.cluster_group(
+                    basin_real_ids.data(), basin_real_ids.size(), gws, assignments);
+                total_dp += gst.banded_alignments;
+
+                for (const auto& [real_member, real_rep] : assignments) {
+                    const size_t dst_sub = active_ids ? static_cast<size_t>(global_to_sub[real_member])
+                                                      : static_cast<size_t>(real_member);
+                    out_active_rep[dst_sub] = real_rep;
+                }
+                fc_bar.add(span.length);
+                const double b_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tb0).count();
+                if (b_ms > max_single_basin_ms) max_single_basin_ms = b_ms;
             }
-
-            assignments.clear();
-            const auto gst = greedy.cluster_group(
-                basin_real_ids.data(), basin_real_ids.size(), gws, assignments);
-            total_dp += gst.banded_alignments;
-
-            for (const auto& [real_member, real_rep] : assignments) {
-                const size_t dst_sub = active_ids ? static_cast<size_t>(global_to_sub[real_member])
-                                                  : static_cast<size_t>(real_member);
-                out_active_rep[dst_sub] = real_rep;
-            }
-            const double b_ms = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - tb0).count();
-            if (b_ms > max_single_basin_ms) max_single_basin_ms = b_ms;
         }
     }
+
+    if (micro_begin < basins.size()) {
+        constexpr size_t kMicroBatch = 256;
+        const size_t num_micro = basins.size() - micro_begin;
+        const size_t num_batches = (num_micro + kMicroBatch - 1) / kMicroBatch;
+
+        #pragma omp parallel num_threads(nthreads) reduction(+:total_dp) reduction(max:max_single_basin_ms)
+        {
+            ScratchArena batch_arena(4ULL * 1024 * 1024);
+            std::vector<LocalSeqId> batch_ids;
+            batch_ids.reserve(kMicroBatch * 8);
+            std::vector<uint32_t> batch_offs(kMicroBatch + 1);
+            std::vector<aastore::SequenceId> batch_id_sc;
+            GreedyClusterWorkspace gws;
+            std::vector<std::pair<LocalSeqId, LocalSeqId>> assignments;
+
+            #pragma omp for schedule(dynamic, 1)
+            for (size_t mb = 0; mb < num_batches; ++mb) {
+                const size_t b0 = micro_begin + mb * kMicroBatch;
+                const size_t b1 = std::min<size_t>(basins.size(), b0 + kMicroBatch);
+                const size_t nb = b1 - b0;
+
+                batch_ids.clear();
+                size_t total_chars = 0;
+                batch_offs[0] = 0;
+                for (size_t k = 0; k < nb; ++k) {
+                    const auto& sp = basins[b0 + k];
+                    const size_t off = batch_ids.size();
+                    for (uint32_t j = 0; j < sp.length; ++j) {
+                        const LocalSeqId rid = map_to_seq_id(root_pairs[sp.offset + j].seq_id);
+                        batch_ids.push_back(rid);
+                        total_chars += provider.length(rid);
+                    }
+                    // Sort each micro-basin descending by length (tie-broken by ascending SeqId)
+                    std::sort(batch_ids.begin() + static_cast<ptrdiff_t>(off), batch_ids.end(),
+                              [&](LocalSeqId a, LocalSeqId b) {
+                                  const uint32_t la = provider.length(a);
+                                  const uint32_t lb = provider.length(b);
+                                  return (la != lb) ? (la > lb) : (a < b);
+                              });
+                    batch_offs[k + 1] = static_cast<uint32_t>(batch_ids.size());
+                }
+
+                const size_t total_ids = batch_ids.size();
+                batch_arena.reset();
+                batch_arena.ensure_capacity(
+                    total_chars + total_ids * (sizeof(char*) + sizeof(std::string_view)) + 65536);
+                std::string_view* batch_views = batch_arena.allocate<std::string_view>(total_ids);
+                provider.fetch_into_arena(
+                    batch_ids.data(), total_ids, batch_arena, batch_views, batch_id_sc, /*input_sorted=*/false);
+
+                for (size_t k = 0; k < nb; ++k) {
+                    const uint32_t off = batch_offs[k];
+                    const uint32_t cnt = batch_offs[k + 1] - off;
+                    const auto tb0 = std::chrono::steady_clock::now();
+                    assignments.clear();
+                    const auto gst = greedy.cluster_predecoded(
+                        batch_ids.data() + off, batch_views + off, cnt, gws, assignments);
+                    total_dp += gst.banded_alignments;
+                    for (const auto& [real_member, real_rep] : assignments) {
+                        const size_t dst_sub = active_ids ? static_cast<size_t>(global_to_sub[real_member])
+                                                          : static_cast<size_t>(real_member);
+                        out_active_rep[dst_sub] = real_rep;
+                    }
+                    const double b_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - tb0).count();
+                    if (b_ms > max_single_basin_ms) max_single_basin_ms = b_ms;
+                }
+                fc_bar.add(total_ids);
+            }
+        }
+    }
+    fc_bar.finish();
 
     if (opts.enable_rep_consolidation) {
         consolidate_surviving_reps_sliding_window(
             provider, prof, active_ids, out_active_rep, opts.threads, opts.verbose);
     }
 
-    stats_accum.final_cluster_seconds += std::chrono::duration<double>(
+    const double pass_final_sec = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - t_final_start).count();
+    stats_accum.intra_basin_greedy_seconds += pass_final_sec;
+    stats_accum.final_cluster_seconds += pass_final_sec;
+    stats_accum.greedy_banded_dp_calls += total_dp;
+    if (is_final_pass) {
+        stats_accum.max_single_basin_seconds = max_single_basin_ms * 1e-3;
+    }
 
     if (opts.verbose) {
-        std::cerr << "  [FinalCluster] Completed in " << std::fixed << std::setprecision(3)
-                  << stats_accum.final_cluster_seconds << " s (banded_dp=" << total_dp
+        std::cerr << "  [FinalCluster] Completed pass in " << std::fixed << std::setprecision(3)
+                  << pass_final_sec << " s (banded_dp=" << total_dp
                   << ", max_single_basin=" << std::setprecision(1) << max_single_basin_ms << " ms)\n";
     }
 }
@@ -1328,6 +1500,8 @@ PipelineStats ClusteringPipeline::run_end_to_end(
         sb_opts.num_hashes_override = opts.max_rounds_override;
         sb_opts.threads = opts.threads;
         sb_opts.blacklist = bl.empty() ? nullptr : &bl;
+        sb_opts.show_progress = opts.verbose && opts.show_progress;
+        sb_opts.progress_label = "Sketch";
 
         KHFSketcher sketcher(target_prof, sb_opts);
         SketchMatrix mat;
@@ -1335,7 +1509,8 @@ PipelineStats ClusteringPipeline::run_end_to_end(
         stats.sketch_seconds += sk_stats.elapsed_seconds;
 
         MemorySketchSource mem_src(mat);
-        execute_single_pass(provider, mem_src, target_prof, opts, /*active_ids=*/nullptr, out_rep_of, stats);
+        execute_single_pass(provider, mem_src, target_prof, opts, /*active_ids=*/nullptr, out_rep_of, stats,
+                            /*is_final_pass=*/true, "");
     } else {
         // ---- Multi-Stage Geometric Dimensionality-Reduction Cascade ----
         // For large datasets at twilight similarity (s < 0.62, N >= 200k), run a 3-stage geometric
@@ -1411,30 +1586,38 @@ PipelineStats ClusteringPipeline::run_end_to_end(
                 stg_bl.load_from_file(opts.blacklist_path, stg_prof);
             }
 
+            const std::string pass_tag =
+                "Pass " + std::to_string(si + 1) + "/" + std::to_string(stages.size());
+
             std::vector<LocalSeqId> stg_rep_sub;
             if (si == 0) {
                 SketchBuildOptions sb{};
                 sb.min_seq_len = opts.min_seq_len;
                 sb.num_hashes_override = stg.max_rounds;
                 sb.threads = opts.threads;
+                sb.show_progress = opts.verbose && opts.show_progress;
+                sb.progress_label = "Sketch " + pass_tag;
                 KHFSketcher sketcher(stg_prof, sb);
                 SketchMatrix mat;
                 const auto sk = sketcher.build_all(provider, mat);
                 stats.sketch_seconds += sk.elapsed_seconds;
 
                 MemorySketchSource src(mat);
-                execute_single_pass(provider, src, stg_prof, stg_opts, nullptr, stg_rep_sub, stats);
+                execute_single_pass(provider, src, stg_prof, stg_opts, nullptr, stg_rep_sub, stats,
+                                    is_last, pass_tag);
                 direct_parent = std::move(stg_rep_sub);
             } else {
                 double sk_sec = 0.0;
                 SketchMatrix mat = build_subset_sketch_matrix(
                     provider, active_reps, stg_prof, opts.min_seq_len, stg.max_rounds,
-                    stg_bl.empty() ? nullptr : &stg_bl, opts.threads, sk_sec);
+                    stg_bl.empty() ? nullptr : &stg_bl, opts.threads,
+                    opts.verbose && opts.show_progress, "Sketch " + pass_tag, sk_sec);
                 stats.sketch_seconds += sk_sec;
 
                 {
                     MemorySketchSource src(mat);
-                    execute_single_pass(provider, src, stg_prof, stg_opts, &active_reps, stg_rep_sub, stats);
+                    execute_single_pass(provider, src, stg_prof, stg_opts, &active_reps, stg_rep_sub, stats,
+                                        is_last, pass_tag);
                 }
                 #pragma omp parallel for schedule(static) num_threads(nthreads)
                 for (size_t idx = 0; idx < active_reps.size(); ++idx) {
@@ -1493,90 +1676,292 @@ PipelineStats ClusteringPipeline::run_end_to_end(
         // ---- End-to-End Multi-Hop Cascade Boundary Re-Verification ----
         if (opts.enable_final_clustering && !multi_hop_members.empty()) {
             const auto t_bv0 = std::chrono::steady_clock::now();
-            std::vector<std::pair<LocalSeqId, LocalSeqId>> drifted;  // (p1, member_i)
+            struct BoundaryTriple {
+                uint64_t sort_key;  // (uint64_t(fr) << 32) | m_id -> groups all members sharing `fr`!
+                LocalSeqId fr;
+                LocalSeqId m_id;
+                LocalSeqId p1;
+                uint32_t pad;
+            };
 
+            std::vector<std::pair<LocalSeqId, LocalSeqId>> drifted;  // (p1, member_i)
+            std::vector<BoundaryTriple> verify_pairs;
+            verify_pairs.reserve(multi_hop_members.size());
+
+            // Step 1: Zero-I/O length gate pre-filter in parallel across `nthreads`
             #pragma omp parallel num_threads(nthreads)
             {
-                ScratchArena arena(4ULL * 1024 * 1024);
-                std::vector<aastore::SequenceId> id_sc;
                 std::vector<std::pair<LocalSeqId, LocalSeqId>> local_drifted;
+                std::vector<BoundaryTriple> local_verify;
 
-                #pragma omp for schedule(dynamic, 32)
+                #pragma omp for schedule(static)
                 for (size_t k = 0; k < multi_hop_members.size(); ++k) {
                     const LocalSeqId m_id = multi_hop_members[k];
                     const LocalSeqId p1 = direct_parent[m_id];
                     const LocalSeqId fr = out_rep_of[m_id];
-
                     const uint32_t lm = provider.length(m_id);
                     const uint32_t lfr = provider.length(fr);
                     if (!pass_length_gate(lm, lfr, target_prof.coverage, target_prof.cov_mode)) {
                         local_drifted.emplace_back(p1, m_id);
-                        continue;
-                    }
-
-                    arena.reset();
-                    arena.ensure_capacity(lm + lfr + 65536);
-                    LocalSeqId pair_ids[2] = {m_id, fr};
-                    std::string_view views[2];
-                    provider.fetch_into_arena(pair_ids, 2, arena, views, id_sc, /*input_sorted=*/false);
-
-                    const int32_t diag = align::estimate_best_diagonal(
-                        views[0], views[1], arena, target_prof.alphabet_lut);
-                    const auto de = align::evaluate_anchor_diagonal(views[0], views[1], diag, target_prof);
-                    if (de.decision == align::DiagDecision::AcceptUngapped) continue;
-
-                    const auto sw = align::banded_smith_waterman(
-                        views[0], views[1], diag, target_prof.band_width,
-                        target_prof.similarity, target_prof.coverage, target_prof.cov_mode, arena);
-                    if (!sw.passed) {
-                        local_drifted.emplace_back(p1, m_id);
+                    } else {
+                        local_verify.push_back(BoundaryTriple{
+                            (static_cast<uint64_t>(fr) << 32) | m_id, fr, m_id, p1, 0});
                     }
                 }
-
-                if (!local_drifted.empty()) {
-                    #pragma omp critical
-                    {
+                #pragma omp critical
+                {
+                    if (!local_drifted.empty()) {
                         drifted.insert(drifted.end(), local_drifted.begin(), local_drifted.end());
+                    }
+                    if (!local_verify.empty()) {
+                        verify_pairs.insert(verify_pairs.end(), local_verify.begin(), local_verify.end());
                     }
                 }
             }
 
+            // Sort surviving pairs by `(fr, m_id)` so every final representative `fr` is decoded ONCE!
+            if (verify_pairs.size() > 1) {
+                ips2ra::parallel::sort(
+                    verify_pairs.begin(), verify_pairs.end(),
+                    [](const BoundaryTriple& b) noexcept { return b.sort_key; }, nthreads);
+            }
+
+            ProgressBar bv_bar("BoundaryCheck", multi_hop_members.size(), opts.verbose && opts.show_progress);
+            bv_bar.add(multi_hop_members.size() - verify_pairs.size());
+
+#ifdef YCLUST_HAS_CUDA
+            // Step 2: Multi-GPU Wave Screen (accepts ~80-85% of multi-hop pairs in seconds with exact Gotoh SW,
+            // leaving only GPU-rejected pairs for 100% lossless wide-band/off-diagonal CPU verification!)
+            if (opts.use_gpu && CudaBatchAligner::available_gpu_count() > 0 && verify_pairs.size() >= 4096) {
+                CudaBatchAligner bv_gpu(
+                    provider, target_prof.similarity, target_prof.coverage, target_prof.cov_mode);
+                constexpr size_t kBvWave = 2097152;
+                std::vector<AlignPairTask> wave_tasks;
+                std::vector<AlignPairResult> wave_res;
+                std::vector<BoundaryTriple> cpu_recheck;
+                cpu_recheck.reserve(verify_pairs.size() / 4 + 1024);
+
+                for (size_t w0 = 0; w0 < verify_pairs.size(); w0 += kBvWave) {
+                    const size_t wn = std::min<size_t>(kBvWave, verify_pairs.size() - w0);
+                    wave_tasks.resize(wn);
+                    wave_res.resize(wn);
+
+                    #pragma omp parallel for schedule(static) num_threads(nthreads)
+                    for (size_t k = 0; k < wn; ++k) {
+                        const auto& bp = verify_pairs[w0 + k];
+                        const int32_t lm = static_cast<int32_t>(provider.length(bp.m_id));
+                        const int32_t lfr = static_cast<int32_t>(provider.length(bp.fr));
+                        const int16_t d_hint = static_cast<int16_t>(
+                            std::clamp((lm - lfr) / 2, -32767, 32767));
+                        wave_tasks[k] = AlignPairTask{bp.m_id, bp.fr, d_hint, 64};
+                    }
+
+                    bv_gpu.align_batch(wave_tasks.data(), wave_res.data(), wn);
+
+                    size_t wave_passed = 0;
+                    for (size_t k = 0; k < wn; ++k) {
+                        if (wave_res[k].passed) {
+                            ++wave_passed;
+                        } else {
+                            cpu_recheck.push_back(verify_pairs[w0 + k]);
+                        }
+                    }
+                    bv_bar.add(wave_passed);
+                }
+                verify_pairs = std::move(cpu_recheck);
+            }
+#endif
+
+            // Step 3: Batched zero-malloc CPU verification (grouped by `fr`, 256 pairs per `fetch_into_arena`)
+            if (!verify_pairs.empty()) {
+                constexpr size_t kBvChunk = 256;
+                const size_t num_chunks = (verify_pairs.size() + kBvChunk - 1) / kBvChunk;
+
+                #pragma omp parallel num_threads(nthreads)
+                {
+                    ScratchArena arena(4ULL * 1024 * 1024);
+                    std::vector<LocalSeqId> fetch_ids;
+                    fetch_ids.reserve(kBvChunk * 2);
+                    std::vector<uint32_t> pair_fr_slot(kBvChunk);
+                    std::vector<aastore::SequenceId> id_sc;
+                    std::vector<std::pair<LocalSeqId, LocalSeqId>> local_drifted;
+
+                    #pragma omp for schedule(dynamic, 1)
+                    for (size_t ci = 0; ci < num_chunks; ++ci) {
+                        const size_t c0 = ci * kBvChunk;
+                        const size_t c1 = std::min<size_t>(verify_pairs.size(), c0 + kBvChunk);
+                        const size_t cnt = c1 - c0;
+
+                        fetch_ids.clear();
+                        size_t total_chars = 0;
+                        // Deduplicate `fr` across sorted `[c0 .. c1)` so shared reps decode ONCE!
+                        LocalSeqId prev_fr = kInvalidLocalId;
+                        uint32_t cur_fr_slot = 0;
+                        for (size_t k = 0; k < cnt; ++k) {
+                            const LocalSeqId fr = verify_pairs[c0 + k].fr;
+                            if (fr != prev_fr) {
+                                cur_fr_slot = static_cast<uint32_t>(fetch_ids.size());
+                                fetch_ids.push_back(fr);
+                                total_chars += provider.length(fr);
+                                prev_fr = fr;
+                            }
+                            pair_fr_slot[k] = cur_fr_slot;
+                        }
+                        const size_t m_base = fetch_ids.size();
+                        for (size_t k = 0; k < cnt; ++k) {
+                            const LocalSeqId mid = verify_pairs[c0 + k].m_id;
+                            fetch_ids.push_back(mid);
+                            total_chars += provider.length(mid);
+                        }
+
+                        const size_t n_fetch = fetch_ids.size();
+                        arena.reset();
+                        arena.ensure_capacity(
+                            total_chars + n_fetch * (sizeof(char*) + sizeof(std::string_view)) +
+                            (2ULL * 1024 * 1024));
+                        std::string_view* views = arena.allocate<std::string_view>(n_fetch);
+                        provider.fetch_into_arena(
+                            fetch_ids.data(), n_fetch, arena, views, id_sc, /*input_sorted=*/false);
+
+                        const size_t sw_cp = arena.checkpoint();
+                        for (size_t k = 0; k < cnt; ++k) {
+                            arena.rewind(sw_cp);
+                            const std::string_view v_m = views[m_base + k];
+                            const std::string_view v_fr = views[pair_fr_slot[k]];
+                            const int32_t diag = align::estimate_best_diagonal(
+                                v_m, v_fr, arena, target_prof.alphabet_lut);
+                            const auto de = align::evaluate_anchor_diagonal(v_m, v_fr, diag, target_prof);
+                            if (de.decision == align::DiagDecision::AcceptUngapped) continue;
+
+                            const auto sw = align::banded_smith_waterman(
+                                v_m, v_fr, diag, target_prof.band_width,
+                                target_prof.similarity, target_prof.coverage, target_prof.cov_mode, arena);
+                            if (!sw.passed) {
+                                local_drifted.emplace_back(verify_pairs[c0 + k].p1, verify_pairs[c0 + k].m_id);
+                            }
+                        }
+                        bv_bar.add(cnt);
+                    }
+
+                    if (!local_drifted.empty()) {
+                        #pragma omp critical
+                        {
+                            drifted.insert(drifted.end(), local_drifted.begin(), local_drifted.end());
+                        }
+                    }
+                }
+            }
+            bv_bar.finish();
+
             if (!drifted.empty()) {
                 // Sort drifted members by immediate high-identity parent `p1`, then descending length
-                std::sort(drifted.begin(), drifted.end(), [&](const auto& a, const auto& b) {
-                    if (a.first != b.first) return a.first < b.first;
-                    const uint32_t la = provider.length(a.second);
-                    const uint32_t lb = provider.length(b.second);
-                    return (la != lb) ? (la > lb) : (a.second < b.second);
-                });
+                if (drifted.size() >= 4096) {
+                    ips2ra::parallel::sort(
+                        drifted.begin(), drifted.end(),
+                        [](const std::pair<LocalSeqId, LocalSeqId>& kv) noexcept {
+                            return (static_cast<uint64_t>(kv.first) << 32) | kv.second;
+                        },
+                        nthreads);
+                } else {
+                    std::sort(drifted.begin(), drifted.end());
+                }
 
                 std::vector<RangeSpan> d_groups;
                 collect_runs_ge2(drifted, [](const auto& kv) noexcept { return kv.first; }, d_groups);
+                ips2ra::parallel::sort(
+                    d_groups.begin(), d_groups.end(),
+                    [](const RangeSpan& r) noexcept { return UINT32_MAX - r.length; }, nthreads);
+
                 // Reset all drifted members to self first (disjoint by `m_id`), then greedily
                 // re-cluster each multi-member sibling group so partition idempotency & SW purity are 100%!
-                for (const auto& [p1, m_id] : drifted) {
-                    (void)p1;
+                #pragma omp parallel for schedule(static) num_threads(nthreads)
+                for (size_t i = 0; i < drifted.size(); ++i) {
+                    const LocalSeqId m_id = drifted[i].second;
                     out_rep_of[m_id] = m_id;
                 }
 
-                LocalGreedyClusterer sub_greedy(target_prof, provider);
-                #pragma omp parallel num_threads(nthreads)
-                {
-                    GreedyClusterWorkspace gws;
-                    std::vector<LocalSeqId> grp_ids;
-                    std::vector<std::pair<LocalSeqId, LocalSeqId>> grp_assign;
+                size_t dg_micro = 0;
+                while (dg_micro < d_groups.size() &&
+                       d_groups[dg_micro].length > LocalGreedyClusterer::kMicroGroupThreshold) {
+                    ++dg_micro;
+                }
 
-                    #pragma omp for schedule(dynamic, 4)
-                    for (size_t gi = 0; gi < d_groups.size(); ++gi) {
-                        const auto& sp = d_groups[gi];
-                        grp_ids.resize(sp.length);
-                        for (uint32_t k = 0; k < sp.length; ++k) {
-                            grp_ids[k] = drifted[sp.offset + k].second;
+                LocalGreedyClusterer sub_greedy(target_prof, provider);
+                if (dg_micro > 0) {
+                    #pragma omp parallel num_threads(nthreads)
+                    {
+                        GreedyClusterWorkspace gws;
+                        std::vector<LocalSeqId> grp_ids;
+                        std::vector<std::pair<LocalSeqId, LocalSeqId>> grp_assign;
+
+                        #pragma omp for schedule(dynamic, 1)
+                        for (size_t gi = 0; gi < dg_micro; ++gi) {
+                            const auto& sp = d_groups[gi];
+                            grp_ids.resize(sp.length);
+                            for (uint32_t k = 0; k < sp.length; ++k) {
+                                grp_ids[k] = drifted[sp.offset + k].second;
+                            }
+                            grp_assign.clear();
+                            sub_greedy.cluster_group(grp_ids.data(), grp_ids.size(), gws, grp_assign);
+                            for (const auto& [mem, rep] : grp_assign) {
+                                out_rep_of[mem] = rep;
+                            }
                         }
-                        grp_assign.clear();
-                        sub_greedy.cluster_group(grp_ids.data(), grp_ids.size(), gws, grp_assign);
-                        for (const auto& [mem, rep] : grp_assign) {
-                            out_rep_of[mem] = rep;
+                    }
+                }
+                if (dg_micro < d_groups.size()) {
+                    constexpr size_t kDgBatch = 256;
+                    const size_t num_dg_b = (d_groups.size() - dg_micro + kDgBatch - 1) / kDgBatch;
+                    #pragma omp parallel num_threads(nthreads)
+                    {
+                        ScratchArena batch_arena(4ULL * 1024 * 1024);
+                        std::vector<LocalSeqId> batch_ids;
+                        std::vector<uint32_t> batch_offs(kDgBatch + 1);
+                        std::vector<aastore::SequenceId> batch_sc;
+                        GreedyClusterWorkspace gws;
+                        std::vector<std::pair<LocalSeqId, LocalSeqId>> grp_assign;
+
+                        #pragma omp for schedule(dynamic, 1)
+                        for (size_t mb = 0; mb < num_dg_b; ++mb) {
+                            const size_t g0 = dg_micro + mb * kDgBatch;
+                            const size_t g1 = std::min<size_t>(d_groups.size(), g0 + kDgBatch);
+                            const size_t ng = g1 - g0;
+                            batch_ids.clear();
+                            size_t total_chars = 0;
+                            batch_offs[0] = 0;
+                            for (size_t k = 0; k < ng; ++k) {
+                                const auto& sp = d_groups[g0 + k];
+                                const size_t off = batch_ids.size();
+                                for (uint32_t j = 0; j < sp.length; ++j) {
+                                    const LocalSeqId mid = drifted[sp.offset + j].second;
+                                    batch_ids.push_back(mid);
+                                    total_chars += provider.length(mid);
+                                }
+                                std::sort(batch_ids.begin() + static_cast<ptrdiff_t>(off), batch_ids.end(),
+                                          [&](LocalSeqId a, LocalSeqId b) {
+                                              const uint32_t la = provider.length(a);
+                                              const uint32_t lb = provider.length(b);
+                                              return (la != lb) ? (la > lb) : (a < b);
+                                          });
+                                batch_offs[k + 1] = static_cast<uint32_t>(batch_ids.size());
+                            }
+                            const size_t tot = batch_ids.size();
+                            batch_arena.reset();
+                            batch_arena.ensure_capacity(
+                                total_chars + tot * (sizeof(char*) + sizeof(std::string_view)) + 65536);
+                            std::string_view* bviews = batch_arena.allocate<std::string_view>(tot);
+                            provider.fetch_into_arena(batch_ids.data(), tot, batch_arena, bviews, batch_sc, false);
+
+                            for (size_t k = 0; k < ng; ++k) {
+                                const uint32_t off = batch_offs[k];
+                                const uint32_t cnt = batch_offs[k + 1] - off;
+                                grp_assign.clear();
+                                sub_greedy.cluster_predecoded(
+                                    batch_ids.data() + off, bviews + off, cnt, gws, grp_assign);
+                                for (const auto& [mem, rep] : grp_assign) {
+                                    out_rep_of[mem] = rep;
+                                }
+                            }
                         }
                     }
                 }
@@ -1584,11 +1969,19 @@ PipelineStats ClusteringPipeline::run_end_to_end(
 
             const double bv_sec = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - t_bv0).count();
+            stats.boundary_check_seconds += bv_sec;
             stats.final_cluster_seconds += bv_sec;
+            stats.boundary_checked_members = multi_hop_members.size();
+            stats.boundary_drifted_members = drifted.size();
             if (opts.verbose) {
+                const double drift_pct = multi_hop_members.empty()
+                                             ? 0.0
+                                             : (100.0 * static_cast<double>(drifted.size()) /
+                                                static_cast<double>(multi_hop_members.size()));
                 std::cerr << "  [BoundaryCheck] Verified " << multi_hop_members.size()
                           << " multi-hop cascade members; re-homed " << drifted.size()
-                          << " boundary-drifted sequences in " << std::fixed << std::setprecision(3)
+                          << " (" << std::fixed << std::setprecision(2) << drift_pct
+                          << "%) boundary-drifted sequences in " << std::setprecision(3)
                           << bv_sec << " s\n";
             }
         }
@@ -1604,7 +1997,8 @@ double ClusteringPipeline::write_cluster_tsv(
     const std::vector<LocalSeqId>& rep_of,
     const std::filesystem::path& output_path,
     OutputFormat fmt,
-    size_t threads) {
+    size_t threads,
+    bool show_progress) {
     const auto t0 = std::chrono::steady_clock::now();
     const uint64_t n = rep_of.size();
 
@@ -1613,6 +2007,7 @@ double ClusteringPipeline::write_cluster_tsv(
         throw std::runtime_error("Failed to open output cluster file: " + output_path.string());
     }
 
+    ProgressBar wbar("Write TSV", n, show_progress);
     const aastore::Store& store = provider.raw_store();
     if (!store.has_names()) {
         // Fallback: output 0-based numeric IDs
@@ -1628,9 +2023,12 @@ double ClusteringPipeline::write_cluster_tsv(
                 std::fwrite(buf.data(), 1, buf.size(), fp);
                 buf.clear();
             }
+            if ((i & 65535ULL) == 65535ULL) wbar.add(65536ULL);
         }
+        if ((n & 65535ULL) != 0) wbar.add(n & 65535ULL);
         if (!buf.empty()) std::fwrite(buf.data(), 1, buf.size(), fp);
         std::fclose(fp);
+        wbar.finish();
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     }
 
@@ -1653,6 +2051,7 @@ double ClusteringPipeline::write_cluster_tsv(
         const int tid = omp_get_thread_num();
         std::string& local_buf = thread_bufs[static_cast<size_t>(tid)];
         local_buf.reserve(8 * 1024 * 1024);
+        uint64_t local_prog = 0;
 
         #pragma omp for schedule(static)
         for (uint64_t i = 0; i < n; ++i) {
@@ -1669,6 +2068,10 @@ double ClusteringPipeline::write_cluster_tsv(
             }
             local_buf.push_back('\n');
 
+            if (++local_prog >= 65536ULL) {
+                wbar.add(local_prog);
+                local_prog = 0;
+            }
             if (local_buf.size() >= 8 * 1024 * 1024) {
                 #pragma omp critical
                 {
@@ -1677,6 +2080,7 @@ double ClusteringPipeline::write_cluster_tsv(
                 local_buf.clear();
             }
         }
+        if (local_prog > 0) wbar.add(local_prog);
     }
 
     for (int t = 0; t < nthreads; ++t) {
@@ -1685,6 +2089,7 @@ double ClusteringPipeline::write_cluster_tsv(
         }
     }
     std::fclose(fp);
+    wbar.finish();
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 

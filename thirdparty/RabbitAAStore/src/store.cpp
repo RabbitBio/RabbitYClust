@@ -306,6 +306,75 @@ struct Store::Impl {
         if (!ids.empty() && outputs == nullptr) {
             throw std::invalid_argument("batch outputs are null");
         }
+        // Zero-heap-allocation fast path for small/medium single-thread resident decodes:
+        // Eliminates 4-6 temporary std::vector allocations & glibc arena lock contention across 64+ threads!
+        if (!options.collect_diagnostics && options.threads <= 1 && output_count < 4096) {
+            const uint64_t seq_cnt = size();
+            if (storage_mode_ == StorageMode::FullMemory) {
+                BatchStats st{};
+                st.full_memory = true;
+                st.workers = ids.empty() ? 0 : 1;
+                st.requested_sequences = output_count;
+                for (size_t i = 0; i < output_count; ++i) {
+                    const SequenceId id = ids[i];
+                    if (id >= seq_cnt) {
+                        throw std::out_of_range("sequence id out of range");
+                    }
+                    const uint64_t start = metadata_.start_position(id);
+                    const uint64_t length = metadata_.start_position(id + 1) - start;
+                    if (length != 0) {
+                        if (outputs[i] == nullptr) {
+                            throw std::invalid_argument("batch output is null");
+                        }
+                        const SequenceRequest req{id, i, start, length};
+                        decode_request_from_extent(
+                            req, full_packed_.data(), 0, full_packed_.size(), outputs[i], false);
+                        st.requested_residues += length;
+                    }
+                }
+                return st;
+            }
+            if (storage_mode_ == StorageMode::PartialMemory) {
+                bool all_resident = true;
+                for (size_t i = 0; i < output_count; ++i) {
+                    const SequenceId id = ids[i];
+                    if (id >= seq_cnt) {
+                        throw std::out_of_range("sequence id out of range");
+                    }
+                    const uint64_t start = metadata_.start_position(id);
+                    const uint64_t length = metadata_.start_position(id + 1) - start;
+                    if (length != 0) {
+                        if (outputs[i] == nullptr) {
+                            throw std::invalid_argument("batch output is null");
+                        }
+                        if (packed_byte_extent(SequenceRequest{id, i, start, length}).end >
+                            prefix_packed_.size()) {
+                            all_resident = false;
+                            break;
+                        }
+                    }
+                }
+                if (all_resident) {
+                    BatchStats st{};
+                    st.prefix_memory = true;
+                    st.workers = ids.empty() ? 0 : 1;
+                    st.requested_sequences = output_count;
+                    st.cache_hits = output_count;
+                    for (size_t i = 0; i < output_count; ++i) {
+                        const SequenceId id = ids[i];
+                        const uint64_t start = metadata_.start_position(id);
+                        const uint64_t length = metadata_.start_position(id + 1) - start;
+                        if (length != 0) {
+                            const SequenceRequest req{id, i, start, length};
+                            decode_request_from_extent(
+                                req, prefix_packed_.data(), 0, prefix_packed_.size(), outputs[i], false);
+                            st.requested_residues += length;
+                        }
+                    }
+                    return st;
+                }
+            }
+        }
         Batch batch;
         fill_batch(ids, options, batch, outputs);
         return batch.stats;

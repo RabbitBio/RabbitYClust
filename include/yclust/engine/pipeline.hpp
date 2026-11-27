@@ -40,6 +40,7 @@ struct PipelineOptions {
     bool enable_rep_consolidation = false;  // Opt-in exhaustive sliding-window rep pass (--consolidate-reps)
     bool use_gpu = false;
     bool verbose = true;
+    bool show_progress = true;
 
     std::string blacklist_path;
     OutputFormat output_format = OutputFormat::YClustMemberRep;
@@ -53,11 +54,40 @@ struct PipelineStats {
     uint32_t rounds_executed = 0;
     bool early_stopped = false;
 
+    // Coarse & fine stage timings (seconds)
     double sketch_seconds = 0.0;
     double grouping_seconds = 0.0;
-    double final_cluster_seconds = 0.0;
+    double lsh_sort_scan_seconds = 0.0;       // Radix sort + bucket discovery + Union-Find flatten
+    double edge_filter_seconds = 0.0;         // Bucket dedup + metadata gates + SIMD false-edge filter
+    double edge_align_seconds = 0.0;          // GPU/CPU Banded Smith-Waterman edge validation
+    double intra_basin_greedy_seconds = 0.0;  // Phase 4 intra-basin greedy clustering
+    double boundary_check_seconds = 0.0;      // Multi-hop cascade boundary false-edge check & re-homing
+    double final_cluster_seconds = 0.0;       // intra_basin_greedy_seconds + boundary_check_seconds
     double output_seconds = 0.0;
     double total_seconds = 0.0;
+
+    // Alignment & false-edge rejection counters
+    uint64_t lsh_buckets_evaluated = 0;
+    uint64_t lsh_ungapped_accepted = 0;
+    uint64_t lsh_diag_rejected = 0;
+    uint64_t lsh_banded_dp_calls = 0;
+    uint64_t lsh_banded_dp_rejected = 0;
+    uint64_t greedy_banded_dp_calls = 0;
+    uint64_t boundary_checked_members = 0;
+    uint64_t boundary_drifted_members = 0;
+
+    // Final-pass homology basin long-tail distribution
+    uint64_t non_singleton_basins = 0;
+    uint64_t sequences_in_basins = 0;
+    uint32_t basin_p50 = 0;
+    uint32_t basin_p90 = 0;
+    uint32_t basin_p99 = 0;
+    uint32_t basin_max = 0;
+    uint64_t basins_gt_1k = 0;
+    uint64_t basins_gt_10k = 0;
+    uint64_t basins_gt_100k = 0;
+    uint32_t basin_top5[5] = {0, 0, 0, 0, 0};
+    double max_single_basin_seconds = 0.0;
 };
 
 class ClusteringPipeline {
@@ -70,7 +100,7 @@ public:
         std::vector<LocalSeqId>& out_rep_of);
 
     // Run full in-memory / elastic-memory clustering on an open SeqProvider (supports automatic
-    // 0.92 -> target_similarity two-pass micro-core condensation for s < 0.75!).
+    // multi-stage micro-core condensation cascade for s < 0.75!).
     static PipelineStats run_end_to_end(
         const SeqProvider& provider,
         const PipelineOptions& opts,
@@ -82,7 +112,8 @@ public:
         const std::vector<LocalSeqId>& rep_of,
         const std::filesystem::path& output_path,
         OutputFormat fmt,
-        size_t threads);
+        size_t threads,
+        bool show_progress = false);
 };
 
 }  // namespace yclust

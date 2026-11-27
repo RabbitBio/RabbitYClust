@@ -76,7 +76,8 @@ void SeqProvider::fetch_into_arena(const LocalSeqId* ids,
                                    ScratchArena& arena,
                                    std::string_view* out_views,
                                    std::vector<aastore::SequenceId>& scratch_id_buf,
-                                   bool input_sorted) const {
+                                   bool input_sorted,
+                                   size_t threads) const {
     if (count == 0) return;
 
     scratch_id_buf.resize(count);
@@ -98,7 +99,7 @@ void SeqProvider::fetch_into_arena(const LocalSeqId* ids,
     }
 
     aastore::ReadOptions ro{};
-    ro.threads = 1;
+    ro.threads = std::max<size_t>(1, threads);
     ro.input_sorted = input_sorted;
     store_.get_into(scratch_id_buf, out_ptrs, count, ro);
 }

@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -18,6 +19,8 @@ struct SketchBuildOptions {
     size_t threads = 16;
     uint64_t seed = 0x9e3779b97f4a7c15ULL;
     const KmerBlacklist* blacklist = nullptr;
+    bool show_progress = false;
+    std::string progress_label = "Sketch";
 };
 
 struct SketchBuildStats {

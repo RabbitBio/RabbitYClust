@@ -3,6 +3,7 @@
 #include "aastore/store.hpp"
 #include "yclust/core/arena.hpp"
 #include "yclust/core/profile.hpp"
+#include "yclust/core/progress.hpp"
 #include "yclust/core/types.hpp"
 #include "yclust/store/seq_provider.hpp"
 
@@ -91,7 +92,7 @@ struct GreedyClusterStats {
 class LocalGreedyClusterer {
 public:
     static constexpr size_t kMicroGroupThreshold    = 64;
-    static constexpr size_t kParallelBasinThreshold = 2048;
+    static constexpr size_t kParallelBasinThreshold = 16384;
 
     LocalGreedyClusterer(const SimilarityProfile& profile, const SeqProvider& provider)
         : profile_(profile), provider_(provider) {}
@@ -102,22 +103,33 @@ public:
                                      GreedyClusterWorkspace& ws,
                                      std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments) const;
 
-    // Collaborative multi-thread length-tiled greedy clustering for giant basins (`count >= 512`).
+    // Cluster a pre-sorted (descending length, tie-broken by ascending SeqId), pre-decoded group.
+    // Enables multi-basin batched sequence prefetch (`256` micro-basins per `fetch_into_arena` call!).
+    GreedyClusterStats cluster_predecoded(const LocalSeqId* sorted_ids,
+                                          const std::string_view* views,
+                                          size_t count,
+                                          GreedyClusterWorkspace& ws,
+                                          std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments) const;
+
+    // Collaborative multi-thread length-tiled greedy clustering for giant basins (`count >= 16384`).
     // Eliminates single-thread Amdahl tail stragglers on superfamily basins while preserving exact greedy reps!
     GreedyClusterStats cluster_group_parallel(const LocalSeqId* member_ids,
                                               size_t count,
                                               size_t threads,
                                               GreedyClusterWorkspace& ws,
-                                              std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments) const;
+                                              std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments,
+                                              ProgressBar* progress = nullptr) const;
 
 private:
-    void cluster_micro_group(const std::string_view* views,
+    void cluster_micro_group(const LocalSeqId* sorted_ids,
+                             const std::string_view* views,
                              size_t count,
                              GreedyClusterWorkspace& ws,
                              GreedyClusterStats& st,
                              std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments) const;
 
-    void cluster_macro_group(const std::string_view* views,
+    void cluster_macro_group(const LocalSeqId* sorted_ids,
+                             const std::string_view* views,
                              size_t count,
                              GreedyClusterWorkspace& ws,
                              GreedyClusterStats& st,

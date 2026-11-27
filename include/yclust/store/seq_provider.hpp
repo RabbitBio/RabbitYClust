@@ -58,7 +58,8 @@ public:
                           ScratchArena& arena,
                           std::string_view* out_views,
                           std::vector<aastore::SequenceId>& scratch_id_buf,
-                          bool input_sorted = false) const;
+                          bool input_sorted = false,
+                          size_t threads = 1) const;
 
     const aastore::Store& raw_store() const noexcept { return store_; }
 

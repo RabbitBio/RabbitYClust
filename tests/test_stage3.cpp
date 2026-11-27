@@ -218,11 +218,82 @@ void test_x_runs_and_low_complexity_immunity() {
     fs::remove_all(tmp_db);
 }
 
+// Verify N=1 single-sequence (both normal and ultra-short < min_seq_len) and N=2 small-input edge cases
+// across s=0.90, 0.70, and 0.50 with progress bars enabled.
+void test_single_sequence_and_tiny_edge_cases() {
+    namespace fs = std::filesystem;
+    std::mt19937_64 rng(20261128ULL);
+
+    // Case 1: N = 1 normal 250-aa protein
+    {
+        const fs::path fa1 = fs::temp_directory_path() / "yclust_stage3_n1.fa";
+        const fs::path db1 = fs::temp_directory_path() / "yclust_stage3_n1.aastore";
+        const fs::path tsv1 = fs::temp_directory_path() / "yclust_stage3_n1.tsv";
+        fs::remove_all(db1);
+        {
+            std::ofstream ofs(fa1);
+            ofs << ">single_prot\n" << random_protein(250, rng) << "\n";
+        }
+        aastore::BuildOptions bopts{};
+        bopts.threads = 1;
+        bopts.overwrite = true;
+        aastore::build_fasta(fa1, db1, bopts);
+        yclust::SeqProvider provider(db1, yclust::SeqProviderOptions{16 * 1024 * 1024, 2, true});
+
+        for (float sim : {0.90f, 0.70f, 0.50f}) {
+            yclust::PipelineOptions opts{};
+            opts.similarity = sim;
+            opts.coverage = 0.80f;
+            opts.threads = 2;
+            opts.verbose = false;
+            opts.show_progress = true;
+            std::vector<yclust::LocalSeqId> rep;
+            const auto st = yclust::ClusteringPipeline::run_end_to_end(provider, opts, rep);
+            YCLUST_REQUIRE(st.total_sequences == 1);
+            YCLUST_REQUIRE(st.total_clusters == 1);
+            YCLUST_REQUIRE(st.singleton_clusters == 1);
+            YCLUST_REQUIRE(rep.size() == 1 && rep[0] == 0);
+            yclust::ClusteringPipeline::write_cluster_tsv(
+                provider, rep, tsv1, yclust::OutputFormat::YClustMemberRep, 2, true);
+            YCLUST_REQUIRE(fs::file_size(tsv1) > 5);
+        }
+        fs::remove(fa1);
+        fs::remove(tsv1);
+        fs::remove_all(db1);
+    }
+
+    // Case 2: N = 1 ultra-short 5-aa peptide (< min_seq_len=11)
+    {
+        const fs::path fa_s = fs::temp_directory_path() / "yclust_stage3_n1_short.fa";
+        const fs::path db_s = fs::temp_directory_path() / "yclust_stage3_n1_short.aastore";
+        fs::remove_all(db_s);
+        {
+            std::ofstream ofs(fa_s);
+            ofs << ">tiny_pep\nACDEF\n";
+        }
+        aastore::BuildOptions bopts{};
+        bopts.threads = 1;
+        bopts.overwrite = true;
+        aastore::build_fasta(fa_s, db_s, bopts);
+        yclust::SeqProvider provider(db_s, yclust::SeqProviderOptions{16 * 1024 * 1024, 1, true});
+        yclust::PipelineOptions opts{};
+        opts.similarity = 0.50f;
+        opts.threads = 2;
+        opts.verbose = false;
+        std::vector<yclust::LocalSeqId> rep;
+        const auto st = yclust::ClusteringPipeline::run_end_to_end(provider, opts, rep);
+        YCLUST_REQUIRE(st.total_clusters == 1 && rep.size() == 1 && rep[0] == 0);
+        fs::remove(fa_s);
+        fs::remove_all(db_s);
+    }
+}
+
 }  // namespace
 
 int main() {
+    test_single_sequence_and_tiny_edge_cases();
     test_end_to_end_90_and_50_cascade();
     test_x_runs_and_low_complexity_immunity();
-    std::cout << "[PASS] All Stage 3 end-to-end 0.90, 0.50 cascade, and X/low-complexity immunity tests passed!\n";
+    std::cout << "[PASS] All Stage 3 single-seq, end-to-end 0.90/0.50 cascade, and X/low-complexity tests passed!\n";
     return 0;
 }

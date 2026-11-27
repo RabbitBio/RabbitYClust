@@ -60,6 +60,7 @@ int main(int argc, char* argv[]) {
     uint32_t sketch_min_len = 11;
     double sketch_mem_gib = 32.0;
     size_t sketch_threads = hw_threads;
+    bool sketch_no_progress = false;
 
     auto* sub_sketch = app.add_subcommand("sketch", "Generate columnar KHF MinHash sketches with anchor positions");
     sub_sketch->add_option("-i,--input,-d,--db", sketch_db, "Input .aastore database directory")->required();
@@ -72,6 +73,7 @@ int main(int argc, char* argv[]) {
     sub_sketch->add_option("-b,--blacklist", sketch_blacklist, "Optional high-frequency k-mer blacklist file");
     sub_sketch->add_option("--memory-limit", sketch_mem_gib, "Max sequence preload budget in GiB (default 32)");
     sub_sketch->add_option("-t,--threads", sketch_threads, "Number of worker threads");
+    sub_sketch->add_flag("--no-progress", sketch_no_progress, "Disable runtime progress bars");
 
     // ---- Subcommand: cluster (Stream from .aastore + .sketch on disk) ----
     std::string cl_db;
@@ -89,6 +91,7 @@ int main(int argc, char* argv[]) {
     bool cl_no_final = false;
     bool cl_mmseqs_fmt = false;
     bool cl_use_gpu = false;
+    bool cl_no_progress = false;
 
     auto* sub_cluster = app.add_subcommand("cluster", "Run percolation-controlled streaming LSH clustering");
     sub_cluster->add_option("-i,--input,-d,--db", cl_db, "Input .aastore database directory")->required();
@@ -106,6 +109,7 @@ int main(int argc, char* argv[]) {
     sub_cluster->add_flag("-f,--no-final-cluster", cl_no_final, "Disable Phase 4 intra-basin greedy refinement");
     sub_cluster->add_flag("--mmseqs-tsv", cl_mmseqs_fmt, "Output `<rep>\\t<member>` order instead of `<member>\\t<rep>`");
     sub_cluster->add_flag("--gpu", cl_use_gpu, "Use CUDA Multi-GPU batch Smith-Waterman edge validation");
+    sub_cluster->add_flag("--no-progress", cl_no_progress, "Disable runtime progress bars");
 
     // ---- Subcommand: easy-cluster (One-shot FASTA or .aastore -> cluster TSV) ----
     std::string ez_in;
@@ -130,6 +134,7 @@ int main(int argc, char* argv[]) {
     bool ez_mmseqs_fmt = false;
     bool ez_keep_db = false;
     bool ez_use_gpu = false;
+    bool ez_no_progress = false;
 
     auto* sub_easy = app.add_subcommand("easy-cluster", "End-to-end FASTA/.aastore -> sketch -> cluster pipeline");
     sub_easy->add_option("-i,--input", ez_in, "Input FASTA file OR prebuilt .aastore directory")->required();
@@ -154,6 +159,7 @@ int main(int argc, char* argv[]) {
     sub_easy->add_flag("--mmseqs-tsv", ez_mmseqs_fmt, "Output `<rep>\\t<member>` order instead of `<member>\\t<rep>`");
     sub_easy->add_flag("--keep-db", ez_keep_db, "Keep generated .aastore directory when input is FASTA");
     sub_easy->add_flag("--gpu", ez_use_gpu, "Use CUDA Multi-GPU batch Smith-Waterman edge validation");
+    sub_easy->add_flag("--no-progress", ez_no_progress, "Disable runtime progress bars");
 
     CLI11_PARSE(app, argc, argv);
 
@@ -229,6 +235,7 @@ int main(int argc, char* argv[]) {
         sb_opts.num_hashes_override = sketch_m_override;
         sb_opts.threads = sketch_threads;
         sb_opts.blacklist = blacklist.empty() ? nullptr : &blacklist;
+        sb_opts.show_progress = !sketch_no_progress;
 
         yclust::KHFSketcher sketcher(prof, sb_opts);
         yclust::SketchMatrix matrix;
@@ -276,21 +283,30 @@ int main(int argc, char* argv[]) {
         popts.enable_edge_validation = !cl_no_edge_val;
         popts.enable_final_clustering = !cl_no_final;
         popts.use_gpu = cl_use_gpu;
+        popts.show_progress = !cl_no_progress;
         popts.output_format = cl_mmseqs_fmt ? yclust::OutputFormat::MmseqsRepMember
                                             : yclust::OutputFormat::YClustMemberRep;
 
         std::vector<yclust::LocalSeqId> rep_of;
         auto stats = yclust::ClusteringPipeline::run_from_sketch_file(provider, cl_sketch, popts, rep_of);
         stats.output_seconds = yclust::ClusteringPipeline::write_cluster_tsv(
-            provider, rep_of, cl_out, popts.output_format, cl_threads);
+            provider, rep_of, cl_out, popts.output_format, cl_threads, popts.show_progress);
 
         std::cerr << "================ RabbitYClust v2 Summary ================\n"
                   << "Total Sequences      : " << stats.total_sequences << "\n"
                   << "Total Clusters       : " << stats.total_clusters << " (singletons: "
                   << stats.singleton_clusters << ", max_size: " << stats.largest_cluster_size << ")\n"
-                  << "Grouping Time        : " << std::fixed << std::setprecision(3) << stats.grouping_seconds << " s\n"
+                  << "LSH Grouping Time    : " << std::fixed << std::setprecision(3) << stats.grouping_seconds
+                  << " s (sort/scan: " << stats.lsh_sort_scan_seconds
+                  << " s, filter: " << stats.edge_filter_seconds
+                  << " s, SW align: " << stats.edge_align_seconds << " s)\n"
                   << "Final Cluster Time   : " << stats.final_cluster_seconds << " s\n"
                   << "Output Write Time    : " << stats.output_seconds << " s\n"
+                  << "Basin Tail Dist      : basins=" << stats.non_singleton_basins
+                  << ", P50=" << stats.basin_p50 << ", P90=" << stats.basin_p90
+                  << ", P99=" << stats.basin_p99 << ", Max=" << stats.basin_max
+                  << " (>1k: " << stats.basins_gt_1k << ", >10k: " << stats.basins_gt_10k
+                  << ", >100k: " << stats.basins_gt_100k << ")\n"
                   << "=========================================================\n";
         return 0;
     }
@@ -345,6 +361,7 @@ int main(int argc, char* argv[]) {
         popts.allow_micro_core_cascade = !ez_no_cascade;
         popts.enable_rep_consolidation = ez_consolidate_reps;
         popts.use_gpu = ez_use_gpu;
+        popts.show_progress = !ez_no_progress;
         popts.blacklist_path = ez_blacklist;
         popts.output_format = ez_mmseqs_fmt ? yclust::OutputFormat::MmseqsRepMember
                                             : yclust::OutputFormat::YClustMemberRep;
@@ -352,22 +369,56 @@ int main(int argc, char* argv[]) {
         std::vector<yclust::LocalSeqId> rep_of;
         auto stats = yclust::ClusteringPipeline::run_end_to_end(provider, popts, rep_of);
         stats.output_seconds = yclust::ClusteringPipeline::write_cluster_tsv(
-            provider, rep_of, ez_out, popts.output_format, ez_threads);
+            provider, rep_of, ez_out, popts.output_format, ez_threads, popts.show_progress);
 
         if (created_temp_db && !ez_keep_db) {
             fs::remove_all(db_path);
         }
 
         const double wall_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_wall0).count();
+        const double denom = std::max(1e-9, wall_sec);
+        const double align_false_edge_sec =
+            stats.edge_filter_seconds + stats.edge_align_seconds + stats.boundary_check_seconds;
         std::cerr << "================ RabbitYClust v2 Summary ================\n"
                   << "Total Sequences      : " << stats.total_sequences << "\n"
                   << "Total Clusters       : " << stats.total_clusters << " (singletons: "
                   << stats.singleton_clusters << ", max_size: " << stats.largest_cluster_size << ")\n"
-                  << "SIMD Sketch Time     : " << std::fixed << std::setprecision(3) << stats.sketch_seconds << " s\n"
-                  << "LSH Grouping Time    : " << stats.grouping_seconds << " s\n"
-                  << "Final Cluster Time   : " << stats.final_cluster_seconds << " s\n"
-                  << "Output Write Time    : " << stats.output_seconds << " s\n"
-                  << "Total Wall Time      : " << wall_sec << " s\n"
+                  << "SIMD Sketch Time     : " << std::fixed << std::setprecision(3) << stats.sketch_seconds
+                  << " s (" << std::setprecision(1) << (100.0 * stats.sketch_seconds / denom) << "%)\n"
+                  << "LSH Grouping Time    : " << std::setprecision(3) << stats.grouping_seconds
+                  << " s (" << std::setprecision(1) << (100.0 * stats.grouping_seconds / denom) << "%)"
+                  << " [Sort/Scan=" << std::setprecision(2) << stats.lsh_sort_scan_seconds
+                  << "s, FalseEdgeFilter=" << stats.edge_filter_seconds
+                  << "s, BandedSW=" << stats.edge_align_seconds << "s]\n"
+                  << "Final Cluster Time   : " << std::setprecision(3) << stats.final_cluster_seconds
+                  << " s (" << std::setprecision(1) << (100.0 * stats.final_cluster_seconds / denom) << "%)"
+                  << " [IntraBasinGreedy=" << std::setprecision(2) << stats.intra_basin_greedy_seconds
+                  << "s, BoundaryFalseEdgeCheck=" << stats.boundary_check_seconds << "s]\n"
+                  << "Output Write Time    : " << std::setprecision(3) << stats.output_seconds
+                  << " s (" << std::setprecision(1) << (100.0 * stats.output_seconds / denom) << "%)\n"
+                  << "Total Wall Time      : " << std::setprecision(3) << wall_sec << " s\n"
+                  << "--- False-Edge & Alignment Overhead ---\n"
+                  << "Edge/Boundary Check  : " << std::setprecision(2) << align_false_edge_sec
+                  << " s (" << std::setprecision(1) << (100.0 * align_false_edge_sec / denom) << "% of wall)"
+                  << " | LSH_diag_rej=" << stats.lsh_diag_rejected
+                  << ", LSH_SW=" << stats.lsh_banded_dp_calls
+                  << " (rej=" << stats.lsh_banded_dp_rejected << ")"
+                  << ", Greedy_SW=" << stats.greedy_banded_dp_calls
+                  << ", Boundary_checked=" << stats.boundary_checked_members
+                  << " (drifted=" << stats.boundary_drifted_members << ")\n"
+                  << "--- Final-Stage Basin Long-Tail ---\n"
+                  << "Non-Singleton Basins : " << stats.non_singleton_basins
+                  << " (" << stats.sequences_in_basins << " seqs)"
+                  << " | P50=" << stats.basin_p50
+                  << ", P90=" << stats.basin_p90
+                  << ", P99=" << stats.basin_p99
+                  << ", Max=" << stats.basin_max
+                  << " | >1k=" << stats.basins_gt_1k
+                  << ", >10k=" << stats.basins_gt_10k
+                  << ", >100k=" << stats.basins_gt_100k
+                  << " | Top5=[" << stats.basin_top5[0] << "," << stats.basin_top5[1] << ","
+                  << stats.basin_top5[2] << "," << stats.basin_top5[3] << "," << stats.basin_top5[4]
+                  << "] (max_basin_time=" << std::setprecision(2) << stats.max_single_basin_seconds << "s)\n"
                   << "=========================================================\n";
         return 0;
     }

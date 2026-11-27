@@ -1,4 +1,5 @@
 #include "yclust/sketch/khf_sketcher.hpp"
+#include "yclust/core/progress.hpp"
 
 #include <omp.h>
 
@@ -191,6 +192,7 @@ SketchBuildStats KHFSketcher::build_all(const SeqProvider& provider,
 
     uint64_t valid_cnt = 0;
     uint64_t short_cnt = 0;
+    ProgressBar pbar(opts_.progress_label, total_n, opts_.show_progress);
 
     #pragma omp parallel num_threads(nthreads) reduction(+:valid_cnt, short_cnt)
     {
@@ -223,8 +225,10 @@ SketchBuildStats KHFSketcher::build_all(const SeqProvider& provider,
                     out_matrix.columns[c][global_pos] = local_sk[c];
                 }
             }
+            pbar.add(chunk_len);
         }
     }
+    pbar.finish();
 
     SketchBuildStats stats{};
     stats.total_sequences = total_n;

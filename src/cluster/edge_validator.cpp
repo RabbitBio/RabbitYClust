@@ -3,6 +3,7 @@
 #include "yclust/align/diag_filter.hpp"
 
 #include <algorithm>
+#include <chrono>
 
 namespace yclust {
 
@@ -251,9 +252,13 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
                     ++failed_probes;
                 } else {
                     ++st.pairs_banded_dp;
+                    const auto t_dp0 = std::chrono::steady_clock::now();
                     const auto sw = align::banded_smith_waterman(
                         seq_views[i], seq_views[j], diag, basin_prof.band_width,
                         basin_prof.similarity, basin_prof.coverage, basin_cov_mode, ws.arena);
+                    st.banded_dp_ns += static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - t_dp0).count());
                     if (sw.passed) {
                         edge_ok = true;
                         ++st.pairs_banded_accepted;
@@ -264,9 +269,13 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
                 }
             } else {
                 ++st.pairs_banded_dp;
+                const auto t_dp0 = std::chrono::steady_clock::now();
                 const auto sw = align::banded_smith_waterman(
                     seq_views[i], seq_views[j], align::kUnknownDiagHint, basin_prof.band_width,
                     basin_prof.similarity, basin_prof.coverage, basin_cov_mode, ws.arena);
+                st.banded_dp_ns += static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - t_dp0).count());
                 if (sw.passed) {
                     edge_ok = true;
                     ++st.pairs_banded_accepted;

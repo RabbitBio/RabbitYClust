@@ -38,6 +38,7 @@ struct EdgeValidationStats {
     uint64_t pairs_banded_dp = 0;
     uint64_t pairs_banded_accepted = 0;
     uint64_t validated_edges = 0;
+    uint64_t banded_dp_ns = 0;
 
     EdgeValidationStats& operator+=(const EdgeValidationStats& o) noexcept {
         buckets_seen += o.buckets_seen;
@@ -50,6 +51,7 @@ struct EdgeValidationStats {
         pairs_banded_dp += o.pairs_banded_dp;
         pairs_banded_accepted += o.pairs_banded_accepted;
         validated_edges += o.validated_edges;
+        banded_dp_ns += o.banded_dp_ns;
         return *this;
     }
 };
