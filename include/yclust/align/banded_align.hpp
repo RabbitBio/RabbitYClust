@@ -111,12 +111,27 @@ inline AlignPairResult banded_smith_waterman(std::string_view query,
     const size_t cp = arena.checkpoint();
     const size_t row_len = static_cast<size_t>(tlen) + 1;
 
+    // Only encode the reachable column range of `target` within the band `[1 - center_diag - bw, qlen - center_diag + bw]`
+    const int32_t t_reach_min = std::max<int32_t>(1, 1 - center_diag - bw);
+    const int32_t t_reach_max = std::min<int32_t>(tlen, qlen - center_diag + bw);
+    if (t_reach_min > t_reach_max) {
+        arena.rewind(cp);
+        return res;
+    }
+
+    // Exact minimum match count required for `res.passed == true` (100% lossless early-exit bound!)
+    const uint32_t min_req_cols = (cov_mode == CoverageMode::TargetShort)
+                                      ? static_cast<uint32_t>(static_cast<float>(std::min(qlen, tlen)) * min_coverage - 1e-3f)
+                                      : static_cast<uint32_t>(static_cast<float>(std::max(qlen, tlen)) * min_coverage - 1e-3f);
+    const uint32_t min_req_matches = static_cast<uint32_t>(
+        static_cast<float>(min_req_cols) * min_similarity - 1e-3f);
+
     uint8_t* q_enc = arena.allocate<uint8_t>(static_cast<size_t>(qlen));
     uint8_t* t_enc = arena.allocate<uint8_t>(static_cast<size_t>(tlen));
     for (int32_t i = 0; i < qlen; ++i) {
         q_enc[i] = mat.ascii_to_idx[static_cast<unsigned char>(query[static_cast<size_t>(i)])];
     }
-    for (int32_t j = 0; j < tlen; ++j) {
+    for (int32_t j = t_reach_min - 1; j < t_reach_max; ++j) {
         t_enc[j] = mat.ascii_to_idx[static_cast<unsigned char>(target[static_cast<size_t>(j)])];
     }
 
@@ -176,6 +191,7 @@ inline AlignPairResult banded_smith_waterman(std::string_view query,
 
         int32_t E = kNegInf;
         CellMeta E_meta{0, 0, static_cast<uint16_t>(i - 1), static_cast<uint16_t>(j_min - 1)};
+        uint32_t row_max_matches = 0;
 
         for (int32_t j = j_min; j <= j_max; ++j) {
             // Horizontal gap E (only valid if j > j_min, since j_min - 1 on row i is outside band unless j_min == 1)
@@ -246,6 +262,9 @@ inline AlignPairResult banded_smith_waterman(std::string_view query,
 
             H[j] = cur_H;
             H_meta[j] = cur_meta;
+            if (cur_H > 0 && cur_meta.matches > row_max_matches) {
+                row_max_matches = cur_meta.matches;
+            }
 
             if (cur_H > best_score) {
                 best_score = cur_H;
@@ -257,6 +276,12 @@ inline AlignPairResult banded_smith_waterman(std::string_view query,
 
         prev_j_min = j_min;
         prev_j_max = j_max;
+
+        // Lossless remaining-row upper bound: at most `(qlen - i)` exact matches can be added in rows `i+1..qlen`!
+        if (best_meta.matches < min_req_matches &&
+            row_max_matches + static_cast<uint32_t>(qlen - i) < min_req_matches) {
+            break;
+        }
     }
 
     if (best_score > 0 && best_meta.cols > 0) {
