@@ -1,0 +1,182 @@
+#include "yclust/sketch/khf_sketcher.hpp"
+
+#include <omp.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <stdexcept>
+
+namespace yclust {
+
+KHFSketcher::KHFSketcher(const SimilarityProfile& profile,
+                         const SketchBuildOptions& opts)
+    : profile_(profile), opts_(opts) {
+    const uint32_t raw_m = (opts_.num_hashes_override > 0)
+                               ? opts_.num_hashes_override
+                               : profile_.num_hashes;
+    // Round up to a multiple of 8 (capped at kMaxHashes=64) so AVX-512 processes 8 lanes per block
+    num_blocks8_ = std::clamp<uint32_t>((raw_m + 7u) / 8u, 1u, kMaxHashes / 8u);
+    num_hashes_ = num_blocks8_ * 8u;
+
+    // Deterministically generate independent 64-bit lane seeds via SplitMix64
+    uint64_t state = opts_.seed;
+    for (uint32_t i = 0; i < num_hashes_; ++i) {
+        state += 0x9e3779b97f4a7c15ULL;
+        uint64_t z = state;
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        lane_seeds_[i] = z ^ (z >> 31);
+    }
+}
+
+bool KHFSketcher::sketch_sequence(std::string_view seq, PackedSketch* out_packed) const noexcept {
+    if (seq.size() < opts_.min_seq_len || seq.size() < profile_.seed_span) {
+        for (uint32_t c = 0; c < num_hashes_; ++c) {
+            out_packed[c] = PackedSketch{};
+        }
+        return false;
+    }
+
+    alignas(64) uint64_t min_lanes[kMaxHashes];
+    for (uint32_t c = 0; c < num_hashes_; ++c) {
+        min_lanes[c] = PackedSketch::kEmptyRaw;
+    }
+
+    const uint8_t* lut = profile_.alphabet_lut;
+    const uint8_t span = profile_.seed_span;
+    const auto& seed_plan = profile_.seed_plan;
+    const KmerBlacklist* bl = (opts_.blacklist && !opts_.blacklist->empty()) ? opts_.blacklist : nullptr;
+
+    uint64_t rolling_window = 0;
+    uint32_t valid_run = 0;
+    bool any_valid_seed = false;
+
+    const size_t len = seq.size();
+    const char* data = seq.data();
+
+    // Template-like split on `bl != nullptr` avoids checking pointer inside every residue iteration!
+    if (!bl) {
+        for (size_t i = 0; i < len; ++i) {
+            const uint8_t code = lut[static_cast<unsigned char>(data[i])];
+            if (__builtin_expect(code == kInvalidResidue, 0)) {
+                valid_run = 0;
+                rolling_window = 0;
+                continue;
+            }
+            rolling_window = (rolling_window << 5) | code;
+            ++valid_run;
+            if (valid_run >= span) {
+                const size_t start_pos = i + 1 - span;
+                const uint16_t pos16 = (start_pos >= PackedSketch::kPosOverflow)
+                                           ? PackedSketch::kPosOverflow
+                                           : static_cast<uint16_t>(start_pos);
+                const uint64_t seed_code = simd::extract_seed_code(rolling_window, seed_plan);
+                for (uint32_t b = 0; b < num_blocks8_; ++b) {
+                    simd::update_minhash_block8(
+                        seed_code, pos16, lane_seeds_ + (b * 8), min_lanes + (b * 8));
+                }
+                any_valid_seed = true;
+            }
+        }
+    } else {
+        for (size_t i = 0; i < len; ++i) {
+            const uint8_t code = lut[static_cast<unsigned char>(data[i])];
+            if (__builtin_expect(code == kInvalidResidue, 0)) {
+                valid_run = 0;
+                rolling_window = 0;
+                continue;
+            }
+            rolling_window = (rolling_window << 5) | code;
+            ++valid_run;
+            if (valid_run >= span) {
+                const uint64_t seed_code = simd::extract_seed_code(rolling_window, seed_plan);
+                if (bl->contains(seed_code)) continue;
+                const size_t start_pos = i + 1 - span;
+                const uint16_t pos16 = (start_pos >= PackedSketch::kPosOverflow)
+                                           ? PackedSketch::kPosOverflow
+                                           : static_cast<uint16_t>(start_pos);
+                for (uint32_t b = 0; b < num_blocks8_; ++b) {
+                    simd::update_minhash_block8(
+                        seed_code, pos16, lane_seeds_ + (b * 8), min_lanes + (b * 8));
+                }
+                any_valid_seed = true;
+            }
+        }
+    }
+
+    for (uint32_t c = 0; c < num_hashes_; ++c) {
+        out_packed[c] = PackedSketch(min_lanes[c]);
+    }
+    return any_valid_seed;
+}
+
+SketchBuildStats KHFSketcher::build_all(const SeqProvider& provider,
+                                        SketchMatrix& out_matrix) const {
+    const auto t0 = std::chrono::steady_clock::now();
+    const uint64_t total_n = provider.num_sequences();
+
+    out_matrix.allocate(num_hashes_, total_n);
+    out_matrix.header.min_seq_len = opts_.min_seq_len;
+    out_matrix.header.alphabet_size = profile_.alphabet_size;
+    out_matrix.header.seed_span = profile_.seed_span;
+    out_matrix.header.seed_weight = profile_.seed_weight;
+    out_matrix.header.target_similarity = profile_.similarity;
+    out_matrix.header.target_coverage = profile_.coverage;
+
+    if (total_n == 0) {
+        return SketchBuildStats{};
+    }
+
+    // 8192 sequences per chunk = 64 KiB per column (exact multiple of 64B cache lines -> ZERO false sharing!)
+    constexpr uint64_t kChunkSize = 8192;
+    const uint64_t num_chunks = (total_n + kChunkSize - 1) / kChunkSize;
+    const int nthreads = static_cast<int>(std::max<size_t>(1, opts_.threads));
+
+    uint64_t valid_cnt = 0;
+    uint64_t short_cnt = 0;
+
+    #pragma omp parallel num_threads(nthreads) reduction(+:valid_cnt, short_cnt)
+    {
+        alignas(64) PackedSketch local_sk[kMaxHashes];
+
+        #pragma omp for schedule(dynamic, 1)
+        for (uint64_t chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
+            const LocalSeqId begin_id = static_cast<LocalSeqId>(chunk_idx * kChunkSize);
+            const LocalSeqId end_id = static_cast<LocalSeqId>(
+                std::min<uint64_t>(total_n, (chunk_idx + 1) * kChunkSize));
+
+            // Lock-free sequential block decode via RabbitAAStore AVX-512-VBMI2 kernel
+            const aastore::Batch batch = provider.fetch_range(begin_id, end_id, 1);
+            const size_t chunk_len = batch.size();
+
+            for (size_t offset = 0; offset < chunk_len; ++offset) {
+                const size_t global_pos = static_cast<size_t>(begin_id) + offset;
+                const std::string_view seq_view = batch.view(offset);
+                if (seq_view.size() < opts_.min_seq_len) {
+                    ++short_cnt;
+                    for (uint32_t c = 0; c < num_hashes_; ++c) {
+                        out_matrix.columns[c][global_pos] = PackedSketch{};
+                    }
+                    continue;
+                }
+                if (sketch_sequence(seq_view, local_sk)) {
+                    ++valid_cnt;
+                }
+                for (uint32_t c = 0; c < num_hashes_; ++c) {
+                    out_matrix.columns[c][global_pos] = local_sk[c];
+                }
+            }
+        }
+    }
+
+    SketchBuildStats stats{};
+    stats.total_sequences = total_n;
+    stats.valid_sketched_sequences = valid_cnt;
+    stats.skipped_short_sequences = short_cnt;
+    stats.elapsed_seconds = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - t0).count();
+    return stats;
+}
+
+}  // namespace yclust
