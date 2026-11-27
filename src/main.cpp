@@ -126,6 +126,7 @@ int main(int argc, char* argv[]) {
     bool ez_no_edge_val = false;
     bool ez_no_final = false;
     bool ez_no_cascade = false;
+    bool ez_consolidate_reps = false;
     bool ez_mmseqs_fmt = false;
     bool ez_keep_db = false;
     bool ez_use_gpu = false;
@@ -148,7 +149,8 @@ int main(int argc, char* argv[]) {
     sub_easy->add_option("-t,--threads", ez_threads, "Number of worker threads");
     sub_easy->add_flag("--no-edge-validate", ez_no_edge_val, "Disable per-round bad-edge breaking");
     sub_easy->add_flag("-f,--no-final-cluster", ez_no_final, "Disable Phase 4 intra-basin greedy refinement");
-    sub_easy->add_flag("--no-cascade", ez_no_cascade, "Disable automatic 0.92 micro-core prepass for s < 0.75");
+    sub_easy->add_flag("--no-cascade", ez_no_cascade, "Disable automatic micro-core cascade for s < 0.75");
+    sub_easy->add_flag("--consolidate-reps", ez_consolidate_reps, "Run exhaustive sliding-window representative consolidation (for small dereplicated sparse sets)");
     sub_easy->add_flag("--mmseqs-tsv", ez_mmseqs_fmt, "Output `<rep>\\t<member>` order instead of `<member>\\t<rep>`");
     sub_easy->add_flag("--keep-db", ez_keep_db, "Keep generated .aastore directory when input is FASTA");
     sub_easy->add_flag("--gpu", ez_use_gpu, "Use CUDA Multi-GPU batch Smith-Waterman edge validation");
@@ -341,6 +343,7 @@ int main(int argc, char* argv[]) {
         popts.enable_edge_validation = !ez_no_edge_val;
         popts.enable_final_clustering = !ez_no_final;
         popts.allow_micro_core_cascade = !ez_no_cascade;
+        popts.enable_rep_consolidation = ez_consolidate_reps;
         popts.use_gpu = ez_use_gpu;
         popts.blacklist_path = ez_blacklist;
         popts.output_format = ez_mmseqs_fmt ? yclust::OutputFormat::MmseqsRepMember

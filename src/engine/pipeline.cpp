@@ -774,6 +774,7 @@ void execute_single_pass(const SeqProvider& provider,
 
         EdgeValidationStats round_vst{};
         uint64_t round_bucket_count = 0;
+        uint64_t round_large_buckets = 0;
         uint32_t round_max_bucket = 0;
 
         // Stream over `2^radix_bits` MSB hash partitions with pre-sort root-hash deduplication!
@@ -862,6 +863,10 @@ void execute_single_pass(const SeqProvider& provider,
 
             round_bucket_count += collision_buckets.size();
             round_max_bucket = std::max(round_max_bucket, collision_buckets[0].length);
+            for (const auto& cb : collision_buckets) {
+                if (cb.length <= 128) break;  // sorted descending
+                ++round_large_buckets;
+            }
 
             if (!opts.enable_edge_validation) {
                 #pragma omp parallel for schedule(dynamic, 64) num_threads(nthreads)
@@ -997,7 +1002,7 @@ void execute_single_pass(const SeqProvider& provider,
         if (opts.verbose) {
             std::cerr << "  [Round " << std::setw(2) << round << "] "
                       << "buckets=" << round_bucket_count
-                      << " (max=" << round_max_bucket << ")"
+                      << " (max=" << round_max_bucket << ", >128=" << round_large_buckets << ")"
                       << ", same_root_skip=" << round_vst.buckets_same_root_skipped
                       << ", meta_prune=" << round_vst.buckets_meta_pruned
                       << ", diag_ok=" << round_vst.pairs_diag_accepted
@@ -1099,15 +1104,27 @@ void execute_single_pass(const SeqProvider& provider,
         nthreads);
 
     if (opts.verbose) {
+        size_t large_basins = 0;
+        for (const auto& b : basins) {
+            if (b.length <= 1024) break;
+            ++large_basins;
+        }
         std::cerr << "  [FinalCluster] Refining " << basins.size()
                   << " non-singleton homology basins (max_basin="
-                  << (basins.empty() ? 0u : basins[0].length) << ")...\n";
+                  << (basins.empty() ? 0u : basins[0].length)
+                  << ", >1024=" << large_basins << ", top5=[";
+        for (size_t k = 0; k < std::min<size_t>(5, basins.size()); ++k) {
+            if (k > 0) std::cerr << ",";
+            std::cerr << basins[k].length;
+        }
+        std::cerr << "])...\n";
     }
 
     LocalGreedyClusterer greedy(prof, provider);
     uint64_t total_dp = 0;
+    double max_single_basin_ms = 0.0;
 
-    #pragma omp parallel num_threads(nthreads) reduction(+:total_dp)
+    #pragma omp parallel num_threads(nthreads) reduction(+:total_dp) reduction(max:max_single_basin_ms)
     {
         GreedyClusterWorkspace gws;
         std::vector<LocalSeqId> basin_real_ids;
@@ -1115,6 +1132,7 @@ void execute_single_pass(const SeqProvider& provider,
 
         #pragma omp for schedule(dynamic, 1)
         for (size_t bi = 0; bi < basins.size(); ++bi) {
+            const auto tb0 = std::chrono::steady_clock::now();
             const auto& span = basins[bi];
             basin_real_ids.resize(span.length);
             for (uint32_t k = 0; k < span.length; ++k) {
@@ -1131,19 +1149,24 @@ void execute_single_pass(const SeqProvider& provider,
                                                   : static_cast<size_t>(real_member);
                 out_active_rep[dst_sub] = real_rep;
             }
+            const double b_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - tb0).count();
+            if (b_ms > max_single_basin_ms) max_single_basin_ms = b_ms;
         }
     }
 
-    // Sliding Length-Band All-Seed Consolidation across surviving representatives (eliminates stepping-stone dependency!)
-    consolidate_surviving_reps_sliding_window(
-        provider, prof, active_ids, out_active_rep, opts.threads, opts.verbose);
+    if (opts.enable_rep_consolidation) {
+        consolidate_surviving_reps_sliding_window(
+            provider, prof, active_ids, out_active_rep, opts.threads, opts.verbose);
+    }
 
     stats_accum.final_cluster_seconds += std::chrono::duration<double>(
         std::chrono::steady_clock::now() - t_final_start).count();
 
     if (opts.verbose) {
         std::cerr << "  [FinalCluster] Completed in " << std::fixed << std::setprecision(3)
-                  << stats_accum.final_cluster_seconds << " s (banded_dp=" << total_dp << ")\n";
+                  << stats_accum.final_cluster_seconds << " s (banded_dp=" << total_dp
+                  << ", max_single_basin=" << std::setprecision(1) << max_single_basin_ms << " ms)\n";
     }
 }
 

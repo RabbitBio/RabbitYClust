@@ -115,7 +115,7 @@ inline DiagEvalResult evaluate_anchor_diagonal(std::string_view query,
     // Only fast-accept ungapped alignments without DP when identity >= 0.80 (high match-to-mismatch
     // density prevents local Smith-Waterman from clipping terminal regions below coverage).
     // For twilight-zone pairs (0.50..0.79), route to banded Gotoh SW for exact local span check.
-    if (cov_ok && ungapped_id >= std::max(profile.similarity, 0.80f)) {
+    if (cov_ok && ungapped_id >= std::max(profile.similarity + 0.08f, 0.72f)) {
         out.decision = DiagDecision::AcceptUngapped;
         return out;
     }

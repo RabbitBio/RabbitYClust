@@ -188,8 +188,9 @@ SimilarityProfile SimilarityProfile::from_similarity(float similarity,
             p.block_seed_plans[b]     = simd::make_seed_extract_plan(kCoarse7[b], 11);
             p.block_seed_plans[b + 4] = simd::make_seed_extract_plan(kFine6[b], 11);
         }
-        p.num_hashes = (p.similarity >= 0.62f) ? 48 : 64;
+        p.num_hashes = (p.similarity >= 0.62f) ? 32 : 48;
         p.hashes_per_band = 1;
+        p.early_stop_merge_ratio = 4.0e-4f;
         p.max_indel_ratio = 0.32f;
         p.band_width = (p.similarity >= 0.60f) ? 28 : 36;
         p.ungapped_accept_identity = p.similarity + 0.05f;
@@ -308,13 +309,30 @@ void SimilarityProfile::configure_adaptive_schedule(uint64_t active_sequences,
     }
 
     // Medium/twilight homology (0.50 .. 0.75) in 15-class balanced alphabet:
-    // Closed-form coarse seed weight `w_coarse` targeting tail-adjusted bucket occupancy <= 0.08
-    // (scales smoothly: <=200k -> w=6..6; 1M..15M -> w=7..6; 200M NR -> w=8..7),
-    // paired with `w_fine = max(6, w_coarse - 1)` in the second half of rounds after active roots shrink!
-    const double req_bits_coarse = std::log2(std::max(4096.0, static_cast<double>(active_sequences) / 0.08)) - len_bits;
-    const uint8_t w_coarse = static_cast<uint8_t>(std::clamp<int>(
-        static_cast<int>(std::ceil(req_bits_coarse / h2)), 6, 8));
-    const uint8_t w_fine = static_cast<uint8_t>(std::max<int>(6, static_cast<int>(w_coarse) - 1));
+    // Keep collision buckets small as N scales from 10^5 -> 10^9:
+    // - eff_N < 250k  : 8 complementary w=6 spaced seeds
+    // - 250k .. 4M    : 8 complementary w=7 spaced seeds (prevents w=6 bucket bloat at million scale!)
+    // - 4M .. 50M     : coarse-to-fine w=8 (Blocks 0..3) -> w=7 (Blocks 4..7)
+    // - >= 50M        : 8 complementary w=8 spaced seeds
+    const double entropy_inflate = std::pow(2.0, std::max(0.0, (3.50 - h2) * 6.0));
+    const double eff_n = static_cast<double>(active_sequences) * entropy_inflate *
+                         (len_bits > 0.0 ? 1.0 : 4.0);
+
+    if (eff_n < 250000.0) {
+        apply_seed_override(6, 15);
+        return;
+    }
+    if (eff_n < 4000000.0) {
+        apply_seed_override(7, 15);
+        return;
+    }
+    if (eff_n >= 50000000.0) {
+        apply_seed_override(8, 15);
+        return;
+    }
+
+    const uint8_t w_coarse = 8;
+    const uint8_t w_fine = 7;
 
     auto get_4_patterns = [](uint8_t w, uint16_t (&out)[4], uint8_t& out_max_span) {
         if (w <= 6) {

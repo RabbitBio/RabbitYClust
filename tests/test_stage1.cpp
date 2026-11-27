@@ -133,7 +133,7 @@ void test_provider_sketcher_and_columnar_io() {
     yclust::KHFSketcher sketcher50(prof50, yclust::SketchBuildOptions{11, 0, 2, 42, nullptr});
     yclust::SketchMatrix mat50;
     sketcher50.build_all(provider, mat50);
-    YCLUST_REQUIRE(mat50.header.num_hashes == 64);
+    YCLUST_REQUIRE(mat50.header.num_hashes == 48);
     YCLUST_REQUIRE(!mat50.columns[0][0].empty());
 
     fs::remove(tmp_fa);
