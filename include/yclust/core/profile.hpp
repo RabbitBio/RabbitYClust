@@ -63,6 +63,12 @@ struct SimilarityProfile {
 
     // Optional experimental override for k-mer / spaced-seed weight (5..12) and alphabet size (12, 15, 20)
     void apply_seed_override(uint8_t weight_override, uint8_t alphabet_override = 0);
+
+    // Closed-form dataset-adaptive seed weight & coarse-to-fine multi-weight schedule configurator
+    // driven by measured dataset Renyi collision entropy H2 = -log2(sum p_c^2) and active sequence count N.
+    void configure_adaptive_schedule(uint64_t active_sequences,
+                                     double dataset_renyi_h2,
+                                     bool has_length_keying = true);
 };
 
 }  // namespace yclust

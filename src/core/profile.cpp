@@ -163,30 +163,34 @@ SimilarityProfile SimilarityProfile::from_similarity(float similarity,
         p.ungapped_reject_blosum_per_100aa = 80;
         p.enable_micro_core_prepass = false;
     } else {
-        // Medium / family-level homology regime (0.50 .. 0.75, e.g., UniRef50, MGnify families)
-        fill_alphabet_12(p.alphabet_lut);
-        p.alphabet_size = 12;
-        // 6 complementary weight-8 spaced seeds across max span 12 (12^8 = 4.3e8 hash space per seed!)
-        p.seed_span = 12;
-        p.seed_weight = 8;
-        p.num_seed_patterns = 6;
-        p.seed_pattern_bits = 0b110101101101u;
-        constexpr uint16_t kComplementarySeeds[8] = {
-            0b001110110111u,  // span 10, weight 8: 1110110111
-            0b011011010111u,  // span 11, weight 8: 11011010111
-            0b011101011011u,  // span 11, weight 8: 11101011011
-            0b110101101101u,  // span 12, weight 8: 110101101101
-            0b101101101011u,  // span 12, weight 8: 101101101011
-            0b110101011011u,  // span 12, weight 8: 110101011011
-            0b101110101101u,  // span 12, weight 8: 101110101101
-            0b110011011011u   // span 12, weight 8: 110011011011
+        // Medium / family-level homology regime (0.50 .. 0.75, e.g., UniRef50, NR50, MGnify families):
+        // Use stereochemically balanced 15-class BLOSUM62 alphabet ({I,V} split from {L,M}, max freq <= 12.4%)
+        // + default coarse-to-fine w=7 -> w=6 schedule across 64 lanes (refined dynamically via H2 & N!).
+        fill_alphabet_15(p.alphabet_lut);
+        p.alphabet_size = 15;
+        p.seed_span = 11;
+        p.seed_weight = 7;
+        p.num_seed_patterns = 8;
+        constexpr uint16_t kCoarse7[4] = {
+            0b00111010111u,  // w=7, span=9
+            0b00110110111u,  // w=7, span=9
+            0b01101011011u,  // w=7, span=10
+            0b11010101011u   // w=7, span=11
         };
-        for (int b = 0; b < 8; ++b) {
-            p.block_seed_plans[b] = simd::make_seed_extract_plan(kComplementarySeeds[b], p.seed_span);
+        constexpr uint16_t kFine6[4] = {
+            0b00011010111u,  // w=6, span=8
+            0b00011101011u,  // w=6, span=8
+            0b00110101011u,  // w=6, span=9
+            0b00101101011u   // w=6, span=9
+        };
+        p.seed_pattern_bits = kCoarse7[0];
+        for (int b = 0; b < 4; ++b) {
+            p.block_seed_plans[b]     = simd::make_seed_extract_plan(kCoarse7[b], 11);
+            p.block_seed_plans[b + 4] = simd::make_seed_extract_plan(kFine6[b], 11);
         }
-        p.num_hashes = (p.similarity >= 0.60f) ? 32 : 48;
+        p.num_hashes = (p.similarity >= 0.62f) ? 48 : 64;
         p.hashes_per_band = 1;
-        p.max_indel_ratio = 0.30f;
+        p.max_indel_ratio = 0.32f;
         p.band_width = (p.similarity >= 0.60f) ? 28 : 36;
         p.ungapped_accept_identity = p.similarity + 0.05f;
         p.ungapped_reject_blosum_per_100aa = 30;
@@ -282,6 +286,74 @@ void SimilarityProfile::apply_seed_override(uint8_t weight_override, uint8_t alp
             seed_plan = simd::make_seed_extract_plan(seed_pattern_bits, seed_span);
             for (int b = 0; b < 8; ++b) block_seed_plans[b] = seed_plan;
             return;
+        }
+    }
+    seed_plan = simd::make_seed_extract_plan(seed_pattern_bits, seed_span);
+}
+
+void SimilarityProfile::configure_adaptive_schedule(uint64_t active_sequences,
+                                                    double dataset_renyi_h2,
+                                                    bool has_length_keying) {
+    const double h2 = std::clamp(dataset_renyi_h2, 2.2, 4.3);
+    // Alternating half-shifted log-length bin adds ~2.8 bits of collision-free entropy
+    const double len_bits = (has_length_keying && cov_mode != CoverageMode::TargetShort) ? 2.8 : 0.0;
+
+    if (similarity >= 0.75f) {
+        // High/upper-medium identity (20-AA contiguous k-mer): target background occupancy <= 0.15
+        const double req_bits = std::max(28.0, std::log2(std::max(1024.0, static_cast<double>(active_sequences) / 0.15)) - len_bits);
+        const uint8_t k_opt = static_cast<uint8_t>(std::clamp<int>(
+            static_cast<int>(std::ceil(req_bits / h2)), 8, 10));
+        apply_seed_override(k_opt, 20);
+        return;
+    }
+
+    // Medium/twilight homology (0.50 .. 0.75) in 15-class balanced alphabet:
+    // Closed-form coarse seed weight `w_coarse` targeting tail-adjusted bucket occupancy <= 0.08
+    // (scales smoothly: <=200k -> w=6..6; 1M..15M -> w=7..6; 200M NR -> w=8..7),
+    // paired with `w_fine = max(6, w_coarse - 1)` in the second half of rounds after active roots shrink!
+    const double req_bits_coarse = std::log2(std::max(4096.0, static_cast<double>(active_sequences) / 0.08)) - len_bits;
+    const uint8_t w_coarse = static_cast<uint8_t>(std::clamp<int>(
+        static_cast<int>(std::ceil(req_bits_coarse / h2)), 6, 8));
+    const uint8_t w_fine = static_cast<uint8_t>(std::max<int>(6, static_cast<int>(w_coarse) - 1));
+
+    auto get_4_patterns = [](uint8_t w, uint16_t (&out)[4], uint8_t& out_max_span) {
+        if (w <= 6) {
+            out[0] = 0b011010111u; out[1] = 0b011101011u; out[2] = 0b110101011u; out[3] = 0b101101011u;
+            out_max_span = 9;
+        } else if (w == 7) {
+            out[0] = 0b00111010111u; out[1] = 0b00110110111u; out[2] = 0b01101011011u; out[3] = 0b11010101011u;
+            out_max_span = 11;
+        } else {
+            out[0] = 0b001110110111u; out[1] = 0b011011010111u; out[2] = 0b110101101101u; out[3] = 0b101101101011u;
+            out_max_span = 12;
+        }
+    };
+
+    uint16_t p_coarse[4], p_fine[4];
+    uint8_t sp_c = 11, sp_f = 9;
+    get_4_patterns(w_coarse, p_coarse, sp_c);
+    get_4_patterns(w_fine, p_fine, sp_f);
+
+    // If w_coarse == w_fine == 6 (small/medium dataset <= ~2M with length keying), use 8 distinct w=6 patterns!
+    if (w_coarse == 6 && w_fine == 6) {
+        constexpr uint16_t kAll6[8] = {
+            0b011010111u, 0b011101011u, 0b010110111u, 0b110101011u,
+            0b101101011u, 0b110011011u, 0b101100111u, 0b110110011u};
+        seed_span = 9;
+        seed_weight = 6;
+        num_seed_patterns = 8;
+        seed_pattern_bits = kAll6[0];
+        for (int b = 0; b < 8; ++b) {
+            block_seed_plans[b] = simd::make_seed_extract_plan(kAll6[b], seed_span);
+        }
+    } else {
+        seed_span = std::max(sp_c, sp_f);
+        seed_weight = w_coarse;
+        num_seed_patterns = 8;
+        seed_pattern_bits = p_coarse[0];
+        for (int b = 0; b < 4; ++b) {
+            block_seed_plans[b]     = simd::make_seed_extract_plan(p_coarse[b], seed_span);
+            block_seed_plans[b + 4] = simd::make_seed_extract_plan(p_fine[b], seed_span);
         }
     }
     seed_plan = simd::make_seed_extract_plan(seed_pattern_bits, seed_span);

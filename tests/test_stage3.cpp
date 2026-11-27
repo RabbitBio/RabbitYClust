@@ -157,10 +157,72 @@ void test_end_to_end_90_and_50_cascade() {
     fs::remove_all(tmp_db);
 }
 
+// Torture test for contiguous 'X' runs (`XXXX...`) and low-complexity repeats (`NNNNKNNN`, `IIIIVVVV`):
+// Ensures 150 unrelated proteins sharing giant 120-aa 'X' blocks or homopolymer/dipeptide blocks
+// NEVER collapse into an abnormal mega-cluster at either s=0.90 or s=0.50!
+void test_x_runs_and_low_complexity_immunity() {
+    namespace fs = std::filesystem;
+    const fs::path tmp_fa = fs::temp_directory_path() / "yclust_stage3_x_lc.fa";
+    const fs::path tmp_db = fs::temp_directory_path() / "yclust_stage3_x_lc.aastore";
+    fs::remove_all(tmp_db);
+
+    std::mt19937_64 rng(777888999ULL);
+    std::vector<std::string> seqs;
+
+    // 60 unrelated proteins each containing 150 contiguous 'X's in the middle (75% 'X'!)
+    for (int i = 0; i < 60; ++i) {
+        std::string s = random_protein(30, rng) + std::string(150, 'X') + random_protein(30, rng);
+        seqs.push_back(s);
+    }
+    // 60 unrelated proteins each containing a shared 80-aa Plasmodium-like N/K low-complexity repeat
+    std::string nk_repeat;
+    for (int k = 0; k < 10; ++k) nk_repeat += "NNNNKNNN";
+    for (int i = 0; i < 60; ++i) {
+        std::string s = random_protein(110, rng) + nk_repeat + random_protein(110, rng);
+        seqs.push_back(s);
+    }
+    // 30 pure 'X'-only junk sequences of identical length
+    for (int i = 0; i < 30; ++i) {
+        seqs.push_back(std::string(200, 'X'));
+    }
+
+    {
+        std::ofstream ofs(tmp_fa);
+        for (size_t i = 0; i < seqs.size(); ++i) {
+            ofs << ">xlc_" << i << "\n" << seqs[i] << "\n";
+        }
+    }
+
+    aastore::BuildOptions bopts{};
+    bopts.threads = 2;
+    bopts.overwrite = true;
+    aastore::build_fasta(tmp_fa, tmp_db, bopts);
+
+    yclust::SeqProvider provider(tmp_db, yclust::SeqProviderOptions{64 * 1024 * 1024, 2, false});
+
+    for (float sim : {0.90f, 0.50f}) {
+        yclust::PipelineOptions opts{};
+        opts.similarity = sim;
+        opts.coverage = 0.80f;
+        opts.threads = 4;
+        opts.verbose = false;
+
+        std::vector<yclust::LocalSeqId> rep;
+        const auto st = yclust::ClusteringPipeline::run_end_to_end(provider, opts, rep);
+        // Every single one of the 150 unrelated 'X'/low-complexity proteins MUST remain an unmerged singleton!
+        YCLUST_REQUIRE(st.total_clusters == seqs.size());
+        YCLUST_REQUIRE(st.largest_cluster_size == 1);
+    }
+
+    fs::remove(tmp_fa);
+    fs::remove_all(tmp_db);
+}
+
 }  // namespace
 
 int main() {
     test_end_to_end_90_and_50_cascade();
-    std::cout << "[PASS] All Stage 3 end-to-end 0.90 and 0.50 self-cascade clustering tests passed with 100% SW purity!\n";
+    test_x_runs_and_low_complexity_immunity();
+    std::cout << "[PASS] All Stage 3 end-to-end 0.90, 0.50 cascade, and X/low-complexity immunity tests passed!\n";
     return 0;
 }

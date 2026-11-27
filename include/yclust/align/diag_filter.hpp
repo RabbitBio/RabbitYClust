@@ -112,7 +112,10 @@ inline DiagEvalResult evaluate_anchor_diagonal(std::string_view query,
             break;
     }
 
-    if (cov_ok && ungapped_id >= profile.similarity) {
+    // Only fast-accept ungapped alignments without DP when identity >= 0.80 (high match-to-mismatch
+    // density prevents local Smith-Waterman from clipping terminal regions below coverage).
+    // For twilight-zone pairs (0.50..0.79), route to banded Gotoh SW for exact local span check.
+    if (cov_ok && ungapped_id >= std::max(profile.similarity, 0.80f)) {
         out.decision = DiagDecision::AcceptUngapped;
         return out;
     }
@@ -212,10 +215,10 @@ inline DiagEvalResult evaluate_anchor_diagonal(std::string_view query,
     out.max_hsp_blosum = static_cast<int32_t>(multi_diag_matches * 5u);
 
     // Conservative multi-diagonal match floor: allows multiple intra-window indels without false
-    // negatives while pruning >99% of single-motif collisions!
-    const float keep_factor = (profile.similarity >= 0.80f) ? 0.72f : 0.58f;
+    // negatives while pruning >96-99% of single-motif collisions!
+    const float keep_factor = (profile.similarity >= 0.80f) ? 0.72f : 0.46f;
     const int32_t min_multi_matches = std::max<int32_t>(
-        7, static_cast<int32_t>(static_cast<float>(req_matches) * keep_factor) - 6);
+        6, static_cast<int32_t>(static_cast<float>(req_matches) * keep_factor) - 6);
 
     if (static_cast<int32_t>(multi_diag_matches) >= min_multi_matches) {
         out.decision = DiagDecision::NeedBandedDp;

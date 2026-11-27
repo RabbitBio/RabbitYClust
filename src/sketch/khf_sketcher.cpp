@@ -9,6 +9,21 @@
 
 namespace yclust {
 
+namespace {
+
+// Count distinct residue classes inside the lowest `span` 5-bit slots of `rolling_window`.
+// Rejects homopolymers (AAAA), dinucleotide/dipeptide repeats (NNNNKNNN, IIIIVVVV), and 3-class
+// collagen/mucin repeats (GPPGPP) in ~2 ns using pure register bitmask ops!
+inline int count_distinct_window_classes(uint64_t rolling_window, uint8_t span) noexcept {
+    uint32_t mask = 0;
+    for (uint8_t s = 0; s < span; ++s) {
+        mask |= (1u << ((rolling_window >> (s * 5u)) & 0x1Fu));
+    }
+    return __builtin_popcount(mask);
+}
+
+}  // namespace
+
 KHFSketcher::KHFSketcher(const SimilarityProfile& profile,
                          const SketchBuildOptions& opts)
     : profile_(profile), opts_(opts) {
@@ -56,6 +71,13 @@ bool KHFSketcher::sketch_sequence(std::string_view seq, PackedSketch* out_packed
     const char* data = seq.data();
 
     const bool single_pattern = (profile_.num_seed_patterns <= 1);
+    const int min_distinct_classes = (span >= 8) ? 4 : 3;
+
+    alignas(64) uint64_t fallback_lanes[kMaxHashes];
+    for (uint32_t c = 0; c < num_hashes_; ++c) {
+        fallback_lanes[c] = PackedSketch::kEmptyRaw;
+    }
+    bool any_fallback_seed = false;
 
     // Template-like split on `bl != nullptr` and `single_pattern` avoids inner-loop branches!
     if (!bl && single_pattern) {
@@ -69,16 +91,26 @@ bool KHFSketcher::sketch_sequence(std::string_view seq, PackedSketch* out_packed
             rolling_window = (rolling_window << 5) | code;
             ++valid_run;
             if (valid_run >= span) {
+                const int distinct = count_distinct_window_classes(rolling_window, span);
                 const size_t start_pos = i + 1 - span;
                 const uint16_t pos16 = (start_pos >= PackedSketch::kPosOverflow)
                                            ? PackedSketch::kPosOverflow
                                            : static_cast<uint16_t>(start_pos);
                 const uint64_t seed_code = simd::extract_seed_code(rolling_window, seed_plan);
-                for (uint32_t b = 0; b < num_blocks8_; ++b) {
-                    simd::update_minhash_block8(
-                        seed_code, pos16, lane_seeds_ + (b * 8), min_lanes + (b * 8));
+                if (distinct >= min_distinct_classes) {
+                    for (uint32_t b = 0; b < num_blocks8_; ++b) {
+                        simd::update_minhash_block8(
+                            seed_code, pos16, lane_seeds_ + (b * 8), min_lanes + (b * 8));
+                    }
+                    any_valid_seed = true;
+                } else if (!any_valid_seed && distinct >= 2) {
+                    // Preserve fallback only for non-homopolymer biased peptides that lack >=4-class windows
+                    for (uint32_t b = 0; b < num_blocks8_; ++b) {
+                        simd::update_minhash_block8(
+                            seed_code, pos16, lane_seeds_ + (b * 8), fallback_lanes + (b * 8));
+                    }
+                    any_fallback_seed = true;
                 }
-                any_valid_seed = true;
             }
         }
     } else {
@@ -96,19 +128,37 @@ bool KHFSketcher::sketch_sequence(std::string_view seq, PackedSketch* out_packed
                     const uint64_t bl_code = simd::extract_seed_code(rolling_window, seed_plan);
                     if (bl->contains(bl_code)) continue;
                 }
+                const int distinct = count_distinct_window_classes(rolling_window, span);
                 const size_t start_pos = i + 1 - span;
                 const uint16_t pos16 = (start_pos >= PackedSketch::kPosOverflow)
                                            ? PackedSketch::kPosOverflow
                                            : static_cast<uint16_t>(start_pos);
-                for (uint32_t b = 0; b < num_blocks8_; ++b) {
-                    const uint64_t seed_code = simd::extract_seed_code(
-                        rolling_window, profile_.block_seed_plans[b & 7u]);
-                    simd::update_minhash_block8(
-                        seed_code, pos16, lane_seeds_ + (b * 8), min_lanes + (b * 8));
+                if (distinct >= min_distinct_classes) {
+                    for (uint32_t b = 0; b < num_blocks8_; ++b) {
+                        const uint64_t seed_code = simd::extract_seed_code(
+                            rolling_window, profile_.block_seed_plans[b & 7u]);
+                        simd::update_minhash_block8(
+                            seed_code, pos16, lane_seeds_ + (b * 8), min_lanes + (b * 8));
+                    }
+                    any_valid_seed = true;
+                } else if (!any_valid_seed && distinct >= 2) {
+                    for (uint32_t b = 0; b < num_blocks8_; ++b) {
+                        const uint64_t seed_code = simd::extract_seed_code(
+                            rolling_window, profile_.block_seed_plans[b & 7u]);
+                        simd::update_minhash_block8(
+                            seed_code, pos16, lane_seeds_ + (b * 8), fallback_lanes + (b * 8));
+                    }
+                    any_fallback_seed = true;
                 }
-                any_valid_seed = true;
             }
         }
+    }
+
+    if (!any_valid_seed && any_fallback_seed) {
+        for (uint32_t c = 0; c < num_hashes_; ++c) {
+            out_packed[c] = PackedSketch(fallback_lanes[c]);
+        }
+        return true;
     }
 
     for (uint32_t c = 0; c < num_hashes_; ++c) {
