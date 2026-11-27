@@ -85,6 +85,9 @@ set(YCLUST_CORE_SOURCES
 if(YCLUST_ENABLE_CUDA)
     list(APPEND YCLUST_CORE_SOURCES src/align/cuda_aligner.cu)
 endif()
+if(YCLUST_ENABLE_MPI)
+    list(APPEND YCLUST_CORE_SOURCES src/engine/mpi_exchange.cpp)
+endif()
 
 add_library(yclust_core STATIC ${YCLUST_CORE_SOURCES})
 target_include_directories(yclust_core
@@ -152,4 +155,11 @@ if(YCLUST_BUILD_TESTS)
     add_executable(test_stage3 tests/test_stage3.cpp)
     target_link_libraries(test_stage3 PRIVATE yclust_core)
     add_test(NAME Stage3EndToEndPipelineTest COMMAND test_stage3)
+
+    if(YCLUST_ENABLE_MPI)
+        add_executable(test_stage5_mpi tests/test_stage5_mpi.cpp)
+        target_link_libraries(test_stage5_mpi PRIVATE yclust_core)
+        add_test(NAME Stage5MpiExchangeAndDsuTest
+                 COMMAND ${MPIEXEC_EXECUTABLE} --oversubscribe -np 4 $<TARGET_FILE:test_stage5_mpi>)
+    endif()
 endif()
