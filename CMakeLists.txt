@@ -73,6 +73,8 @@ add_library(yclust_core STATIC
     src/store/seq_provider.cpp
     src/store/sketch_store.cpp
     src/sketch/khf_sketcher.cpp
+    src/cluster/edge_validator.cpp
+    src/cluster/greedy_clusterer.cpp
 )
 target_include_directories(yclust_core
     PUBLIC
@@ -121,4 +123,8 @@ if(YCLUST_BUILD_TESTS)
     add_executable(test_stage1 tests/test_stage1.cpp)
     target_link_libraries(test_stage1 PRIVATE yclust_core)
     add_test(NAME Stage1StoreAndSketcherTest COMMAND test_stage1)
+
+    add_executable(test_stage2 tests/test_stage2.cpp)
+    target_link_libraries(test_stage2 PRIVATE yclust_core)
+    add_test(NAME Stage2ValidatorAndGreedyClusterTest COMMAND test_stage2)
 endif()

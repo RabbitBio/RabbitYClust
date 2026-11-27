@@ -1,0 +1,332 @@
+#include "yclust/cluster/greedy_clusterer.hpp"
+#include "yclust/align/banded_align.hpp"
+#include "yclust/align/diag_filter.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+namespace yclust {
+
+namespace {
+
+// Compute a 128-bit (2 x 64-bit) 3-mer Bloom signature using the active profile's alphabet
+inline void compute_sig128(std::string_view seq,
+                           const uint8_t* lut,
+                           uint64_t& out_lo,
+                           uint64_t& out_hi) noexcept {
+    out_lo = 0;
+    out_hi = 0;
+    if (seq.size() < 3) return;
+    uint32_t win = 0;
+    uint32_t run = 0;
+    for (char ch : seq) {
+        const uint8_t c = lut[static_cast<unsigned char>(ch)];
+        if (c == kInvalidResidue) {
+            run = 0;
+            win = 0;
+            continue;
+        }
+        win = ((win << 5) | c) & 0x7FFFu;
+        if (++run >= 3) {
+            const uint32_t h = (win * 2654435761u) >> 25;  // 0..127
+            if (h < 64) {
+                out_lo |= (1ULL << h);
+            } else {
+                out_hi |= (1ULL << (h - 64));
+            }
+        }
+    }
+}
+
+}  // namespace
+
+GreedyClusterStats LocalGreedyClusterer::cluster_group(
+    const LocalSeqId* member_ids,
+    size_t count,
+    GreedyClusterWorkspace& ws,
+    std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments) const {
+    GreedyClusterStats st{};
+    if (count == 0) return st;
+    if (count == 1) {
+        out_assignments.emplace_back(member_ids[0], member_ids[0]);
+        st.groups_clustered = 1;
+        st.sequences_clustered = 1;
+        st.output_clusters = 1;
+        return st;
+    }
+
+    // 1. Sort strictly by descending sequence length (tie-broken by ascending SeqId -> 100% deterministic!)
+    ws.sorted_ids.assign(member_ids, member_ids + count);
+    std::sort(ws.sorted_ids.begin(), ws.sorted_ids.end(), [&](LocalSeqId a, LocalSeqId b) {
+        const uint32_t la = provider_.length(a);
+        const uint32_t lb = provider_.length(b);
+        return (la != lb) ? (la > lb) : (a < b);
+    });
+
+    // 2. Batch-decode all group sequences into ScratchArena in a single zero-malloc call
+    ws.arena.reset();
+    size_t total_chars = 0;
+    for (size_t i = 0; i < count; ++i) {
+        total_chars += provider_.length(ws.sorted_ids[i]);
+    }
+    ws.arena.ensure_capacity(total_chars + count * sizeof(char*) + count * sizeof(std::string_view) +
+                             (8ULL * 1024 * 1024));
+
+    std::string_view* views = ws.arena.allocate<std::string_view>(count);
+    provider_.fetch_into_arena(
+        ws.sorted_ids.data(), count, ws.arena, views, ws.aastore_id_scratch, /*input_sorted=*/false);
+
+    st.groups_clustered = 1;
+    st.sequences_clustered = count;
+
+    if (count <= kMicroGroupThreshold) {
+        cluster_micro_group(views, count, ws, st, out_assignments);
+    } else {
+        cluster_macro_group(views, count, ws, st, out_assignments);
+    }
+
+    return st;
+}
+
+void LocalGreedyClusterer::cluster_micro_group(
+    const std::string_view* views,
+    size_t count,
+    GreedyClusterWorkspace& ws,
+    GreedyClusterStats& st,
+    std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments) const {
+    ws.sig_lo.resize(count);
+    ws.sig_hi.resize(count);
+    ws.rep_indices.clear();
+
+    for (size_t i = 0; i < count; ++i) {
+        compute_sig128(views[i], profile_.alphabet_lut, ws.sig_lo[i], ws.sig_hi[i]);
+    }
+
+    // Minimum required 128-bit Bloom overlap ratio (very conservative so zero true homologs missed!)
+    const float min_sig_ratio = (profile_.similarity >= 0.85f) ? 0.45f : 0.20f;
+
+    for (size_t i = 0; i < count; ++i) {
+        const std::string_view seq_i = views[i];
+        const uint32_t len_i = static_cast<uint32_t>(seq_i.size());
+        const int bits_i = __builtin_popcountll(ws.sig_lo[i]) + __builtin_popcountll(ws.sig_hi[i]);
+
+        LocalSeqId assigned_rep = kInvalidLocalId;
+
+        for (uint32_t r_idx : ws.rep_indices) {
+            const std::string_view seq_r = views[r_idx];
+            const uint32_t len_r = static_cast<uint32_t>(seq_r.size());
+            if (!pass_length_gate(len_i, len_r, profile_.coverage, profile_.cov_mode)) {
+                continue;
+            }
+
+            if (bits_i >= 8) {
+                const int inter = __builtin_popcountll(ws.sig_lo[i] & ws.sig_lo[r_idx]) +
+                                  __builtin_popcountll(ws.sig_hi[i] & ws.sig_hi[r_idx]);
+                if (static_cast<float>(inter) < min_sig_ratio * static_cast<float>(bits_i)) {
+                    continue;
+                }
+            }
+
+            const int32_t diag = align::estimate_best_diagonal(seq_i, seq_r, ws.arena);
+            const auto diag_eval = align::evaluate_anchor_diagonal(seq_i, seq_r, diag, profile_);
+            if (diag_eval.decision == align::DiagDecision::AcceptUngapped) {
+                assigned_rep = ws.sorted_ids[r_idx];
+                break;
+            }
+            if (diag_eval.decision == align::DiagDecision::NeedBandedDp || profile_.similarity < 0.75f) {
+                ++st.banded_alignments;
+                const auto sw = align::banded_smith_waterman(
+                    seq_i, seq_r, diag, profile_.band_width,
+                    profile_.similarity, profile_.coverage, profile_.cov_mode, ws.arena);
+                if (sw.passed) {
+                    assigned_rep = ws.sorted_ids[r_idx];
+                    break;
+                }
+            }
+        }
+
+        if (assigned_rep == kInvalidLocalId) {
+            ws.rep_indices.push_back(static_cast<uint32_t>(i));
+            assigned_rep = ws.sorted_ids[i];
+            ++st.output_clusters;
+        }
+        out_assignments.emplace_back(ws.sorted_ids[i], assigned_rep);
+    }
+}
+
+void LocalGreedyClusterer::cluster_macro_group(
+    const std::string_view* views,
+    size_t count,
+    GreedyClusterWorkspace& ws,
+    GreedyClusterStats& st,
+    std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments) const {
+    // Size open-addressed k-mer hash table dynamically to actual group scale (NEVER fixed 4M buckets!)
+    const size_t est_rep_kmers = std::min<size_t>(1ULL << 22, std::max<size_t>(4096, count * 64));
+    size_t tab_cap = 4096;
+    while (tab_cap < est_rep_kmers) tab_cap <<= 1;
+    const size_t tab_mask = tab_cap - 1;
+
+    if (ws.index_table.size() < tab_cap) {
+        ws.index_table.assign(tab_cap, GreedyClusterWorkspace::HashBucket{});
+    } else {
+        for (uint32_t slot : ws.dirty_slots) {
+            ws.index_table[slot] = GreedyClusterWorkspace::HashBucket{};
+        }
+    }
+    ws.dirty_slots.clear();
+    ws.posting_nodes.clear();
+    ws.rep_indices.clear();
+    ws.rep_hit_counts.assign(count, 0);
+    ws.rep_anchor_diag.assign(count, 0);
+
+    // Use 5-mers in profile's alphabet (20-AA for >=0.75, 13-AA reduced alphabet for 0.50..0.75!)
+    constexpr uint8_t kIndexK = 5;
+    constexpr uint32_t kMask5 = (1u << (kIndexK * 5)) - 1u;
+    const uint8_t* lut = profile_.alphabet_lut;
+
+    auto insert_representative = [&](uint32_t rep_slot_idx, std::string_view seq) {
+        uint32_t win = 0;
+        uint32_t run = 0;
+        // Stride 1 for short/medium proteins, stride 2 for >1000aa to cap posting list growth
+        for (size_t p = 0; p < seq.size(); ++p) {
+            const uint8_t c = lut[static_cast<unsigned char>(seq[p])];
+            if (c == kInvalidResidue) {
+                run = 0;
+                win = 0;
+                continue;
+            }
+            win = ((win << 5) | c) & kMask5;
+            if (++run >= kIndexK) {
+                const size_t start_pos = p + 1 - kIndexK;
+                if (seq.size() > 1024 && (start_pos & 1u) != 0) continue;
+
+                size_t h = ((static_cast<uint64_t>(win) * 11400714819323198485ULL) >> 32) & tab_mask;
+                while (ws.index_table[h].kmer_key != UINT32_MAX &&
+                       ws.index_table[h].kmer_key != win) {
+                    h = (h + 1) & tab_mask;
+                }
+                if (ws.index_table[h].kmer_key == UINT32_MAX) {
+                    ws.index_table[h].kmer_key = win;
+                    ws.dirty_slots.push_back(static_cast<uint32_t>(h));
+                }
+                // Avoid duplicate consecutive postings for identical tandem k-mers in same rep
+                const uint32_t cur_head = ws.index_table[h].head;
+                if (cur_head != UINT32_MAX && ws.posting_nodes[cur_head].rep_idx == rep_slot_idx) {
+                    continue;
+                }
+                const uint32_t node_id = static_cast<uint32_t>(ws.posting_nodes.size());
+                ws.posting_nodes.push_back(GreedyClusterWorkspace::PostingNode{
+                    rep_slot_idx,
+                    static_cast<uint16_t>(std::min<size_t>(65534, start_pos)),
+                    0,
+                    cur_head});
+                ws.index_table[h].head = node_id;
+            }
+        }
+    };
+
+    for (size_t i = 0; i < count; ++i) {
+        const std::string_view seq_i = views[i];
+        const uint32_t len_i = static_cast<uint32_t>(seq_i.size());
+        LocalSeqId assigned_rep = kInvalidLocalId;
+
+        if (!ws.rep_indices.empty() && len_i >= kIndexK) {
+            ws.touched_reps.clear();
+            uint32_t win = 0;
+            uint32_t run = 0;
+
+            for (size_t p = 0; p < seq_i.size(); ++p) {
+                const uint8_t c = lut[static_cast<unsigned char>(seq_i[p])];
+                if (c == kInvalidResidue) {
+                    run = 0;
+                    win = 0;
+                    continue;
+                }
+                win = ((win << 5) | c) & kMask5;
+                if (++run >= kIndexK) {
+                    const int32_t q_pos = static_cast<int32_t>(p + 1 - kIndexK);
+                    size_t h = ((static_cast<uint64_t>(win) * 11400714819323198485ULL) >> 32) & tab_mask;
+                    while (ws.index_table[h].kmer_key != UINT32_MAX) {
+                        if (ws.index_table[h].kmer_key == win) {
+                            uint32_t node_idx = ws.index_table[h].head;
+                            // Cap traversal depth on ultra-repetitive k-mers
+                            int steps = 0;
+                            while (node_idx != UINT32_MAX && steps < 256) {
+                                const auto& nd = ws.posting_nodes[node_idx];
+                                const uint32_t r_slot = nd.rep_idx;
+                                const uint32_t len_r = static_cast<uint32_t>(views[r_slot].size());
+                                if (pass_length_gate(len_i, len_r, profile_.coverage, profile_.cov_mode)) {
+                                    if (ws.rep_hit_counts[r_slot] == 0) {
+                                        ws.touched_reps.push_back(r_slot);
+                                        ws.rep_anchor_diag[r_slot] = q_pos - static_cast<int32_t>(nd.pos16);
+                                    }
+                                    if (ws.rep_hit_counts[r_slot] < 65535) {
+                                        ++ws.rep_hit_counts[r_slot];
+                                    }
+                                }
+                                node_idx = nd.next;
+                                ++steps;
+                            }
+                            break;
+                        }
+                        h = (h + 1) & tab_mask;
+                    }
+                }
+            }
+
+            // Minimum k-mer hits required to consider a candidate representative
+            const uint16_t min_hits = (profile_.similarity >= 0.85f)
+                                          ? static_cast<uint16_t>(std::max<int>(1, static_cast<int>(len_i) / 25))
+                                          : uint16_t{2};
+
+            ws.candidates.clear();
+            for (uint32_t r_slot : ws.touched_reps) {
+                const uint16_t hits = ws.rep_hit_counts[r_slot];
+                ws.rep_hit_counts[r_slot] = 0;
+                if (hits >= min_hits) {
+                    ws.candidates.push_back(GreedyClusterWorkspace::CandHit{
+                        r_slot, hits, static_cast<int16_t>(std::clamp(ws.rep_anchor_diag[r_slot], -32767, 32767))});
+                }
+            }
+
+            // Test candidates with highest shared k-mer evidence first (tie-broken by longest rep!)
+            std::sort(ws.candidates.begin(), ws.candidates.end(),
+                      [](const GreedyClusterWorkspace::CandHit& a,
+                         const GreedyClusterWorkspace::CandHit& b) {
+                          return (a.hits != b.hits) ? (a.hits > b.hits) : (a.rep_idx < b.rep_idx);
+                      });
+
+            const size_t max_cands = std::min<size_t>(ws.candidates.size(), 16);
+            for (size_t ci = 0; ci < max_cands; ++ci) {
+                const uint32_t r_slot = ws.candidates[ci].rep_idx;
+                const std::string_view seq_r = views[r_slot];
+                const int32_t diag = ws.rep_anchor_diag[r_slot];
+
+                const auto diag_eval = align::evaluate_anchor_diagonal(seq_i, seq_r, diag, profile_);
+                if (diag_eval.decision == align::DiagDecision::AcceptUngapped) {
+                    assigned_rep = ws.sorted_ids[r_slot];
+                    break;
+                }
+                ++st.banded_alignments;
+                const auto sw = align::banded_smith_waterman(
+                    seq_i, seq_r, diag, profile_.band_width,
+                    profile_.similarity, profile_.coverage, profile_.cov_mode, ws.arena);
+                if (sw.passed) {
+                    assigned_rep = ws.sorted_ids[r_slot];
+                    break;
+                }
+            }
+        }
+
+        if (assigned_rep == kInvalidLocalId) {
+            const uint32_t my_slot = static_cast<uint32_t>(i);
+            ws.rep_indices.push_back(my_slot);
+            insert_representative(my_slot, seq_i);
+            assigned_rep = ws.sorted_ids[i];
+            ++st.output_clusters;
+        }
+        out_assignments.emplace_back(ws.sorted_ids[i], assigned_rep);
+    }
+}
+
+}  // namespace yclust

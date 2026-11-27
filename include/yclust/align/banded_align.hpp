@@ -1,0 +1,296 @@
+#pragma once
+
+#include "yclust/align/batch_aligner.hpp"
+#include "yclust/core/arena.hpp"
+#include "yclust/core/profile.hpp"
+#include "yclust/core/types.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <string_view>
+
+namespace yclust::align {
+
+inline constexpr int32_t kUnknownDiagHint = std::numeric_limits<int32_t>::min();
+
+// Fast O(L_q + L_t) 3-mer diagonal finder using ScratchArena when no anchor diagonal hint is given
+// (e.g., when comparing candidate pairs inside Phase 4 LocalGreedyClusterer).
+inline int32_t estimate_best_diagonal(std::string_view query,
+                                      std::string_view target,
+                                      ScratchArena& arena) {
+    const int32_t qlen = static_cast<int32_t>(query.size());
+    const int32_t tlen = static_cast<int32_t>(target.size());
+    if (qlen < 3 || tlen < 3) return 0;
+
+    const size_t cp = arena.checkpoint();
+    // Map 3-mers via compact 10-bit hash -> last seen query pos+1
+    constexpr size_t kHashSize = 2048;
+    uint16_t* q_pos_tab = arena.allocate<uint16_t>(kHashSize);
+    std::fill(q_pos_tab, q_pos_tab + kHashSize, uint16_t{0});
+
+    // Bin diagonals into 16-aa wide bins so small indels accumulate in the same bin
+    const int32_t min_diag = -(tlen - 1);
+    const int32_t max_diag = qlen - 1;
+    const size_t num_bins = static_cast<size_t>((max_diag - min_diag) / 8 + 3);
+    uint16_t* diag_bins = arena.allocate<uint16_t>(num_bins);
+    int32_t* bin_rep_diag = arena.allocate<int32_t>(num_bins);
+    std::fill(diag_bins, diag_bins + num_bins, uint16_t{0});
+
+    auto hash3 = [](const char* p) noexcept -> size_t {
+        const uint32_t v = (static_cast<uint32_t>(p[0] & 0x1F) << 10) |
+                           (static_cast<uint32_t>(p[1] & 0x1F) << 5) |
+                           static_cast<uint32_t>(p[2] & 0x1F);
+        return ((v * 2654435761u) >> 21) & (kHashSize - 1);
+    };
+
+    for (int32_t i = 0; i <= qlen - 3; ++i) {
+        const size_t h = hash3(query.data() + i);
+        if (q_pos_tab[h] == 0) {
+            q_pos_tab[h] = static_cast<uint16_t>(std::min<int32_t>(65535, i + 1));
+        }
+    }
+
+    uint16_t best_cnt = 0;
+    int32_t best_diag = 0;
+    for (int32_t j = 0; j <= tlen - 3; ++j) {
+        const size_t h = hash3(target.data() + j);
+        const uint16_t qp1 = q_pos_tab[h];
+        if (qp1 != 0) {
+            const int32_t d = static_cast<int32_t>(qp1 - 1) - j;
+            const size_t bin = static_cast<size_t>((d - min_diag) / 8);
+            const uint16_t c = ++diag_bins[bin];
+            if (c == 1) bin_rep_diag[bin] = d;
+            if (c > best_cnt) {
+                best_cnt = c;
+                best_diag = bin_rep_diag[bin];
+            }
+        }
+    }
+
+    arena.rewind(cp);
+    return best_diag;
+}
+
+// Zero-allocation Narrow-Band Affine-Gap BLOSUM62 Smith-Waterman centered around `center_diag`.
+// Evaluates at most `(2 * band_width + 1) * L` cells entirely inside L1 cache via ScratchArena!
+inline AlignPairResult banded_smith_waterman(std::string_view query,
+                                             std::string_view target,
+                                             int32_t center_diag,
+                                             uint16_t band_width,
+                                             float min_similarity,
+                                             float min_coverage,
+                                             CoverageMode cov_mode,
+                                             ScratchArena& arena) {
+    AlignPairResult res{};
+    if (query.empty() || target.empty()) return res;
+
+    const int32_t qlen = static_cast<int32_t>(query.size());
+    const int32_t tlen = static_cast<int32_t>(target.size());
+    if (!pass_length_gate(static_cast<uint32_t>(qlen), static_cast<uint32_t>(tlen), min_coverage, cov_mode)) {
+        return res;
+    }
+
+    if (center_diag == kUnknownDiagHint) {
+        center_diag = estimate_best_diagonal(query, target, arena);
+    }
+
+    const int32_t bw = std::max<int32_t>(8, band_width);
+    const auto& mat = blosum62_matrix();
+    const int32_t gap_open = mat.gap_open;
+    const int32_t gap_ext  = mat.gap_extend;
+    constexpr int32_t kNegInf = -100000000;
+
+    struct CellMeta {
+        uint16_t matches;
+        uint16_t cols;
+        uint16_t q_start;
+        uint16_t t_start;
+    };
+
+    const size_t cp = arena.checkpoint();
+    const size_t row_len = static_cast<size_t>(tlen) + 1;
+
+    uint8_t* q_enc = arena.allocate<uint8_t>(static_cast<size_t>(qlen));
+    uint8_t* t_enc = arena.allocate<uint8_t>(static_cast<size_t>(tlen));
+    for (int32_t i = 0; i < qlen; ++i) {
+        q_enc[i] = mat.ascii_to_idx[static_cast<unsigned char>(query[static_cast<size_t>(i)])];
+    }
+    for (int32_t j = 0; j < tlen; ++j) {
+        t_enc[j] = mat.ascii_to_idx[static_cast<unsigned char>(target[static_cast<size_t>(j)])];
+    }
+
+    int32_t* H = arena.allocate<int32_t>(row_len);
+    int32_t* F = arena.allocate<int32_t>(row_len);
+    CellMeta* H_meta = arena.allocate<CellMeta>(row_len);
+    CellMeta* F_meta = arena.allocate<CellMeta>(row_len);
+
+    // Only initialize columns reachable by the band
+    const int32_t init_j_max = std::min<int32_t>(tlen, std::max<int32_t>(0, -center_diag + bw + 1));
+    for (int32_t j = 0; j <= init_j_max; ++j) {
+        H[j] = 0;
+        F[j] = kNegInf;
+        H_meta[j] = CellMeta{0, 0, 0, static_cast<uint16_t>(j)};
+        F_meta[j] = CellMeta{0, 0, 0, static_cast<uint16_t>(j)};
+    }
+
+    int32_t best_score = 0;
+    int32_t best_q_end = 0;
+    int32_t best_t_end = 0;
+    CellMeta best_meta{0, 0, 0, 0};
+
+    int32_t prev_j_min = 0;
+    int32_t prev_j_max = init_j_max;
+
+    for (int32_t i = 1; i <= qlen; ++i) {
+        // i - j in [center_diag - bw, center_diag + bw]  =>  j in [i - center_diag - bw, i - center_diag + bw]
+        const int32_t j_min = std::max<int32_t>(1, i - center_diag - bw);
+        const int32_t j_max = std::min<int32_t>(tlen, i - center_diag + bw);
+        if (j_min > j_max) {
+            prev_j_min = j_min;
+            prev_j_max = j_max;
+            continue;
+        }
+
+        // Initialize any newly exposed right-edge column(s) from row i-1 that weren't in [prev_j_min, prev_j_max]
+        for (int32_t j = std::max<int32_t>(j_min - 1, prev_j_max + 1); j <= j_max; ++j) {
+            H[j] = 0;
+            F[j] = kNegInf;
+            H_meta[j] = CellMeta{0, 0, static_cast<uint16_t>(i - 1), static_cast<uint16_t>(j)};
+            F_meta[j] = CellMeta{0, 0, static_cast<uint16_t>(i - 1), static_cast<uint16_t>(j)};
+        }
+
+        // Save H[j_min - 1] from row i-1 as the diagonal predecessor for j = j_min
+        int32_t prev_H_diag = (j_min - 1 >= prev_j_min && j_min - 1 <= prev_j_max) ? H[j_min - 1] : 0;
+        CellMeta prev_meta_diag = (j_min - 1 >= prev_j_min && j_min - 1 <= prev_j_max)
+                                      ? H_meta[j_min - 1]
+                                      : CellMeta{0, 0, static_cast<uint16_t>(i - 1), static_cast<uint16_t>(j_min - 1)};
+
+        if (j_min == 1) {
+            H[0] = 0;
+            H_meta[0] = CellMeta{0, 0, static_cast<uint16_t>(i), 0};
+        }
+
+        const int8_t* score_row = mat.score[q_enc[i - 1]];
+        const unsigned char qc_upper = static_cast<unsigned char>(query[static_cast<size_t>(i - 1)]) & ~0x20u;
+
+        int32_t E = kNegInf;
+        CellMeta E_meta{0, 0, static_cast<uint16_t>(i - 1), static_cast<uint16_t>(j_min - 1)};
+
+        for (int32_t j = j_min; j <= j_max; ++j) {
+            // Horizontal gap E (only valid if j > j_min, since j_min - 1 on row i is outside band unless j_min == 1)
+            if (j > j_min || j_min == 1) {
+                const int32_t left_H = (j == j_min) ? 0 : H[j - 1];
+                const CellMeta left_meta = (j == j_min)
+                                               ? CellMeta{0, 0, static_cast<uint16_t>(i), 0}
+                                               : H_meta[j - 1];
+                const int32_t open_E = left_H - gap_open;
+                const int32_t ext_E  = E - gap_ext;
+                if (open_E >= ext_E) {
+                    E = open_E;
+                    E_meta = left_meta;
+                } else {
+                    E = ext_E;
+                }
+                E_meta.cols += 1;
+            } else {
+                E = kNegInf;
+            }
+
+            // Vertical gap F[j] (only valid if j <= prev_j_max on row i-1)
+            if (j >= prev_j_min && j <= prev_j_max) {
+                const int32_t open_F = H[j] - gap_open;
+                const int32_t ext_F  = F[j] - gap_ext;
+                if (open_F >= ext_F) {
+                    F[j] = open_F;
+                    F_meta[j] = H_meta[j];
+                } else {
+                    F[j] = ext_F;
+                }
+                F_meta[j].cols += 1;
+            } else {
+                F[j] = kNegInf;
+            }
+
+            // Diagonal match/mismatch
+            const unsigned char tc_upper = static_cast<unsigned char>(target[static_cast<size_t>(j - 1)]) & ~0x20u;
+            const bool is_exact_match = (qc_upper == tc_upper) && (q_enc[i - 1] < 20);
+            const int32_t diag_score = prev_H_diag + static_cast<int32_t>(score_row[t_enc[j - 1]]);
+            CellMeta diag_meta = prev_meta_diag;
+            if (prev_H_diag == 0) {
+                diag_meta = CellMeta{0, 0, static_cast<uint16_t>(i - 1), static_cast<uint16_t>(j - 1)};
+            }
+            diag_meta.cols += 1;
+            if (is_exact_match) {
+                diag_meta.matches += 1;
+            }
+
+            prev_H_diag = H[j];
+            prev_meta_diag = H_meta[j];
+
+            int32_t cur_H = 0;
+            CellMeta cur_meta{0, 0, static_cast<uint16_t>(i), static_cast<uint16_t>(j)};
+
+            if (diag_score > cur_H) {
+                cur_H = diag_score;
+                cur_meta = diag_meta;
+            }
+            if (E > cur_H) {
+                cur_H = E;
+                cur_meta = E_meta;
+            }
+            if (F[j] > cur_H) {
+                cur_H = F[j];
+                cur_meta = F_meta[j];
+            }
+
+            H[j] = cur_H;
+            H_meta[j] = cur_meta;
+
+            if (cur_H > best_score) {
+                best_score = cur_H;
+                best_q_end = i;
+                best_t_end = j;
+                best_meta = cur_meta;
+            }
+        }
+
+        prev_j_min = j_min;
+        prev_j_max = j_max;
+    }
+
+    if (best_score > 0 && best_meta.cols > 0) {
+        const uint16_t q_span = static_cast<uint16_t>(best_q_end - best_meta.q_start);
+        const uint16_t t_span = static_cast<uint16_t>(best_t_end - best_meta.t_start);
+        const float identity = static_cast<float>(best_meta.matches) / static_cast<float>(best_meta.cols);
+
+        const float q_cov = static_cast<float>(q_span) / static_cast<float>(qlen);
+        const float t_cov = static_cast<float>(t_span) / static_cast<float>(tlen);
+
+        bool cov_ok = false;
+        switch (cov_mode) {
+            case CoverageMode::Bidirectional:
+                cov_ok = (q_cov >= min_coverage) && (t_cov >= min_coverage);
+                break;
+            case CoverageMode::TargetShort:
+                cov_ok = (qlen <= tlen) ? (q_cov >= min_coverage) : (t_cov >= min_coverage);
+                break;
+            case CoverageMode::QueryRep:
+                cov_ok = (qlen >= tlen) ? (q_cov >= min_coverage) : (t_cov >= min_coverage);
+                break;
+        }
+
+        res.score = best_score;
+        res.matches = best_meta.matches;
+        res.aligned_cols = best_meta.cols;
+        res.q_aligned_span = q_span;
+        res.t_aligned_span = t_span;
+        res.identity = identity;
+        res.passed = (identity >= min_similarity) && cov_ok;
+    }
+
+    arena.rewind(cp);
+    return res;
+}
+
+}  // namespace yclust::align

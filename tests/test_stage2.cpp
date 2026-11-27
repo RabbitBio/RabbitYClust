@@ -1,0 +1,204 @@
+#include "aastore/store.hpp"
+#include "yclust/align/banded_align.hpp"
+#include "yclust/align/diag_filter.hpp"
+#include "yclust/align/exact_sw.hpp"
+#include "yclust/cluster/edge_validator.hpp"
+#include "yclust/cluster/greedy_clusterer.hpp"
+#include "yclust/cluster/union_find.hpp"
+#include "yclust/core/profile.hpp"
+#include "yclust/store/seq_provider.hpp"
+
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <numeric>
+#include <random>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+#define YCLUST_REQUIRE(cond)                                                               \
+    do {                                                                                   \
+        if (!(cond)) {                                                                     \
+            std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << ": " #cond << "\n";   \
+            std::abort();                                                                  \
+        }                                                                                  \
+    } while (0)
+
+namespace {
+
+std::string random_protein(size_t len, std::mt19937_64& rng) {
+    constexpr const char* kAA = "ACDEFGHIKLMNPQRSTVWY";
+    std::string s(len, 'A');
+    for (size_t i = 0; i < len; ++i) {
+        s[i] = kAA[rng() % 20];
+    }
+    return s;
+}
+
+std::string mutate_protein(const std::string& base, double mut_rate, int indel_len, std::mt19937_64& rng) {
+    constexpr const char* kAA = "ACDEFGHIKLMNPQRSTVWY";
+    std::string s = base;
+    const size_t n_mut = static_cast<size_t>(static_cast<double>(s.size()) * mut_rate);
+    std::vector<size_t> pos(s.size());
+    std::iota(pos.begin(), pos.end(), 0);
+    std::shuffle(pos.begin(), pos.end(), rng);
+    for (size_t k = 0; k < n_mut && k < pos.size(); ++k) {
+        const size_t p = pos[k];
+        // Avoid mutating the conserved anchor motif [40..50)
+        if (p >= 40 && p < 52) continue;
+        char c = kAA[rng() % 20];
+        if (c == s[p]) c = kAA[(rng() + 1) % 20];
+        s[p] = c;
+    }
+    if (indel_len > 0 && s.size() > 120) {
+        s.erase(100, static_cast<size_t>(indel_len));
+    }
+    return s;
+}
+
+void test_wait_free_union_find() {
+    yclust::WaitFreeUnionFind uf(10000);
+    #pragma omp parallel for schedule(dynamic, 64) num_threads(8)
+    for (int i = 0; i < 9990; ++i) {
+        if (i % 10 != 9) {
+            uf.unite(static_cast<yclust::LocalSeqId>(i),
+                     static_cast<yclust::LocalSeqId>(i + 1));
+        }
+    }
+    uf.flatten_all(4);
+    YCLUST_REQUIRE(uf.count_sets(4) == 1009);
+    // Deterministic min-index root guarantee: group [0..9] MUST have root == 0!
+    for (uint32_t k = 0; k < 10; ++k) {
+        YCLUST_REQUIRE(uf.find(k) == 0u);
+    }
+}
+
+// Stress-test the exact NR pathology where legacy libcc + EDLIB_MODE_HW hung:
+// - 400 sequences of Subfamily A (~96% identical internally, 3aa indel)
+// - 400 sequences of Paralog Subfamily B (~96% identical internally, ~81% identical to A -> MUST NOT MERGE at s=0.90!)
+// - 10 multi-domain 1200-aa chimeras containing Subfamily A's 9-mer motif -> MUST NOT BRIDGE!
+void test_paralog_bucket_and_greedy_clusterer() {
+    namespace fs = std::filesystem;
+    const fs::path tmp_fa = fs::temp_directory_path() / "yclust_stage2_paralog.fa";
+    const fs::path tmp_db = fs::temp_directory_path() / "yclust_stage2_paralog.aastore";
+    fs::remove_all(tmp_db);
+
+    std::mt19937_64 rng(20261127);
+    const std::string seed_A = random_protein(300, rng);
+    std::string seed_B = mutate_protein(seed_A, 0.22, 0, rng);  // ~78-80% identical paralog
+    // Force an identical conserved 9-mer motif at pos=40 so A, B, and chimeras all collide in one bucket!
+    const std::string motif = seed_A.substr(40, 12);
+    seed_B.replace(40, 12, motif);
+
+    std::vector<std::string> all_seqs;
+    // 0..399: Subfamily A
+    all_seqs.push_back(seed_A);
+    for (int i = 1; i < 400; ++i) {
+        all_seqs.push_back(mutate_protein(seed_A, 0.04, (i % 5 == 0) ? 3 : 0, rng));
+    }
+    // 400..799: Paralog Subfamily B
+    all_seqs.push_back(seed_B);
+    for (int i = 1; i < 400; ++i) {
+        all_seqs.push_back(mutate_protein(seed_B, 0.04, (i % 5 == 0) ? 2 : 0, rng));
+    }
+    // 800..809: Giant 1200-aa multi-domain chimeras embedding motif at pos=600
+    for (int i = 0; i < 10; ++i) {
+        std::string chimera = random_protein(1200, rng);
+        chimera.replace(600, 12, motif);
+        all_seqs.push_back(chimera);
+    }
+
+    {
+        std::ofstream ofs(tmp_fa);
+        for (size_t i = 0; i < all_seqs.size(); ++i) {
+            ofs << ">s_" << i << "\n" << all_seqs[i] << "\n";
+        }
+    }
+
+    aastore::BuildOptions bopts{};
+    bopts.threads = 2;
+    bopts.overwrite = true;
+    aastore::build_fasta(tmp_fa, tmp_db, bopts);
+
+    yclust::SeqProvider provider(tmp_db, yclust::SeqProviderOptions{64 * 1024 * 1024, 2, false});
+    const auto prof90 = yclust::SimilarityProfile::from_similarity(0.90f, 0.80f);
+
+    // Construct the 810-item collision bucket
+    std::vector<yclust::BucketItem> bucket(all_seqs.size());
+    for (size_t i = 0; i < all_seqs.size(); ++i) {
+        const uint16_t anchor_pos = (i < 800) ? 40 : 600;
+        bucket[i] = yclust::BucketItem{
+            static_cast<yclust::LocalSeqId>(i),
+            static_cast<yclust::LocalSeqId>(i),  // Worst case Round 0: every sequence has distinct prior_root!
+            provider.compact_length(static_cast<yclust::LocalSeqId>(i)),
+            anchor_pos};
+    }
+
+    yclust::AnchorEdgeValidator validator(prof90, provider);
+    yclust::EdgeValidatorWorkspace vws;
+    std::vector<std::pair<yclust::LocalSeqId, yclust::LocalSeqId>> edges;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto vst = validator.validate_bucket(bucket.data(), bucket.size(), vws, edges);
+    const double ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+
+    std::cout << "[Stage2] 810-seq paralog+chimera bucket validated in " << ms << " ms "
+              << "(diag_accept=" << vst.pairs_diag_accepted
+              << ", banded_dp=" << vst.pairs_banded_dp
+              << ", edges=" << vst.validated_edges << ")\n";
+
+    // Must NOT execute 400x400 = 160,000 DP alignments! Pivot condensation keeps DP calls tiny!
+    YCLUST_REQUIRE(vst.pairs_banded_dp < 2500);
+
+    yclust::WaitFreeUnionFind uf(all_seqs.size());
+    for (const auto& [u, v] : edges) {
+        uf.unite(u, v);
+    }
+    uf.flatten_all(1);
+
+    // Verify Subfamily A [0..399] united together, Subfamily B [400..799] united together,
+    // A and B NEVER merged together, and Chimeras [800..809] NEVER bridged into A or B!
+    const uint32_t root_A = uf.find(0);
+    const uint32_t root_B = uf.find(400);
+    YCLUST_REQUIRE(root_A != root_B);
+    for (uint32_t i = 0; i < 400; ++i) YCLUST_REQUIRE(uf.find(i) == root_A);
+    for (uint32_t i = 400; i < 800; ++i) YCLUST_REQUIRE(uf.find(i) == root_B);
+    for (uint32_t i = 800; i < 810; ++i) {
+        YCLUST_REQUIRE(uf.find(i) != root_A);
+        YCLUST_REQUIRE(uf.find(i) != root_B);
+    }
+
+    // Test LocalGreedyClusterer on the combined macro-group [0..799] -> must cleanly split back into 2 clusters!
+    std::vector<yclust::LocalSeqId> mixed_group(800);
+    std::iota(mixed_group.begin(), mixed_group.end(), 0u);
+    yclust::LocalGreedyClusterer greedy(prof90, provider);
+    yclust::GreedyClusterWorkspace gws;
+    std::vector<std::pair<yclust::LocalSeqId, yclust::LocalSeqId>> assignments;
+    const auto gst = greedy.cluster_group(mixed_group.data(), mixed_group.size(), gws, assignments);
+    YCLUST_REQUIRE(gst.output_clusters == 2);
+    YCLUST_REQUIRE(assignments.size() == 800);
+
+    // Also test micro-group path (size 20: 10 from A + 10 from B) -> must also output exact 2 clusters!
+    std::vector<yclust::LocalSeqId> micro_group;
+    for (uint32_t i = 0; i < 10; ++i) micro_group.push_back(i);
+    for (uint32_t i = 400; i < 410; ++i) micro_group.push_back(i);
+    assignments.clear();
+    const auto gst_micro = greedy.cluster_group(micro_group.data(), micro_group.size(), gws, assignments);
+    YCLUST_REQUIRE(gst_micro.output_clusters == 2);
+
+    fs::remove(tmp_fa);
+    fs::remove_all(tmp_db);
+}
+
+}  // namespace
+
+int main() {
+    test_wait_free_union_find();
+    test_paralog_bucket_and_greedy_clusterer();
+    std::cout << "[PASS] All Stage 2 WaitFreeUnionFind, AnchorEdgeValidator, and LocalGreedyClusterer tests passed!\n";
+    return 0;
+}

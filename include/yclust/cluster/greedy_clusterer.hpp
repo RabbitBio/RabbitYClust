@@ -1,0 +1,99 @@
+#pragma once
+
+#include "aastore/store.hpp"
+#include "yclust/core/arena.hpp"
+#include "yclust/core/profile.hpp"
+#include "yclust/core/types.hpp"
+#include "yclust/store/seq_provider.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace yclust {
+
+// Reusable per-thread workspace for stateless LocalGreedyClusterer.
+// Replaces legacy 4,600-line cdhit-common.cpp and its 4,084,101-bucket global WordTable!
+struct GreedyClusterWorkspace {
+    ScratchArena arena{16ULL * 1024 * 1024};
+    std::vector<LocalSeqId> sorted_ids;
+    std::vector<aastore::SequenceId> aastore_id_scratch;
+
+    // Micro-group (<= 64) buffers
+    std::vector<uint64_t> sig_lo;
+    std::vector<uint64_t> sig_hi;
+    std::vector<uint32_t> rep_indices;
+
+    // Macro-group (> 64) compact open-addressed inverted index of representative 5-mers
+    struct Posting {
+        uint32_t rep_idx;
+        uint16_t pos16;
+        uint16_t pad;
+    };
+    struct HashBucket {
+        uint32_t kmer_key = UINT32_MAX;
+        uint32_t head = UINT32_MAX;  // Linked-list head in `posting_nodes`
+    };
+    struct PostingNode {
+        uint32_t rep_idx;
+        uint16_t pos16;
+        uint16_t pad;
+        uint32_t next;
+    };
+    struct CandHit {
+        uint32_t rep_idx;
+        uint16_t hits;
+        int16_t diag_sum_last;
+    };
+
+    std::vector<HashBucket> index_table;
+    std::vector<uint32_t> dirty_slots;
+    std::vector<PostingNode> posting_nodes;
+    std::vector<uint16_t> rep_hit_counts;
+    std::vector<int32_t> rep_anchor_diag;
+    std::vector<uint32_t> touched_reps;
+    std::vector<CandHit> candidates;
+};
+
+struct GreedyClusterStats {
+    uint64_t groups_clustered = 0;
+    uint64_t sequences_clustered = 0;
+    uint64_t output_clusters = 0;
+    uint64_t banded_alignments = 0;
+};
+
+// Stateless, deterministic, zero-global-state intra-basin greedy incremental clusterer.
+// Guarantees:
+// 1. Every representative is the longest sequence in its cluster (ties broken by smallest SeqId);
+// 2. Every member satisfies exact (similarity, coverage, cov_mode) against its representative.
+class LocalGreedyClusterer {
+public:
+    static constexpr size_t kMicroGroupThreshold = 64;
+
+    LocalGreedyClusterer(const SimilarityProfile& profile, const SeqProvider& provider)
+        : profile_(profile), provider_(provider) {}
+
+    // Cluster `member_ids[0..count-1]` and write pairs `(member_seq_id, assigned_rep_seq_id)` into `out_assignments`.
+    GreedyClusterStats cluster_group(const LocalSeqId* member_ids,
+                                     size_t count,
+                                     GreedyClusterWorkspace& ws,
+                                     std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments) const;
+
+private:
+    void cluster_micro_group(const std::string_view* views,
+                             size_t count,
+                             GreedyClusterWorkspace& ws,
+                             GreedyClusterStats& st,
+                             std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments) const;
+
+    void cluster_macro_group(const std::string_view* views,
+                             size_t count,
+                             GreedyClusterWorkspace& ws,
+                             GreedyClusterStats& st,
+                             std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments) const;
+
+    SimilarityProfile profile_;
+    const SeqProvider& provider_;
+};
+
+}  // namespace yclust
