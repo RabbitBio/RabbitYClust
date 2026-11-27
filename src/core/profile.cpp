@@ -93,6 +93,32 @@ void fill_alphabet_12(uint8_t (&lut)[256]) noexcept {
     set_pair('W', 11);
 }
 
+// Entropy-balanced 15-class BLOSUM62 equivalence alphabet (splits {I,V} and {L,M} so max class freq <= 12.4%!):
+// 0:A, 1:C, 2:{D,E}, 3:{F,Y}, 4:G, 5:H, 6:{I,V}, 7:{L,M}, 8:{K,R}, 9:N, 10:Q, 11:P, 12:S, 13:T, 14:W
+void fill_alphabet_15(uint8_t (&lut)[256]) noexcept {
+    std::fill(std::begin(lut), std::end(lut), kInvalidResidue);
+    auto set_pair = [&](char c, uint8_t cls) {
+        const auto u = static_cast<unsigned char>(c);
+        lut[u] = cls;
+        lut[u + ('a' - 'A')] = cls;
+    };
+    set_pair('A', 0);
+    set_pair('C', 1);
+    set_pair('D', 2); set_pair('E', 2);
+    set_pair('F', 3); set_pair('Y', 3);
+    set_pair('G', 4);
+    set_pair('H', 5);
+    set_pair('I', 6); set_pair('V', 6);
+    set_pair('L', 7); set_pair('M', 7);
+    set_pair('K', 8); set_pair('R', 8);
+    set_pair('N', 9);
+    set_pair('Q', 10);
+    set_pair('P', 11);
+    set_pair('S', 12);
+    set_pair('T', 13);
+    set_pair('W', 14);
+}
+
 }  // namespace
 
 const SubstitutionMatrix& blosum62_matrix() noexcept {
@@ -177,6 +203,88 @@ SimilarityProfile SimilarityProfile::from_similarity(float similarity,
         }
     }
     return p;
+}
+
+void SimilarityProfile::apply_seed_override(uint8_t weight_override, uint8_t alphabet_override) {
+    if (alphabet_override == 20) {
+        fill_alphabet_20(alphabet_lut);
+        alphabet_size = 20;
+    } else if (alphabet_override == 15) {
+        fill_alphabet_15(alphabet_lut);
+        alphabet_size = 15;
+    } else if (alphabet_override == 12) {
+        fill_alphabet_12(alphabet_lut);
+        alphabet_size = 12;
+    }
+
+    const uint8_t w = (weight_override > 0)
+                          ? std::clamp<uint8_t>(weight_override, 5u, 12u)
+                          : seed_weight;
+    seed_weight = w;
+
+    if (alphabet_size == 20) {
+        seed_span = w;
+        num_seed_patterns = 1;
+        seed_pattern_bits = static_cast<uint16_t>((1u << w) - 1u);
+        seed_plan = simd::make_seed_extract_plan(seed_pattern_bits, seed_span);
+        for (int b = 0; b < 8; ++b) block_seed_plans[b] = seed_plan;
+        return;
+    }
+
+    // Spaced seed schedules for reduced alphabets (12-class or 15-class) across weights 5..10
+    if (w <= 5) {
+        seed_span = 7;
+        num_seed_patterns = 6;
+        constexpr uint16_t kS5[8] = {
+            0b00110111u, 0b01101011u, 0b01011011u, 0b01110101u,
+            0b01100111u, 0b01110011u, 0b01011101u, 0b00111011u};
+        seed_pattern_bits = kS5[0];
+        for (int b = 0; b < 8; ++b) block_seed_plans[b] = simd::make_seed_extract_plan(kS5[b], seed_span);
+    } else if (w == 6) {
+        seed_span = 9;
+        num_seed_patterns = 6;
+        constexpr uint16_t kS6[8] = {
+            0b011010111u, 0b011101011u, 0b010110111u, 0b110101011u,
+            0b101101011u, 0b110011011u, 0b101100111u, 0b110110011u};
+        seed_pattern_bits = kS6[0];
+        for (int b = 0; b < 8; ++b) block_seed_plans[b] = simd::make_seed_extract_plan(kS6[b], seed_span);
+    } else if (w == 7) {
+        seed_span = 11;
+        num_seed_patterns = 6;
+        constexpr uint16_t kS7[8] = {
+            0b00111010111u, 0b00110110111u, 0b01101011011u, 0b01011011011u,
+            0b01110100111u, 0b11010101011u, 0b01101101011u, 0b10110101011u};
+        seed_pattern_bits = kS7[0];
+        for (int b = 0; b < 8; ++b) block_seed_plans[b] = simd::make_seed_extract_plan(kS7[b], seed_span);
+    } else if (w == 8) {
+        seed_span = 12;
+        num_seed_patterns = 6;
+        constexpr uint16_t kS8[8] = {
+            0b001110110111u, 0b011011010111u, 0b011101011011u, 0b110101101101u,
+            0b101101101011u, 0b110101011011u, 0b101110101101u, 0b110011011011u};
+        seed_pattern_bits = kS8[3];
+        for (int b = 0; b < 8; ++b) block_seed_plans[b] = simd::make_seed_extract_plan(kS8[b], seed_span);
+    } else {
+        // w >= 9 (span <= 12)
+        const uint8_t wc = std::min<uint8_t>(w, 11u);
+        if (wc == 9) {
+            seed_span = 12;
+            num_seed_patterns = 6;
+            constexpr uint16_t kS9[8] = {
+                0b011101101111u, 0b011110110111u, 0b011011101111u, 0b111010110111u,
+                0b110110110111u, 0b111011010111u, 0b101110110111u, 0b111011011011u};
+            seed_pattern_bits = kS9[3];
+            for (int b = 0; b < 8; ++b) block_seed_plans[b] = simd::make_seed_extract_plan(kS9[b], seed_span);
+        } else {
+            seed_span = wc;
+            num_seed_patterns = 1;
+            seed_pattern_bits = static_cast<uint16_t>((1u << wc) - 1u);
+            seed_plan = simd::make_seed_extract_plan(seed_pattern_bits, seed_span);
+            for (int b = 0; b < 8; ++b) block_seed_plans[b] = seed_plan;
+            return;
+        }
+    }
+    seed_plan = simd::make_seed_extract_plan(seed_pattern_bits, seed_span);
 }
 
 }  // namespace yclust

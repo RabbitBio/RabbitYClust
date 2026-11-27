@@ -26,6 +26,8 @@ struct PipelineOptions {
     CoverageMode cov_mode = CoverageMode::Bidirectional;
 
     uint32_t min_seq_len = 11;
+    uint8_t kmer_weight_override = 0;   // 0 = profile auto; 5..12 overrides seed weight / k
+    uint8_t alphabet_override = 0;      // 0 = profile auto; 12, 15, or 20
     uint32_t max_rounds_override = 0;   // 0 = use profile.num_hashes
     uint32_t hashes_per_band_override = 0;
     uint32_t radix_bits = 0;            // 0 = auto from memory_limit_bytes; B > 0 streams 2^B MSB hash partitions

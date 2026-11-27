@@ -60,6 +60,9 @@ struct SimilarityProfile {
     static SimilarityProfile from_similarity(float similarity,
                                              float coverage = 0.80f,
                                              CoverageMode mode = CoverageMode::Bidirectional);
+
+    // Optional experimental override for k-mer / spaced-seed weight (5..12) and alphabet size (12, 15, 20)
+    void apply_seed_override(uint8_t weight_override, uint8_t alphabet_override = 0);
 };
 
 }  // namespace yclust

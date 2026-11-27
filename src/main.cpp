@@ -116,6 +116,8 @@ int main(int argc, char* argv[]) {
     float ez_cov = 0.80f;
     int ez_cov_mode = 0;
     uint32_t ez_min_len = 11;
+    uint32_t ez_kmer_weight = 0;
+    uint32_t ez_alphabet_size = 0;
     uint32_t ez_m_override = 0;
     uint32_t ez_r_override = 0;
     uint32_t ez_radix_bits = 0;
@@ -136,6 +138,8 @@ int main(int argc, char* argv[]) {
     sub_easy->add_option("--cov", ez_cov, "Target alignment coverage in [0.10, 1.00] (default 0.80)");
     sub_easy->add_option("--cov-mode", ez_cov_mode, "Coverage mode: 0=bidirectional, 1=short, 2=rep");
     sub_easy->add_option("--min-len", ez_min_len, "Minimum sequence length (default 11)");
+    sub_easy->add_option("-k,--kmer-weight", ez_kmer_weight, "Override k-mer / spaced-seed weight 5..12 (0 = auto)");
+    sub_easy->add_option("--alphabet-size", ez_alphabet_size, "Override alphabet classes: 12, 15, or 20 (0 = auto)");
     sub_easy->add_option("-m,--num-hashes", ez_m_override, "Override hash count M (0 = profile auto)");
     sub_easy->add_option("-r,--band-size", ez_r_override, "Hashes per band R (default 1)");
     sub_easy->add_option("--radix-bits", ez_radix_bits, "MSB radix partition bits 0..8 (0 = auto)");
@@ -327,6 +331,8 @@ int main(int argc, char* argv[]) {
         popts.coverage = ez_cov;
         popts.cov_mode = mode;
         popts.min_seq_len = ez_min_len;
+        popts.kmer_weight_override = static_cast<uint8_t>(ez_kmer_weight);
+        popts.alphabet_override = static_cast<uint8_t>(ez_alphabet_size);
         popts.max_rounds_override = ez_m_override;
         popts.hashes_per_band_override = ez_r_override;
         popts.radix_bits = ez_radix_bits;

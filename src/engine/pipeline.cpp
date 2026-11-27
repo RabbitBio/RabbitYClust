@@ -718,8 +718,11 @@ PipelineStats ClusteringPipeline::run_end_to_end(
     const PipelineOptions& opts,
     std::vector<LocalSeqId>& out_rep_of) {
     const auto t0 = std::chrono::steady_clock::now();
-    const SimilarityProfile target_prof = SimilarityProfile::from_similarity(
+    SimilarityProfile target_prof = SimilarityProfile::from_similarity(
         opts.similarity, opts.coverage, opts.cov_mode);
+    if (opts.kmer_weight_override > 0 || opts.alphabet_override > 0) {
+        target_prof.apply_seed_override(opts.kmer_weight_override, opts.alphabet_override);
+    }
 
     PipelineStats stats{};
     const uint64_t total_n = provider.num_sequences();
