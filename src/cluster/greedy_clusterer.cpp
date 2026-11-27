@@ -160,11 +160,16 @@ void LocalGreedyClusterer::cluster_macro_group(
     GreedyClusterWorkspace& ws,
     GreedyClusterStats& st,
     std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments) const {
-    // Size open-addressed k-mer hash table dynamically to actual group scale (NEVER fixed 4M buckets!)
-    const size_t est_rep_kmers = std::min<size_t>(1ULL << 22, std::max<size_t>(4096, count * 64));
+    // Size open-addressed k-mer hash table from actual sequence residues with <= 0.50 load factor
+    size_t total_est_kmers = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const size_t L = views[i].size();
+        total_est_kmers += (L > 1024) ? (L / 2) : L;
+    }
+    const size_t est_rep_kmers = std::min<size_t>(1ULL << 21, std::max<size_t>(4096, total_est_kmers));
     size_t tab_cap = 4096;
     while (tab_cap < est_rep_kmers) tab_cap <<= 1;
-    const size_t tab_mask = tab_cap - 1;
+    size_t tab_mask = tab_cap - 1;
 
     if (ws.index_table.size() < tab_cap) {
         ws.index_table.assign(tab_cap, GreedyClusterWorkspace::HashBucket{});
@@ -179,10 +184,35 @@ void LocalGreedyClusterer::cluster_macro_group(
     ws.rep_hit_counts.assign(count, 0);
     ws.rep_anchor_diag.assign(count, 0);
 
-    // Use 5-mers in profile's alphabet (20-AA for >=0.75, 13-AA reduced alphabet for 0.50..0.75!)
+    // Use 5-mers in profile's alphabet (20-AA for >=0.75, 12-AA reduced alphabet for 0.50..0.75!)
     constexpr uint8_t kIndexK = 5;
     constexpr uint32_t kMask5 = (1u << (kIndexK * 5)) - 1u;
     const uint8_t* lut = profile_.alphabet_lut;
+
+    auto rehash_double = [&]() {
+        std::vector<GreedyClusterWorkspace::HashBucket> saved;
+        saved.reserve(ws.dirty_slots.size());
+        for (uint32_t slot : ws.dirty_slots) {
+            saved.push_back(ws.index_table[slot]);
+            ws.index_table[slot] = GreedyClusterWorkspace::HashBucket{};
+        }
+        ws.dirty_slots.clear();
+
+        tab_cap <<= 1;
+        tab_mask = tab_cap - 1;
+        if (ws.index_table.size() < tab_cap) {
+            ws.index_table.resize(tab_cap, GreedyClusterWorkspace::HashBucket{});
+        }
+
+        for (const auto& entry : saved) {
+            size_t rh = ((static_cast<uint64_t>(entry.kmer_key) * 11400714819323198485ULL) >> 32) & tab_mask;
+            while (ws.index_table[rh].kmer_key != UINT32_MAX) {
+                rh = (rh + 1) & tab_mask;
+            }
+            ws.index_table[rh] = entry;
+            ws.dirty_slots.push_back(static_cast<uint32_t>(rh));
+        }
+    };
 
     auto insert_representative = [&](uint32_t rep_slot_idx, std::string_view seq) {
         uint32_t win = 0;
@@ -206,6 +236,13 @@ void LocalGreedyClusterer::cluster_macro_group(
                     h = (h + 1) & tab_mask;
                 }
                 if (ws.index_table[h].kmer_key == UINT32_MAX) {
+                    if ((ws.dirty_slots.size() + 1) * 2 >= tab_cap) {
+                        rehash_double();
+                        h = ((static_cast<uint64_t>(win) * 11400714819323198485ULL) >> 32) & tab_mask;
+                        while (ws.index_table[h].kmer_key != UINT32_MAX) {
+                            h = (h + 1) & tab_mask;
+                        }
+                    }
                     ws.index_table[h].kmer_key = win;
                     ws.dirty_slots.push_back(static_cast<uint32_t>(h));
                 }
