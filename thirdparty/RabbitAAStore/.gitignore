@@ -1,0 +1,45 @@
+# CMake build trees
+/build*/
+/cmake-build-*/
+/tests/build/
+/tests/aastore_build
+/tests/aastore_test
+/tests/aastore_*_test
+/examples/.objects/
+/examples/aastore_example
+/examples/output/
+
+# Generated build files
+CMakeCache.txt
+CMakeFiles/
+CTestTestfile.cmake
+Makefile
+!/tests/Makefile
+!/examples/Makefile
+cmake_install.cmake
+compile_commands.json
+
+# Native build artifacts
+*.a
+*.o
+*.so
+*.dylib
+*.exe
+
+# Test output
+Testing/
+*.log
+*.out
+
+# Editor and OS metadata
+.idea/
+.vscode/
+*~
+.DS_Store
+
+# Python packaging and bytecode
+/dist/
+/.venv/
+*.egg-info/
+__pycache__/
+*.py[cod]

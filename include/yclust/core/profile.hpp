@@ -1,0 +1,63 @@
+#pragma once
+
+#include "yclust/core/simd.hpp"
+#include "yclust/core/types.hpp"
+
+#include <cstdint>
+#include <vector>
+
+namespace yclust {
+
+inline constexpr uint8_t kInvalidResidue = 0xFFu;
+
+// Standard BLOSUM62 24x24 substitution matrix indexed by canonical 0..23 amino acid code
+// Order: A R N D C Q E G H I L K M F P S T W Y V B Z X *
+struct SubstitutionMatrix {
+    alignas(64) int8_t score[24][24];
+    alignas(64) uint8_t ascii_to_idx[256];
+    int8_t gap_open = 11;    // Standard BLAST/MMseqs2 BLOSUM62 affine gap: -11 to open first gap (-10-1)
+    int8_t gap_extend = 1;   // -1 per gap extension
+};
+
+const SubstitutionMatrix& blosum62_matrix() noexcept;
+
+// Table-driven parameterization unifying all similarity thresholds s in [0.50, 0.99]
+// under ONE single algorithmic & SIMD codebase!
+struct SimilarityProfile {
+    float similarity = 0.90f;
+    float coverage = 0.80f;
+    CoverageMode cov_mode = CoverageMode::Bidirectional;
+
+    // Alphabet lookup: ASCII char -> 0..(alphabet_size-1), or kInvalidResidue (skips X/B/Z/J/U/O)
+    alignas(64) uint8_t alphabet_lut[256] = {};
+    uint8_t alphabet_size = 20;
+
+    // Seed configuration (contiguous for high-id, spaced seed for medium-id 0.50..0.75)
+    uint8_t seed_span = 9;
+    uint8_t seed_weight = 9;
+    uint16_t seed_pattern_bits = 0x01FFu;  // Bitmask over `seed_span` positions
+    simd::SeedExtractPlan seed_plan{};
+
+    // Streaming LSH parameters (num_hashes is always a multiple of 8 for AVX-512 block8 alignment)
+    uint32_t num_hashes = 16;
+    uint32_t hashes_per_band = 1;
+    float early_stop_merge_ratio = 1.0e-4f;
+
+    // Edge validation & narrow-band alignment parameters
+    float max_indel_ratio = 0.12f;
+    uint16_t band_width = 16;
+    float ungapped_accept_identity = 0.92f;   // Fast-path accept threshold on anchor diagonal
+    int16_t ungapped_reject_blosum_per_100aa = 40;  // Fast-path reject score threshold
+
+    // Whether top-level pipeline runs a fast 0.92 micro-core condensation pre-pass first
+    bool enable_micro_core_prepass = false;
+    float micro_core_similarity = 0.92f;
+    float micro_core_coverage = 0.95f;
+
+    // Compile optimal profile automatically from user-requested similarity & coverage
+    static SimilarityProfile from_similarity(float similarity,
+                                             float coverage = 0.80f,
+                                             CoverageMode mode = CoverageMode::Bidirectional);
+};
+
+}  // namespace yclust

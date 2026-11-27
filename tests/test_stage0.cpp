@@ -1,0 +1,201 @@
+#include "aastore/store.hpp"
+#include "yclust/align/exact_sw.hpp"
+#include "yclust/core/arena.hpp"
+#include "yclust/core/profile.hpp"
+#include "yclust/core/simd.hpp"
+#include "yclust/core/types.hpp"
+
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <random>
+#include <string>
+#include <vector>
+
+#define YCLUST_REQUIRE(cond)                                                               \
+    do {                                                                                   \
+        if (!(cond)) {                                                                     \
+            std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << ": " #cond << "\n";   \
+            std::abort();                                                                  \
+        }                                                                                  \
+    } while (0)
+
+namespace {
+
+void test_types_and_packed_sketch() {
+    using namespace yclust;
+    const GlobalSeqId gid = make_global_id(42, 0x123456789ABCULL);
+    YCLUST_REQUIRE(shard_of(gid) == 42);
+    YCLUST_REQUIRE(local_of(gid) == 0x123456789ABCULL);
+
+    const PackedSketch empty_sk{};
+    YCLUST_REQUIRE(empty_sk.empty());
+
+    const PackedSketch s1 = PackedSketch::pack(0x1122334455667788ULL, 128);
+    const PackedSketch s2 = PackedSketch::pack(0x1122334455669999ULL, 300);
+    YCLUST_REQUIRE(!s1.empty());
+    YCLUST_REQUIRE(s1.hash48() == s2.hash48());
+    YCLUST_REQUIRE(s1.pos16() == 128);
+    YCLUST_REQUIRE(s2.pos16() == 300);
+    YCLUST_REQUIRE(s1 < s2);  // Tie-broken by pos16!
+
+    const PackedSketch long_sk = PackedSketch::pack(0xABCDEF0011223344ULL, 100000);
+    YCLUST_REQUIRE(!long_sk.has_exact_pos());
+
+    // Geometric overhang gate
+    YCLUST_REQUIRE(pass_length_gate(100, 110, 0.80f, CoverageMode::Bidirectional));
+    YCLUST_REQUIRE(!pass_length_gate(50, 200, 0.80f, CoverageMode::Bidirectional));
+    // Anchor at N-terminus (pos=5) vs C-terminus (pos=490) on 500aa proteins cannot colinearly cover 80%!
+    YCLUST_REQUIRE(!pass_geometric_overhang(500, 5, 500, 490, 0.80f, 50, CoverageMode::Bidirectional));
+    // Anchor at matching positions (pos=120 vs pos=125) easily passes!
+    YCLUST_REQUIRE(pass_geometric_overhang(500, 120, 500, 125, 0.80f, 50, CoverageMode::Bidirectional));
+}
+
+void test_arena() {
+    yclust::ScratchArena arena(4096);
+    arena.ensure_capacity(65536);
+    const size_t cap_before = arena.capacity();
+
+    double* p1 = arena.allocate<double>(128);
+    YCLUST_REQUIRE(reinterpret_cast<uintptr_t>(p1) % 64 == 0);
+    const size_t cp = arena.checkpoint();
+    int* p2 = arena.allocate<int>(256);
+    YCLUST_REQUIRE(reinterpret_cast<uintptr_t>(p2) % 64 == 0);
+
+    arena.rewind(cp);
+    YCLUST_REQUIRE(arena.used_bytes() == cp);
+    arena.reset();
+    YCLUST_REQUIRE(arena.used_bytes() == 0);
+    YCLUST_REQUIRE(arena.capacity() == cap_before);  // Zero reallocation
+}
+
+void test_simd_seed_and_minhash() {
+    using namespace yclust::simd;
+    // Spaced seed 111011010111 (span=12, weight=9)
+    const SeedExtractPlan plan = make_seed_extract_plan(0b111011010111u, 12);
+    YCLUST_REQUIRE(plan.active_slots == 9);
+
+    std::mt19937_64 rng(12345);
+    for (int iter = 0; iter < 1000; ++iter) {
+        const uint64_t win = rng() & ((1ULL << 60) - 1);
+        const uint64_t code = extract_seed_code(win, plan);
+        uint64_t ref = 0;
+        for (uint8_t s = 0; s < plan.active_slots; ++s) {
+            ref = (ref << 5) | ((win >> plan.slot_shifts[s]) & 0x1FULL);
+        }
+        YCLUST_REQUIRE(code == ref);
+    }
+
+    // Verify AVX-512 / Scalar update_minhash_block8 matches exact scalar reference
+    alignas(64) uint64_t lanes[8];
+    alignas(64) uint64_t ref_lanes[8];
+    std::fill(std::begin(lanes), std::end(lanes), UINT64_MAX);
+    std::fill(std::begin(ref_lanes), std::end(ref_lanes), UINT64_MAX);
+
+    for (uint16_t pos = 0; pos < 200; ++pos) {
+        const uint64_t kmer_code = rng();
+        update_minhash_block8(kmer_code, pos, kDefaultLaneSeeds16, lanes);
+        for (int i = 0; i < 8; ++i) {
+            const uint64_t h = murmur3_fmix64(kmer_code, kDefaultLaneSeeds16[i]);
+            const uint64_t packed = (h & 0xFFFFFFFFFFFF0000ULL) | static_cast<uint64_t>(pos);
+            if (packed < ref_lanes[i]) ref_lanes[i] = packed;
+        }
+    }
+    for (int i = 0; i < 8; ++i) {
+        YCLUST_REQUIRE(lanes[i] == ref_lanes[i]);
+    }
+}
+
+void test_profiles_and_exact_sw() {
+    using namespace yclust;
+    const auto p90 = SimilarityProfile::from_similarity(0.90f, 0.80f);
+    YCLUST_REQUIRE(p90.alphabet_size == 20);
+    YCLUST_REQUIRE(!p90.enable_micro_core_prepass);
+    YCLUST_REQUIRE(p90.alphabet_lut[static_cast<unsigned char>('X')] == kInvalidResidue);
+
+    const auto p50 = SimilarityProfile::from_similarity(0.50f, 0.80f);
+    YCLUST_REQUIRE(p50.alphabet_size == 13);
+    YCLUST_REQUIRE(p50.enable_micro_core_prepass);
+    // Biochemical equivalence checks: I == L == V, K == R, D == E
+    YCLUST_REQUIRE(p50.alphabet_lut[static_cast<unsigned char>('I')] ==
+                   p50.alphabet_lut[static_cast<unsigned char>('L')]);
+    YCLUST_REQUIRE(p50.alphabet_lut[static_cast<unsigned char>('L')] ==
+                   p50.alphabet_lut[static_cast<unsigned char>('V')]);
+    YCLUST_REQUIRE(p50.alphabet_lut[static_cast<unsigned char>('K')] ==
+                   p50.alphabet_lut[static_cast<unsigned char>('R')]);
+    YCLUST_REQUIRE(p50.alphabet_lut[static_cast<unsigned char>('D')] ==
+                   p50.alphabet_lut[static_cast<unsigned char>('E')]);
+    YCLUST_REQUIRE(p50.alphabet_lut[static_cast<unsigned char>('X')] == kInvalidResidue);
+
+    ScratchArena arena(1024 * 1024);
+    const std::string seq_a =
+        "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQTLGQHDFSAGE"
+        "GLYTHMKALRPDEDRLSPLHSVYVDQWDWERVMGDGERQFSTLKSTVEAIWAGIKATEAAVSEEFGLAPFLPDQIHFVHSQELLSRYPDL"
+        "DAKGRERAIAKDLGAVFLVGIGGKLSDGHRHDVRAPDYDDWSTPSELGHAGLNGDILVWNPVLEDAFELSSMGIRVDADTLKHQLALTGD"
+        "EDRLELEWHQALLRGEMPQTIGGGIGQSRLTMLLLQLPHIGQVQAGVWPAAVRESVPSLL";
+    // Mutate ~5% and introduce a 2-aa deletion -> ~94% identity
+    std::string seq_b = seq_a;
+    seq_b[20] = 'K';
+    seq_b[55] = 'V';
+    seq_b[110] = 'D';
+    seq_b.erase(150, 2);
+
+    const auto res_near = align::exact_smith_waterman(
+        seq_a, seq_b, 0.90f, 0.80f, CoverageMode::Bidirectional, arena);
+    YCLUST_REQUIRE(res_near.passed);
+    YCLUST_REQUIRE(res_near.identity > 0.92f);
+
+    const std::string unrelated = "GGGGGGGGPPPPPPPPCCCCCCCCWWWWWWWWHHHHHHHHNNNNNNNNQQQQQQQQ";
+    const auto res_neg = align::exact_smith_waterman(
+        seq_a, unrelated, 0.50f, 0.80f, CoverageMode::Bidirectional, arena);
+    YCLUST_REQUIRE(!res_neg.passed);
+}
+
+void test_aastore_roundtrip() {
+    namespace fs = std::filesystem;
+    const fs::path tmp_fa = fs::temp_directory_path() / "yclust_stage0_test.fa";
+    const fs::path tmp_db = fs::temp_directory_path() / "yclust_stage0_test.aastore";
+    fs::remove_all(tmp_db);
+
+    {
+        std::ofstream ofs(tmp_fa);
+        ofs << ">prot_0 desc0\nACDEFGHIKLMNPQRSTVWY\n"
+            << ">prot_1 desc1\nMKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ\n";
+    }
+
+    aastore::BuildOptions bopts{};
+    bopts.threads = 1;
+    bopts.overwrite = true;
+    const auto stats = aastore::build_fasta(tmp_fa, tmp_db, bopts);
+    YCLUST_REQUIRE(stats.sequences == 2);
+    YCLUST_REQUIRE(stats.residues == 53);
+
+    aastore::StoreOptions sopts{};
+    sopts.preload_bytes = 1024 * 1024;
+    aastore::Store store(tmp_db, sopts);
+    YCLUST_REQUIRE(store.size() == 2);
+    YCLUST_REQUIRE(store.sequence_length(0) == 20);
+    YCLUST_REQUIRE(store.sequence_length(1) == 33);
+
+    const auto batch = store.get({1, 0});
+    YCLUST_REQUIRE(batch.view(0) == "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ");
+    YCLUST_REQUIRE(batch.view(1) == "ACDEFGHIKLMNPQRSTVWY");
+
+    fs::remove(tmp_fa);
+    fs::remove_all(tmp_db);
+}
+
+}  // namespace
+
+int main() {
+    test_types_and_packed_sketch();
+    test_arena();
+    test_simd_seed_and_minhash();
+    test_profiles_and_exact_sw();
+    test_aastore_roundtrip();
+    std::cout << "[PASS] All Stage 0 core, SIMD (" << yclust::simd::isa_name()
+              << "), RabbitAAStore, and Exact-SW tests passed!\n";
+    return 0;
+}

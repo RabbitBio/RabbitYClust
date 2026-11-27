@@ -1,0 +1,30 @@
+# Build directories
+build/
+build-*/
+cmake-build-*/
+compile_commands.json
+
+# Compiled artifacts
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.dylib
+*.exe
+
+# RabbitYClust & AAStore data artifacts
+*.sketch
+*.aastore/
+*.clstr
+*.tsv
+*.fai
+*.idx
+
+# Editor & OS files
+.vscode/
+.idea/
+.cache/
+*.swp
+*~
+.DS_Store

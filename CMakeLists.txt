@@ -1,90 +1,117 @@
-cmake_minimum_required(VERSION 3.0)
+cmake_minimum_required(VERSION 3.16)
 
-project(RabbitYClust)
+project(RabbitYClust VERSION 2.0.0 LANGUAGES CXX)
 
-set(CMAKE_CXX_FLAGS "-std=c++17 -g -O3 -pthread ${CMAKE_CXX_FLAGS}")
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-if(USE_DEBUG)
-	set(CMAKE_CXX_FLAGS "-D DEBUG ${CMAKE_CXX_FLAGS}")
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-if(USE_VERBOSE)
-	set(CMAKE_CXX_FLAGS "-D VERBOSE ${CMAKE_CXX_FLAGS}")
-endif()
+option(YCLUST_MARCH_NATIVE "Optimize for host CPU architecture (-march=native)" ON)
+option(YCLUST_ENABLE_MPI "Enable MPI distributed execution backend" OFF)
+option(YCLUST_ENABLE_CUDA "Enable CUDA GPU batch alignment backend" OFF)
+option(YCLUST_BUILD_TESTS "Build unit tests" ON)
+option(YCLUST_BUILD_BENCHMARKS "Build benchmark and exact SW audit tools" ON)
 
-if(USE_TIMING)
-	set(CMAKE_CXX_FLAGS "-D TIMING ${CMAKE_CXX_FLAGS}")
-endif() 
-
-
+# ---- Dependencies ----
+find_package(Threads REQUIRED)
 find_package(OpenMP REQUIRED)
+find_package(ZLIB REQUIRED)
 
-aux_source_directory(src DIR_SRCS)
-aux_source_directory(src/aahash DIR_SRCS)
-
-add_executable(yclust ${DIR_SRCS})
-
-# 启用线程池
-option(ENABLE_THREAD_POOL "Enable thread pool support" OFF)
-if(ENABLE_THREAD_POOL)
-	message(STATUS "Thread pool enabled")
-	target_compile_definitions(yclust PRIVATE THREAD_POOL)
-endif()
-
-
-# ---- edlib ----
-# 查找 edlib 动态库（通过 -DEDLIB_ROOT 指定或自动查找）
-if(EDLIB_ROOT)
-    set(EDLIB_INCLUDE_DIR ${EDLIB_ROOT}/include)
-    find_library(EDLIB_LIBRARY NAMES edlib libedlib.so PATHS ${EDLIB_ROOT} PATH_SUFFIXES lib lib64 NO_DEFAULT_PATH)
-else()
-    find_path(EDLIB_INCLUDE_DIR edlib.h PATHS /usr/include /usr/local/include)
-    find_library(EDLIB_LIBRARY NAMES edlib libedlib.so PATHS /usr/lib /usr/lib64 /usr/local/lib /usr/local/lib64)
-endif()
-
-if(NOT EDLIB_INCLUDE_DIR OR NOT EDLIB_LIBRARY)
-    message(FATAL_ERROR "edlib not found. Please specify -DEDLIB_ROOT=<path> or install edlib system-wide.")
-else()
-    target_include_directories(yclust PUBLIC ${EDLIB_INCLUDE_DIR})
-    target_link_libraries(yclust PRIVATE ${EDLIB_LIBRARY})
-endif()
-#-------------------
-
-if(LIBCC_ROOT)
-    set(LIBCC_LIB "${LIBCC_ROOT}/lib/libcdhitlib.so")
-    set(LIBCC_INCLUDE_DIR "${LIBCC_ROOT}/include")
-#message(STATUS "Using include path: ${LIBCC_INCLUDE_DIR}")
-#get_filename_component(ABS_PATH ${LIBCC_INCLUDE_DIR} ABSOLUTE)
-#message(STATUS "Absolute path: ${ABS_PATH}")
-    # 检查头文件路径
-    if(NOT EXISTS ${LIBCC_INCLUDE_DIR})
-        message(FATAL_ERROR "cdhit include directory not found: ${LIBCC_INCLUDE_DIR}")
+# Smart TBB discovery (supports both modern oneTBB Config and RHEL8 classic TBB 2018)
+find_package(TBB CONFIG QUIET)
+if(NOT TARGET TBB::tbb)
+    find_path(TBB_INCLUDE_DIR NAMES tbb/tbb.h oneapi/tbb.h)
+    find_library(TBB_LIBRARY NAMES tbb)
+    if(TBB_INCLUDE_DIR AND TBB_LIBRARY)
+        add_library(TBB::tbb UNKNOWN IMPORTED)
+        set_target_properties(TBB::tbb PROPERTIES
+            IMPORTED_LOCATION "${TBB_LIBRARY}"
+            INTERFACE_INCLUDE_DIRECTORIES "${TBB_INCLUDE_DIR}"
+        )
+        message(STATUS "Found classic/system TBB: ${TBB_LIBRARY} (include: ${TBB_INCLUDE_DIR})")
+    else()
+        message(FATAL_ERROR "Intel TBB not found. Please install tbb-devel / libtbb-dev.")
     endif()
-    # 检查库文件
-    if(NOT EXISTS ${LIBCC_LIB})
-        message(FATAL_ERROR "cdhit library not found: ${LIBCC_LIB}")
-    endif()
-    target_include_directories(yclust PRIVATE ${LIBCC_INCLUDE_DIR})
-    target_link_libraries(yclust PRIVATE ${LIBCC_LIB})
-else()
-    message(FATAL_ERROR "Please specify -DLIBCC_ROOT=<path>")
 endif()
 
-# 将 OpenMP 链接到目标
-if(OpenMP_CXX_FOUND)
-    target_link_libraries(yclust PUBLIC z OpenMP::OpenMP_CXX)
-else()
-	target_link_libraries(yclust z)
+# Embedded RabbitAAStore (5-bit compressed protein storage with SIMD & io_uring/pread)
+set(AASTORE_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(AASTORE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(AASTORE_RUN_SMOKE_TESTS OFF CACHE BOOL "" FORCE)
+set(AASTORE_BUILD_PYTHON OFF CACHE BOOL "" FORCE)
+add_subdirectory(thirdparty/RabbitAAStore EXCLUDE_FROM_ALL)
+
+if(YCLUST_ENABLE_MPI)
+    find_package(MPI REQUIRED COMPONENTS CXX)
 endif()
 
-find_package(TBB CONFIG REQUIRED)
-target_link_libraries(yclust PRIVATE TBB::tbb)
-target_link_libraries(yclust PRIVATE atomic)
-target_include_directories(yclust PRIVATE ${CMAKE_SOURCE_DIR}/include)
+if(YCLUST_ENABLE_CUDA)
+    enable_language(CUDA)
+    set(CMAKE_CUDA_STANDARD 17)
+    set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+endif()
 
-option(OPTIMIZE_NATIVE "为本机CPU优化（-march=native）" ON)
+# ---- Common compile flags ----
+add_library(yclust_compile_options INTERFACE)
+target_compile_options(yclust_compile_options INTERFACE
+    $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wno-unused-parameter>
+)
+if(YCLUST_MARCH_NATIVE)
+    target_compile_options(yclust_compile_options INTERFACE
+        $<$<COMPILE_LANGUAGE:CXX>:-march=native>
+    )
+endif()
 
-if(OPTIMIZE_NATIVE)
-  target_compile_options(yclust PRIVATE -march=native)
-  #target_compile_options(bench_main PRIVATE -O3 -DNDEBUG -march=native)
+# ---- Core Library ----
+add_library(yclust_core STATIC
+    src/core/profile.cpp
+)
+target_include_directories(yclust_core
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/include
+)
+find_library(YCLUST_ATOMIC_LIBRARY NAMES atomic)
+
+target_link_libraries(yclust_core
+    PUBLIC
+        aastore::aastore
+        TBB::tbb
+        OpenMP::OpenMP_CXX
+        Threads::Threads
+        ZLIB::ZLIB
+        yclust_compile_options
+)
+if(YCLUST_ATOMIC_LIBRARY)
+    target_link_libraries(yclust_core PUBLIC "${YCLUST_ATOMIC_LIBRARY}")
+endif()
+if(YCLUST_ENABLE_MPI)
+    target_compile_definitions(yclust_core PUBLIC YCLUST_HAS_MPI=1)
+    target_link_libraries(yclust_core PUBLIC MPI::MPI_CXX)
+endif()
+if(YCLUST_ENABLE_CUDA)
+    target_compile_definitions(yclust_core PUBLIC YCLUST_HAS_CUDA=1)
+endif()
+
+# ---- Main CLI Executable ----
+add_executable(yclust src/main.cpp)
+target_link_libraries(yclust PRIVATE yclust_core)
+
+# ---- Exact SW Ground-Truth Auditor & Benchmarks ----
+if(YCLUST_BUILD_BENCHMARKS)
+    add_executable(yclust_audit benchmarks/sw_auditor.cpp)
+    target_link_libraries(yclust_audit PRIVATE yclust_core)
+endif()
+
+# ---- Unit Tests ----
+if(YCLUST_BUILD_TESTS)
+    enable_testing()
+    add_executable(test_stage0 tests/test_stage0.cpp)
+    target_link_libraries(test_stage0 PRIVATE yclust_core)
+    add_test(NAME Stage0CoreAndAuditorTest COMMAND test_stage0)
 endif()
