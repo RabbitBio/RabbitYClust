@@ -35,8 +35,22 @@ constexpr int32_t kGpuNegInf = -100000000;
 constexpr uint32_t kMaxGpuBandHalfWidth = 64;             // Supports band_width up to 64 (width 129)
 constexpr uint32_t kMaxGpuUnbandedLen = 4096;             // Sequences > 4096 aa in unbanded mode fallback to CPU
 constexpr uint32_t kPersistentExactThreads = 8192;        // 8192 concurrent unbanded SW workers per GPU
+constexpr size_t kMaxResidentVramBytes = 12ULL * 1024 * 1024 * 1024;  // Switch to streaming above 12 GiB
 
 __constant__ int8_t c_blosum62[24 * 24];
+
+// Pack BLOSUM62 matrix index (bits 0..4, 0..23) + non-canonical disambiguator tag (bits 5..6 for J/U/O)
+// into a single byte so `(q_raw == t_raw) && ((q_raw & 0x1Fu) < 20)` is 100% bit-for-bit isomorphic
+// to `(qc_upper == tc_upper) && (q_enc < 20)`, cutting host & VRAM sequence footprint in half!
+inline uint8_t pack_aa_byte(unsigned char ch, const SubstitutionMatrix& mat) noexcept {
+    const uint8_t idx = mat.ascii_to_idx[ch];
+    const unsigned char up = static_cast<unsigned char>(ch & ~0x20u);
+    uint8_t tag = 0;
+    if (up == 'J') tag = 0x20u;
+    else if (up == 'U') tag = 0x40u;
+    else if (up == 'O') tag = 0x60u;
+    return static_cast<uint8_t>(idx | tag);
+}
 
 struct __align__(8) GpuCellMeta {
     uint16_t matches;
@@ -97,7 +111,6 @@ __device__ __forceinline__ void dev_finalize_result(int32_t best_score,
 
 // Kernel 1: Band-offset Gotoh Smith-Waterman (`band_width in [1..64]`, ZERO global DP traffic!)
 __global__ void kernel_banded_sw(const uint8_t* __restrict__ d_enc,
-                                 const uint8_t* __restrict__ d_upper,
                                  const uint64_t* __restrict__ d_offsets,
                                  const uint32_t* __restrict__ d_lengths,
                                  const AlignPairTask* __restrict__ d_tasks,
@@ -128,8 +141,6 @@ __global__ void kernel_banded_sw(const uint8_t* __restrict__ d_enc,
 
     const uint8_t* q_enc = d_enc + d_offsets[qid];
     const uint8_t* t_enc = d_enc + d_offsets[tid];
-    const uint8_t* q_up  = d_upper + d_offsets[qid];
-    const uint8_t* t_up  = d_upper + d_offsets[tid];
 
     const uint32_t min_req_cols = (cov_mode == 1)
                                       ? static_cast<uint32_t>(static_cast<float>(min(qlen, tlen)) * min_cov - 1e-3f)
@@ -141,7 +152,6 @@ __global__ void kernel_banded_sw(const uint8_t* __restrict__ d_enc,
     GpuCellMeta H_meta[2 * kMaxGpuBandHalfWidth + 1];
     GpuCellMeta F_meta[2 * kMaxGpuBandHalfWidth + 1];
 
-    // Row i = 0 initialization in band coordinates: j = b - center_diag - bw
     for (int32_t b = 0; b < W; ++b) {
         const int32_t j = b - center_diag - bw;
         if (j >= 0 && j <= tlen) {
@@ -164,8 +174,8 @@ __global__ void kernel_banded_sw(const uint8_t* __restrict__ d_enc,
     GpuCellMeta best_meta{0, 0, 0, 0};
 
     for (int32_t i = 1; i <= qlen; ++i) {
-        const uint8_t qe = q_enc[i - 1];
-        const uint8_t qu = q_up[i - 1];
+        const uint8_t q_raw = q_enc[i - 1];
+        const uint8_t qe = q_raw & 0x1Fu;
         const int8_t* srow = &c_blosum62[static_cast<int>(qe) * 24];
 
         int32_t E = kGpuNegInf;
@@ -193,9 +203,7 @@ __global__ void kernel_banded_sw(const uint8_t* __restrict__ d_enc,
                 continue;
             }
 
-            // 1. Horizontal gap E from (i, j-1) -> index b-1 on current row i (or implicit j=0 border when j==1)
             if (j == 1 && b == 0) {
-                // j-1 == 0 lies just left of band edge b=0: exact border H(i, 0) = 0!
                 E = -gap_open;
                 E_meta = GpuCellMeta{0, 1, static_cast<uint16_t>(i), 0};
             } else if (b > 0 && prev_cur_H > kGpuNegInf / 2) {
@@ -212,7 +220,6 @@ __global__ void kernel_banded_sw(const uint8_t* __restrict__ d_enc,
                 E = kGpuNegInf;
             }
 
-            // 2. Vertical gap F from (i-1, j) -> index b+1 on row i-1
             int32_t cur_F = kGpuNegInf;
             GpuCellMeta cur_F_meta{0, 0, 0, 0};
             if (b + 1 < W && H_band[b + 1] > kGpuNegInf / 2) {
@@ -223,12 +230,11 @@ __global__ void kernel_banded_sw(const uint8_t* __restrict__ d_enc,
                     cur_F_meta = H_meta[b + 1];
                 } else {
                     cur_F = ext_F;
-                    cur_F_meta = F_meta[b + 1];
                 }
+                cur_F_meta = (open_F >= ext_F) ? H_meta[b + 1] : F_meta[b + 1];
                 cur_F_meta.cols += 1;
             }
 
-            // 3. Diagonal from (i-1, j-1) -> index b on row i-1 (or implicit j-1=0 when j==1)
             int32_t prev_diag_H = H_band[b];
             GpuCellMeta diag_meta = H_meta[b];
             if (prev_diag_H <= kGpuNegInf / 2) {
@@ -238,8 +244,9 @@ __global__ void kernel_banded_sw(const uint8_t* __restrict__ d_enc,
                 diag_meta = GpuCellMeta{0, 0, static_cast<uint16_t>(i - 1), static_cast<uint16_t>(j - 1)};
             }
 
-            const uint8_t te = t_enc[j - 1];
-            const bool exact_eq = (qu == t_up[j - 1]) && (qe < 20);
+            const uint8_t t_raw = t_enc[j - 1];
+            const uint8_t te = t_raw & 0x1Fu;
+            const bool exact_eq = (q_raw == t_raw) && (qe < 20);
             const int32_t diag_score = prev_diag_H + static_cast<int32_t>(srow[te]);
             diag_meta.cols += 1;
             if (exact_eq) diag_meta.matches += 1;
@@ -291,7 +298,6 @@ __global__ void kernel_banded_sw(const uint8_t* __restrict__ d_enc,
 
 // Kernel 2: Persistent Grid-Stride Exact Unbanded Gotoh Smith-Waterman (`band_width == 0`, tlen <= 4096)
 __global__ void kernel_exact_unbanded_sw(const uint8_t* __restrict__ d_enc,
-                                         const uint8_t* __restrict__ d_upper,
                                          const uint64_t* __restrict__ d_offsets,
                                          const uint32_t* __restrict__ d_lengths,
                                          const AlignPairTask* __restrict__ d_tasks,
@@ -333,8 +339,6 @@ __global__ void kernel_exact_unbanded_sw(const uint8_t* __restrict__ d_enc,
 
         const uint8_t* q_enc = d_enc + d_offsets[qid];
         const uint8_t* t_enc = d_enc + d_offsets[tid];
-        const uint8_t* q_up  = d_upper + d_offsets[qid];
-        const uint8_t* t_up  = d_upper + d_offsets[tid];
 
         const uint32_t min_req_cols = (cov_mode == 1)
                                           ? static_cast<uint32_t>(static_cast<float>(min(qlen, tlen)) * min_cov - 1e-3f)
@@ -354,8 +358,8 @@ __global__ void kernel_exact_unbanded_sw(const uint8_t* __restrict__ d_enc,
         GpuCellMeta best_meta{0, 0, 0, 0};
 
         for (uint32_t i = 1; i <= qlen; ++i) {
-            const uint8_t qe = q_enc[i - 1];
-            const uint8_t qu = q_up[i - 1];
+            const uint8_t q_raw = q_enc[i - 1];
+            const uint8_t qe = q_raw & 0x1Fu;
             const int8_t* srow = &c_blosum62[static_cast<int>(qe) * 24];
 
             int32_t prev_H_diag = H[0];
@@ -388,8 +392,10 @@ __global__ void kernel_exact_unbanded_sw(const uint8_t* __restrict__ d_enc,
                 }
                 F_meta[j].cols += 1;
 
-                const bool exact_eq = (qu == t_up[j - 1]) && (qe < 20);
-                const int32_t diag_score = prev_H_diag + static_cast<int32_t>(srow[t_enc[j - 1]]);
+                const uint8_t t_raw = t_enc[j - 1];
+                const uint8_t te = t_raw & 0x1Fu;
+                const bool exact_eq = (q_raw == t_raw) && (qe < 20);
+                const int32_t diag_score = prev_H_diag + static_cast<int32_t>(srow[te]);
                 GpuCellMeta diag_meta = prev_meta_diag;
                 if (prev_H_diag == 0) {
                     diag_meta = GpuCellMeta{0, 0, static_cast<uint16_t>(i - 1), static_cast<uint16_t>(j - 1)};
@@ -445,9 +451,10 @@ __global__ void kernel_exact_unbanded_sw(const uint8_t* __restrict__ d_enc,
 struct CudaBatchAligner::GpuContext {
     int device_id = 0;
     uint8_t* d_enc = nullptr;
-    uint8_t* d_upper = nullptr;
     uint64_t* d_offsets = nullptr;
     uint32_t* d_lengths = nullptr;
+    size_t enc_cap = 0;
+    size_t seq_cap = 0;
 
     // Lazily allocated persistent scratch pool for unbanded exact SW
     int32_t* d_H_pool = nullptr;
@@ -460,10 +467,16 @@ struct CudaBatchAligner::GpuContext {
     uint32_t* d_unbanded_idx = nullptr;
     size_t task_cap = 0;
 
+    // Host staging buffers reused across waves in Streaming Mode
+    std::vector<LocalSeqId> wave_ids;
+    std::vector<uint64_t> h_offsets;
+    std::vector<uint32_t> h_lengths;
+    std::vector<uint8_t> h_enc;
+    std::vector<AlignPairTask> remapped_tasks;
+
     ~GpuContext() {
         cudaSetDevice(device_id);
         if (d_enc) cudaFree(d_enc);
-        if (d_upper) cudaFree(d_upper);
         if (d_offsets) cudaFree(d_offsets);
         if (d_lengths) cudaFree(d_lengths);
         if (d_H_pool) cudaFree(d_H_pool);
@@ -488,21 +501,32 @@ CudaBatchAligner::CudaBatchAligner(const SeqProvider& provider,
                                    float min_similarity,
                                    float min_coverage,
                                    CoverageMode cov_mode,
-                                   int max_gpus)
-    : min_similarity_(min_similarity),
+                                   int max_gpus,
+                                   bool force_streaming)
+    : provider_(&provider),
+      min_similarity_(min_similarity),
       min_coverage_(min_coverage),
       cov_mode_(cov_mode) {
     const size_t n = static_cast<size_t>(provider.num_sequences());
     const size_t total_aa = static_cast<size_t>(provider.total_residues());
+    const size_t est_vram = total_aa + n * (sizeof(uint64_t) + sizeof(uint32_t));
 
-    host_offsets_.resize(n);
+    if (force_streaming || est_vram > kMaxResidentVramBytes) {
+        // Zero-OOM Streaming Mode for 100M..1B+ sequences:
+        // Zero full-DB host unpack and <1 GiB VRAM per GPU!
+        streaming_mode_ = true;
+        init_devices(nullptr, nullptr, nullptr, 0, 0, max_gpus, /*streaming=*/true);
+        return;
+    }
+
+    streaming_mode_ = false;
+    std::vector<uint64_t> host_offsets(n);
     host_lengths_.resize(n);
-    host_upper_.resize(total_aa);
     std::vector<uint8_t> host_enc(total_aa);
 
     uint64_t cur_off = 0;
     for (size_t i = 0; i < n; ++i) {
-        host_offsets_[i] = cur_off;
+        host_offsets[i] = cur_off;
         host_lengths_[i] = provider.length(static_cast<LocalSeqId>(i));
         cur_off += host_lengths_[i];
     }
@@ -533,19 +557,17 @@ CudaBatchAligner::CudaBatchAligner(const SeqProvider& provider,
 
             for (size_t k = 0; k < cnt; ++k) {
                 const size_t sid = start + k;
-                const uint64_t off = host_offsets_[sid];
+                const uint64_t off = host_offsets[sid];
                 const std::string_view sv = views[k];
                 for (size_t p = 0; p < sv.size(); ++p) {
-                    const unsigned char ch = static_cast<unsigned char>(sv[p]);
-                    host_enc[off + p] = mat.ascii_to_idx[ch];
-                    host_upper_[off + p] = static_cast<uint8_t>(ch & ~0x20u);
+                    host_enc[off + p] = pack_aa_byte(static_cast<unsigned char>(sv[p]), mat);
                 }
             }
         }
     }
 
-    init_devices(host_enc.data(), host_upper_.data(), host_offsets_.data(),
-                 host_lengths_.data(), n, total_aa, max_gpus);
+    init_devices(host_enc.data(), host_offsets.data(), host_lengths_.data(),
+                 n, total_aa, max_gpus, /*streaming=*/false);
 }
 
 CudaBatchAligner::CudaBatchAligner(const std::vector<std::string>& host_seqs,
@@ -553,45 +575,49 @@ CudaBatchAligner::CudaBatchAligner(const std::vector<std::string>& host_seqs,
                                    float min_coverage,
                                    CoverageMode cov_mode,
                                    int max_gpus)
-    : min_similarity_(min_similarity),
+    : provider_(nullptr),
+      streaming_mode_(false),
+      min_similarity_(min_similarity),
       min_coverage_(min_coverage),
       cov_mode_(cov_mode) {
     const size_t n = host_seqs.size();
-    host_offsets_.resize(n);
+    std::vector<uint64_t> host_offsets(n);
     host_lengths_.resize(n);
     size_t total_aa = 0;
+    bool any_long = false;
     for (size_t i = 0; i < n; ++i) {
-        host_offsets_[i] = total_aa;
+        host_offsets[i] = total_aa;
         host_lengths_[i] = static_cast<uint32_t>(host_seqs[i].size());
         total_aa += host_seqs[i].size();
+        if (host_seqs[i].size() > kMaxGpuUnbandedLen) any_long = true;
+    }
+    if (any_long) {
+        fallback_host_seqs_ = host_seqs;
     }
 
-    host_upper_.resize(total_aa);
     std::vector<uint8_t> host_enc(total_aa);
     const auto& mat = blosum62_matrix();
 
     #pragma omp parallel for schedule(static)
     for (size_t i = 0; i < n; ++i) {
-        const uint64_t off = host_offsets_[i];
+        const uint64_t off = host_offsets[i];
         const std::string& s = host_seqs[i];
         for (size_t p = 0; p < s.size(); ++p) {
-            const unsigned char ch = static_cast<unsigned char>(s[p]);
-            host_enc[off + p] = mat.ascii_to_idx[ch];
-            host_upper_[off + p] = static_cast<uint8_t>(ch & ~0x20u);
+            host_enc[off + p] = pack_aa_byte(static_cast<unsigned char>(s[p]), mat);
         }
     }
 
-    init_devices(host_enc.data(), host_upper_.data(), host_offsets_.data(),
-                 host_lengths_.data(), n, total_aa, max_gpus);
+    init_devices(host_enc.data(), host_offsets.data(), host_lengths_.data(),
+                 n, total_aa, max_gpus, /*streaming=*/false);
 }
 
 void CudaBatchAligner::init_devices(const uint8_t* flat_enc,
-                                    const uint8_t* flat_upper,
                                     const uint64_t* offsets,
                                     const uint32_t* lengths,
                                     size_t num_seqs,
                                     size_t total_bytes,
-                                    int max_gpus) {
+                                    int max_gpus,
+                                    bool streaming) {
     int dev_cnt = available_gpu_count();
     if (dev_cnt <= 0) {
         throw std::runtime_error("CudaBatchAligner requested, but 0 CUDA GPUs were detected");
@@ -604,7 +630,8 @@ void CudaBatchAligner::init_devices(const uint8_t* flat_enc,
 
     cudaDeviceProp prop0{};
     YCLUST_CUDA_CHECK(cudaGetDeviceProperties(&prop0, 0));
-    backend_name_ = std::to_string(num_gpus_) + "x " + prop0.name + " (CUDA)";
+    backend_name_ = std::to_string(num_gpus_) + "x " + prop0.name +
+                    (streaming ? " (CUDA-Streaming)" : " (CUDA)");
 
     gpus_.resize(static_cast<size_t>(num_gpus_));
     #pragma omp parallel for num_threads(num_gpus_)
@@ -612,26 +639,267 @@ void CudaBatchAligner::init_devices(const uint8_t* flat_enc,
         YCLUST_CUDA_CHECK(cudaSetDevice(g));
         auto ctx = std::make_unique<GpuContext>();
         ctx->device_id = g;
-
         YCLUST_CUDA_CHECK(cudaMemcpyToSymbol(c_blosum62, flat_blosum, sizeof(flat_blosum)));
 
-        const size_t alloc_aa = std::max<size_t>(1, total_bytes);
-        const size_t alloc_n  = std::max<size_t>(1, num_seqs);
+        if (!streaming) {
+            const size_t alloc_aa = std::max<size_t>(1, total_bytes);
+            const size_t alloc_n  = std::max<size_t>(1, num_seqs);
+            ctx->enc_cap = alloc_aa;
+            ctx->seq_cap = alloc_n;
 
-        YCLUST_CUDA_CHECK(cudaMalloc(&ctx->d_enc, alloc_aa));
-        YCLUST_CUDA_CHECK(cudaMalloc(&ctx->d_upper, alloc_aa));
-        YCLUST_CUDA_CHECK(cudaMalloc(&ctx->d_offsets, alloc_n * sizeof(uint64_t)));
-        YCLUST_CUDA_CHECK(cudaMalloc(&ctx->d_lengths, alloc_n * sizeof(uint32_t)));
+            YCLUST_CUDA_CHECK(cudaMalloc(&ctx->d_enc, alloc_aa));
+            YCLUST_CUDA_CHECK(cudaMalloc(&ctx->d_offsets, alloc_n * sizeof(uint64_t)));
+            YCLUST_CUDA_CHECK(cudaMalloc(&ctx->d_lengths, alloc_n * sizeof(uint32_t)));
 
-        if (total_bytes > 0) {
-            YCLUST_CUDA_CHECK(cudaMemcpy(ctx->d_enc, flat_enc, total_bytes, cudaMemcpyHostToDevice));
-            YCLUST_CUDA_CHECK(cudaMemcpy(ctx->d_upper, flat_upper, total_bytes, cudaMemcpyHostToDevice));
-        }
-        if (num_seqs > 0) {
-            YCLUST_CUDA_CHECK(cudaMemcpy(ctx->d_offsets, offsets, num_seqs * sizeof(uint64_t), cudaMemcpyHostToDevice));
-            YCLUST_CUDA_CHECK(cudaMemcpy(ctx->d_lengths, lengths, num_seqs * sizeof(uint32_t), cudaMemcpyHostToDevice));
+            if (total_bytes > 0) {
+                YCLUST_CUDA_CHECK(cudaMemcpy(ctx->d_enc, flat_enc, total_bytes, cudaMemcpyHostToDevice));
+            }
+            if (num_seqs > 0) {
+                YCLUST_CUDA_CHECK(cudaMemcpy(ctx->d_offsets, offsets, num_seqs * sizeof(uint64_t), cudaMemcpyHostToDevice));
+                YCLUST_CUDA_CHECK(cudaMemcpy(ctx->d_lengths, lengths, num_seqs * sizeof(uint32_t), cudaMemcpyHostToDevice));
+            }
         }
         gpus_[static_cast<size_t>(g)] = std::move(ctx);
+    }
+}
+
+void CudaBatchAligner::align_batch_streaming(const AlignPairTask* tasks,
+                                             AlignPairResult* results,
+                                             size_t count) {
+    if (count == 0 || provider_ == nullptr) return;
+
+    constexpr size_t kTasksPerGpuWave = 524288;
+    const int active_gpus = (count < 4096) ? 1 : num_gpus_;
+    const size_t wave_stride = kTasksPerGpuWave * static_cast<size_t>(active_gpus);
+    const auto& mat = blosum62_matrix();
+    const uint8_t cmode = static_cast<uint8_t>(cov_mode_);
+
+    std::vector<size_t> cpu_fallback_indices;
+
+    for (size_t wave_base = 0; wave_base < count; wave_base += wave_stride) {
+        const size_t wave_n = std::min<size_t>(wave_stride, count - wave_base);
+
+        // Step 1: Per-GPU unique sequence compaction & task ID remapping
+        #pragma omp parallel num_threads(active_gpus)
+        {
+            const int g = omp_get_thread_num();
+            const size_t s_begin = wave_base + (wave_n * static_cast<size_t>(g)) / static_cast<size_t>(active_gpus);
+            const size_t s_end   = wave_base + (wave_n * static_cast<size_t>(g + 1)) / static_cast<size_t>(active_gpus);
+            const size_t s_n     = s_end - s_begin;
+            auto& ctx = *gpus_[static_cast<size_t>(g)];
+
+            ctx.wave_ids.clear();
+            ctx.remapped_tasks.resize(s_n);
+            if (s_n > 0) {
+                ctx.wave_ids.reserve(s_n * 2);
+                for (size_t k = 0; k < s_n; ++k) {
+                    const AlignPairTask& t = tasks[s_begin + k];
+                    const uint32_t tlen = provider_->length(t.target_id);
+                    const bool gpu_ok = (t.band_width == 0)
+                                            ? (tlen <= kMaxGpuUnbandedLen)
+                                            : (t.band_width <= kMaxGpuBandHalfWidth);
+                    if (gpu_ok) {
+                        ctx.wave_ids.push_back(t.query_id);
+                        ctx.wave_ids.push_back(t.target_id);
+                    }
+                }
+                std::sort(ctx.wave_ids.begin(), ctx.wave_ids.end());
+                ctx.wave_ids.erase(std::unique(ctx.wave_ids.begin(), ctx.wave_ids.end()), ctx.wave_ids.end());
+
+                const size_t u_cnt = ctx.wave_ids.size();
+                ctx.h_offsets.resize(u_cnt);
+                ctx.h_lengths.resize(u_cnt);
+                uint64_t cur_off = 0;
+                for (size_t u = 0; u < u_cnt; ++u) {
+                    const uint32_t len = provider_->length(ctx.wave_ids[u]);
+                    ctx.h_offsets[u] = cur_off;
+                    ctx.h_lengths[u] = len;
+                    cur_off += len;
+                }
+                ctx.h_enc.resize(static_cast<size_t>(cur_off));
+            }
+        }
+
+        // Step 2: Parallel 64-core sorted 5-bit decode & 1-byte packing across all active GPU shards
+        for (int g = 0; g < active_gpus; ++g) {
+            auto& ctx = *gpus_[static_cast<size_t>(g)];
+            const size_t u_cnt = ctx.wave_ids.size();
+            if (u_cnt == 0) continue;
+
+            constexpr size_t kDecBatch = 4096;
+            const size_t num_b = (u_cnt + kDecBatch - 1) / kDecBatch;
+            #pragma omp parallel
+            {
+                ScratchArena arena(4ULL * 1024 * 1024);
+                std::vector<aastore::SequenceId> scratch;
+                std::vector<std::string_view> views(kDecBatch);
+
+                #pragma omp for schedule(dynamic, 1)
+                for (size_t b = 0; b < num_b; ++b) {
+                    const size_t start = b * kDecBatch;
+                    const size_t cnt = std::min<size_t>(kDecBatch, u_cnt - start);
+                    arena.reset();
+                    size_t bytes = 0;
+                    for (size_t k = 0; k < cnt; ++k) bytes += ctx.h_lengths[start + k];
+                    arena.ensure_capacity(bytes + cnt * sizeof(char*) + 65536);
+                    provider_->fetch_into_arena(
+                        ctx.wave_ids.data() + start, cnt, arena, views.data(), scratch, /*input_sorted=*/true);
+
+                    for (size_t k = 0; k < cnt; ++k) {
+                        const uint64_t off = ctx.h_offsets[start + k];
+                        const std::string_view sv = views[k];
+                        for (size_t p = 0; p < sv.size(); ++p) {
+                            ctx.h_enc[off + p] = pack_aa_byte(static_cast<unsigned char>(sv[p]), mat);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step 3: Remap task IDs, upload compact wave buffers to each GPU, and execute SW kernels
+        #pragma omp parallel num_threads(active_gpus)
+        {
+            const int g = omp_get_thread_num();
+            const size_t s_begin = wave_base + (wave_n * static_cast<size_t>(g)) / static_cast<size_t>(active_gpus);
+            const size_t s_end   = wave_base + (wave_n * static_cast<size_t>(g + 1)) / static_cast<size_t>(active_gpus);
+            const size_t s_n     = s_end - s_begin;
+
+            if (s_n > 0) {
+                auto& ctx = *gpus_[static_cast<size_t>(g)];
+                YCLUST_CUDA_CHECK(cudaSetDevice(ctx.device_id));
+
+                std::vector<uint32_t> unbanded_local;
+                std::vector<size_t> local_fallbacks;
+                bool has_banded = false;
+
+                for (size_t k = 0; k < s_n; ++k) {
+                    AlignPairTask t = tasks[s_begin + k];
+                    const uint32_t tlen = provider_->length(t.target_id);
+                    const bool gpu_ok = (t.band_width == 0)
+                                            ? (tlen <= kMaxGpuUnbandedLen)
+                                            : (t.band_width <= kMaxGpuBandHalfWidth);
+                    if (!gpu_ok) {
+                        // Sentinel band_width so kernel_banded_sw ignores this slot
+                        t.band_width = kMaxGpuBandHalfWidth + 1;
+                        ctx.remapped_tasks[k] = t;
+                        local_fallbacks.push_back(s_begin + k);
+                        continue;
+                    }
+                    t.query_id = static_cast<uint32_t>(
+                        std::lower_bound(ctx.wave_ids.begin(), ctx.wave_ids.end(), t.query_id) - ctx.wave_ids.begin());
+                    t.target_id = static_cast<uint32_t>(
+                        std::lower_bound(ctx.wave_ids.begin(), ctx.wave_ids.end(), t.target_id) - ctx.wave_ids.begin());
+                    ctx.remapped_tasks[k] = t;
+                    if (t.band_width == 0) {
+                        unbanded_local.push_back(static_cast<uint32_t>(k));
+                    } else {
+                        has_banded = true;
+                    }
+                }
+
+                const size_t u_cnt = ctx.wave_ids.size();
+                const size_t enc_bytes = ctx.h_enc.size();
+                if (u_cnt > 0) {
+                    if (ctx.enc_cap < std::max<size_t>(1, enc_bytes)) {
+                        if (ctx.d_enc) cudaFree(ctx.d_enc);
+                        ctx.enc_cap = std::max<size_t>(enc_bytes + (enc_bytes >> 2), 64ULL * 1024 * 1024);
+                        YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_enc, ctx.enc_cap));
+                    }
+                    if (ctx.seq_cap < u_cnt) {
+                        if (ctx.d_offsets) cudaFree(ctx.d_offsets);
+                        if (ctx.d_lengths) cudaFree(ctx.d_lengths);
+                        ctx.seq_cap = std::max<size_t>(u_cnt + (u_cnt >> 2), 65536);
+                        YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_offsets, ctx.seq_cap * sizeof(uint64_t)));
+                        YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_lengths, ctx.seq_cap * sizeof(uint32_t)));
+                    }
+                    if (ctx.task_cap < s_n) {
+                        if (ctx.d_tasks) cudaFree(ctx.d_tasks);
+                        if (ctx.d_results) cudaFree(ctx.d_results);
+                        if (ctx.d_unbanded_idx) cudaFree(ctx.d_unbanded_idx);
+                        ctx.task_cap = std::max<size_t>(s_n, 65536);
+                        YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_tasks, ctx.task_cap * sizeof(AlignPairTask)));
+                        YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_results, ctx.task_cap * sizeof(AlignPairResult)));
+                        YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_unbanded_idx, ctx.task_cap * sizeof(uint32_t)));
+                    }
+
+                    if (enc_bytes > 0) {
+                        YCLUST_CUDA_CHECK(cudaMemcpy(ctx.d_enc, ctx.h_enc.data(), enc_bytes, cudaMemcpyHostToDevice));
+                    }
+                    YCLUST_CUDA_CHECK(cudaMemcpy(ctx.d_offsets, ctx.h_offsets.data(), u_cnt * sizeof(uint64_t), cudaMemcpyHostToDevice));
+                    YCLUST_CUDA_CHECK(cudaMemcpy(ctx.d_lengths, ctx.h_lengths.data(), u_cnt * sizeof(uint32_t), cudaMemcpyHostToDevice));
+                    YCLUST_CUDA_CHECK(cudaMemcpy(ctx.d_tasks, ctx.remapped_tasks.data(), s_n * sizeof(AlignPairTask), cudaMemcpyHostToDevice));
+
+                    if (has_banded) {
+                        const uint32_t threads = 128;
+                        const uint32_t blocks = static_cast<uint32_t>((s_n + threads - 1) / threads);
+                        kernel_banded_sw<<<blocks, threads>>>(
+                            ctx.d_enc, ctx.d_offsets, ctx.d_lengths,
+                            ctx.d_tasks, ctx.d_results, s_n,
+                            min_similarity_, min_coverage_, cmode);
+                        YCLUST_CUDA_CHECK(cudaGetLastError());
+                    }
+
+                    if (!unbanded_local.empty()) {
+                        if (!ctx.d_H_pool) {
+                            const size_t pool_elems = static_cast<size_t>(kPersistentExactThreads) * (kMaxGpuUnbandedLen + 1);
+                            YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_H_pool, pool_elems * sizeof(int32_t)));
+                            YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_F_pool, pool_elems * sizeof(int32_t)));
+                            YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_Hm_pool, pool_elems * sizeof(GpuCellMeta)));
+                            YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_Fm_pool, pool_elems * sizeof(GpuCellMeta)));
+                        }
+                        YCLUST_CUDA_CHECK(cudaMemcpy(
+                            ctx.d_unbanded_idx, unbanded_local.data(),
+                            unbanded_local.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+                        const uint32_t threads = 128;
+                        const uint32_t blocks = kPersistentExactThreads / threads;
+                        kernel_exact_unbanded_sw<<<blocks, threads>>>(
+                            ctx.d_enc, ctx.d_offsets, ctx.d_lengths,
+                            ctx.d_tasks, ctx.d_unbanded_idx, unbanded_local.size(),
+                            ctx.d_H_pool, ctx.d_F_pool, ctx.d_Hm_pool, ctx.d_Fm_pool,
+                            ctx.d_results, min_similarity_, min_coverage_, cmode);
+                        YCLUST_CUDA_CHECK(cudaGetLastError());
+                    }
+
+                    YCLUST_CUDA_CHECK(cudaDeviceSynchronize());
+                    YCLUST_CUDA_CHECK(cudaMemcpy(
+                        results + s_begin, ctx.d_results, s_n * sizeof(AlignPairResult), cudaMemcpyDeviceToHost));
+                }
+
+                if (!local_fallbacks.empty()) {
+                    #pragma omp critical
+                    {
+                        cpu_fallback_indices.insert(
+                            cpu_fallback_indices.end(), local_fallbacks.begin(), local_fallbacks.end());
+                    }
+                }
+            }
+        }
+    }
+
+    if (!cpu_fallback_indices.empty()) {
+        #pragma omp parallel
+        {
+            ScratchArena arena(8ULL * 1024 * 1024);
+            std::vector<aastore::SequenceId> id_sc;
+            #pragma omp for schedule(dynamic, 1)
+            for (size_t idx = 0; idx < cpu_fallback_indices.size(); ++idx) {
+                const size_t k = cpu_fallback_indices[idx];
+                const AlignPairTask& t = tasks[k];
+                arena.reset();
+                arena.ensure_capacity(provider_->length(t.query_id) + provider_->length(t.target_id) + 65536);
+                LocalSeqId pids[2] = {t.query_id, t.target_id};
+                std::string_view pviews[2];
+                provider_->fetch_into_arena(pids, 2, arena, pviews, id_sc, false);
+                if (t.band_width == 0) {
+                    results[k] = align::exact_smith_waterman(
+                        pviews[0], pviews[1], min_similarity_, min_coverage_, cov_mode_, arena);
+                } else {
+                    results[k] = align::banded_smith_waterman(
+                        pviews[0], pviews[1], t.diag_hint, t.band_width,
+                        min_similarity_, min_coverage_, cov_mode_, arena);
+                }
+            }
+        }
     }
 }
 
@@ -639,6 +907,10 @@ void CudaBatchAligner::align_batch(const AlignPairTask* tasks,
                                    AlignPairResult* results,
                                    size_t count) {
     if (count == 0) return;
+    if (streaming_mode_) {
+        align_batch_streaming(tasks, results, count);
+        return;
+    }
 
     const int active_gpus = (count < 4096) ? 1 : num_gpus_;
     std::vector<size_t> cpu_fallback_indices;
@@ -692,7 +964,7 @@ void CudaBatchAligner::align_batch(const AlignPairTask* tasks,
                 const uint32_t threads = 128;
                 const uint32_t blocks = static_cast<uint32_t>((chunk_n + threads - 1) / threads);
                 kernel_banded_sw<<<blocks, threads>>>(
-                    ctx.d_enc, ctx.d_upper, ctx.d_offsets, ctx.d_lengths,
+                    ctx.d_enc, ctx.d_offsets, ctx.d_lengths,
                     ctx.d_tasks, ctx.d_results, chunk_n,
                     min_similarity_, min_coverage_, cmode);
                 YCLUST_CUDA_CHECK(cudaGetLastError());
@@ -713,7 +985,7 @@ void CudaBatchAligner::align_batch(const AlignPairTask* tasks,
                 const uint32_t threads = 128;
                 const uint32_t blocks = kPersistentExactThreads / threads;
                 kernel_exact_unbanded_sw<<<blocks, threads>>>(
-                    ctx.d_enc, ctx.d_upper, ctx.d_offsets, ctx.d_lengths,
+                    ctx.d_enc, ctx.d_offsets, ctx.d_lengths,
                     ctx.d_tasks, ctx.d_unbanded_idx, unbanded_local.size(),
                     ctx.d_H_pool, ctx.d_F_pool, ctx.d_Hm_pool, ctx.d_Fm_pool,
                     ctx.d_results, min_similarity_, min_coverage_, cmode);
@@ -734,21 +1006,28 @@ void CudaBatchAligner::align_batch(const AlignPairTask* tasks,
         }
     }
 
-    // Handle any rare >4096-aa unbanded tasks on CPU OpenMP
     if (!cpu_fallback_indices.empty()) {
         #pragma omp parallel
         {
             ScratchArena arena(8ULL * 1024 * 1024);
+            std::vector<aastore::SequenceId> id_sc;
             #pragma omp for schedule(dynamic, 1)
             for (size_t idx = 0; idx < cpu_fallback_indices.size(); ++idx) {
                 const size_t k = cpu_fallback_indices[idx];
                 const AlignPairTask& t = tasks[k];
-                const std::string_view qv(
-                    reinterpret_cast<const char*>(host_upper_.data() + host_offsets_[t.query_id]),
-                    host_lengths_[t.query_id]);
-                const std::string_view tv(
-                    reinterpret_cast<const char*>(host_upper_.data() + host_offsets_[t.target_id]),
-                    host_lengths_[t.target_id]);
+                arena.reset();
+                std::string_view qv, tv;
+                LocalSeqId pids[2] = {t.query_id, t.target_id};
+                std::string_view pviews[2];
+                if (provider_ != nullptr) {
+                    arena.ensure_capacity(provider_->length(t.query_id) + provider_->length(t.target_id) + 65536);
+                    provider_->fetch_into_arena(pids, 2, arena, pviews, id_sc, false);
+                    qv = pviews[0];
+                    tv = pviews[1];
+                } else {
+                    qv = fallback_host_seqs_[t.query_id];
+                    tv = fallback_host_seqs_[t.target_id];
+                }
                 if (t.band_width == 0) {
                     results[k] = align::exact_smith_waterman(
                         qv, tv, min_similarity_, min_coverage_, cov_mode_, arena);

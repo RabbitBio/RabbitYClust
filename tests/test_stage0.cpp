@@ -217,6 +217,25 @@ void test_aastore_roundtrip() {
     YCLUST_REQUIRE(batch.view(0) == "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ");
     YCLUST_REQUIRE(batch.view(1) == "ACDEFGHIKLMNPQRSTVWY");
 
+#ifdef YCLUST_HAS_CUDA
+    if (yclust::CudaBatchAligner::available_gpu_count() > 0) {
+        yclust::SeqProvider prov(tmp_db, yclust::SeqProviderOptions{4 * 1024 * 1024, 1, false});
+        yclust::CudaBatchAligner stream_gpu(
+            prov, 0.90f, 0.80f, yclust::CoverageMode::Bidirectional, 0, /*force_streaming=*/true);
+        YCLUST_REQUIRE(stream_gpu.is_streaming());
+        std::vector<yclust::AlignPairTask> stasks = {
+            yclust::AlignPairTask{0, 0, 0, 16},
+            yclust::AlignPairTask{0, 1, 0, 16},
+            yclust::AlignPairTask{1, 1, 0, 0}
+        };
+        std::vector<yclust::AlignPairResult> sres(stasks.size());
+        stream_gpu.align_batch(stasks.data(), sres.data(), stasks.size());
+        YCLUST_REQUIRE(sres[0].passed && sres[0].matches == 20);
+        YCLUST_REQUIRE(!sres[1].passed);
+        YCLUST_REQUIRE(sres[2].passed && sres[2].matches == 33);
+    }
+#endif
+
     fs::remove(tmp_fa);
     fs::remove_all(tmp_db);
 }

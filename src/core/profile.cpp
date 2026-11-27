@@ -300,20 +300,20 @@ void SimilarityProfile::configure_adaptive_schedule(uint64_t active_sequences,
     const double len_bits = (has_length_keying && cov_mode != CoverageMode::TargetShort) ? 2.8 : 0.0;
 
     if (similarity >= 0.75f) {
-        // High/upper-medium identity (20-AA contiguous k-mer): target background occupancy <= 0.15
-        const double req_bits = std::max(28.0, std::log2(std::max(1024.0, static_cast<double>(active_sequences) / 0.15)) - len_bits);
-        const uint8_t k_opt = static_cast<uint8_t>(std::clamp<int>(
-            static_cast<int>(std::ceil(req_bits / h2)), 8, 10));
+        // High/upper-medium identity (20-AA contiguous k-mer):
+        // Scale k from 8 -> 9 (>= 20M) -> 10 (>= 80M, s>=0.85) so 100M..600M NR buckets stay compact!
+        uint8_t k_opt = 8;
+        if (active_sequences >= 80000000ULL && similarity >= 0.85f) {
+            k_opt = 10;
+        } else if (active_sequences >= 20000000ULL) {
+            k_opt = 9;
+        }
         apply_seed_override(k_opt, 20);
         return;
     }
 
     // Medium/twilight homology (0.50 .. 0.75) in 15-class balanced alphabet:
     // Keep collision buckets small as N scales from 10^5 -> 10^9:
-    // - eff_N < 250k  : 8 complementary w=6 spaced seeds
-    // - 250k .. 4M    : 8 complementary w=7 spaced seeds (prevents w=6 bucket bloat at million scale!)
-    // - 4M .. 50M     : coarse-to-fine w=8 (Blocks 0..3) -> w=7 (Blocks 4..7)
-    // - >= 50M        : 8 complementary w=8 spaced seeds
     const double entropy_inflate = std::pow(2.0, std::max(0.0, (3.50 - h2) * 6.0));
     const double eff_n = static_cast<double>(active_sequences) * entropy_inflate *
                          (len_bits > 0.0 ? 1.0 : 4.0);
@@ -326,8 +326,23 @@ void SimilarityProfile::configure_adaptive_schedule(uint64_t active_sequences,
         apply_seed_override(7, 15);
         return;
     }
-    // For multi-million to billion-scale datasets (e.g., nr_10m, nr-2024), maintain 8 complementary
-    // weight-8 spaced seeds across all blocks so collision buckets never bloat in later rounds!
+    if (eff_n >= 45000000.0) {
+        // At >= 45M active centroids (e.g., 100M..600M NR), interleave 4 w=9 patterns (15^9 = 38.4B keys)
+        // with 4 w=8 patterns (15^8 = 2.56B keys) to keep buckets tiny while maintaining full recall!
+        constexpr uint16_t kMix9[4] = {0b011101101111u, 0b011110110111u, 0b111010110111u, 0b110110110111u};
+        constexpr uint16_t kMix8[4] = {0b001110110111u, 0b011011010111u, 0b110101101101u, 0b101101101011u};
+        seed_span = 12;
+        seed_weight = 9;
+        num_seed_patterns = 8;
+        seed_pattern_bits = kMix9[0];
+        for (int b = 0; b < 4; ++b) {
+            block_seed_plans[b]     = simd::make_seed_extract_plan(kMix9[b], 12);
+            block_seed_plans[b + 4] = simd::make_seed_extract_plan(kMix8[b], 12);
+        }
+        seed_plan = simd::make_seed_extract_plan(seed_pattern_bits, seed_span);
+        return;
+    }
+    // For 2.5M .. 45M active sequences (e.g., nr_10m), maintain 8 complementary w=8 spaced seeds
     apply_seed_override(8, 15);
 }
 
