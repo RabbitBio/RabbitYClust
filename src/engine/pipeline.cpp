@@ -223,7 +223,8 @@ void execute_single_pass(const SeqProvider& provider,
     sort_entries.reserve(static_cast<size_t>(sub_n));
     std::vector<RangeSpan> collision_buckets;
 
-    AnchorEdgeValidator validator(prof, provider);
+    NegativePairCache neg_cache(22);  // 4M lock-free slots = 32 MiB cross-round negative pair cache
+    AnchorEdgeValidator validator(prof, provider, &neg_cache);
     uint64_t prev_components = sub_n;
     uint32_t stalled_streak = 0;
     const uint32_t min_rounds_before_stop = (prof.similarity >= 0.80f) ? 8u : 16u;
@@ -354,6 +355,7 @@ void execute_single_pass(const SeqProvider& provider,
                       << ", same_root_skip=" << round_vst.buckets_same_root_skipped
                       << ", meta_prune=" << round_vst.buckets_meta_pruned
                       << ", diag_ok=" << round_vst.pairs_diag_accepted
+                      << ", neg_hit=" << round_vst.pairs_neg_cache_skipped
                       << ", dp=" << round_vst.pairs_banded_dp
                       << ", merged=" << newly_merged
                       << " -> components=" << cur_components
