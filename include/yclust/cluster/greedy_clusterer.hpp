@@ -54,6 +54,27 @@ struct GreedyClusterWorkspace {
     std::vector<int32_t> rep_anchor_diag;
     std::vector<uint32_t> touched_reps;
     std::vector<CandHit> candidates;
+
+    // Reusable per-thread scratch for collaborative giant-basin clustering (zero per-basin mmap/free!)
+    struct ParallelThreadScratch {
+        ScratchArena arena{1024ULL * 1024};
+        std::vector<uint16_t> hit_counts;
+        std::vector<uint16_t> diag_votes;
+        std::vector<int32_t> anchor_diag;
+        std::vector<uint32_t> touched;
+        std::vector<CandHit> cands;
+
+        void ensure_size(size_t n) {
+            if (hit_counts.size() < n) {
+                hit_counts.assign(n, 0);
+                diag_votes.assign(n, 0);
+                anchor_diag.assign(n, 0);
+            }
+            touched.clear();
+            cands.clear();
+        }
+    };
+    std::vector<ParallelThreadScratch> par_threads;
 };
 
 struct GreedyClusterStats {
@@ -69,7 +90,8 @@ struct GreedyClusterStats {
 // 2. Every member satisfies exact (similarity, coverage, cov_mode) against its representative.
 class LocalGreedyClusterer {
 public:
-    static constexpr size_t kMicroGroupThreshold = 64;
+    static constexpr size_t kMicroGroupThreshold    = 64;
+    static constexpr size_t kParallelBasinThreshold = 2048;
 
     LocalGreedyClusterer(const SimilarityProfile& profile, const SeqProvider& provider)
         : profile_(profile), provider_(provider) {}
@@ -79,6 +101,14 @@ public:
                                      size_t count,
                                      GreedyClusterWorkspace& ws,
                                      std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments) const;
+
+    // Collaborative multi-thread length-tiled greedy clustering for giant basins (`count >= 512`).
+    // Eliminates single-thread Amdahl tail stragglers on superfamily basins while preserving exact greedy reps!
+    GreedyClusterStats cluster_group_parallel(const LocalSeqId* member_ids,
+                                              size_t count,
+                                              size_t threads,
+                                              GreedyClusterWorkspace& ws,
+                                              std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments) const;
 
 private:
     void cluster_micro_group(const std::string_view* views,

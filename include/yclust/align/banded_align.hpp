@@ -366,10 +366,12 @@ inline AlignPairResult banded_smith_waterman(std::string_view query,
     arena.rewind(cp);
 
     // 2-Tier Adaptive Band Escalation for s < 0.80:
-    // If narrow-band DP found strong local BLOSUM62 homology (`best_score >= 70`, E < 1e-12)
-    // yet failed coverage because a large domain linker / loop indel (> bw) hit the band wall,
-    // automatically re-align once with wide band `bw_wide` (affects <1% of pairs, rescues large indels!).
-    if (!res.passed && min_similarity < 0.80f && best_score >= 70 && bw < 96) {
+    // Only escalate when narrow-band DP aligned at least 1/3 of required span with strong proportional
+    // homology score (true homolog split by a >36-aa indel), avoiding 6x wide-band DP on short domain hits!
+    const int32_t esc_min_score = std::max<int32_t>(90, static_cast<int32_t>(min_req_matches) * 2);
+    if (!res.passed && min_similarity < 0.80f && bw < 96 &&
+        best_score >= esc_min_score &&
+        static_cast<uint32_t>(res.q_aligned_span) * 3u >= min_req_cols) {
         const uint16_t bw_wide = static_cast<uint16_t>(
             std::min<int32_t>(192, std::max<int32_t>(96, std::max(qlen, tlen) / 4)));
         return banded_smith_waterman(

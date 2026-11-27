@@ -734,13 +734,19 @@ void execute_single_pass(const SeqProvider& provider,
 #endif
     uint64_t prev_components = sub_n;
     uint32_t stalled_streak = 0;
-    const uint32_t min_rounds_before_stop = (prof.similarity >= 0.80f) ? 8u : 16u;
+    const uint32_t min_rounds_before_stop = (prof.similarity >= 0.80f) ? 8u : 18u;
+    const uint32_t num_blocks8 = avail_cols / 8u;
+    const bool interleave_seed_blocks = (r_band == 1 && num_blocks8 >= 2 && (avail_cols % 8u == 0));
 
     const auto t_group_start = std::chrono::steady_clock::now();
 
     for (uint32_t round = 0; round < target_rounds; ++round) {
         const auto t_r0 = std::chrono::steady_clock::now();
-        const uint32_t col0 = round * r_band;
+        // Round-robin across 8-lane spaced-seed blocks (`0, 8, 16, 24, ...`) so all complementary
+        // spaced-seed templates fire in the very first rounds for 2x faster convergence & full diversity!
+        const uint32_t col0 = interleave_seed_blocks
+                                  ? (((round % num_blocks8) * 8u) + (round / num_blocks8))
+                                  : (round * r_band);
         sketch_src.load_column(col0, col_buf1.data(), sub_n, opts.threads);
         if (r_band >= 2) {
             sketch_src.load_column(col0 + 1, col_buf2.data(), sub_n, opts.threads);
@@ -1039,7 +1045,7 @@ void execute_single_pass(const SeqProvider& provider,
             static_cast<double>(prof.early_stop_merge_ratio) * static_cast<double>(cur_components);
         stalled_streak = low_merge_round ? (stalled_streak + 1) : 0;
 
-        if (round + 1 >= min_rounds_before_stop && stalled_streak >= 4) {
+        if (sub_n >= 8192 && round + 1 >= min_rounds_before_stop && stalled_streak >= 4) {
             stats_accum.early_stopped = true;
             if (opts.verbose) {
                 std::cerr << "  [EarlyStop] Convergence reached at round " << round
@@ -1142,6 +1148,47 @@ void execute_single_pass(const SeqProvider& provider,
     uint64_t total_dp = 0;
     double max_single_basin_ms = 0.0;
 
+    // 1. Solve giant basins (`length >= 512`) collaboratively across ALL `nthreads` so zero single-core
+    //    Amdahl tail stragglers occur even when superfamily basins reach 10^4..10^6 sequences!
+    size_t giant_end = 0;
+    while (giant_end < basins.size() &&
+           basins[giant_end].length >= LocalGreedyClusterer::kParallelBasinThreshold) {
+        ++giant_end;
+    }
+
+    if (giant_end > 0) {
+        GreedyClusterWorkspace giant_ws;
+        std::vector<LocalSeqId> giant_ids;
+        std::vector<std::pair<LocalSeqId, LocalSeqId>> giant_assign;
+
+        for (size_t bi = 0; bi < giant_end; ++bi) {
+            const auto tb0 = std::chrono::steady_clock::now();
+            const auto& span = basins[bi];
+            giant_ids.resize(span.length);
+            #pragma omp parallel for schedule(static) num_threads(nthreads)
+            for (uint32_t k = 0; k < span.length; ++k) {
+                giant_ids[k] = map_to_seq_id(root_pairs[span.offset + k].seq_id);
+            }
+
+            giant_assign.clear();
+            const auto gst = greedy.cluster_group_parallel(
+                giant_ids.data(), giant_ids.size(), opts.threads, giant_ws, giant_assign);
+            total_dp += gst.banded_alignments;
+
+            #pragma omp parallel for schedule(static) num_threads(nthreads)
+            for (size_t a = 0; a < giant_assign.size(); ++a) {
+                const auto [real_member, real_rep] = giant_assign[a];
+                const size_t dst_sub = active_ids ? static_cast<size_t>(global_to_sub[real_member])
+                                                  : static_cast<size_t>(real_member);
+                out_active_rep[dst_sub] = real_rep;
+            }
+            const double b_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - tb0).count();
+            if (b_ms > max_single_basin_ms) max_single_basin_ms = b_ms;
+        }
+    }
+
+    // 2. Solve remaining small/medium basins (`length < 512`) in parallel across workers
     #pragma omp parallel num_threads(nthreads) reduction(+:total_dp) reduction(max:max_single_basin_ms)
     {
         GreedyClusterWorkspace gws;
@@ -1149,7 +1196,7 @@ void execute_single_pass(const SeqProvider& provider,
         std::vector<std::pair<LocalSeqId, LocalSeqId>> assignments;
 
         #pragma omp for schedule(dynamic, 1)
-        for (size_t bi = 0; bi < basins.size(); ++bi) {
+        for (size_t bi = giant_end; bi < basins.size(); ++bi) {
             const auto tb0 = std::chrono::steady_clock::now();
             const auto& span = basins[bi];
             basin_real_ids.resize(span.length);

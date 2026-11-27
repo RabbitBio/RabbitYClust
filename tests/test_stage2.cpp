@@ -182,6 +182,13 @@ void test_paralog_bucket_and_greedy_clusterer() {
     YCLUST_REQUIRE(gst.output_clusters == 2);
     YCLUST_REQUIRE(assignments.size() == 800);
 
+    // Verify multi-thread collaborative giant-basin solver produces exact identical assignments!
+    std::vector<std::pair<yclust::LocalSeqId, yclust::LocalSeqId>> assignments_par;
+    const auto gst_par = greedy.cluster_group_parallel(
+        mixed_group.data(), mixed_group.size(), 4, gws, assignments_par);
+    YCLUST_REQUIRE(gst_par.output_clusters == 2);
+    YCLUST_REQUIRE(assignments_par == assignments);
+
     // Also test micro-group path (size 20: 10 from A + 10 from B) -> must also output exact 2 clusters!
     std::vector<yclust::LocalSeqId> micro_group;
     for (uint32_t i = 0; i < 10; ++i) micro_group.push_back(i);
