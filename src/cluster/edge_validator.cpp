@@ -158,10 +158,10 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
                 ++st.validated_edges;
                 const LocalSeqId merged_from = ws.local_roots[j];
                 const LocalSeqId merged_to   = ws.local_roots[i];
-                for (size_t k = i + 1; k < m; ++k) {
+                for (size_t k = 0; k < m; ++k) {
                     if (ws.local_roots[k] == merged_from) {
                         ws.local_roots[k] = merged_to;
-                        ws.settled[k] = 1;
+                        if (k > i) ws.settled[k] = 1;
                     }
                 }
             }
@@ -273,10 +273,10 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
                 ++st.validated_edges;
                 const LocalSeqId merged_from = ws.local_roots[j];
                 const LocalSeqId merged_to   = ws.local_roots[i];
-                for (size_t k = i + 1; k < m; ++k) {
+                for (size_t k = 0; k < m; ++k) {
                     if (ws.local_roots[k] == merged_from) {
                         ws.local_roots[k] = merged_to;
-                        ws.settled[k] = 1;
+                        if (k > i) ws.settled[k] = 1;
                     }
                 }
             }
@@ -411,10 +411,10 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
                 ++st.validated_edges;
                 const LocalSeqId merged_from = ws.local_roots[j];
                 const LocalSeqId merged_to   = ws.local_roots[i];
-                for (size_t k = i + 1; k < m; ++k) {
+                for (size_t k = 0; k < m; ++k) {
                     if (ws.local_roots[k] == merged_from) {
                         ws.local_roots[k] = merged_to;
-                        ws.settled[k] = 1;
+                        if (k > i) ws.settled[k] = 1;
                     }
                 }
             }
