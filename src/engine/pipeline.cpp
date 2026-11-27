@@ -756,7 +756,7 @@ void execute_single_pass(const SeqProvider& provider,
         // Multiplies collision-free hash space ~25x on large datasets with 100% 2D Pigeonhole
         // recall guarantee across each 4-round phase cycle `(round & 1, (round >> 1) & 1)`!
         const bool use_length_key = (prof.cov_mode != CoverageMode::TargetShort && prof.coverage >= 0.50f);
-        const bool use_rel_pos_key = (use_length_key && sub_n >= 250000 && r_band == 1);
+        const bool use_rel_pos_key = (use_length_key && prof.coverage >= 0.75f && sub_n >= 250000 && r_band == 1);
         const double half_log_bin = use_length_key ? -std::log(static_cast<double>(prof.coverage)) : 1.0;
         const double full_log_bin = 2.0 * half_log_bin;
         const double round_log_phase = (round & 1u) ? half_log_bin : 0.0;
