@@ -69,10 +69,10 @@ void fill_alphabet_20(uint8_t (&lut)[256]) noexcept {
     }
 }
 
-// 13-class conserved biochemical equivalence alphabet for s in [0.50, 0.75):
-// 0:A, 1:C, 2:{D,E}, 3:{F,Y}, 4:G, 5:H, 6:{I,L,V}, 7:{K,R}, 8:M, 9:{N,Q}, 10:P, 11:{S,T}, 12:W
-// Ambiguous X/B/Z/J/U/O/*/- remain kInvalidResidue so k-mers containing them are cleanly skipped.
-void fill_alphabet_13(uint8_t (&lut)[256]) noexcept {
+// 12-class BLOSUM62 biochemical equivalence alphabet for s in [0.50, 0.75):
+// 0:A, 1:C, 2:{D,E}, 3:{F,Y}, 4:G, 5:H, 6:{I,L,V,M}, 7:{K,R}, 8:{N,Q}, 9:P, 10:{S,T}, 11:W
+// Captures all major positive BLOSUM62 substitution groups while skipping X/B/Z/J/U/O.
+void fill_alphabet_12(uint8_t (&lut)[256]) noexcept {
     std::fill(std::begin(lut), std::end(lut), kInvalidResidue);
     auto set_pair = [&](char c, uint8_t cls) {
         const auto u = static_cast<unsigned char>(c);
@@ -85,13 +85,12 @@ void fill_alphabet_13(uint8_t (&lut)[256]) noexcept {
     set_pair('F', 3); set_pair('Y', 3);
     set_pair('G', 4);
     set_pair('H', 5);
-    set_pair('I', 6); set_pair('L', 6); set_pair('V', 6);
+    set_pair('I', 6); set_pair('L', 6); set_pair('V', 6); set_pair('M', 6);
     set_pair('K', 7); set_pair('R', 7);
-    set_pair('M', 8);
-    set_pair('N', 9); set_pair('Q', 9);
-    set_pair('P', 10);
-    set_pair('S', 11); set_pair('T', 11);
-    set_pair('W', 12);
+    set_pair('N', 8); set_pair('Q', 8);
+    set_pair('P', 9);
+    set_pair('S', 10); set_pair('T', 10);
+    set_pair('W', 11);
 }
 
 }  // namespace
@@ -110,18 +109,18 @@ SimilarityProfile SimilarityProfile::from_similarity(float similarity,
     p.cov_mode = mode;
 
     if (p.similarity >= 0.85f) {
-        // High-identity regime (e.g., NR90, UniRef90)
+        // High-identity regime (e.g., NR90, UniRef90): 8-mer in 20-AA gives 20^8 = 2.56e10 hash space
         fill_alphabet_20(p.alphabet_lut);
         p.alphabet_size = 20;
-        p.seed_span = 9;
-        p.seed_weight = 9;
-        p.seed_pattern_bits = 0x01FFu;  // 111111111 (contiguous 9-mer: 20^9 = 5.12e11 space)
+        p.seed_span = 8;
+        p.seed_weight = 8;
+        p.seed_pattern_bits = 0x00FFu;  // 11111111 (contiguous 8-mer)
         p.num_hashes = 16;
         p.hashes_per_band = 1;
-        p.max_indel_ratio = std::max(0.05f, 1.05f * (1.0f - p.similarity));
-        p.band_width = 12;
+        p.max_indel_ratio = std::max(0.08f, 1.20f * (1.0f - p.similarity));
+        p.band_width = 16;
         p.ungapped_accept_identity = std::min(0.99f, p.similarity + 0.02f);
-        p.ungapped_reject_blosum_per_100aa = 120;
+        p.ungapped_reject_blosum_per_100aa = 35;
         p.enable_micro_core_prepass = false;
     } else if (p.similarity >= 0.75f) {
         // Upper-medium identity regime (0.75 .. 0.85)
@@ -139,18 +138,32 @@ SimilarityProfile SimilarityProfile::from_similarity(float similarity,
         p.enable_micro_core_prepass = false;
     } else {
         // Medium / family-level homology regime (0.50 .. 0.75, e.g., UniRef50, MGnify families)
-        fill_alphabet_13(p.alphabet_lut);
-        p.alphabet_size = 13;
-        // Weight-9, Span-12 high-sensitivity spaced seed: 111011010111 (13^9 = 1.06e10 space)
+        fill_alphabet_12(p.alphabet_lut);
+        p.alphabet_size = 12;
+        // 6 complementary weight-8 spaced seeds across max span 12 (12^8 = 4.3e8 hash space per seed!)
         p.seed_span = 12;
-        p.seed_weight = 9;
-        p.seed_pattern_bits = 0b111011010111u;
+        p.seed_weight = 8;
+        p.num_seed_patterns = 6;
+        p.seed_pattern_bits = 0b110101101101u;
+        constexpr uint16_t kComplementarySeeds[8] = {
+            0b001110110111u,  // span 10, weight 8: 1110110111
+            0b011011010111u,  // span 11, weight 8: 11011010111
+            0b011101011011u,  // span 11, weight 8: 11101011011
+            0b110101101101u,  // span 12, weight 8: 110101101101
+            0b101101101011u,  // span 12, weight 8: 101101101011
+            0b110101011011u,  // span 12, weight 8: 110101011011
+            0b101110101101u,  // span 12, weight 8: 101110101101
+            0b110011011011u   // span 12, weight 8: 110011011011
+        };
+        for (int b = 0; b < 8; ++b) {
+            p.block_seed_plans[b] = simd::make_seed_extract_plan(kComplementarySeeds[b], p.seed_span);
+        }
         p.num_hashes = (p.similarity >= 0.60f) ? 32 : 48;
         p.hashes_per_band = 1;
         p.max_indel_ratio = 0.30f;
         p.band_width = (p.similarity >= 0.60f) ? 28 : 36;
         p.ungapped_accept_identity = p.similarity + 0.05f;
-        p.ungapped_reject_blosum_per_100aa = 35;
+        p.ungapped_reject_blosum_per_100aa = 30;
         // Automatically collapse >=0.92 near-identical redundancy first to eliminate 100k-copy blowups
         p.enable_micro_core_prepass = true;
         p.micro_core_similarity = 0.92f;
@@ -158,6 +171,11 @@ SimilarityProfile SimilarityProfile::from_similarity(float similarity,
     }
 
     p.seed_plan = simd::make_seed_extract_plan(p.seed_pattern_bits, p.seed_span);
+    if (p.num_seed_patterns <= 1) {
+        for (int b = 0; b < 8; ++b) {
+            p.block_seed_plans[b] = p.seed_plan;
+        }
+    }
     return p;
 }
 

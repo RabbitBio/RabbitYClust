@@ -1,0 +1,166 @@
+#include "aastore/store.hpp"
+#include "yclust/align/exact_sw.hpp"
+#include "yclust/core/arena.hpp"
+#include "yclust/engine/pipeline.hpp"
+#include "yclust/store/seq_provider.hpp"
+
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <numeric>
+#include <random>
+#include <string>
+#include <vector>
+
+#define YCLUST_REQUIRE(cond)                                                               \
+    do {                                                                                   \
+        if (!(cond)) {                                                                     \
+            std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << ": " #cond << "\n";   \
+            std::abort();                                                                  \
+        }                                                                                  \
+    } while (0)
+
+namespace {
+
+std::string random_protein(size_t len, std::mt19937_64& rng) {
+    constexpr const char* kAA = "ACDEFGHIKLMNPQRSTVWY";
+    std::string s(len, 'A');
+    for (size_t i = 0; i < len; ++i) s[i] = kAA[rng() % 20];
+    return s;
+}
+
+// Conservative substitution helper (mimics evolutionary homology at ~55-65% identity!)
+std::string evolve_homolog(const std::string& ancestor, double mut_prob, std::mt19937_64& rng) {
+    // Conservative substitution groups matching biological evolution
+    constexpr const char* kGroups[] = {
+        "ILVM", "DE", "KR", "FY", "ST", "NQ", "AG"
+    };
+    std::string out = ancestor;
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    for (size_t i = 0; i < out.size(); ++i) {
+        if (u(rng) < mut_prob) {
+            bool replaced = false;
+            for (const char* g : kGroups) {
+                std::string_view gv(g);
+                if (gv.find(out[i]) != std::string_view::npos && gv.size() > 1) {
+                    char next_c = gv[rng() % gv.size()];
+                    if (next_c == out[i]) next_c = gv[(gv.find(out[i]) + 1) % gv.size()];
+                    out[i] = next_c;
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) {
+                constexpr const char* kAA = "ACDEFGHIKLMNPQRSTVWY";
+                out[i] = kAA[rng() % 20];
+            }
+        }
+    }
+    return out;
+}
+
+void test_end_to_end_90_and_50_cascade() {
+    namespace fs = std::filesystem;
+    const fs::path tmp_fa = fs::temp_directory_path() / "yclust_stage3_e2e.fa";
+    const fs::path tmp_db = fs::temp_directory_path() / "yclust_stage3_e2e.aastore";
+    const fs::path tmp_tsv = fs::temp_directory_path() / "yclust_stage3_e2e.tsv";
+    fs::remove_all(tmp_db);
+
+    std::mt19937_64 rng(77777);
+    std::vector<std::string> seqs;
+
+    // Generate 15 distinct protein superfamilies.
+    // Inside each superfamily: 2 divergent subfamilies (~62% identical to each other via conservative
+    // evolution), and 10 near-identical copies (~96% identical) per subfamily = 300 sequences + 20 singletons = 320!
+    for (int fam = 0; fam < 15; ++fam) {
+        const std::string anc = random_protein(260 + (fam % 5) * 10, rng);
+        const std::string sub1 = evolve_homolog(anc, 0.20, rng);
+        const std::string sub2 = evolve_homolog(anc, 0.22, rng);
+
+        for (int copy = 0; copy < 10; ++copy) {
+            seqs.push_back(evolve_homolog(sub1, 0.03, rng));
+        }
+        for (int copy = 0; copy < 10; ++copy) {
+            seqs.push_back(evolve_homolog(sub2, 0.03, rng));
+        }
+    }
+    for (int s = 0; s < 20; ++s) {
+        seqs.push_back(random_protein(220 + s * 3, rng));
+    }
+
+    {
+        std::ofstream ofs(tmp_fa);
+        for (size_t i = 0; i < seqs.size(); ++i) {
+            ofs << ">prot_" << i << "\n" << seqs[i] << "\n";
+        }
+    }
+
+    aastore::BuildOptions bopts{};
+    bopts.threads = 2;
+    bopts.overwrite = true;
+    aastore::build_fasta(tmp_fa, tmp_db, bopts);
+
+    yclust::SeqProvider provider(tmp_db, yclust::SeqProviderOptions{64 * 1024 * 1024, 4, true});
+
+    // 1. Test s = 0.90 clustering: should recover ~30 subfamilies + 20 singletons = 50 clusters!
+    yclust::PipelineOptions opts90{};
+    opts90.similarity = 0.90f;
+    opts90.coverage = 0.80f;
+    opts90.threads = 4;
+    opts90.verbose = false;
+
+    std::vector<yclust::LocalSeqId> rep90;
+    const auto st90 = yclust::ClusteringPipeline::run_end_to_end(provider, opts90, rep90);
+    std::cout << "[Stage3] s=0.90 clusters=" << st90.total_clusters << " (expected ~50)\n";
+    YCLUST_REQUIRE(st90.total_clusters >= 48 && st90.total_clusters <= 54);
+
+    // Audit 100% of non-singleton assignments with exact Smith-Waterman!
+    yclust::ScratchArena arena(2 * 1024 * 1024);
+    for (size_t i = 0; i < seqs.size(); ++i) {
+        if (rep90[i] != i) {
+            const auto sw = yclust::align::exact_smith_waterman(
+                seqs[i], seqs[rep90[i]], 0.90f, 0.80f, yclust::CoverageMode::Bidirectional, arena);
+            YCLUST_REQUIRE(sw.passed);
+        }
+    }
+
+    // 2. Test s = 0.50 clustering (automatically triggers 0.92 micro-core prepass -> 0.50 spaced-seed pass!):
+    // Should merge the 2 divergent subfamilies of each superfamily -> ~15 superfamilies + 20 singletons = 35 clusters!
+    yclust::PipelineOptions opts50{};
+    opts50.similarity = 0.50f;
+    opts50.coverage = 0.80f;
+    opts50.threads = 4;
+    opts50.verbose = false;
+
+    std::vector<yclust::LocalSeqId> rep50;
+    const auto st50 = yclust::ClusteringPipeline::run_end_to_end(provider, opts50, rep50);
+    std::cout << "[Stage3] s=0.50 cascade clusters=" << st50.total_clusters << " (expected ~35)\n";
+    YCLUST_REQUIRE(st50.total_clusters >= 33 && st50.total_clusters <= 40);
+
+    // Verify 100% purity of s=0.50 output via exact Smith-Waterman!
+    for (size_t i = 0; i < seqs.size(); ++i) {
+        if (rep50[i] != i) {
+            const auto sw = yclust::align::exact_smith_waterman(
+                seqs[i], seqs[rep50[i]], 0.50f, 0.80f, yclust::CoverageMode::Bidirectional, arena);
+            YCLUST_REQUIRE(sw.passed);
+        }
+    }
+
+    // Test TSV output writer
+    yclust::ClusteringPipeline::write_cluster_tsv(
+        provider, rep50, tmp_tsv, yclust::OutputFormat::YClustMemberRep, 2);
+    YCLUST_REQUIRE(fs::file_size(tmp_tsv) > 1000);
+
+    fs::remove(tmp_fa);
+    fs::remove(tmp_tsv);
+    fs::remove_all(tmp_db);
+}
+
+}  // namespace
+
+int main() {
+    test_end_to_end_90_and_50_cascade();
+    std::cout << "[PASS] All Stage 3 end-to-end 0.90 and 0.50 self-cascade clustering tests passed with 100% SW purity!\n";
+    return 0;
+}

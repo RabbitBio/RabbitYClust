@@ -116,7 +116,8 @@ void test_profiles_and_exact_sw() {
     YCLUST_REQUIRE(p90.alphabet_lut[static_cast<unsigned char>('X')] == kInvalidResidue);
 
     const auto p50 = SimilarityProfile::from_similarity(0.50f, 0.80f);
-    YCLUST_REQUIRE(p50.alphabet_size == 13);
+    YCLUST_REQUIRE(p50.alphabet_size == 12);
+    YCLUST_REQUIRE(p50.num_seed_patterns == 6);
     YCLUST_REQUIRE(p50.enable_micro_core_prepass);
     // Biochemical equivalence checks: I == L == V, K == R, D == E
     YCLUST_REQUIRE(p50.alphabet_lut[static_cast<unsigned char>('I')] ==

@@ -55,8 +55,10 @@ bool KHFSketcher::sketch_sequence(std::string_view seq, PackedSketch* out_packed
     const size_t len = seq.size();
     const char* data = seq.data();
 
-    // Template-like split on `bl != nullptr` avoids checking pointer inside every residue iteration!
-    if (!bl) {
+    const bool single_pattern = (profile_.num_seed_patterns <= 1);
+
+    // Template-like split on `bl != nullptr` and `single_pattern` avoids inner-loop branches!
+    if (!bl && single_pattern) {
         for (size_t i = 0; i < len; ++i) {
             const uint8_t code = lut[static_cast<unsigned char>(data[i])];
             if (__builtin_expect(code == kInvalidResidue, 0)) {
@@ -90,13 +92,17 @@ bool KHFSketcher::sketch_sequence(std::string_view seq, PackedSketch* out_packed
             rolling_window = (rolling_window << 5) | code;
             ++valid_run;
             if (valid_run >= span) {
-                const uint64_t seed_code = simd::extract_seed_code(rolling_window, seed_plan);
-                if (bl->contains(seed_code)) continue;
+                if (bl) {
+                    const uint64_t bl_code = simd::extract_seed_code(rolling_window, seed_plan);
+                    if (bl->contains(bl_code)) continue;
+                }
                 const size_t start_pos = i + 1 - span;
                 const uint16_t pos16 = (start_pos >= PackedSketch::kPosOverflow)
                                            ? PackedSketch::kPosOverflow
                                            : static_cast<uint16_t>(start_pos);
                 for (uint32_t b = 0; b < num_blocks8_; ++b) {
+                    const uint64_t seed_code = simd::extract_seed_code(
+                        rolling_window, profile_.block_seed_plans[b & 7u]);
                     simd::update_minhash_block8(
                         seed_code, pos16, lane_seeds_ + (b * 8), min_lanes + (b * 8));
                 }

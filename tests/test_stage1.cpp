@@ -47,7 +47,7 @@ void test_provider_sketcher_and_columnar_io() {
     }
     {
         std::ofstream ofs(tmp_bl);
-        ofs << "# blacklist test\n" << base_seq.substr(0, 9) << "\t99999\n";
+        ofs << "# blacklist test\n" << base_seq.substr(0, 8) << "\t99999\n";
     }
 
     aastore::BuildOptions bopts{};

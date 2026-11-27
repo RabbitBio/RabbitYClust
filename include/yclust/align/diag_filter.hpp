@@ -133,12 +133,28 @@ inline DiagEvalResult evaluate_anchor_diagonal(std::string_view query,
     }
     out.max_hsp_blosum = max_score;
 
-    // Adaptive HSP cutoff: require biological extension beyond a lone accidental seed hit
-    const int32_t min_len = std::min(qlen, tlen);
-    const int32_t scaled_req = (min_len * static_cast<int32_t>(profile.ungapped_reject_blosum_per_100aa)) / 100;
-    const int32_t hsp_cutoff = std::clamp<int32_t>(scaled_req, 42, (profile.similarity >= 0.85f) ? 85 : 55);
+    // Also probe +/-1 and +/-2 shifted diagonals with 3-ns AVX-512 exact-match count so a 1-2 aa
+    // indel right next to a terminal seed anchor is immediately detected!
+    uint32_t best_shifted_matches = matches;
+    for (int32_t shift : {-2, -1, 1, 2}) {
+        const int32_t sd = diag + shift;
+        const int32_t sq = (sd >= 0) ? sd : 0;
+        const int32_t st = (sd >= 0) ? 0 : -sd;
+        if (sq < qlen && st < tlen) {
+            const int32_t so = std::min(qlen - sq, tlen - st);
+            if (so > 0) {
+                const uint32_t sm = count_exact_matches_simd(
+                    query.data() + sq, target.data() + st, static_cast<size_t>(so));
+                if (sm > best_shifted_matches) best_shifted_matches = sm;
+            }
+        }
+    }
+    const float best_shifted_ratio = static_cast<float>(best_shifted_matches) / static_cast<float>(u_overlap);
 
-    if (max_score >= hsp_cutoff) {
+    // Adaptive HSP cutoff: preserve near-terminal indels while rejecting lone random k-mer noise
+    const int32_t hsp_cutoff = (profile.similarity >= 0.85f) ? 45 : 36;
+
+    if (max_score >= hsp_cutoff || best_shifted_ratio >= profile.similarity * 0.65f) {
         out.decision = DiagDecision::NeedBandedDp;
     } else {
         out.decision = DiagDecision::Reject;

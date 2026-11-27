@@ -3,6 +3,7 @@
 #include "yclust/core/profile.hpp"
 #include "yclust/core/simd.hpp"
 #include "yclust/core/types.hpp"
+#include "yclust/engine/pipeline.hpp"
 #include "yclust/sketch/khf_sketcher.hpp"
 #include "yclust/sketch/kmer_blacklist.hpp"
 #include "yclust/store/seq_provider.hpp"
@@ -14,6 +15,7 @@
 #include <iostream>
 #include <string>
 #include <thread>
+#include <vector>
 
 int main(int argc, char* argv[]) {
     CLI::App app{"RabbitYClust v2.0.0 — Ultra-scalable high-sensitivity protein clustering"};
@@ -71,9 +73,73 @@ int main(int argc, char* argv[]) {
     sub_sketch->add_option("--memory-limit", sketch_mem_gib, "Max sequence preload budget in GiB (default 32)");
     sub_sketch->add_option("-t,--threads", sketch_threads, "Number of worker threads");
 
-    // ---- Placeholders for Stage 2-3 subcommands ----
+    // ---- Subcommand: cluster (Stream from .aastore + .sketch on disk) ----
+    std::string cl_db;
+    std::string cl_sketch;
+    std::string cl_out;
+    float cl_sim = 0.90f;
+    float cl_cov = 0.80f;
+    int cl_cov_mode = 0;
+    uint32_t cl_m_override = 0;
+    uint32_t cl_r_override = 0;
+    double cl_mem_gib = 32.0;
+    size_t cl_threads = hw_threads;
+    bool cl_no_edge_val = false;
+    bool cl_no_final = false;
+    bool cl_mmseqs_fmt = false;
+
     auto* sub_cluster = app.add_subcommand("cluster", "Run percolation-controlled streaming LSH clustering");
-    auto* sub_easy = app.add_subcommand("easy-cluster", "End-to-end FASTA -> makedb -> sketch -> cluster pipeline");
+    sub_cluster->add_option("-i,--input,-d,--db", cl_db, "Input .aastore database directory")->required();
+    sub_cluster->add_option("-S,--sketch", cl_sketch, "Input .sketch file path")->required();
+    sub_cluster->add_option("-o,--output", cl_out, "Output cluster TSV path")->required();
+    sub_cluster->add_option("-s,--similarity", cl_sim, "Target similarity in [0.50, 0.99] (default 0.90)");
+    sub_cluster->add_option("--cov", cl_cov, "Target alignment coverage in [0.10, 1.00] (default 0.80)");
+    sub_cluster->add_option("--cov-mode", cl_cov_mode, "Coverage mode: 0=bidirectional, 1=short, 2=rep");
+    sub_cluster->add_option("-m,--num-hashes", cl_m_override, "Max hash columns to stream (0 = all in sketch)");
+    sub_cluster->add_option("-r,--band-size", cl_r_override, "Hashes per band R (default 1)");
+    sub_cluster->add_option("--memory-limit", cl_mem_gib, "Max sequence preload budget in GiB (default 32)");
+    sub_cluster->add_option("-t,--threads", cl_threads, "Number of worker threads");
+    sub_cluster->add_flag("--no-edge-validate", cl_no_edge_val, "Disable per-round bad-edge breaking");
+    sub_cluster->add_flag("-f,--no-final-cluster", cl_no_final, "Disable Phase 4 intra-basin greedy refinement");
+    sub_cluster->add_flag("--mmseqs-tsv", cl_mmseqs_fmt, "Output `<rep>\\t<member>` order instead of `<member>\\t<rep>`");
+
+    // ---- Subcommand: easy-cluster (One-shot FASTA or .aastore -> cluster TSV) ----
+    std::string ez_in;
+    std::string ez_out;
+    std::string ez_tmp_dir;
+    std::string ez_blacklist;
+    float ez_sim = 0.90f;
+    float ez_cov = 0.80f;
+    int ez_cov_mode = 0;
+    uint32_t ez_min_len = 11;
+    uint32_t ez_m_override = 0;
+    uint32_t ez_r_override = 0;
+    double ez_mem_gib = 32.0;
+    size_t ez_threads = hw_threads;
+    bool ez_no_edge_val = false;
+    bool ez_no_final = false;
+    bool ez_no_cascade = false;
+    bool ez_mmseqs_fmt = false;
+    bool ez_keep_db = false;
+
+    auto* sub_easy = app.add_subcommand("easy-cluster", "End-to-end FASTA/.aastore -> sketch -> cluster pipeline");
+    sub_easy->add_option("-i,--input", ez_in, "Input FASTA file OR prebuilt .aastore directory")->required();
+    sub_easy->add_option("-o,--output", ez_out, "Output cluster TSV path")->required();
+    sub_easy->add_option("--tmp-dir", ez_tmp_dir, "Temporary directory if building .aastore from FASTA");
+    sub_easy->add_option("-s,--similarity", ez_sim, "Target similarity in [0.50, 0.99] (default 0.90)");
+    sub_easy->add_option("--cov", ez_cov, "Target alignment coverage in [0.10, 1.00] (default 0.80)");
+    sub_easy->add_option("--cov-mode", ez_cov_mode, "Coverage mode: 0=bidirectional, 1=short, 2=rep");
+    sub_easy->add_option("--min-len", ez_min_len, "Minimum sequence length (default 11)");
+    sub_easy->add_option("-m,--num-hashes", ez_m_override, "Override hash count M (0 = profile auto)");
+    sub_easy->add_option("-r,--band-size", ez_r_override, "Hashes per band R (default 1)");
+    sub_easy->add_option("-b,--blacklist", ez_blacklist, "Optional high-frequency k-mer blacklist file");
+    sub_easy->add_option("--memory-limit", ez_mem_gib, "Max sequence preload budget in GiB (default 32)");
+    sub_easy->add_option("-t,--threads", ez_threads, "Number of worker threads");
+    sub_easy->add_flag("--no-edge-validate", ez_no_edge_val, "Disable per-round bad-edge breaking");
+    sub_easy->add_flag("-f,--no-final-cluster", ez_no_final, "Disable Phase 4 intra-basin greedy refinement");
+    sub_easy->add_flag("--no-cascade", ez_no_cascade, "Disable automatic 0.92 micro-core prepass for s < 0.75");
+    sub_easy->add_flag("--mmseqs-tsv", ez_mmseqs_fmt, "Output `<rep>\\t<member>` order instead of `<member>\\t<rep>`");
+    sub_easy->add_flag("--keep-db", ez_keep_db, "Keep generated .aastore directory when input is FASTA");
 
     CLI11_PARSE(app, argc, argv);
 
@@ -133,7 +199,6 @@ int main(int argc, char* argv[]) {
         yclust::SeqProviderOptions sp_opts{};
         sp_opts.memory_limit_bytes = static_cast<uint64_t>(std::max(0.0, sketch_mem_gib) * 1024.0 * 1024.0 * 1024.0);
         sp_opts.io_threads = sketch_threads;
-        sp_opts.preload_names = false;
 
         const auto t_open = std::chrono::steady_clock::now();
         yclust::SeqProvider provider(sketch_db, sp_opts);
@@ -176,8 +241,113 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
-    if (*sub_cluster || *sub_easy) {
-        std::cerr << "[RabbitYClust v2.0] Stage 1 sketching ready; cluster kernels land in Stages 2-3.\n";
+    if (*sub_cluster) {
+        const auto mode = static_cast<yclust::CoverageMode>(std::clamp(cl_cov_mode, 0, 2));
+        yclust::SeqProviderOptions sp_opts{};
+        sp_opts.memory_limit_bytes = static_cast<uint64_t>(std::max(0.0, cl_mem_gib) * 1024.0 * 1024.0 * 1024.0);
+        sp_opts.io_threads = cl_threads;
+        sp_opts.preload_names = true;
+
+        yclust::SeqProvider provider(cl_db, sp_opts);
+
+        yclust::PipelineOptions popts{};
+        popts.similarity = cl_sim;
+        popts.coverage = cl_cov;
+        popts.cov_mode = mode;
+        popts.max_rounds_override = cl_m_override;
+        popts.hashes_per_band_override = cl_r_override;
+        popts.threads = cl_threads;
+        popts.memory_limit_bytes = sp_opts.memory_limit_bytes;
+        popts.enable_edge_validation = !cl_no_edge_val;
+        popts.enable_final_clustering = !cl_no_final;
+        popts.output_format = cl_mmseqs_fmt ? yclust::OutputFormat::MmseqsRepMember
+                                            : yclust::OutputFormat::YClustMemberRep;
+
+        std::vector<yclust::LocalSeqId> rep_of;
+        auto stats = yclust::ClusteringPipeline::run_from_sketch_file(provider, cl_sketch, popts, rep_of);
+        stats.output_seconds = yclust::ClusteringPipeline::write_cluster_tsv(
+            provider, rep_of, cl_out, popts.output_format, cl_threads);
+
+        std::cerr << "================ RabbitYClust v2 Summary ================\n"
+                  << "Total Sequences      : " << stats.total_sequences << "\n"
+                  << "Total Clusters       : " << stats.total_clusters << " (singletons: "
+                  << stats.singleton_clusters << ", max_size: " << stats.largest_cluster_size << ")\n"
+                  << "Grouping Time        : " << std::fixed << std::setprecision(3) << stats.grouping_seconds << " s\n"
+                  << "Final Cluster Time   : " << stats.final_cluster_seconds << " s\n"
+                  << "Output Write Time    : " << stats.output_seconds << " s\n"
+                  << "=========================================================\n";
+        return 0;
+    }
+
+    if (*sub_easy) {
+        namespace fs = std::filesystem;
+        const auto t_wall0 = std::chrono::steady_clock::now();
+        const bool input_is_db = fs::is_directory(ez_in);
+        fs::path db_path = ez_in;
+        bool created_temp_db = false;
+
+        if (!input_is_db) {
+            const fs::path base_tmp = ez_tmp_dir.empty() ? fs::path(ez_out).parent_path() : fs::path(ez_tmp_dir);
+            db_path = (base_tmp.empty() ? fs::current_path() : base_tmp) /
+                      (fs::path(ez_out).filename().string() + ".tmp.aastore");
+            aastore::BuildOptions bopts{};
+            bopts.threads = ez_threads;
+            bopts.overwrite = true;
+            bopts.write_names = true;
+            bopts.write_descriptions = false;
+            const auto t_db0 = std::chrono::steady_clock::now();
+            const auto bstats = aastore::build_fasta(ez_in, db_path, bopts);
+            const double db_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_db0).count();
+            std::cerr << "[easy-cluster] Built 5-bit AAStore (" << bstats.sequences << " seqs, "
+                      << std::fixed << std::setprecision(1) << (bstats.packed_bytes / (1024.0 * 1024.0))
+                      << " MiB) in " << std::setprecision(3) << db_sec << " s\n";
+            created_temp_db = true;
+        }
+
+        const auto mode = static_cast<yclust::CoverageMode>(std::clamp(ez_cov_mode, 0, 2));
+        yclust::SeqProviderOptions sp_opts{};
+        sp_opts.memory_limit_bytes = static_cast<uint64_t>(std::max(0.0, ez_mem_gib) * 1024.0 * 1024.0 * 1024.0);
+        sp_opts.io_threads = ez_threads;
+        sp_opts.preload_names = true;
+
+        yclust::SeqProvider provider(db_path, sp_opts);
+
+        yclust::PipelineOptions popts{};
+        popts.similarity = ez_sim;
+        popts.coverage = ez_cov;
+        popts.cov_mode = mode;
+        popts.min_seq_len = ez_min_len;
+        popts.max_rounds_override = ez_m_override;
+        popts.hashes_per_band_override = ez_r_override;
+        popts.threads = ez_threads;
+        popts.memory_limit_bytes = sp_opts.memory_limit_bytes;
+        popts.enable_edge_validation = !ez_no_edge_val;
+        popts.enable_final_clustering = !ez_no_final;
+        popts.allow_micro_core_cascade = !ez_no_cascade;
+        popts.blacklist_path = ez_blacklist;
+        popts.output_format = ez_mmseqs_fmt ? yclust::OutputFormat::MmseqsRepMember
+                                            : yclust::OutputFormat::YClustMemberRep;
+
+        std::vector<yclust::LocalSeqId> rep_of;
+        auto stats = yclust::ClusteringPipeline::run_end_to_end(provider, popts, rep_of);
+        stats.output_seconds = yclust::ClusteringPipeline::write_cluster_tsv(
+            provider, rep_of, ez_out, popts.output_format, ez_threads);
+
+        if (created_temp_db && !ez_keep_db) {
+            fs::remove_all(db_path);
+        }
+
+        const double wall_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_wall0).count();
+        std::cerr << "================ RabbitYClust v2 Summary ================\n"
+                  << "Total Sequences      : " << stats.total_sequences << "\n"
+                  << "Total Clusters       : " << stats.total_clusters << " (singletons: "
+                  << stats.singleton_clusters << ", max_size: " << stats.largest_cluster_size << ")\n"
+                  << "SIMD Sketch Time     : " << std::fixed << std::setprecision(3) << stats.sketch_seconds << " s\n"
+                  << "LSH Grouping Time    : " << stats.grouping_seconds << " s\n"
+                  << "Final Cluster Time   : " << stats.final_cluster_seconds << " s\n"
+                  << "Output Write Time    : " << stats.output_seconds << " s\n"
+                  << "Total Wall Time      : " << wall_sec << " s\n"
+                  << "=========================================================\n";
         return 0;
     }
 

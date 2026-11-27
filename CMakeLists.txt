@@ -75,13 +75,20 @@ add_library(yclust_core STATIC
     src/sketch/khf_sketcher.cpp
     src/cluster/edge_validator.cpp
     src/cluster/greedy_clusterer.cpp
+    src/engine/pipeline.cpp
 )
 target_include_directories(yclust_core
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_include_directories(yclust_core
+    SYSTEM PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/include
 )
-find_library(YCLUST_ATOMIC_LIBRARY NAMES atomic)
+find_library(YCLUST_ATOMIC_LIBRARY
+    NAMES atomic libatomic.so.1
+    PATHS /usr/lib64 /lib64 /usr/lib/x86_64-linux-gnu
+)
 
 target_link_libraries(yclust_core
     PUBLIC
@@ -127,4 +134,8 @@ if(YCLUST_BUILD_TESTS)
     add_executable(test_stage2 tests/test_stage2.cpp)
     target_link_libraries(test_stage2 PRIVATE yclust_core)
     add_test(NAME Stage2ValidatorAndGreedyClusterTest COMMAND test_stage2)
+
+    add_executable(test_stage3 tests/test_stage3.cpp)
+    target_link_libraries(test_stage3 PRIVATE yclust_core)
+    add_test(NAME Stage3EndToEndPipelineTest COMMAND test_stage3)
 endif()

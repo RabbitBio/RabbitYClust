@@ -75,14 +75,8 @@ std::vector<uint32_t> load_clusters(const std::string& path,
     }
 
     std::string fmt = format;
-    if (fmt == "auto") {
-        if (path.size() >= 6 && path.substr(path.size() - 6) == ".clstr") {
-            fmt = "cdhit";
-        } else if (path.size() >= 4 && path.substr(path.size() - 4) == ".tsv") {
-            fmt = "mmseqs";
-        } else {
-            fmt = "yclust";
-        }
+    if (fmt == "auto" && path.size() >= 6 && path.substr(path.size() - 6) == ".clstr") {
+        fmt = "cdhit";
     }
 
     auto resolve_token = [&](const std::string& tok) -> uint32_t {
@@ -131,6 +125,8 @@ std::vector<uint32_t> load_clusters(const std::string& path,
         }
         flush_cluster();
     } else {
+        std::vector<std::pair<uint32_t, uint32_t>> raw_pairs;
+        raw_pairs.reserve(n);
         std::string line;
         while (std::getline(ifs, line)) {
             if (line.empty() || line[0] == '#') continue;
@@ -140,6 +136,32 @@ std::vector<uint32_t> load_clusters(const std::string& path,
             const uint32_t id1 = resolve_token(col1);
             const uint32_t id2 = resolve_token(col2);
             if (id1 == yclust::kInvalidLocalId || id2 == yclust::kInvalidLocalId) continue;
+            raw_pairs.emplace_back(id1, id2);
+        }
+
+        if (fmt == "auto") {
+            // Auto-detect `<member>\t<rep>` (yclust) vs `<rep>\t<member>` (mmseqs):
+            // In any partition, each member appears once on the member column, whereas cluster
+            // representatives appear >= 2 times on the rep column (and len(rep) >= len(member)).
+            std::vector<uint32_t> freq1(n, 0), freq2(n, 0);
+            uint64_t dup1 = 0, dup2 = 0;
+            uint64_t col1_longer = 0, col2_longer = 0;
+            for (const auto& [id1, id2] : raw_pairs) {
+                if (++freq1[id1] == 2) ++dup1;
+                if (++freq2[id2] == 2) ++dup2;
+                if (id1 != id2) {
+                    if (db.seqs[id1].size() > db.seqs[id2].size()) ++col1_longer;
+                    else if (db.seqs[id2].size() > db.seqs[id1].size()) ++col2_longer;
+                }
+            }
+            if (dup1 != dup2) {
+                fmt = (dup1 > dup2) ? "mmseqs" : "yclust";
+            } else {
+                fmt = (col1_longer > col2_longer) ? "mmseqs" : "yclust";
+            }
+        }
+
+        for (const auto& [id1, id2] : raw_pairs) {
             if (fmt == "mmseqs") {
                 rep_of[id2] = id1;
             } else {
@@ -213,7 +235,7 @@ int main(int argc, char* argv[]) {
     float similarity = 0.90f;
     float coverage = 0.80f;
     int cov_mode_int = 0;
-    uint32_t min_len = 11;
+    uint32_t min_len = 0;
     uint32_t purity_samples = 50000;
     uint32_t recall_queries = 500;
     int threads = omp_get_max_threads();
@@ -334,10 +356,12 @@ int main(int argc, char* argv[]) {
 
         uint64_t gt_homolog_pairs = 0;
         uint64_t recalled_same_cluster = 0;
+        uint64_t queries_with_longer_homolog = 0;
+        uint64_t queries_properly_absorbed = 0;
         uint64_t sampled_reps = 0;
         uint64_t redundant_reps = 0;
 
-        #pragma omp parallel reduction(+:gt_homolog_pairs, recalled_same_cluster, sampled_reps, redundant_reps)
+        #pragma omp parallel reduction(+:gt_homolog_pairs, recalled_same_cluster, queries_with_longer_homolog, queries_properly_absorbed, sampled_reps, redundant_reps)
         {
             yclust::ScratchArena arena(2ULL * 1024 * 1024);
             #pragma omp for schedule(dynamic, 1)
@@ -345,6 +369,7 @@ int main(int argc, char* argv[]) {
                 const uint32_t q = queries[qi];
                 const bool q_is_rep = (rep_of[q] == q);
                 bool has_other_rep_homolog = false;
+                bool has_longer_homolog = false;
 
                 for (uint32_t t = 0; t < n; ++t) {
                     if (t == q) continue;
@@ -355,12 +380,20 @@ int main(int argc, char* argv[]) {
                         if (rep_of[q] == rep_of[t]) {
                             ++recalled_same_cluster;
                         }
+                        if (db.seqs[t].size() > db.seqs[q].size() ||
+                            (db.seqs[t].size() == db.seqs[q].size() && t < q)) {
+                            has_longer_homolog = true;
+                        }
                         if (q_is_rep && rep_of[t] == t) {
                             has_other_rep_homolog = true;
                         }
                     }
                 }
 
+                if (has_longer_homolog) {
+                    ++queries_with_longer_homolog;
+                    if (!q_is_rep) ++queries_properly_absorbed;
+                }
                 if (q_is_rep) {
                     ++sampled_reps;
                     if (has_other_rep_homolog) ++redundant_reps;
@@ -375,6 +408,12 @@ int main(int argc, char* argv[]) {
                       << " across " << q_count << " stratified queries)\n";
         } else {
             std::cout << "Pairwise SW Recall    : 100.000% (0 true non-self homologs in sample)\n";
+        }
+        if (queries_with_longer_homolog > 0) {
+            std::cout << "Greedy Cluster Recall : " << std::fixed << std::setprecision(3)
+                      << (100.0 * queries_properly_absorbed / queries_with_longer_homolog) << "% ("
+                      << queries_properly_absorbed << "/" << queries_with_longer_homolog
+                      << " non-maximal homologs absorbed)\n";
         }
         if (sampled_reps > 0) {
             std::cout << "Rep Over-Splitting    : " << std::fixed << std::setprecision(3)

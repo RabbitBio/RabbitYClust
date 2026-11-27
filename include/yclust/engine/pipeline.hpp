@@ -1,0 +1,83 @@
+#pragma once
+
+#include "yclust/cluster/edge_validator.hpp"
+#include "yclust/cluster/greedy_clusterer.hpp"
+#include "yclust/core/profile.hpp"
+#include "yclust/core/types.hpp"
+#include "yclust/store/seq_provider.hpp"
+#include "yclust/store/sketch_store.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace yclust {
+
+enum class OutputFormat : uint8_t {
+    YClustMemberRep = 0,  // `<member_name>\t<rep_name>`
+    MmseqsRepMember = 1   // `<rep_name>\t<member_name>` (drop-in compatible with MMseqs2 TSV tools)
+};
+
+struct PipelineOptions {
+    float similarity = 0.90f;
+    float coverage = 0.80f;
+    CoverageMode cov_mode = CoverageMode::Bidirectional;
+
+    uint32_t min_seq_len = 11;
+    uint32_t max_rounds_override = 0;   // 0 = use profile.num_hashes
+    uint32_t hashes_per_band_override = 0;
+    size_t threads = 16;
+    uint64_t memory_limit_bytes = 32ULL * 1024 * 1024 * 1024;
+
+    bool enable_edge_validation = true;
+    bool enable_final_clustering = true;
+    bool allow_micro_core_cascade = true;
+    bool verbose = true;
+
+    std::string blacklist_path;
+    OutputFormat output_format = OutputFormat::YClustMemberRep;
+};
+
+struct PipelineStats {
+    uint64_t total_sequences = 0;
+    uint64_t total_clusters = 0;
+    uint64_t singleton_clusters = 0;
+    uint64_t largest_cluster_size = 0;
+    uint32_t rounds_executed = 0;
+    bool early_stopped = false;
+
+    double sketch_seconds = 0.0;
+    double grouping_seconds = 0.0;
+    double final_cluster_seconds = 0.0;
+    double output_seconds = 0.0;
+    double total_seconds = 0.0;
+};
+
+class ClusteringPipeline {
+public:
+    // Run clustering from an existing `.aastore` DB + existing `.sketch` file on disk.
+    static PipelineStats run_from_sketch_file(
+        const SeqProvider& provider,
+        const std::filesystem::path& sketch_path,
+        const PipelineOptions& opts,
+        std::vector<LocalSeqId>& out_rep_of);
+
+    // Run full in-memory / elastic-memory clustering on an open SeqProvider (supports automatic
+    // 0.92 -> target_similarity two-pass micro-core condensation for s < 0.75!).
+    static PipelineStats run_end_to_end(
+        const SeqProvider& provider,
+        const PipelineOptions& opts,
+        std::vector<LocalSeqId>& out_rep_of);
+
+    // Write `<member>\t<rep>` or `<rep>\t<member>` cluster assignments in parallel using 8 MiB buffers.
+    static double write_cluster_tsv(
+        const SeqProvider& provider,
+        const std::vector<LocalSeqId>& rep_of,
+        const std::filesystem::path& output_path,
+        OutputFormat fmt,
+        size_t threads);
+};
+
+}  // namespace yclust

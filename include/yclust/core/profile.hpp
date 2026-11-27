@@ -32,11 +32,13 @@ struct SimilarityProfile {
     alignas(64) uint8_t alphabet_lut[256] = {};
     uint8_t alphabet_size = 20;
 
-    // Seed configuration (contiguous for high-id, spaced seed for medium-id 0.50..0.75)
+    // Seed configuration (supports up to 8 complementary spaced seeds across 8-lane AVX-512 blocks!)
     uint8_t seed_span = 9;
     uint8_t seed_weight = 9;
-    uint16_t seed_pattern_bits = 0x01FFu;  // Bitmask over `seed_span` positions
+    uint8_t num_seed_patterns = 1;
+    uint16_t seed_pattern_bits = 0x01FFu;
     simd::SeedExtractPlan seed_plan{};
+    simd::SeedExtractPlan block_seed_plans[8] = {};
 
     // Streaming LSH parameters (num_hashes is always a multiple of 8 for AVX-512 block8 alignment)
     uint32_t num_hashes = 16;
