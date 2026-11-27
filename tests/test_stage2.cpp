@@ -194,11 +194,52 @@ void test_paralog_bucket_and_greedy_clusterer() {
     fs::remove_all(tmp_db);
 }
 
+// Regression test for high-entropy `s=0.50` macro-basins where nearly every sequence becomes a
+// distinct representative (>120,000 unique 7-mers vs old `count * 64 = 16,384` table size).
+void test_high_entropy_macro_rehash() {
+    namespace fs = std::filesystem;
+    const fs::path tmp_fa = fs::temp_directory_path() / "yclust_stage2_rehash.fa";
+    const fs::path tmp_db = fs::temp_directory_path() / "yclust_stage2_rehash.aastore";
+    fs::remove_all(tmp_db);
+
+    std::mt19937_64 rng(987654321ULL);
+    constexpr size_t kNumDiverse = 250;
+    {
+        std::ofstream ofs(tmp_fa);
+        for (size_t i = 0; i < kNumDiverse; ++i) {
+            ofs << ">div_" << i << "\n" << random_protein(500, rng) << "\n";
+        }
+    }
+
+    aastore::BuildOptions bopts{};
+    bopts.threads = 2;
+    bopts.overwrite = true;
+    aastore::build_fasta(tmp_fa, tmp_db, bopts);
+
+    yclust::SeqProvider provider(tmp_db, yclust::SeqProviderOptions{64 * 1024 * 1024, 2, false});
+    const auto prof50 = yclust::SimilarityProfile::from_similarity(0.50f, 0.80f);
+    yclust::LocalGreedyClusterer greedy50(prof50, provider);
+    yclust::GreedyClusterWorkspace gws;
+
+    std::vector<yclust::LocalSeqId> ids(kNumDiverse);
+    std::iota(ids.begin(), ids.end(), 0u);
+    std::vector<std::pair<yclust::LocalSeqId, yclust::LocalSeqId>> assignments;
+    const auto gst = greedy50.cluster_group(ids.data(), ids.size(), gws, assignments);
+    YCLUST_REQUIRE(gst.output_clusters == kNumDiverse);
+    YCLUST_REQUIRE(assignments.size() == kNumDiverse);
+    // Verify load-factor <= 0.50 invariant held!
+    YCLUST_REQUIRE(gws.dirty_slots.size() * 2 < gws.index_table.size());
+
+    fs::remove(tmp_fa);
+    fs::remove_all(tmp_db);
+}
+
 }  // namespace
 
 int main() {
     test_wait_free_union_find();
     test_paralog_bucket_and_greedy_clusterer();
+    test_high_entropy_macro_rehash();
     std::cout << "[PASS] All Stage 2 WaitFreeUnionFind, AnchorEdgeValidator, and LocalGreedyClusterer tests passed!\n";
     return 0;
 }
