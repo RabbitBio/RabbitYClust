@@ -134,15 +134,20 @@ inline DiagEvalResult evaluate_anchor_diagonal(std::string_view query,
     const uint32_t req_matches = static_cast<uint32_t>(
         static_cast<float>(min_req_cols) * profile.similarity);
 
-    static constexpr int32_t kShiftsNarrow[13] = {
-        -16, -11, -7, -4, -2, -1, 0, 1, 2, 4, 7, 11, 16
+    // Contiguous integer shifts in [-12, +12] (plus +/-16) guarantee EVERY single indel of
+    // length 1..12 aa (e.g. 3-aa loop indels!) hits its exact shifted diagonal with zero blind spots!
+    static constexpr int32_t kShiftsNarrow[] = {
+        -16, -12, -11, -10, -9, -8, -7, -6, -5, -4, -3, -2, -1,
+          0,   1,   2,   3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 16
     };
-    static constexpr int32_t kShiftsWide[15] = {
-        -32, -24, -17, -11, -7, -3, -1, 0, 1, 3, 7, 11, 17, 24, 32
+    static constexpr int32_t kShiftsWide[] = {
+        -32, -28, -24, -20, -19, -18, -17, -16, -15, -14, -13, -12, -11, -10, -9, -8, -7, -6, -5, -4, -3, -2, -1,
+          0,   1,   2,   3,   4,   5,   6,   7,   8,   9,  10,  11,  12,  13, 14, 15, 16, 17, 18, 19, 20, 24, 28, 32
     };
     const bool use_wide = (profile.band_width > 20);
     const int32_t* shifts = use_wide ? kShiftsWide : kShiftsNarrow;
-    const size_t num_shifts = use_wide ? 15 : 13;
+    const size_t num_shifts = use_wide ? (sizeof(kShiftsWide) / sizeof(int32_t))
+                                       : (sizeof(kShiftsNarrow) / sizeof(int32_t));
 
     uint32_t multi_diag_matches = 0;
     int32_t q_pos = 0;
