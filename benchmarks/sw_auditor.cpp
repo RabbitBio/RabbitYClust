@@ -329,6 +329,25 @@ int main(int argc, char* argv[]) {
             hists[i] = h;
         }
 
+        struct DimerHist {
+            uint16_t d[400];
+        };
+        std::vector<DimerHist> q_dimers(q_count);
+        for (uint32_t qi = 0; qi < q_count; ++qi) {
+            DimerHist dh{};
+            const std::string& sq = db.seqs[queries[qi]];
+            uint8_t prev = 255;
+            for (unsigned char ch : sq) {
+                const uint8_t cur = aa20_lut[ch];
+                if (cur < 20 && prev < 20) {
+                    const uint32_t idx = static_cast<uint32_t>(prev) * 20u + cur;
+                    if (dh.d[idx] < 65535u) ++dh.d[idx];
+                }
+                prev = cur;
+            }
+            q_dimers[qi] = dh;
+        }
+
         // Precompute 400-bin dipeptide multisets ONLY for the `q_count` query sequences, PLUS
         // a 100% mathematically lossless Jokinen-Ukkonen q-gram inverted index (`k=5` for s>=0.82, `k=3` for s>=0.68):
         // Theorem: Any alignment of C >= C_min columns with M >= ceil(s*C) exact 20-AA matches has E = C - M <= floor((1-s)*C)
@@ -408,6 +427,8 @@ int main(int argc, char* argv[]) {
                     }
 
                     const Hist20& ht = hists[t];
+                    bool has_t_di = false;
+                    DimerHist t_di{};
                     for (uint32_t qi : touched_q) {
                         const uint16_t hits = q_hits[qi];
                         q_hits[qi] = 0;
@@ -416,9 +437,9 @@ int main(int argc, char* argv[]) {
                         const uint32_t qlen = static_cast<uint32_t>(db.seqs[q].size());
                         if (!yclust::pass_length_gate(qlen, tlen, coverage, cov_mode)) continue;
 
-                        const uint32_t min_req_cols = (cov_mode == yclust::CoverageMode::TargetShort)
-                            ? static_cast<uint32_t>(std::floor(static_cast<double>(std::min(qlen, tlen)) * coverage - 1e-4))
-                            : static_cast<uint32_t>(std::floor(static_cast<double>(std::max(qlen, tlen)) * coverage - 1e-4));
+                        const uint32_t min_req_cols = (cov_mode == yclust::CoverageMode::Bidirectional)
+                            ? static_cast<uint32_t>(std::floor(static_cast<double>(std::max(qlen, tlen)) * coverage - 1e-4))
+                            : static_cast<uint32_t>(std::floor(static_cast<double>(std::min(qlen, tlen)) * coverage - 1e-4));
                         const uint32_t max_err = static_cast<uint32_t>(
                             std::ceil(static_cast<double>(min_req_cols) * (1.0 - similarity) + 1e-4));
                         const int64_t req_qgrams = static_cast<int64_t>(min_req_cols) - qgram_k + 1 -
@@ -430,9 +451,32 @@ int main(int argc, char* argv[]) {
                         const Hist20& hq = hists[q];
                         uint32_t max_possible_matches = 0;
                         for (int k = 0; k < 20; ++k) max_possible_matches += std::min(hq.c[k], ht.c[k]);
-                        if (max_possible_matches >= req_matches) {
-                            local_out.push_back(AuditPair{qi, t});
+                        if (max_possible_matches < req_matches) continue;
+
+                        // Exact 100% lossless 400-bin dipeptide multiset bound (`2*M - C - 1 >= min_req_cols - 1 - 2*max_err`):
+                        // Eliminates low-complexity target repeat inflation on 3-mer set hits at s = 0.70!
+                        const int64_t req_dimers =
+                            static_cast<int64_t>(min_req_cols) - 1 - 2 * static_cast<int64_t>(max_err);
+                        if (req_dimers > 0) {
+                            if (!has_t_di) {
+                                uint8_t prev = 255;
+                                for (unsigned char ch : st) {
+                                    const uint8_t cur = aa20_lut[ch];
+                                    if (cur < 20 && prev < 20) {
+                                        const uint32_t idx = static_cast<uint32_t>(prev) * 20u + cur;
+                                        if (t_di.d[idx] < 65535u) ++t_di.d[idx];
+                                    }
+                                    prev = cur;
+                                }
+                                has_t_di = true;
+                            }
+                            const DimerHist& qd = q_dimers[qi];
+                            uint32_t di_inter = 0;
+                            for (int k = 0; k < 400; ++k) di_inter += std::min(qd.d[k], t_di.d[k]);
+                            if (static_cast<int64_t>(di_inter) < req_dimers) continue;
                         }
+
+                        local_out.push_back(AuditPair{qi, t});
                     }
                 }
             }

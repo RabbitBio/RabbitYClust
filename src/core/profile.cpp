@@ -192,7 +192,7 @@ SimilarityProfile SimilarityProfile::from_similarity(float similarity,
         }
         p.num_hashes = (p.similarity >= 0.62f) ? 32 : 48;
         p.hashes_per_band = 1;
-        p.early_stop_merge_ratio = 4.0e-4f;
+        p.early_stop_merge_ratio = 1.0e-4f;
         p.max_indel_ratio = 0.32f;
         p.band_width = (p.similarity >= 0.60f) ? 28 : 36;
         p.ungapped_accept_identity = p.similarity + 0.05f;
@@ -311,6 +311,10 @@ void SimilarityProfile::configure_adaptive_schedule(uint64_t active_sequences,
             k_opt = 10;
         } else if (active_sequences >= 20000000ULL) {
             k_opt = 9;
+        } else if (active_sequences <= 5000000ULL && similarity >= 0.85f) {
+            // Give <=5M datasets 6 full 4-phase (log-length, rel-pos) cycles (24 rounds) for peak [0.90-0.92] recall
+            num_hashes = std::max<uint32_t>(num_hashes, 24u);
+            early_stop_merge_ratio = 1.0e-4f;
         }
         apply_seed_override(k_opt, 20);
         return;
@@ -327,7 +331,7 @@ void SimilarityProfile::configure_adaptive_schedule(uint64_t active_sequences,
         return;
     }
     if (eff_n < 2500000.0) {
-        apply_seed_override(7, 15);
+        // Preserve `from_similarity`'s interleaved 4x w=7 (`kCoarse7`) + 4x w=6 (`kFine6`) schedule!
         return;
     }
     if (eff_n >= 180000000.0) {

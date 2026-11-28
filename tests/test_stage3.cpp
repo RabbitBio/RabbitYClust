@@ -528,6 +528,57 @@ void test_set_cover_cluster_mode_star_consolidation() {
 
     fs::remove(tmp_fa);
     fs::remove_all(tmp_db);
+
+    // 3. Multi-stage cascade (`s = 0.70 --cluster-mode 0`) subtree-weighted Set-Cover regression test:
+    // Ensure a 40-member >=0.97 tight Pass-1 hub (`330..375 aa`, centered at `350 aa`) is NOT swallowed
+    // by a shorter `285 aa` Pass-2 bridge singleton (`285/375 = 0.76 < 0.80`) + `232 aa` tail singleton!
+    {
+        std::vector<std::string> cseqs;
+        const std::string hub350 = random_protein(350, rng);
+        cseqs.push_back(hub350);
+        for (int i = 0; i < 20; ++i) {
+            cseqs.push_back(random_protein(25, rng) + evolve_homolog(hub350, 0.015, rng));  // 375 aa
+        }
+        for (int i = 0; i < 19; ++i) {
+            cseqs.push_back(evolve_homolog(hub350.substr(0, 330), 0.015, rng));  // 330 aa
+        }
+        // `285 aa` bridge (`285/350 = 0.814 >= 0.80`, ~78% identical to hub350) + `232 aa` tail (`232/285 = 0.814`)
+        const std::string bridge285 = evolve_homolog(hub350.substr(0, 285), 0.18, rng);
+        const std::string tail232   = evolve_homolog(bridge285.substr(0, 232), 0.05, rng);
+        cseqs.push_back(bridge285);
+        cseqs.push_back(tail232);
+
+        {
+            std::ofstream ofs(tmp_fa);
+            for (size_t i = 0; i < cseqs.size(); ++i) {
+                ofs << ">csc_" << i << "\n" << cseqs[i] << "\n";
+            }
+        }
+        aastore::build_fasta(tmp_fa, tmp_db, bopts);
+        yclust::SeqProvider cprov(tmp_db, yclust::SeqProviderOptions{32 * 1024 * 1024, 2, true});
+
+        yclust::PipelineOptions copts{};
+        copts.similarity = 0.70f;
+        copts.coverage = 0.80f;
+        copts.cluster_mode = yclust::ClusterMode::SetCover;
+        copts.allow_micro_core_cascade = true;
+        copts.threads = 4;
+        copts.verbose = false;
+        std::vector<yclust::LocalSeqId> crep;
+        const auto cst = yclust::ClusteringPipeline::run_end_to_end(cprov, copts, crep);
+        std::cout << "[Stage3] Cascade s=0.70 SetCover clusters=" << cst.total_clusters
+                  << ", max_size=" << cst.largest_cluster_size << " (expected >= 40)\n";
+        YCLUST_REQUIRE(cst.largest_cluster_size >= 40);
+        for (size_t i = 0; i < cseqs.size(); ++i) {
+            if (crep[i] != i) {
+                const auto sw = yclust::align::exact_smith_waterman(
+                    cseqs[i], cseqs[crep[i]], 0.70f, 0.80f, yclust::CoverageMode::Bidirectional, arena);
+                YCLUST_REQUIRE(sw.passed);
+            }
+        }
+        fs::remove(tmp_fa);
+        fs::remove_all(tmp_db);
+    }
 }
 
 }  // namespace

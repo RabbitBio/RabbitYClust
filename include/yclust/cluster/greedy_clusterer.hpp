@@ -90,6 +90,14 @@ struct GreedyClusterStats {
     uint64_t banded_alignments = 0;
 };
 
+// Optional per-sequence subtree metadata from earlier cascade passes (`weight >= 1` original members,
+// spanning `[min_len, max_len]` aa) so Set-Cover preserves multi-member hubs without boundary splitting.
+struct CentroidSubtreeMeta {
+    uint32_t weight = 1;
+    uint32_t min_len = 0;
+    uint32_t max_len = 0;
+};
+
 // Stateless, deterministic, zero-global-state intra-basin greedy incremental clusterer.
 // Guarantees:
 // 1. Every representative is the longest sequence in its cluster (ties broken by smallest SeqId);
@@ -100,8 +108,10 @@ public:
     static constexpr size_t kMicroMaxResidues       = 8192;
     static constexpr size_t kParallelBasinThreshold = 16384;
 
-    LocalGreedyClusterer(const SimilarityProfile& profile, const SeqProvider& provider)
-        : profile_(profile), provider_(provider) {}
+    LocalGreedyClusterer(const SimilarityProfile& profile,
+                         const SeqProvider& provider,
+                         const CentroidSubtreeMeta* subtree_meta = nullptr)
+        : profile_(profile), provider_(provider), subtree_meta_(subtree_meta) {}
 
     // Cluster `member_ids[0..count-1]` and write pairs `(member_seq_id, assigned_rep_seq_id)` into `out_assignments`.
     GreedyClusterStats cluster_group(const LocalSeqId* member_ids,
@@ -156,6 +166,7 @@ private:
 
     SimilarityProfile profile_;
     const SeqProvider& provider_;
+    const CentroidSubtreeMeta* subtree_meta_ = nullptr;
 };
 
 }  // namespace yclust

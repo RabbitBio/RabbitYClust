@@ -98,6 +98,7 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
                                                const SimilarityProfile& prof,
                                                const std::vector<LocalSeqId>* active_ids,
                                                std::vector<LocalSeqId>& inout_active_rep,
+                                               const CentroidSubtreeMeta* subtree_meta,
                                                size_t threads,
                                                bool verbose) {
     if (prof.similarity >= 0.80f || prof.cov_mode == CoverageMode::TargetShort) return;
@@ -106,6 +107,8 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
     const auto t0 = std::chrono::steady_clock::now();
     const int nthreads = static_cast<int>(std::max<size_t>(1, threads));
     const size_t sub_n = inout_active_rep.size();
+    const bool is_set_cover = (prof.cluster_mode == ClusterMode::SetCover &&
+                               prof.cov_mode == CoverageMode::Bidirectional);
 
     // 1. Collect unique surviving representative LocalSeqIds
     std::vector<LocalSeqId> reps = inout_active_rep;
@@ -122,9 +125,38 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
         return (la != lb) ? (la > lb) : (a < b);
     });
 
+    // Compute exact subtree weight & [min_len, max_len] for each surviving representative slot
+    std::vector<uint32_t> id_to_slot(static_cast<size_t>(provider.num_sequences()), UINT32_MAX);
+    #pragma omp parallel for schedule(static) num_threads(nthreads)
+    for (size_t s = 0; s < num_reps; ++s) {
+        id_to_slot[reps[s]] = static_cast<uint32_t>(s);
+    }
+    std::vector<uint32_t> slot_weight(num_reps, 0);
+    std::vector<uint32_t> slot_min_len(num_reps, UINT32_MAX);
+    std::vector<uint32_t> slot_max_len(num_reps, 0);
+    for (size_t idx = 0; idx < sub_n; ++idx) {
+        const LocalSeqId r = inout_active_rep[idx];
+        const uint32_t rs = id_to_slot[r];
+        if (rs == UINT32_MAX) continue;
+        const LocalSeqId m = active_ids ? (*active_ids)[idx] : static_cast<LocalSeqId>(idx);
+        const uint32_t ml = provider.length(m);
+        uint32_t w = 1u;
+        uint32_t lo = ml;
+        uint32_t hi = ml;
+        if (subtree_meta != nullptr && subtree_meta[m].weight > 0) {
+            w = subtree_meta[m].weight;
+            lo = std::min(lo, subtree_meta[m].min_len);
+            hi = std::max(hi, subtree_meta[m].max_len);
+        }
+        slot_weight[rs] += w;
+        if (lo < slot_min_len[rs]) slot_min_len[rs] = lo;
+        if (hi > slot_max_len[rs]) slot_max_len[rs] = hi;
+    }
+    std::vector<uint32_t>().swap(id_to_slot);
+
     // Direct-mapped 24-bit spaced-6-mer (`11010111` over span 8 in <=16-class alphabet -> 64 MiB table)
     constexpr size_t kTableSize = 1ULL << 24;
-    constexpr size_t kMaxPoolNodes = 1ULL << 24;  // Cap pool at 16M nodes (192 MiB) via sliding rebuild
+    constexpr size_t kMaxPoolNodes = 1ULL << 26;  // 64M nodes (~768 MiB transient scratch, zero tile thrashing!)
     struct SlideNode {
         uint32_t rep_slot;
         uint16_t pos16;
@@ -157,7 +189,7 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
 
     auto insert_rep_into_index = [&](uint32_t slot, std::string_view seq) {
         if (seq.size() < 8) return;
-        const uint32_t sample_mask = (seq.size() > 1024) ? 3u : ((seq.size() > 256) ? 1u : 0u);
+        const uint32_t sample_mask = (seq.size() > 512) ? 3u : ((seq.size() > 180) ? 1u : 0u);
         uint64_t rw = 0;
         uint32_t run = 0;
         for (size_t p = 0; p < seq.size(); ++p) {
@@ -242,7 +274,7 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
         sws.touched.clear();
 
         const uint32_t len_q = static_cast<uint32_t>(seq_q.size());
-        const uint32_t q_sample_mask = (len_q > 1024) ? 3u : ((len_q > 512) ? 1u : 0u);
+        const uint32_t q_sample_mask = (len_q > 512) ? 3u : ((len_q > 180) ? 1u : 0u);
         uint64_t rw = 0;
         uint32_t run = 0;
         for (size_t p = 0; p < seq_q.size(); ++p) {
@@ -257,7 +289,7 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
 
                 uint32_t nid = head[key];
                 int steps = 0;
-                while (nid != UINT32_MAX && steps < 96) {
+                while (nid != UINT32_MAX && steps < 32) {
                     const SlideNode& nd = pool[nid];
                     if (nd.rep_slot < min_valid_slot) break;
                     if (nd.rep_slot < q_slot) {
@@ -295,19 +327,36 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
         sws.cands.clear();
         for (uint32_t rs : sws.touched) {
             const uint16_t h = sws.hit_cnt[rs];
-            sws.hit_cnt[rs] = 0;
-            sws.votes[rs] = 0;
             if (h >= 2) {
                 sws.cands.push_back(SlideWork::Cand{rs, h});
             }
         }
+        // For short twilight-zone singletons (len <= 160, s < 0.65) with zero >=2-hit candidates,
+        // also check top 1-hit spaced-6-mer anchors (short SW takes ~2 us and rescues short doublets!)
+        if (sws.cands.empty() && prof.similarity < 0.65f && len_q <= 160) {
+            for (uint32_t rs : sws.touched) {
+                const uint16_t h = sws.hit_cnt[rs];
+                if (h == 1) {
+                    sws.cands.push_back(SlideWork::Cand{rs, h});
+                }
+            }
+        }
+        for (uint32_t rs : sws.touched) {
+            sws.hit_cnt[rs] = 0;
+            sws.votes[rs] = 0;
+        }
         if (sws.cands.empty()) return UINT32_MAX;
 
-        std::sort(sws.cands.begin(), sws.cands.end(), [](const SlideWork::Cand& a, const SlideWork::Cand& b) {
+        std::sort(sws.cands.begin(), sws.cands.end(), [&](const SlideWork::Cand& a, const SlideWork::Cand& b) {
+            if (is_set_cover) {
+                const bool ha = (slot_weight[a.slot] >= 2);
+                const bool hb = (slot_weight[b.slot] >= 2);
+                if (ha != hb && a.hits >= 2 && b.hits >= 2) return ha;
+            }
             return (a.hits != b.hits) ? (a.hits > b.hits) : (a.slot < b.slot);
         });
 
-        const size_t max_try = std::min<size_t>(sws.cands.size(), 4);
+        const size_t max_try = std::min<size_t>(sws.cands.size(), 8);
         for (size_t ci = 0; ci < max_try; ++ci) {
             const uint32_t rs = sws.cands[ci].slot;
             if (verify_pair_fast(seq_q, rep_views[rs], sws.anchor_diag[rs], sws.cands[ci].hits, sws.arena)) {
@@ -326,6 +375,10 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
 
     uint32_t min_valid_slot = 0;
     uint64_t merged_reps = 0;
+    size_t next_pool_cap = kMaxPoolNodes;
+    std::vector<uint32_t> target_slot(num_reps);
+    for (size_t i = 0; i < num_reps; ++i) target_slot[i] = static_cast<uint32_t>(i);
+    std::vector<uint32_t> absorbed_into(num_reps, 0);
     std::vector<aastore::SequenceId> tile_id_scratch;
     std::vector<uint32_t> proposed_hit(kTileSize, UINT32_MAX);
     ScratchArena chain_arena(2ULL * 1024 * 1024);
@@ -348,8 +401,8 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
             ++released_tiles_up_to;
         }
 
-        // Bounded-memory pool recycle if `pool` reaches 16M nodes on massive NR runs
-        if (pool.size() >= kMaxPoolNodes) {
+        // Bounded-memory pool recycle with hysteresis (`+16M` headroom) so consecutive tiles NEVER thrash!
+        if (pool.size() >= next_pool_cap) {
             std::fill(head.begin(), head.end(), UINT32_MAX);
             pool.clear();
             for (size_t s = min_valid_slot; s < b_start; ++s) {
@@ -357,6 +410,7 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
                     insert_rep_into_index(static_cast<uint32_t>(s), rep_views[s]);
                 }
             }
+            next_pool_cap = std::max<size_t>(kMaxPoolNodes, pool.size() + (1ULL << 24));
         }
 
         // 1. Batch-decode all representatives in current tile `[b_start .. b_end)` once into `tile_arenas[t_idx]`
@@ -383,32 +437,62 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
             }
         }
 
-        // 4. Deterministic greedy chain resolution within tile (prevents intra-tile 2-hop drift!)
-        std::vector<uint32_t> id_to_slot_intra;  // not needed: `hit_slot` is already a slot index!
-        (void)id_to_slot_intra;
+        // 4. Deterministic greedy chain resolution within tile (Set-Cover-aware, zero dropped homologs!)
         for (size_t k = 0; k < tile_n; ++k) {
             const uint32_t hit_slot = proposed_hit[k];
             if (hit_slot == UINT32_MAX) continue;
             const uint32_t q_slot = static_cast<uint32_t>(b_start + k);
+            if (rep_target[q_slot] != reps[q_slot]) continue;
+
+            const uint32_t len_q = provider.length(reps[q_slot]);
             if (rep_target[hit_slot] == reps[hit_slot]) {
+                const uint32_t len_hit = provider.length(reps[hit_slot]);
+                if (is_set_cover) {
+                    // Prefer folding lighter cluster into heavier Set-Cover hub when subtree lengths fit!
+                    if (slot_weight[q_slot] > slot_weight[hit_slot] && absorbed_into[hit_slot] == 0 &&
+                        pass_length_gate(slot_min_len[hit_slot], len_q, prof.coverage, prof.cov_mode) &&
+                        pass_length_gate(slot_max_len[hit_slot], len_q, prof.coverage, prof.cov_mode)) {
+                        rep_target[hit_slot] = reps[q_slot];
+                        target_slot[hit_slot] = q_slot;
+                        ++absorbed_into[q_slot];
+                        slot_weight[q_slot] += slot_weight[hit_slot];
+                        slot_min_len[q_slot] = std::min(slot_min_len[q_slot], slot_min_len[hit_slot]);
+                        slot_max_len[q_slot] = std::max(slot_max_len[q_slot], slot_max_len[hit_slot]);
+                        ++merged_reps;
+                        continue;
+                    }
+                    // Otherwise fold `q_slot` into `hit_slot` whenever `q_slot`'s subtree fits `len_hit`!
+                    if (!pass_length_gate(slot_min_len[q_slot], len_hit, prof.coverage, prof.cov_mode) ||
+                        !pass_length_gate(slot_max_len[q_slot], len_hit, prof.coverage, prof.cov_mode)) {
+                        continue;
+                    }
+                }
                 rep_target[q_slot] = reps[hit_slot];
+                target_slot[q_slot] = hit_slot;
+                ++absorbed_into[hit_slot];
+                slot_weight[hit_slot] += slot_weight[q_slot];
+                slot_min_len[hit_slot] = std::min(slot_min_len[hit_slot], slot_min_len[q_slot]);
+                slot_max_len[hit_slot] = std::max(slot_max_len[hit_slot], slot_max_len[q_slot]);
                 ++merged_reps;
             } else {
-                // `hit_slot` (inside `[b_start .. q_slot)`) was itself absorbed into an earlier `root_rep`:
-                // locate `root_rep` and verify `(q_slot, root_rep)` directly so zero 2-hop drift occurs!
-                const LocalSeqId root_rep = rep_target[hit_slot];
-                // Find root_rep's view by binary-searching or walking within `[min_valid_slot .. hit_slot)`
-                uint32_t root_slot = UINT32_MAX;
-                for (uint32_t s = hit_slot; s >= min_valid_slot; --s) {
-                    if (reps[s] == root_rep) { root_slot = s; break; }
-                    if (s == 0) break;
-                }
-                if (root_slot != UINT32_MAX &&
-                    pass_length_gate(provider.length(reps[q_slot]), provider.length(root_rep),
-                                     prof.coverage, prof.cov_mode) &&
+                const uint32_t root_slot = target_slot[hit_slot];
+                const LocalSeqId root_rep = reps[root_slot];
+                const uint32_t len_root = provider.length(root_rep);
+                if (root_slot >= min_valid_slot && root_slot < b_end &&
+                    rep_target[root_slot] == root_rep &&
+                    (!is_set_cover ||
+                     (absorbed_into[q_slot] == 0 &&
+                      pass_length_gate(slot_min_len[q_slot], len_root, prof.coverage, prof.cov_mode) &&
+                      pass_length_gate(slot_max_len[q_slot], len_root, prof.coverage, prof.cov_mode))) &&
+                    pass_length_gate(len_q, len_root, prof.coverage, prof.cov_mode) &&
                     verify_pair_fast(rep_views[q_slot], rep_views[root_slot],
                                      align::kUnknownDiagHint, 4, chain_arena)) {
                     rep_target[q_slot] = root_rep;
+                    target_slot[q_slot] = root_slot;
+                    ++absorbed_into[root_slot];
+                    slot_weight[root_slot] += slot_weight[q_slot];
+                    slot_min_len[root_slot] = std::min(slot_min_len[root_slot], slot_min_len[q_slot]);
+                    slot_max_len[root_slot] = std::max(slot_max_len[root_slot], slot_max_len[q_slot]);
                     ++merged_reps;
                 }
             }
@@ -672,7 +756,8 @@ void execute_single_pass(const SeqProvider& provider,
                          PipelineStats& stats_accum,
                          bool is_final_pass = true,
                          const std::string& pass_tag = "",
-                         IBatchAligner* external_gpu_aligner = nullptr) {
+                         IBatchAligner* external_gpu_aligner = nullptr,
+                         const CentroidSubtreeMeta* subtree_meta = nullptr) {
     const int nthreads = static_cast<int>(std::max<size_t>(1, opts.threads));
     const uint64_t sub_n = active_ids ? active_ids->size() : provider.num_sequences();
     out_active_rep.resize(static_cast<size_t>(sub_n));
@@ -1328,7 +1413,7 @@ void execute_single_pass(const SeqProvider& provider,
         std::cerr << "])...\n";
     }
 
-    LocalGreedyClusterer greedy(prof, provider);
+    LocalGreedyClusterer greedy(prof, provider, subtree_meta);
     uint64_t total_dp = 0;
     double max_single_basin_ms = 0.0;
     const std::string fc_label = pass_tag.empty() ? "FinalCluster" : ("FinalCluster " + pass_tag);
@@ -1488,9 +1573,14 @@ void execute_single_pass(const SeqProvider& provider,
     }
     fc_bar.finish();
 
-    if (opts.enable_rep_consolidation) {
+    // In single-pass mode (`active_ids == nullptr`), consolidate directly here; in multi-stage cascades,
+    // consolidate AFTER `BoundaryCheck` on the full `out_rep_of` so boundary-evicted singletons are rescued too!
+    const bool auto_consolidate_single =
+        (active_ids == nullptr && is_final_pass && opts.enable_final_clustering &&
+         prof.similarity < 0.75f && sub_n <= 5000000ULL);
+    if ((active_ids == nullptr && opts.enable_rep_consolidation) || auto_consolidate_single) {
         consolidate_surviving_reps_sliding_window(
-            provider, prof, active_ids, out_active_rep, opts.threads, opts.verbose);
+            provider, prof, active_ids, out_active_rep, subtree_meta, opts.threads, opts.verbose);
     }
 
     const double pass_final_sec = std::chrono::duration<double>(
@@ -1638,11 +1728,13 @@ PipelineStats ClusteringPipeline::run_end_to_end(
         };
         std::vector<CascadeStage> stages;
         if (opts.similarity < 0.62f && total_n >= 200000) {
-            stages.push_back(CascadeStage{0.88f, std::max(0.86f, opts.coverage), CoverageMode::Bidirectional, 16});
-            stages.push_back(CascadeStage{0.68f, std::max(0.82f, opts.coverage), CoverageMode::Bidirectional, 24});
+            stages.push_back(CascadeStage{0.93f, std::max(0.91f, opts.coverage), CoverageMode::Bidirectional, 16});
+            stages.push_back(CascadeStage{0.72f, std::max(0.85f, opts.coverage), CoverageMode::Bidirectional, 24});
             stages.push_back(CascadeStage{opts.similarity, opts.coverage, opts.cov_mode, opts.max_rounds_override});
         } else {
-            stages.push_back(CascadeStage{0.90f, std::max(0.88f, opts.coverage), CoverageMode::Bidirectional, 16});
+            // Condense only high-fidelity near-identical redundancy (`>= 0.95`, `cov >= 0.93`) in Pass 1
+            // so `[0.70..0.94]` homologs enter Pass 2 directly without 2-hop triangle-inequality loss!
+            stages.push_back(CascadeStage{0.95f, std::max(0.93f, opts.coverage), CoverageMode::Bidirectional, 16});
             stages.push_back(CascadeStage{opts.similarity, opts.coverage, opts.cov_mode, opts.max_rounds_override});
         }
 
@@ -1661,9 +1753,9 @@ PipelineStats ClusteringPipeline::run_end_to_end(
             const auto& stg = stages[si];
             const uint64_t cur_n = (si == 0) ? total_n : active_reps.size();
 
-            SimilarityProfile stg_prof = is_last
-                                             ? target_prof
-                                             : SimilarityProfile::from_similarity(stg.sim, stg.cov, stg.mode);
+            SimilarityProfile stg_prof =
+                is_last ? target_prof
+                        : SimilarityProfile::from_similarity(stg.sim, stg.cov, stg.mode, opts.cluster_mode);
             const double h2_stg = sample_renyi_collision_entropy(
                 provider, (si == 0) ? nullptr : &active_reps, stg_prof);
             if (!is_last || (opts.kmer_weight_override == 0 && opts.alphabet_override == 0)) {
@@ -1721,6 +1813,27 @@ PipelineStats ClusteringPipeline::run_end_to_end(
                                     is_last, pass_tag, shared_gpu.get());
                 direct_parent = std::move(stg_rep_sub);
             } else {
+                // Build exact subtree weight & [min_len, max_len] bounds for active centroids so Set-Cover
+                // preserves multi-member hubs from earlier cascade passes without BoundaryCheck splitting!
+                std::vector<CentroidSubtreeMeta> cur_sub_meta;
+                if (stg_prof.cluster_mode == ClusterMode::SetCover) {
+                    cur_sub_meta.resize(static_cast<size_t>(total_n));
+                    for (uint64_t i = 0; i < total_n; ++i) {
+                        const uint32_t len_i = provider.length(static_cast<LocalSeqId>(i));
+                        cur_sub_meta[static_cast<size_t>(i)] = CentroidSubtreeMeta{0u, UINT32_MAX, 0u};
+                        (void)len_i;
+                    }
+                    for (uint64_t i = 0; i < total_n; ++i) {
+                        LocalSeqId r = direct_parent[static_cast<size_t>(i)];
+                        while (direct_parent[r] != r) r = direct_parent[r];
+                        const uint32_t len_i = provider.length(static_cast<LocalSeqId>(i));
+                        auto& m = cur_sub_meta[r];
+                        ++m.weight;
+                        if (len_i < m.min_len) m.min_len = len_i;
+                        if (len_i > m.max_len) m.max_len = len_i;
+                    }
+                }
+
                 double sk_sec = 0.0;
                 SketchMatrix mat = build_subset_sketch_matrix(
                     provider, active_reps, stg_prof, opts.min_seq_len, stg.max_rounds,
@@ -1731,7 +1844,8 @@ PipelineStats ClusteringPipeline::run_end_to_end(
                 {
                     MemorySketchSource src(mat);
                     execute_single_pass(provider, src, stg_prof, stg_opts, &active_reps, stg_rep_sub, stats,
-                                        is_last, pass_tag, shared_gpu.get());
+                                        is_last, pass_tag, shared_gpu.get(),
+                                        cur_sub_meta.empty() ? nullptr : cur_sub_meta.data());
                 }
                 #pragma omp parallel for schedule(static) num_threads(nthreads)
                 for (size_t idx = 0; idx < active_reps.size(); ++idx) {
@@ -1816,7 +1930,7 @@ PipelineStats ClusteringPipeline::run_end_to_end(
                     const uint32_t lm = provider.length(m_id);
                     const uint32_t lfr = provider.length(fr);
                     if (!pass_length_gate(lm, lfr, target_prof.coverage, target_prof.cov_mode)) {
-                        local_drifted.emplace_back(p1, m_id);
+                        local_drifted.emplace_back(fr, m_id);
                     } else {
                         local_verify.push_back(BoundaryTriple{
                             (static_cast<uint64_t>(fr) << 32) | m_id, fr, m_id, p1, 0});
@@ -1951,7 +2065,7 @@ PipelineStats ClusteringPipeline::run_end_to_end(
                                 v_m, v_fr, diag, target_prof.band_width,
                                 target_prof.similarity, target_prof.coverage, target_prof.cov_mode, arena);
                             if (!sw.passed) {
-                                local_drifted.emplace_back(verify_pairs[c0 + k].p1, verify_pairs[c0 + k].m_id);
+                                local_drifted.emplace_back(verify_pairs[c0 + k].fr, verify_pairs[c0 + k].m_id);
                             }
                         }
                         bv_bar.add(cnt);
@@ -2098,6 +2212,20 @@ PipelineStats ClusteringPipeline::run_end_to_end(
                           << "%) boundary-drifted sequences in " << std::setprecision(3)
                           << bv_sec << " s\n";
             }
+        }
+
+        // Post-BoundaryCheck Sliding-Window Consolidation: rescues both isolated twilight doublets
+        // and any boundary-evicted cascade members into compatible surviving representatives!
+        if (opts.enable_rep_consolidation ||
+            (opts.enable_final_clustering && target_prof.similarity < 0.75f && total_n <= 5000000ULL)) {
+            const auto t_sc0 = std::chrono::steady_clock::now();
+            consolidate_surviving_reps_sliding_window(
+                provider, target_prof, /*active_ids=*/nullptr, out_rep_of,
+                /*subtree_meta=*/nullptr, opts.threads, opts.verbose);
+            const double sc_sec = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - t_sc0).count();
+            stats.intra_basin_greedy_seconds += sc_sec;
+            stats.final_cluster_seconds += sc_sec;
         }
     }
 

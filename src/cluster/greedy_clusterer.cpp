@@ -151,7 +151,7 @@ void LocalGreedyClusterer::cluster_micro_group(
     }
 
     // Minimum required 128-bit Bloom overlap ratio (very conservative so zero true homologs missed!)
-    const float min_sig_ratio = (profile_.similarity >= 0.85f) ? 0.45f : 0.20f;
+    const float min_sig_ratio = (profile_.similarity >= 0.85f) ? 0.25f : 0.10f;
 
     for (size_t i = 0; i < count; ++i) {
         const std::string_view seq_i = views[i];
@@ -215,7 +215,7 @@ void LocalGreedyClusterer::cluster_micro_set_cover(
         compute_sig128(views[i], profile_.alphabet_lut, ws.sig_lo[i], ws.sig_hi[i]);
     }
 
-    const float min_sig_ratio = (profile_.similarity >= 0.85f) ? 0.45f : 0.20f;
+    const float min_sig_ratio = (profile_.similarity >= 0.85f) ? 0.25f : 0.10f;
     uint64_t adj[64] = {};
     for (size_t i = 0; i < count; ++i) adj[i] = (1ULL << i);
 
@@ -264,18 +264,45 @@ void LocalGreedyClusterer::cluster_micro_set_cover(
     }
 
     // Exact greedy maximum-degree Set-Cover via hardware CTZ + POPCNT
+    // (subtree-weighted & length-span-safe when refining multi-stage cascade centroids!)
     uint64_t uncovered = (count == 64) ? ~0ULL : ((1ULL << count) - 1ULL);
     LocalSeqId assigned[64];
     while (uncovered != 0) {
         size_t best_r = 0;
-        int best_deg = -1;
+        int64_t best_score = -1;
         uint64_t rem = uncovered;
         while (rem != 0) {
             const size_t r = static_cast<size_t>(__builtin_ctzll(rem));
             rem &= (rem - 1ULL);
-            const int deg = __builtin_popcountll(adj[r] & uncovered);
-            if (deg > best_deg) {
-                best_deg = deg;
+            const uint64_t cov_mask = adj[r] & uncovered;
+            int64_t score = 0;
+            if (subtree_meta_ == nullptr) {
+                score = static_cast<int64_t>(__builtin_popcountll(cov_mask));
+            } else {
+                const uint32_t len_r = static_cast<uint32_t>(views[r].size());
+                const uint32_t self_w = std::max<uint32_t>(1u, subtree_meta_[sorted_ids[r]].weight);
+                uint64_t cm = cov_mask;
+                while (cm != 0) {
+                    const size_t m = static_cast<size_t>(__builtin_ctzll(cm));
+                    cm &= (cm - 1ULL);
+                    if (m == r) {
+                        score += static_cast<int64_t>(self_w) * 1024LL + static_cast<int64_t>(self_w - 1u);
+                    } else {
+                        const auto& meta_m = subtree_meta_[sorted_ids[m]];
+                        const uint32_t wm = std::max<uint32_t>(1u, meta_m.weight);
+                        if (wm == 1u ||
+                            (pass_length_gate(meta_m.min_len, len_r, profile_.coverage, profile_.cov_mode) &&
+                             pass_length_gate(meta_m.max_len, len_r, profile_.coverage, profile_.cov_mode))) {
+                            score += static_cast<int64_t>(wm) * 1024LL;
+                        } else {
+                            // Subtree extremes of `m` would violate `r`'s length gate in BoundaryCheck
+                            score += 1024LL;
+                        }
+                    }
+                }
+            }
+            if (score > best_score) {
+                best_score = score;
                 best_r = r;
             }
         }
@@ -303,9 +330,17 @@ void LocalGreedyClusterer::reorder_by_centrality(
     GreedyClusterWorkspace& ws) const {
     if (count <= 2) return;
 
-    // 1. Exact O(count) monotonic two-pointer scan for compatible-length neighborhood size `len_deg[i]`
+    // 1. Exact O(count) monotonic two-pointer scan for compatible-length neighborhood weight `len_deg[i]`
     // (`views[0..count-1]` enters sorted by descending length!)
-    std::vector<uint32_t> len_deg(count, static_cast<uint32_t>(count));
+    std::vector<uint64_t> prefix_w(count + 1, 0);
+    for (size_t i = 0; i < count; ++i) {
+        const uint32_t wi = (subtree_meta_ != nullptr)
+                                ? std::max<uint32_t>(1u, subtree_meta_[ids[i]].weight)
+                                : 1u;
+        prefix_w[i + 1] = prefix_w[i] + wi;
+    }
+    const uint64_t total_w = std::max<uint64_t>(1ULL, prefix_w[count]);
+    std::vector<uint64_t> len_deg(count, total_w);
     if (profile_.cov_mode == CoverageMode::Bidirectional) {
         size_t left = 0;
         size_t right = 0;
@@ -320,7 +355,7 @@ void LocalGreedyClusterer::reorder_by_centrality(
                                                      profile_.coverage, CoverageMode::Bidirectional)) {
                 ++right;
             }
-            len_deg[i] = static_cast<uint32_t>(right - left);
+            len_deg[i] = prefix_w[right] - prefix_w[left];
         }
     }
 
@@ -345,6 +380,9 @@ void LocalGreedyClusterer::reorder_by_centrality(
         for (size_t i = 0; i < count; ++i) {
             const std::string_view seq = views[i];
             if (seq.size() < index_span) continue;
+            const uint32_t mult = (subtree_meta_ != nullptr)
+                                      ? std::min<uint32_t>(32u, std::max<uint32_t>(1u, subtree_meta_[ids[i]].weight))
+                                      : 1u;
             const size_t step = std::max<size_t>(1, (seq.size() - index_span + 1) / 64);
             size_t next_emit = 0;
             uint64_t raw_win = 0;
@@ -359,7 +397,7 @@ void LocalGreedyClusterer::reorder_by_centrality(
                         next_emit = sp + step;
                         const uint32_t h16 = static_cast<uint32_t>(
                             (static_cast<uint64_t>(extract_key(raw_win)) * 11400714819323198485ULL) >> 48);
-                        __atomic_fetch_add(&ws.centrality_freq[h16], 1u, __ATOMIC_RELAXED);
+                        __atomic_fetch_add(&ws.centrality_freq[h16], mult, __ATOMIC_RELAXED);
                     }
                 }
             }
@@ -368,6 +406,9 @@ void LocalGreedyClusterer::reorder_by_centrality(
         for (size_t i = 0; i < count; ++i) {
             const std::string_view seq = views[i];
             if (seq.size() < index_span) continue;
+            const uint32_t mult = (subtree_meta_ != nullptr)
+                                      ? std::min<uint32_t>(32u, std::max<uint32_t>(1u, subtree_meta_[ids[i]].weight))
+                                      : 1u;
             const size_t step = std::max<size_t>(1, (seq.size() - index_span + 1) / 64);
             size_t next_emit = 0;
             uint64_t raw_win = 0;
@@ -382,7 +423,7 @@ void LocalGreedyClusterer::reorder_by_centrality(
                         next_emit = sp + step;
                         const uint32_t h16 = static_cast<uint32_t>(
                             (static_cast<uint64_t>(extract_key(raw_win)) * 11400714819323198485ULL) >> 48);
-                        ++ws.centrality_freq[h16];
+                        ws.centrality_freq[h16] += mult;
                     }
                 }
             }
@@ -395,10 +436,13 @@ void LocalGreedyClusterer::reorder_by_centrality(
         uint32_t pad;
     };
     std::vector<CentralityItem> ranked(count);
-    const double inv_cnt = 1.0 / static_cast<double>(count);
+    const double inv_cnt = 1.0 / static_cast<double>(total_w);
 
     auto compute_item = [&](size_t i) noexcept -> CentralityItem {
         const std::string_view seq = views[i];
+        const uint32_t self_mult = (subtree_meta_ != nullptr)
+                                       ? std::min<uint32_t>(32u, std::max<uint32_t>(1u, subtree_meta_[ids[i]].weight))
+                                       : 1u;
         uint64_t sum_f = 0;
         uint32_t cnt_f = 0;
         if (seq.size() >= index_span) {
@@ -417,7 +461,7 @@ void LocalGreedyClusterer::reorder_by_centrality(
                         const uint32_t h16 = static_cast<uint32_t>(
                             (static_cast<uint64_t>(extract_key(raw_win)) * 11400714819323198485ULL) >> 48);
                         const uint32_t fv = ws.centrality_freq[h16];
-                        if (fv > 1) sum_f += (fv - 1);
+                        if (fv > self_mult) sum_f += (fv - self_mult);
                         ++cnt_f;
                     }
                 }
@@ -425,9 +469,13 @@ void LocalGreedyClusterer::reorder_by_centrality(
         }
         const double avg_f = (cnt_f > 0) ? (static_cast<double>(sum_f) / static_cast<double>(cnt_f)) : 0.0;
         const double deg_ratio = static_cast<double>(len_deg[i]) * inv_cnt;
+        const uint32_t full_w = (subtree_meta_ != nullptr)
+                                    ? std::max<uint32_t>(1u, subtree_meta_[ids[i]].weight)
+                                    : 1u;
+        const double hub_boost = (full_w > 1u) ? (1.0 + 0.30 * std::log2(static_cast<double>(full_w))) : 1.0;
         // Quantize centrality into upper 32 bits (descending), tie-broken by original index ascending!
         const uint32_t qscore = static_cast<uint32_t>(
-            std::min<double>(4294967294.0, avg_f * deg_ratio * 1024.0 + deg_ratio * 64.0));
+            std::min<double>(4294967294.0, (avg_f * deg_ratio * 1024.0 + deg_ratio * 64.0) * hub_boost));
         const uint64_t key = (static_cast<uint64_t>(UINT32_MAX - qscore) << 32) | static_cast<uint32_t>(i);
         return CentralityItem{key, static_cast<uint32_t>(i), 0};
     };
@@ -703,8 +751,8 @@ void LocalGreedyClusterer::cluster_macro_group(
 
             // Minimum co-linear k-mer hits required to consider a candidate representative
             const uint16_t min_hits = (profile_.similarity >= 0.85f)
-                                          ? static_cast<uint16_t>(std::clamp<int>(static_cast<int>(len_i) / 35, 1, 16))
-                                          : uint16_t{2};
+                                          ? static_cast<uint16_t>(std::clamp<int>(static_cast<int>(len_i) / 60, 1, 8))
+                                          : uint16_t{1};
 
             ws.candidates.clear();
             for (uint32_t r_slot : ws.touched_reps) {
@@ -758,13 +806,16 @@ void LocalGreedyClusterer::cluster_macro_group(
                         assigned_r_slot = r_slot;
                         break;
                     }
-                    if (diag_eval.decision == align::DiagDecision::Reject && ch.hits < 5) {
+                    if (diag_eval.decision == align::DiagDecision::Reject &&
+                        ch.hits < std::max<uint32_t>(5u, len_i / 100u)) {
                         continue;
                     }
                     ++st.banded_alignments;
+                    const size_t cp = ws.arena.checkpoint();
                     const auto sw = align::banded_smith_waterman(
                         seq_i, seq_r, diag, profile_.band_width,
                         profile_.similarity, profile_.coverage, profile_.cov_mode, ws.arena);
+                    ws.arena.rewind(cp);
                     if (sw.passed) {
                         assigned_r_slot = r_slot;
                         break;
