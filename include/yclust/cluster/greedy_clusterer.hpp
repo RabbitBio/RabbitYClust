@@ -54,6 +54,7 @@ struct GreedyClusterWorkspace {
     std::vector<PostingNode> posting_nodes;
     std::vector<uint32_t> rep_member_counts;
     std::vector<uint8_t> rep_tier;
+    std::vector<uint32_t> centrality_freq;
     std::vector<uint16_t> rep_hit_counts;
     std::vector<uint16_t> rep_diag_votes;
     std::vector<int32_t> rep_anchor_diag;
@@ -132,6 +133,19 @@ private:
                              GreedyClusterWorkspace& ws,
                              GreedyClusterStats& st,
                              std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments) const;
+
+    void cluster_micro_set_cover(const LocalSeqId* sorted_ids,
+                                 const std::string_view* views,
+                                 size_t count,
+                                 GreedyClusterWorkspace& ws,
+                                 GreedyClusterStats& st,
+                                 std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments) const;
+
+    void reorder_by_centrality(LocalSeqId* ids,
+                               std::string_view* views,
+                               size_t count,
+                               int nthreads,
+                               GreedyClusterWorkspace& ws) const;
 
     void cluster_macro_group(const LocalSeqId* sorted_ids,
                              const std::string_view* views,

@@ -434,6 +434,102 @@ void test_giant_hub_outlier_flood_and_polyprotein_shift() {
     fs::remove_all(tmp_db);
 }
 
+// Verify `--cluster-mode 0` (SetCover / Degree-First) vs `--cluster-mode 2` (LongestFirst) on both
+// micro-basins (<=64 exact bitmask Set-Cover) and macro-basins (>64 k-mer centrality Set-Cover):
+// Constructs star families with a 400-aa N-extended outlier, 350-aa consensus center, and 312-aa
+// C-shortened homologs (`312/400 = 0.78 < 0.80`, whereas `312/350 = 0.89 >= 0.80` and `350/400 = 0.875 >= 0.80`!).
+void test_set_cover_cluster_mode_star_consolidation() {
+    namespace fs = std::filesystem;
+    const fs::path tmp_fa = fs::temp_directory_path() / "yclust_stage3_setcover.fa";
+    const fs::path tmp_db = fs::temp_directory_path() / "yclust_stage3_setcover.aastore";
+    fs::remove_all(tmp_db);
+
+    std::mt19937_64 rng(20260901ULL);
+    std::vector<std::string> seqs;
+
+    // Family 1 (Macro star, 120 sequences > 64):
+    // 2 x 400-aa extended + 60 x 350-aa consensus + 58 x 312-aa shortened
+    {
+        const std::string core350 = random_protein(350, rng);
+        for (int i = 0; i < 2; ++i) {
+            seqs.push_back(random_protein(50, rng) + evolve_homolog(core350, 0.02, rng));
+        }
+        for (int i = 0; i < 60; ++i) {
+            seqs.push_back(evolve_homolog(core350, 0.02, rng));
+        }
+        for (int i = 0; i < 58; ++i) {
+            seqs.push_back(evolve_homolog(core350.substr(0, 312), 0.02, rng));
+        }
+    }
+
+    // Family 2 (Micro star, 10 sequences <= 64):
+    // 1 x 400-aa extended + 5 x 350-aa consensus + 4 x 312-aa shortened
+    {
+        const std::string core350 = random_protein(350, rng);
+        seqs.push_back(random_protein(50, rng) + evolve_homolog(core350, 0.02, rng));
+        for (int i = 0; i < 5; ++i) {
+            seqs.push_back(evolve_homolog(core350, 0.02, rng));
+        }
+        for (int i = 0; i < 4; ++i) {
+            seqs.push_back(evolve_homolog(core350.substr(0, 312), 0.02, rng));
+        }
+    }
+
+    {
+        std::ofstream ofs(tmp_fa);
+        for (size_t i = 0; i < seqs.size(); ++i) {
+            ofs << ">sc_" << i << "\n" << seqs[i] << "\n";
+        }
+    }
+
+    aastore::BuildOptions bopts{};
+    bopts.threads = 2;
+    bopts.overwrite = true;
+    aastore::build_fasta(tmp_fa, tmp_db, bopts);
+    yclust::SeqProvider provider(tmp_db, yclust::SeqProviderOptions{32 * 1024 * 1024, 2, true});
+
+    // 1. Longest-First (`--cluster-mode 2`): MUST split each family into 2 clusters (total = 4 clusters!)
+    yclust::PipelineOptions opts_lf{};
+    opts_lf.similarity = 0.90f;
+    opts_lf.coverage = 0.80f;
+    opts_lf.cluster_mode = yclust::ClusterMode::LongestFirst;
+    opts_lf.threads = 4;
+    opts_lf.verbose = false;
+    std::vector<yclust::LocalSeqId> rep_lf;
+    const auto st_lf = yclust::ClusteringPipeline::run_end_to_end(provider, opts_lf, rep_lf);
+    std::cout << "[Stage3] LongestFirst star clusters=" << st_lf.total_clusters
+              << ", max_size=" << st_lf.largest_cluster_size << " (expected 4 clusters, max 62)\n";
+    YCLUST_REQUIRE(st_lf.total_clusters == 4);
+    YCLUST_REQUIRE(st_lf.largest_cluster_size == 62);
+
+    // 2. Set-Cover (`--cluster-mode 0`): MUST pick 350-aa centers and unify into 2 clusters (max_size = 120!)
+    yclust::PipelineOptions opts_sc{};
+    opts_sc.similarity = 0.90f;
+    opts_sc.coverage = 0.80f;
+    opts_sc.cluster_mode = yclust::ClusterMode::SetCover;
+    opts_sc.threads = 4;
+    opts_sc.verbose = false;
+    std::vector<yclust::LocalSeqId> rep_sc;
+    const auto st_sc = yclust::ClusteringPipeline::run_end_to_end(provider, opts_sc, rep_sc);
+    std::cout << "[Stage3] SetCover star clusters=" << st_sc.total_clusters
+              << ", max_size=" << st_sc.largest_cluster_size << " (expected 2 clusters, max 120)\n";
+    YCLUST_REQUIRE(st_sc.total_clusters == 2);
+    YCLUST_REQUIRE(st_sc.largest_cluster_size == 120);
+
+    // Verify 100% of SetCover assignments strictly satisfy Exact-SW (s >= 0.90, bidirectional cov >= 0.80)!
+    yclust::ScratchArena arena(2 * 1024 * 1024);
+    for (size_t i = 0; i < seqs.size(); ++i) {
+        if (rep_sc[i] != i) {
+            const auto sw = yclust::align::exact_smith_waterman(
+                seqs[i], seqs[rep_sc[i]], 0.90f, 0.80f, yclust::CoverageMode::Bidirectional, arena);
+            YCLUST_REQUIRE(sw.passed);
+        }
+    }
+
+    fs::remove(tmp_fa);
+    fs::remove_all(tmp_db);
+}
+
 }  // namespace
 
 int main() {
@@ -441,6 +537,7 @@ int main() {
     test_end_to_end_90_and_50_cascade();
     test_x_runs_and_low_complexity_immunity();
     test_giant_hub_outlier_flood_and_polyprotein_shift();
-    std::cout << "[PASS] All Stage 3 single-seq, end-to-end 0.90/0.50 cascade, hub-flood, and X/low-complexity tests passed!\n";
+    test_set_cover_cluster_mode_star_consolidation();
+    std::cout << "[PASS] All Stage 3 single-seq, end-to-end 0.90/0.50 cascade, hub-flood, set-cover, and X/low-complexity tests passed!\n";
     return 0;
 }

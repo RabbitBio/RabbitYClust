@@ -82,6 +82,7 @@ int main(int argc, char* argv[]) {
     float cl_sim = 0.90f;
     float cl_cov = 0.80f;
     int cl_cov_mode = 0;
+    int cl_cluster_mode = 2;
     uint32_t cl_m_override = 0;
     uint32_t cl_r_override = 0;
     uint32_t cl_radix_bits = 0;
@@ -100,6 +101,7 @@ int main(int argc, char* argv[]) {
     sub_cluster->add_option("-s,--similarity", cl_sim, "Target similarity in [0.50, 0.99] (default 0.90)");
     sub_cluster->add_option("--cov", cl_cov, "Target alignment coverage in [0.10, 1.00] (default 0.80)");
     sub_cluster->add_option("--cov-mode", cl_cov_mode, "Coverage mode: 0=bidirectional, 1=short, 2=rep");
+    sub_cluster->add_option("--cluster-mode", cl_cluster_mode, "Centroid mode: 0=set-cover (degree-first), 2=longest-first (default)");
     sub_cluster->add_option("-m,--num-hashes", cl_m_override, "Max hash columns to stream (0 = all in sketch)");
     sub_cluster->add_option("-r,--band-size", cl_r_override, "Hashes per band R (default 1)");
     sub_cluster->add_option("--radix-bits", cl_radix_bits, "MSB radix partition bits 0..8 (0 = auto)");
@@ -119,6 +121,7 @@ int main(int argc, char* argv[]) {
     float ez_sim = 0.90f;
     float ez_cov = 0.80f;
     int ez_cov_mode = 0;
+    int ez_cluster_mode = 2;
     uint32_t ez_min_len = 11;
     uint32_t ez_kmer_weight = 0;
     uint32_t ez_alphabet_size = 0;
@@ -143,6 +146,7 @@ int main(int argc, char* argv[]) {
     sub_easy->add_option("-s,--similarity", ez_sim, "Target similarity in [0.50, 0.99] (default 0.90)");
     sub_easy->add_option("--cov", ez_cov, "Target alignment coverage in [0.10, 1.00] (default 0.80)");
     sub_easy->add_option("--cov-mode", ez_cov_mode, "Coverage mode: 0=bidirectional, 1=short, 2=rep");
+    sub_easy->add_option("--cluster-mode", ez_cluster_mode, "Centroid mode: 0=set-cover (degree-first), 2=longest-first (default)");
     sub_easy->add_option("--min-len", ez_min_len, "Minimum sequence length (default 11)");
     sub_easy->add_option("-k,--kmer-weight", ez_kmer_weight, "Override k-mer / spaced-seed weight 5..12 (0 = auto)");
     sub_easy->add_option("--alphabet-size", ez_alphabet_size, "Override alphabet classes: 12, 15, or 20 (0 = auto)");
@@ -275,6 +279,8 @@ int main(int argc, char* argv[]) {
         popts.similarity = cl_sim;
         popts.coverage = cl_cov;
         popts.cov_mode = mode;
+        popts.cluster_mode = (cl_cluster_mode == 0) ? yclust::ClusterMode::SetCover
+                                                    : yclust::ClusterMode::LongestFirst;
         popts.max_rounds_override = cl_m_override;
         popts.hashes_per_band_override = cl_r_override;
         popts.radix_bits = cl_radix_bits;
@@ -348,6 +354,8 @@ int main(int argc, char* argv[]) {
         popts.similarity = ez_sim;
         popts.coverage = ez_cov;
         popts.cov_mode = mode;
+        popts.cluster_mode = (ez_cluster_mode == 0) ? yclust::ClusterMode::SetCover
+                                                    : yclust::ClusterMode::LongestFirst;
         popts.min_seq_len = ez_min_len;
         popts.kmer_weight_override = static_cast<uint8_t>(ez_kmer_weight);
         popts.alphabet_override = static_cast<uint8_t>(ez_alphabet_size);

@@ -128,11 +128,13 @@ const SubstitutionMatrix& blosum62_matrix() noexcept {
 
 SimilarityProfile SimilarityProfile::from_similarity(float similarity,
                                                      float coverage,
-                                                     CoverageMode mode) {
+                                                     CoverageMode mode,
+                                                     ClusterMode cl_mode) {
     SimilarityProfile p{};
     p.similarity = std::clamp(similarity, 0.40f, 1.00f);
     p.coverage = std::clamp(coverage, 0.10f, 1.00f);
     p.cov_mode = mode;
+    p.cluster_mode = cl_mode;
 
     if (p.similarity >= 0.85f) {
         // High-identity regime (e.g., NR90, UniRef90): 8-mer in 20-AA gives 20^8 = 2.56e10 hash space

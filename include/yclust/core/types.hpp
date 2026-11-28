@@ -71,6 +71,12 @@ enum class CoverageMode : uint8_t {
     QueryRep      = 2   // Alignment covers >= cov of longer/representative sequence (CD-HIT -aL style)
 };
 
+// Intra-basin centroid selection mode (aligned with MMseqs2 --cluster-mode conventions)
+enum class ClusterMode : uint8_t {
+    SetCover     = 0,  // Degree / consensus-centrality first (maximizes pairwise co-clustering under cov-mode 0)
+    LongestFirst = 2   // Longest sequence first (CD-HIT / UniRef90 / UniRef50 canonical seed definition, default)
+};
+
 // Check whether two sequence lengths can ever satisfy the coverage mode without massive indels.
 inline constexpr bool pass_length_gate(uint32_t len_a,
                                        uint32_t len_b,

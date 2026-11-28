@@ -684,9 +684,14 @@ void execute_single_pass(const SeqProvider& provider,
     };
 
     // Union-Find indexed over `sub_idx in [0..sub_n-1]`, rooted at longest sequence with `[cov^2 * L, L]` span bound
+    // (widened to `cov^3 * L` in bidirectional SetCover mode so 2-hop `[cov*C, C/cov]` stars stay in one basin!)
     WaitFreeUnionFind sub_uf(sub_n);
     const float uf_min_span_ratio =
-        (prof.cov_mode == CoverageMode::TargetShort) ? 0.0f : (prof.coverage * prof.coverage);
+        (prof.cov_mode == CoverageMode::TargetShort)
+            ? 0.0f
+            : ((prof.cluster_mode == ClusterMode::SetCover && prof.cov_mode == CoverageMode::Bidirectional)
+                   ? (prof.coverage * prof.coverage * prof.coverage)
+                   : (prof.coverage * prof.coverage));
     const auto unite_sub = [&](LocalSeqId su, LocalSeqId sv) noexcept {
         sub_uf.unite_length_bounded(
             su, sv,
@@ -1551,7 +1556,7 @@ PipelineStats ClusteringPipeline::run_from_sketch_file(
     }
 
     const SimilarityProfile prof = SimilarityProfile::from_similarity(
-        opts.similarity, opts.coverage, opts.cov_mode);
+        opts.similarity, opts.coverage, opts.cov_mode, opts.cluster_mode);
     DiskSketchSource disk_src(sketch_path, hdr);
 
     PipelineStats stats{};
@@ -1567,7 +1572,7 @@ PipelineStats ClusteringPipeline::run_end_to_end(
     std::vector<LocalSeqId>& out_rep_of) {
     const auto t0 = std::chrono::steady_clock::now();
     SimilarityProfile target_prof = SimilarityProfile::from_similarity(
-        opts.similarity, opts.coverage, opts.cov_mode);
+        opts.similarity, opts.coverage, opts.cov_mode, opts.cluster_mode);
     if (opts.kmer_weight_override > 0 || opts.alphabet_override > 0) {
         target_prof.apply_seed_override(opts.kmer_weight_override, opts.alphabet_override);
     }

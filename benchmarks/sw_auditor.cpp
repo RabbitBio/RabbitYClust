@@ -667,6 +667,7 @@ int main(int argc, char* argv[]) {
             uint64_t recalled_same_cluster = 0;
             uint64_t band_gt[5] = {};
             uint64_t band_rec[5] = {};
+            std::vector<uint8_t> q_has_any_homolog(q_count, 0);
             std::vector<uint8_t> q_has_other_rep(q_count, 0);
             std::vector<uint8_t> q_has_longer(q_count, 0);
             const float span = std::max(0.01f, 1.0f - similarity);
@@ -675,6 +676,7 @@ int main(int argc, char* argv[]) {
                 const uint32_t qi = gh.qi;
                 const uint32_t q = queries[qi];
                 const uint32_t t = gh.target_id;
+                q_has_any_homolog[qi] = 1;
                 const int bi = std::clamp(static_cast<int>(((gh.identity - similarity) / span) * 5.0f), 0, 4);
                 ++band_gt[bi];
                 if (rep_of[q] == rep_of[t]) {
@@ -690,6 +692,8 @@ int main(int argc, char* argv[]) {
                 }
             }
 
+            uint64_t queries_with_any_homolog = 0;
+            uint64_t queries_in_non_singleton = 0;
             uint64_t queries_with_longer_homolog = 0;
             uint64_t queries_properly_absorbed = 0;
             uint64_t sampled_reps = 0;
@@ -697,6 +701,10 @@ int main(int argc, char* argv[]) {
             for (uint32_t qi = 0; qi < q_count; ++qi) {
                 const uint32_t q = queries[qi];
                 const bool q_is_rep = (rep_of[q] == q);
+                if (q_has_any_homolog[qi]) {
+                    ++queries_with_any_homolog;
+                    if (clusters[rep_of[q]].size() > 1) ++queries_in_non_singleton;
+                }
                 if (q_has_longer[qi]) {
                     ++queries_with_longer_homolog;
                     if (!q_is_rep) ++queries_properly_absorbed;
@@ -723,6 +731,12 @@ int main(int argc, char* argv[]) {
                 std::cout << "\n";
             } else {
                 std::cout << "Pairwise SW Recall    : 100.000% (0 true non-self homologs in sample)\n";
+            }
+            if (queries_with_any_homolog > 0) {
+                std::cout << "Homolog Seq Recall    : " << std::fixed << std::setprecision(3)
+                          << (100.0 * queries_in_non_singleton / queries_with_any_homolog) << "% ("
+                          << queries_in_non_singleton << "/" << queries_with_any_homolog
+                          << " homolog-bearing seqs clustered)\n";
             }
             if (queries_with_longer_homolog > 0) {
                 std::cout << "Greedy Cluster Recall : " << std::fixed << std::setprecision(3)
