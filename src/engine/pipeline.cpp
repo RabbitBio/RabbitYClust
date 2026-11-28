@@ -728,7 +728,7 @@ void execute_single_pass(const SeqProvider& provider,
     std::vector<RangeSpan> collision_buckets;
     std::vector<size_t> thread_counts(static_cast<size_t>(nthreads + 1), 0);
 
-    NegativePairCache neg_cache(22);  // 4M lock-free slots = 32 MiB cross-round negative pair cache
+    NegativePairCache neg_cache((sub_n >= 150000000ULL) ? 24 : 22);  // 32..128 MiB cross-round negative cache
     AnchorEdgeValidator validator(prof, provider, &neg_cache);
     std::unique_ptr<IBatchAligner> owned_gpu_aligner;
     IBatchAligner* gpu_aligner = external_gpu_aligner;

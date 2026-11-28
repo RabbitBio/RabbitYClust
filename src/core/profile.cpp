@@ -301,9 +301,11 @@ void SimilarityProfile::configure_adaptive_schedule(uint64_t active_sequences,
 
     if (similarity >= 0.75f) {
         // High/upper-medium identity (20-AA contiguous k-mer):
-        // Scale k from 8 -> 9 (>= 20M) -> 10 (>= 80M, s>=0.85) so 100M..600M NR buckets stay compact!
+        // Scale k from 8 -> 9 (>= 20M) -> 10 (>= 80M, s>=0.85) -> 11 (>= 250M, s>=0.85) for full 700M+ NR!
         uint8_t k_opt = 8;
-        if (active_sequences >= 80000000ULL && similarity >= 0.85f) {
+        if (active_sequences >= 250000000ULL && similarity >= 0.85f) {
+            k_opt = 11;
+        } else if (active_sequences >= 80000000ULL && similarity >= 0.85f) {
             k_opt = 10;
         } else if (active_sequences >= 20000000ULL) {
             k_opt = 9;
@@ -324,6 +326,27 @@ void SimilarityProfile::configure_adaptive_schedule(uint64_t active_sequences,
     }
     if (eff_n < 2500000.0) {
         apply_seed_override(7, 15);
+        return;
+    }
+    if (eff_n >= 180000000.0) {
+        // Full-NR scale (e.g., 200M..800M active centroids in nr-2024):
+        // - For s >= 0.62 (e.g. s=0.70 / Pass 2 s=0.68): interleave 4 w=10 + 4 w=9 spaced seeds over span 12
+        // - For s <  0.62 (e.g. Pass 3 s=0.50): use 8 complementary w=9 spaced seeds (38.4B x 25 geo space!)
+        if (similarity >= 0.62f) {
+            constexpr uint16_t kMix10[4] = {0b111101101111u, 0b111011101111u, 0b110111011111u, 0b111110110111u};
+            constexpr uint16_t kMix9[4]  = {0b011101101111u, 0b011110110111u, 0b111010110111u, 0b110110110111u};
+            seed_span = 12;
+            seed_weight = 10;
+            num_seed_patterns = 8;
+            seed_pattern_bits = kMix10[0];
+            for (int b = 0; b < 4; ++b) {
+                block_seed_plans[b]     = simd::make_seed_extract_plan(kMix10[b], 12);
+                block_seed_plans[b + 4] = simd::make_seed_extract_plan(kMix9[b], 12);
+            }
+            seed_plan = simd::make_seed_extract_plan(seed_pattern_bits, seed_span);
+        } else {
+            apply_seed_override(9, 15);
+        }
         return;
     }
     if (eff_n >= 45000000.0) {
