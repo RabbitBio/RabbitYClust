@@ -102,7 +102,7 @@ struct EdgeValidatorWorkspace {
     std::vector<BucketItem> dedup_items;
     std::vector<LocalSeqId> fetch_ids;
     std::vector<aastore::SequenceId> aastore_id_scratch;
-    std::vector<LocalSeqId> local_roots;
+    std::vector<uint32_t> local_uf;
     std::vector<uint8_t> settled;
     std::vector<uint64_t> bucket_tested_root_pairs;
 };

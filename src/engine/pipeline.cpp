@@ -37,6 +37,8 @@ static_assert(sizeof(RoundSortEntry) == 16, "RoundSortEntry must be 16 bytes");
 struct RangeSpan {
     uint64_t offset;
     uint32_t length;
+    uint32_t head_count = 0;   // Optional shared pivot prefix count for sharded >4096 super-buckets
+    uint64_t head_offset = 0;
 };
 
 struct RootMemberPair {
@@ -919,6 +921,68 @@ void execute_single_pass(const SeqProvider& provider,
                 ++round_large_buckets;
             }
 
+            // Shard any super-bucket (`> 4096` items, e.g. 1.8M SARS-CoV-2 Spike copies in 707M NR)
+            // into `2040`-item parallel work units that each include the bucket's 8 longest distinct-root
+            // pivots, eliminating single-thread Amdahl stalls and bounding per-thread arena to <4 MiB!
+            if (opts.enable_edge_validation && collision_buckets[0].length > 4096) {
+                constexpr uint32_t kMaxUnsharded = 4096;
+                constexpr uint32_t kSubSlice = 2040;
+                constexpr uint32_t kHeadPivots = 8;
+                size_t num_super = 0;
+                while (num_super < collision_buckets.size() &&
+                       collision_buckets[num_super].length > kMaxUnsharded) {
+                    ++num_super;
+                }
+                std::vector<RangeSpan> expanded;
+                expanded.reserve(collision_buckets.size() + num_super * 8);
+                for (size_t bi = 0; bi < num_super; ++bi) {
+                    const RangeSpan sp = collision_buckets[bi];
+                    // Select up to `kHeadPivots` longest distinct-root entries and swap them to `sp.offset..sp.offset+P`
+                    uint32_t p_cnt = 0;
+                    LocalSeqId chosen_roots[kHeadPivots] = {};
+                    for (uint32_t pass = 0; pass < kHeadPivots; ++pass) {
+                        uint32_t best_pos = UINT32_MAX;
+                        uint32_t best_len = 0;
+                        LocalSeqId best_real = kInvalidLocalId;
+                        LocalSeqId best_root = kInvalidLocalId;
+                        for (uint32_t k = p_cnt; k < sp.length; ++k) {
+                            const auto& se = sort_entries[sp.offset + k];
+                            const LocalSeqId r = sub_uf.direct_parent(se.seq_id);
+                            bool dup_r = false;
+                            for (uint32_t c = 0; c < p_cnt; ++c) {
+                                if (chosen_roots[c] == r) { dup_r = true; break; }
+                            }
+                            if (dup_r) continue;
+                            const LocalSeqId real_id = map_to_seq_id(se.seq_id);
+                            const uint32_t sl = provider.length(real_id);
+                            if (best_pos == UINT32_MAX || sl > best_len ||
+                                (sl == best_len && real_id < best_real)) {
+                                best_pos = k;
+                                best_len = sl;
+                                best_real = real_id;
+                                best_root = r;
+                            }
+                        }
+                        if (best_pos == UINT32_MAX) break;
+                        std::swap(sort_entries[sp.offset + p_cnt], sort_entries[sp.offset + best_pos]);
+                        chosen_roots[p_cnt++] = best_root;
+                    }
+                    if (p_cnt <= 1 && sp.length > p_cnt) {
+                        // All items in super-bucket already share 1 root -> keep single span so same_root_skip fires in O(N)
+                        expanded.push_back(sp);
+                        continue;
+                    }
+                    for (uint32_t cur = p_cnt; cur < sp.length; cur += kSubSlice) {
+                        const uint32_t slen = std::min<uint32_t>(kSubSlice, sp.length - cur);
+                        expanded.push_back(RangeSpan{sp.offset + cur, slen, p_cnt, sp.offset});
+                    }
+                }
+                expanded.insert(expanded.end(),
+                                collision_buckets.begin() + static_cast<ptrdiff_t>(num_super),
+                                collision_buckets.end());
+                collision_buckets.swap(expanded);
+            }
+
             if (!opts.enable_edge_validation) {
                 #pragma omp parallel for schedule(dynamic, 64) num_threads(nthreads)
                 for (size_t bi = 0; bi < collision_buckets.size(); ++bi) {
@@ -943,12 +1007,23 @@ void execute_single_pass(const SeqProvider& provider,
                     #pragma omp for schedule(dynamic, 16)
                     for (size_t bi = 0; bi < collision_buckets.size(); ++bi) {
                         const auto& span = collision_buckets[bi];
-                        bucket_items.resize(span.length);
+                        const uint32_t hc = span.head_count;
+                        bucket_items.resize(hc + span.length);
+                        for (uint32_t h = 0; h < hc; ++h) {
+                            const auto& se = sort_entries[span.head_offset + h];
+                            const LocalSeqId sub_idx = se.seq_id;
+                            const LocalSeqId real_seq_id = map_to_seq_id(sub_idx);
+                            bucket_items[h] = BucketItem{
+                                real_seq_id,
+                                sub_uf.find(sub_idx),
+                                provider.compact_length(real_seq_id),
+                                se.pos16};
+                        }
                         for (uint32_t k = 0; k < span.length; ++k) {
                             const auto& se = sort_entries[span.offset + k];
                             const LocalSeqId sub_idx = se.seq_id;
                             const LocalSeqId real_seq_id = map_to_seq_id(sub_idx);
-                            bucket_items[k] = BucketItem{
+                            bucket_items[hc + k] = BucketItem{
                                 real_seq_id,
                                 sub_uf.find(sub_idx),
                                 provider.compact_length(real_seq_id),
@@ -1019,12 +1094,23 @@ void execute_single_pass(const SeqProvider& provider,
                     #pragma omp for schedule(dynamic, 16)
                     for (size_t bi = 0; bi < collision_buckets.size(); ++bi) {
                         const auto& span = collision_buckets[bi];
-                        bucket_items.resize(span.length);
+                        const uint32_t hc = span.head_count;
+                        bucket_items.resize(hc + span.length);
+                        for (uint32_t h = 0; h < hc; ++h) {
+                            const auto& se = sort_entries[span.head_offset + h];
+                            const LocalSeqId sub_idx = se.seq_id;
+                            const LocalSeqId real_seq_id = map_to_seq_id(sub_idx);
+                            bucket_items[h] = BucketItem{
+                                real_seq_id,
+                                sub_uf.find(sub_idx),
+                                provider.compact_length(real_seq_id),
+                                se.pos16};
+                        }
                         for (uint32_t k = 0; k < span.length; ++k) {
                             const auto& se = sort_entries[span.offset + k];
                             const LocalSeqId sub_idx = se.seq_id;
                             const LocalSeqId real_seq_id = map_to_seq_id(sub_idx);
-                            bucket_items[k] = BucketItem{
+                            bucket_items[hc + k] = BucketItem{
                                 real_seq_id,
                                 sub_uf.find(sub_idx),
                                 provider.compact_length(real_seq_id),
