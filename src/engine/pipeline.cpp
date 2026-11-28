@@ -148,12 +148,16 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
         for (int s = 0; s < 8; ++s) m |= (1u << ((w >> (s * 4)) & 0xFu));
         return __builtin_popcount(m) >= 4;
     };
+    auto spaced6_sample_bits = [](uint32_t key) noexcept -> uint32_t {
+        return static_cast<uint32_t>((static_cast<uint64_t>(key) * 0x9E3779B97F4A7C15ULL) >> 62);
+    };
 
     std::vector<LocalSeqId> rep_target(num_reps);
     for (size_t i = 0; i < num_reps; ++i) rep_target[i] = reps[i];
 
     auto insert_rep_into_index = [&](uint32_t slot, std::string_view seq) {
         if (seq.size() < 8) return;
+        const uint32_t sample_mask = (seq.size() > 1024) ? 3u : ((seq.size() > 256) ? 1u : 0u);
         uint64_t rw = 0;
         uint32_t run = 0;
         for (size_t p = 0; p < seq.size(); ++p) {
@@ -161,13 +165,11 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
             if (c == kInvalidResidue) { run = 0; rw = 0; continue; }
             rw = ((rw << 4) | c) & 0xFFFFFFFFULL;
             if (++run >= 8) {
-                const size_t sp = p + 1 - 8;
-                // Stride 2 for >256aa, stride 4 for >1024aa keeps sliding index compact & fast
-                if (seq.size() > 1024 && (sp & 3u) != 0) continue;
-                if (seq.size() > 256 && (sp & 1u) != 0) continue;
                 if (!window_distinct_ge4(rw)) continue;
-
                 const uint32_t key = extract_spaced6_24(rw);
+                if ((spaced6_sample_bits(key) & sample_mask) != 0) continue;
+                const size_t sp = p + 1 - 8;
+
                 const uint32_t cur_h = head[key];
                 if (cur_h != UINT32_MAX && pool[cur_h].rep_slot == slot) continue;
                 const uint32_t nid = static_cast<uint32_t>(pool.size());
@@ -240,6 +242,7 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
         sws.touched.clear();
 
         const uint32_t len_q = static_cast<uint32_t>(seq_q.size());
+        const uint32_t q_sample_mask = (len_q > 1024) ? 3u : ((len_q > 512) ? 1u : 0u);
         uint64_t rw = 0;
         uint32_t run = 0;
         for (size_t p = 0; p < seq_q.size(); ++p) {
@@ -247,14 +250,14 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
             if (c == kInvalidResidue) { run = 0; rw = 0; continue; }
             rw = ((rw << 4) | c) & 0xFFFFFFFFULL;
             if (++run >= 8) {
-                const int32_t qp = static_cast<int32_t>(p + 1 - 8);
-                if (len_q > 512 && (qp & 1) != 0) continue;
                 if (!window_distinct_ge4(rw)) continue;
-
                 const uint32_t key = extract_spaced6_24(rw);
+                if ((spaced6_sample_bits(key) & q_sample_mask) != 0) continue;
+                const int32_t qp = static_cast<int32_t>(p + 1 - 8);
+
                 uint32_t nid = head[key];
                 int steps = 0;
-                while (nid != UINT32_MAX && steps < 64) {
+                while (nid != UINT32_MAX && steps < 96) {
                     const SlideNode& nd = pool[nid];
                     if (nd.rep_slot < min_valid_slot) break;
                     if (nd.rep_slot < q_slot) {
@@ -263,15 +266,17 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
                         if (rs >= tile_start_slot || rep_target[rs] == reps[rs]) {
                             const uint32_t len_r = provider.length(reps[rs]);
                             if (pass_length_gate(len_q, len_r, prof.coverage, prof.cov_mode)) {
+                                const uint16_t w = (len_r > 1024) ? 4u : ((len_r > 256) ? 2u : 1u);
                                 const int32_t d = qp - static_cast<int32_t>(nd.pos16);
                                 if (sws.hit_cnt[rs] == 0) {
                                     sws.touched.push_back(rs);
                                     sws.anchor_diag[rs] = d;
                                     sws.votes[rs] = 1;
-                                    sws.hit_cnt[rs] = 1;
+                                    sws.hit_cnt[rs] = w;
                                 } else if (std::abs(d - sws.anchor_diag[rs]) <= colinear_tol) {
                                     if (sws.votes[rs] < 65535) ++sws.votes[rs];
-                                    if (sws.hit_cnt[rs] < 65535) ++sws.hit_cnt[rs];
+                                    sws.hit_cnt[rs] = static_cast<uint16_t>(
+                                        std::min<uint32_t>(65535u, static_cast<uint32_t>(sws.hit_cnt[rs]) + w));
                                 } else if (sws.votes[rs] <= 1) {
                                     sws.anchor_diag[rs] = d;
                                     sws.votes[rs] = 1;

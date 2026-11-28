@@ -33,12 +33,14 @@ struct GreedyClusterWorkspace {
     };
     struct HashBucket {
         uint32_t kmer_key = UINT32_MAX;
-        uint32_t head = UINT32_MAX;  // Linked-list head in `posting_nodes`
+        uint32_t mega_head = UINT32_MAX;    // Tier 2: proven mega-hubs (>= 64 members)
+        uint32_t hub_head = UINT32_MAX;     // Tier 1: proven medium hubs (4..63 members)
+        uint32_t recent_head = UINT32_MAX;  // Tier 0: newly created reps (1..3 members)
     };
     struct PostingNode {
         uint32_t rep_idx;
         uint16_t pos16;
-        uint16_t pad;
+        uint16_t weight;
         uint32_t next;
     };
     struct CandHit {
@@ -50,6 +52,8 @@ struct GreedyClusterWorkspace {
     std::vector<HashBucket> index_table;
     std::vector<uint32_t> dirty_slots;
     std::vector<PostingNode> posting_nodes;
+    std::vector<uint32_t> rep_member_counts;
+    std::vector<uint8_t> rep_tier;
     std::vector<uint16_t> rep_hit_counts;
     std::vector<uint16_t> rep_diag_votes;
     std::vector<int32_t> rep_anchor_diag;

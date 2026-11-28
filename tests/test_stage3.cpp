@@ -288,12 +288,159 @@ void test_single_sequence_and_tiny_edge_cases() {
     }
 }
 
+// Regression test for NR90 mega-cluster over-splitting (`steps < 96` LIFO hub eviction) AND
+// `>1024 / >4096 aa` N-terminal 1-aa indel parity sampling bug:
+// 1. Floods every conserved 5-mer bucket of a 400-aa canonical hub with 120 longer (420-aa) AND
+//    240 shorter (398..399-aa) ~83%-identity noisy outlier representatives (>96 per bucket!), then
+//    verifies that all 601 canonical homologs (350..400 aa, ~98% identical) STILL collapse into ONE
+//    single 601-member cluster across `cluster_group`, `cluster_group_parallel`, and `run_end_to_end`.
+// 2. Verifies a 4,200-aa polyprotein (>4096 aa) absorbs 4,199-aa 1-aa N-terminally cleaved copies!
+void test_giant_hub_outlier_flood_and_polyprotein_shift() {
+    namespace fs = std::filesystem;
+    const fs::path tmp_fa = fs::temp_directory_path() / "yclust_stage3_hub_flood.fa";
+    const fs::path tmp_db = fs::temp_directory_path() / "yclust_stage3_hub_flood.aastore";
+    fs::remove_all(tmp_db);
+
+    std::mt19937_64 rng(90902024ULL);
+    constexpr const char* kAA = "ACDEFGHIKLMNPQRSTVWY";
+    auto mutate_exact_positions = [&](std::string s, size_t num_mut) {
+        std::vector<size_t> pos(s.size());
+        std::iota(pos.begin(), pos.end(), 0);
+        std::shuffle(pos.begin(), pos.end(), rng);
+        for (size_t k = 0; k < std::min(num_mut, pos.size()); ++k) {
+            const size_t p = pos[k];
+            char c = kAA[rng() % 20];
+            if (c == s[p]) c = kAA[(std::string_view(kAA).find(c) + 1) % 20];
+            s[p] = c;
+        }
+        return s;
+    };
+
+    std::vector<std::string> seqs;
+    const std::string canon_400 = random_protein(400, rng);
+
+    // 120 longer chimeric singleton outliers (420 aa, <= 82% global identity to canon_400 and to each other)
+    for (int i = 0; i < 120; ++i) {
+        std::string ext = random_protein(10, rng) + mutate_exact_positions(canon_400, 68) + random_protein(10, rng);
+        seqs.push_back(ext);
+    }
+
+    // Canonical 400-aa master sequence + 12 full-length 400-aa copies (~98.5% identical)
+    seqs.push_back(canon_400);
+    for (int i = 0; i < 12; ++i) {
+        seqs.push_back(mutate_exact_positions(canon_400, 6));
+    }
+
+    // 240 noisy 398..399-aa outlier variants (~83% identical: fail s=0.90, yet share ~40% of ALL 5-mers -> >96 nodes/bucket!)
+    for (int i = 0; i < 240; ++i) {
+        const size_t len = (i & 1) ? 399 : 398;
+        seqs.push_back(mutate_exact_positions(canon_400.substr(0, len), 68));
+    }
+
+    // 588 canonical copies across lengths 350..397 aa (~98% identical, >= 87.5% bidirectional coverage!)
+    for (int i = 0; i < 588; ++i) {
+        const size_t len = 350 + (i % 48);
+        const size_t start = (400 - len) / 2;
+        seqs.push_back(mutate_exact_positions(canon_400.substr(start, len), 6));
+    }
+
+    // Also include a 4,200-aa polyprotein (>4096 aa) + 10 1-aa N-terminally cleaved 4,199-aa copies (~99% identical)
+    const std::string poly_4200 = random_protein(4200, rng);
+    seqs.push_back(poly_4200);
+    for (int i = 0; i < 10; ++i) {
+        seqs.push_back(mutate_exact_positions(poly_4200.substr(1), 25));
+    }
+
+    {
+        std::ofstream ofs(tmp_fa);
+        for (size_t i = 0; i < seqs.size(); ++i) {
+            ofs << ">hf_" << i << "\n" << seqs[i] << "\n";
+        }
+    }
+
+    aastore::BuildOptions bopts{};
+    bopts.threads = 2;
+    bopts.overwrite = true;
+    aastore::build_fasta(tmp_fa, tmp_db, bopts);
+    yclust::SeqProvider provider(tmp_db, yclust::SeqProviderOptions{64 * 1024 * 1024, 4, true});
+
+    const auto prof90 = yclust::SimilarityProfile::from_similarity(0.90f, 0.80f, yclust::CoverageMode::Bidirectional);
+    yclust::LocalGreedyClusterer greedy(prof90, provider);
+    std::vector<yclust::LocalSeqId> all_ids(seqs.size());
+    std::iota(all_ids.begin(), all_ids.end(), 0);
+
+    auto max_cluster_sz = [&](const std::vector<std::pair<yclust::LocalSeqId, yclust::LocalSeqId>>& asgn) {
+        std::vector<uint32_t> cnt(seqs.size(), 0);
+        uint32_t mx = 0;
+        for (const auto& [m, r] : asgn) {
+            mx = std::max(mx, ++cnt[r]);
+        }
+        return mx;
+    };
+
+    // 1. Direct single-thread `cluster_group` (`cluster_macro_group`)
+    {
+        yclust::GreedyClusterWorkspace ws;
+        std::vector<std::pair<yclust::LocalSeqId, yclust::LocalSeqId>> asgn;
+        greedy.cluster_group(all_ids.data(), all_ids.size(), ws, asgn);
+        const uint32_t mx = max_cluster_sz(asgn);
+        std::cout << "[Stage3] Hub-flood macro max_cluster=" << mx << " (expected 601)\n";
+        YCLUST_REQUIRE(mx == 601);
+        // Verify 4,200-aa polyprotein absorbed all 10 4,199-aa 1-aa shifted copies (size == 11)
+        std::vector<uint32_t> cnt(seqs.size(), 0);
+        for (const auto& [m, r] : asgn) ++cnt[r];
+        const yclust::LocalSeqId poly_id = static_cast<yclust::LocalSeqId>(seqs.size() - 11);
+        YCLUST_REQUIRE(cnt[poly_id] == 11);
+    }
+
+    // 2. Direct multi-thread `cluster_group_parallel` (`count = 972 >= 256`, 4 threads)
+    {
+        yclust::GreedyClusterWorkspace ws;
+        std::vector<std::pair<yclust::LocalSeqId, yclust::LocalSeqId>> asgn;
+        greedy.cluster_group_parallel(all_ids.data(), all_ids.size(), 4, ws, asgn);
+        const uint32_t mx = max_cluster_sz(asgn);
+        std::cout << "[Stage3] Hub-flood parallel max_cluster=" << mx << " (expected 601)\n";
+        YCLUST_REQUIRE(mx == 601);
+        std::vector<uint32_t> cnt(seqs.size(), 0);
+        for (const auto& [m, r] : asgn) ++cnt[r];
+        const yclust::LocalSeqId poly_id = static_cast<yclust::LocalSeqId>(seqs.size() - 11);
+        YCLUST_REQUIRE(cnt[poly_id] == 11);
+    }
+
+    // 3. Full end-to-end `s = 0.90` pipeline + 100% Exact Smith-Waterman purity audit
+    {
+        yclust::PipelineOptions opts{};
+        opts.similarity = 0.90f;
+        opts.coverage = 0.80f;
+        opts.threads = 4;
+        opts.verbose = false;
+        std::vector<yclust::LocalSeqId> rep;
+        const auto st = yclust::ClusteringPipeline::run_end_to_end(provider, opts, rep);
+        std::cout << "[Stage3] Hub-flood e2e largest_cluster=" << st.largest_cluster_size
+                  << ", total_clusters=" << st.total_clusters << "\n";
+        YCLUST_REQUIRE(st.largest_cluster_size == 601);
+
+        yclust::ScratchArena arena(4 * 1024 * 1024);
+        for (size_t i = 0; i < seqs.size(); ++i) {
+            if (rep[i] != i) {
+                const auto sw = yclust::align::exact_smith_waterman(
+                    seqs[i], seqs[rep[i]], 0.90f, 0.80f, yclust::CoverageMode::Bidirectional, arena);
+                YCLUST_REQUIRE(sw.passed);
+            }
+        }
+    }
+
+    fs::remove(tmp_fa);
+    fs::remove_all(tmp_db);
+}
+
 }  // namespace
 
 int main() {
     test_single_sequence_and_tiny_edge_cases();
     test_end_to_end_90_and_50_cascade();
     test_x_runs_and_low_complexity_immunity();
-    std::cout << "[PASS] All Stage 3 single-seq, end-to-end 0.90/0.50 cascade, and X/low-complexity tests passed!\n";
+    test_giant_hub_outlier_flood_and_polyprotein_shift();
+    std::cout << "[PASS] All Stage 3 single-seq, end-to-end 0.90/0.50 cascade, hub-flood, and X/low-complexity tests passed!\n";
     return 0;
 }
