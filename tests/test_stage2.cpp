@@ -246,9 +246,14 @@ void test_sparse_graph_dynamic_setcover_and_root_neg_cache() {
     {
         yclust::RootPairNegCache rcache(12);
         YCLUST_REQUIRE(!rcache.is_saturated(10, 20, 0));
-        rcache.record_clear_reject(10, 20, 2);
-        rcache.record_clear_reject(20, 10, -3);  // Same canonical diagonal bin (`~0`) with reversed orientation!
-        YCLUST_REQUIRE(!rcache.is_saturated(10, 20, 0));
+        for (uint8_t k = 0; k + 1 < yclust::RootPairNegCache::kDefaultThreshold; ++k) {
+            if (k & 1u) {
+                rcache.record_clear_reject(20, 10, -3);  // Reversed orientation, same canonical bin (`~0`)
+            } else {
+                rcache.record_clear_reject(10, 20, 2);
+            }
+            YCLUST_REQUIRE(!rcache.is_saturated(10, 20, 0));
+        }
         rcache.record_clear_reject(10, 20, -5);
         YCLUST_REQUIRE(rcache.is_saturated(10, 20, 0));
         YCLUST_REQUIRE(rcache.is_saturated(20, 10, 0));

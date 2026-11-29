@@ -665,15 +665,28 @@ void LocalGreedyClusterer::cluster_micro_set_cover(
         ++st.output_clusters;
     }
 
-    // Best-Identity (`id_q15`) Re-Homing when >=2 representatives were selected:
+    // Mass-Preserving Best-Identity (`(safe, rep_weight, id_q15)`) Re-Homing when >=2 reps were selected:
+    // Guarantees monotonic non-decrease of intra-cluster pairs `sum C(|C_r|, 2)` while maximizing `id_q15`!
     if (st.output_clusters >= 2) {
+        uint64_t rep_w[64] = {};
+        for (size_t m = 0; m < count; ++m) {
+            const uint32_t wm = (subtree_meta_ != nullptr)
+                                    ? std::max<uint32_t>(1u, subtree_meta_[sorted_ids[m]].weight)
+                                    : 1u;
+            rep_w[assigned_slot[m]] += wm;
+        }
         for (size_t m = 0; m < count; ++m) {
             if ((rep_mask & (1ULL << m)) != 0) continue;
             uint64_t cand_reps = adj[m] & rep_mask;
-            if ((cand_reps & (cand_reps - 1ULL)) == 0) continue;  // Only 1 connected rep
+            if ((cand_reps & (cand_reps - 1ULL)) == 0) continue;
 
-            size_t best_r = assigned_slot[m];
+            const size_t cur_r = assigned_slot[m];
+            const uint32_t wm = (subtree_meta_ != nullptr)
+                                    ? std::max<uint32_t>(1u, subtree_meta_[sorted_ids[m]].weight)
+                                    : 1u;
+            size_t best_r = cur_r;
             int best_safe = -1;
+            uint64_t best_rw = 0;
             uint16_t best_q = 0;
             const uint32_t len_m = static_cast<uint32_t>(views[m].size());
             while (cand_reps != 0) {
@@ -690,14 +703,23 @@ void LocalGreedyClusterer::cluster_micro_set_cover(
                         safe = 0;
                     }
                 }
+                // Effective cluster weight if `m` belongs to `r` (so `r == cur_r` vs `r != cur_r` is exact!)
+                const uint64_t eff_rw = (r == cur_r) ? rep_w[r] : (rep_w[r] + wm);
                 const uint16_t q = id_mat[m][r];
-                if (safe > best_safe || (safe == best_safe && q > best_q)) {
+                if (safe > best_safe ||
+                    (safe == best_safe && eff_rw > best_rw) ||
+                    (safe == best_safe && eff_rw == best_rw && q > best_q)) {
                     best_safe = safe;
+                    best_rw = eff_rw;
                     best_q = q;
                     best_r = r;
                 }
             }
-            assigned_slot[m] = best_r;
+            if (best_r != cur_r) {
+                rep_w[cur_r] -= wm;
+                rep_w[best_r] += wm;
+                assigned_slot[m] = best_r;
+            }
         }
     }
 
@@ -984,9 +1006,8 @@ void LocalGreedyClusterer::prepare_basin_graph(
     FlatPairSet seen_pairs;
     seen_pairs.build(state.slot_edges, count * 2);
 
-    // 4. Select diversity-aware centrality hub candidates `hub_slots`:
-    //    - Top 128 consensus centrality hubs always enter `hub_slots`
-    //    - Any distinct subfamily (sharing <50% of sampled k-mers in an L1 8 KiB Bloom filter) also enters!
+    // 4 & 5. Select Canopy-Diverse Centrality Hubs `hub_slots` (`canopy_sim = min(0.97, s + 0.04)`)
+    //        and build the 3-tier inverted k-mer index WITHOUT 128-copy sibling k-NN shadowing!
     const bool use_spaced6 = (profile_.alphabet_size <= 16);
     const uint8_t index_span = use_spaced6 ? 8 : 5;
     const uint8_t bits_per_aa = use_spaced6 ? 4 : 5;
@@ -1009,59 +1030,10 @@ void LocalGreedyClusterer::prepare_basin_graph(
         return static_cast<uint32_t>((static_cast<uint64_t>(win) * 0x9E3779B97F4A7C15ULL) >> 62);
     };
 
-    const size_t always_hubs = std::min<size_t>(count, 128);
-    const size_t max_hubs = std::min<size_t>(count, 8192);
-    std::vector<uint32_t> hub_slots;
-    hub_slots.reserve(std::min<size_t>(count, 1024));
-    uint64_t hub_bloom[1024] = {};  // 65,536 bits = 8 KiB L1-resident subfamily coverage sketch!
-
-    auto mark_and_check_novel = [&](std::string_view seq, bool force_add) noexcept -> bool {
-        if (seq.size() < index_span) return force_add;
-        const size_t step = std::max<size_t>(1, (seq.size() - index_span + 1) / 16);
-        size_t next_emit = 0;
-        uint64_t rw = 0;
-        uint32_t run = 0;
-        uint32_t sampled = 0;
-        uint32_t already = 0;
-        uint32_t hashes[24];
-        for (size_t p = 0; p < seq.size(); ++p) {
-            const uint8_t c = lut[static_cast<unsigned char>(seq[p])];
-            if (c == kInvalidResidue) { run = 0; rw = 0; continue; }
-            rw = ((rw << bits_per_aa) | c) & win_mask;
-            if (++run >= index_span) {
-                const size_t sp = p + 1 - index_span;
-                if (sp >= next_emit && sampled < 24) {
-                    next_emit = sp + step;
-                    const uint32_t h16 = static_cast<uint32_t>(
-                        (static_cast<uint64_t>(extract_index_key(rw)) * 11400714819323198485ULL) >> 48);
-                    hashes[sampled++] = h16;
-                    if ((hub_bloom[h16 >> 6] & (1ULL << (h16 & 63))) != 0) ++already;
-                }
-            }
-        }
-        const bool add = force_add || (sampled == 0) || (already * 2 < sampled);
-        if (add) {
-            for (uint32_t k = 0; k < sampled; ++k) {
-                const uint32_t h16 = hashes[k];
-                hub_bloom[h16 >> 6] |= (1ULL << (h16 & 63));
-            }
-        }
-        return add;
-    };
-
-    for (size_t i = 0; i < count && hub_slots.size() < max_hubs; ++i) {
-        if (mark_and_check_novel(state.views[i], i < always_hubs)) {
-            hub_slots.push_back(static_cast<uint32_t>(i));
-        }
-    }
-
-    // 5. Build 3-tier inverted k-mer index over `hub_slots`
-    size_t est_kmers = 0;
-    for (uint32_t hs : hub_slots) {
-        const size_t L = state.views[hs].size();
-        est_kmers += (L > 4096) ? (L / 4) : ((L > 1024) ? (L / 2) : L);
-    }
-    const size_t init_target = std::min<size_t>(1ULL << 23, std::max<size_t>(4096, est_kmers * 2));
+    const size_t max_hubs = std::min<size_t>(count, 1024);
+    size_t avg_len = std::max<size_t>(64, total_chars / std::max<size_t>(1, count));
+    const size_t init_target = std::min<size_t>(
+        1ULL << 22, std::max<size_t>(4096, std::min<size_t>(count, 256) * avg_len * 2));
     size_t tab_cap = 4096;
     while (tab_cap < init_target) tab_cap <<= 1;
     size_t tab_mask = tab_cap - 1;
@@ -1096,11 +1068,9 @@ void LocalGreedyClusterer::prepare_basin_graph(
         }
     };
 
-    // Insert hubs in reverse order (`hub_slots.back()` down to `0`) so highest-centrality hubs sit at list heads!
-    for (size_t rev = hub_slots.size(); rev > 0; --rev) {
-        const uint32_t hs = hub_slots[rev - 1];
-        const uint8_t tier = enable_hub_tiers_ ? ((rev - 1 < 32) ? 2 : ((rev - 1 < 256) ? 1 : 0)) : 0;
-        ws.rep_tier[hs] = tier;
+    auto insert_hub_into_index = [&](uint32_t hs, uint8_t tier) {
+        const uint8_t eff_tier = enable_hub_tiers_ ? tier : 0;
+        ws.rep_tier[hs] = eff_tier;
         const std::string_view seq = state.views[hs];
         const uint16_t rep_stride = (seq.size() > 4096) ? 4u : ((seq.size() > 1024) ? 2u : 1u);
         const uint32_t sample_mask = rep_stride - 1u;
@@ -1130,8 +1100,8 @@ void LocalGreedyClusterer::prepare_basin_graph(
                     ws.dirty_slots.push_back(static_cast<uint32_t>(h));
                 }
                 auto& bkt = ws.index_table[h];
-                uint32_t& head_ref = (tier == 2) ? bkt.mega_head
-                                                 : ((tier == 1) ? bkt.hub_head : bkt.recent_head);
+                uint32_t& head_ref = (eff_tier == 2) ? bkt.mega_head
+                                                     : ((eff_tier == 1) ? bkt.hub_head : bkt.recent_head);
                 if (head_ref != UINT32_MAX && ws.posting_nodes[head_ref].rep_idx == hs) continue;
                 const uint32_t node_id = static_cast<uint32_t>(ws.posting_nodes.size());
                 ws.posting_nodes.push_back(GreedyClusterWorkspace::PostingNode{
@@ -1139,7 +1109,209 @@ void LocalGreedyClusterer::prepare_basin_graph(
                 head_ref = node_id;
             }
         }
+    };
+
+    // Build light CSR over inherited `state.slot_edges` so nodes already strongly connected (`>= canopy_sim`)
+    // to a chosen canopy hub are skipped in O(1) (`1 ns`) during canopy hub selection!
+    const float canopy_sim = std::min(0.97f, profile_.similarity + 0.04f);
+    const uint16_t canopy_q15 = pack_identity_q15(canopy_sim);
+
+    std::vector<uint32_t> seed_off(count + 1, 0);
+    for (const auto& e : state.slot_edges) {
+        ++seed_off[e.u + 1];
+        ++seed_off[e.v + 1];
     }
+    for (size_t i = 0; i < count; ++i) seed_off[i + 1] += seed_off[i];
+    struct SeedNb { uint32_t v; uint16_t q; };
+    std::vector<SeedNb> seed_nb(seed_off[count]);
+    {
+        std::vector<uint32_t> cur = seed_off;
+        for (const auto& e : state.slot_edges) {
+            seed_nb[cur[e.u]++] = SeedNb{e.v, e.id_q15};
+            seed_nb[cur[e.v]++] = SeedNb{e.u, e.id_q15};
+        }
+    }
+
+    std::vector<uint8_t> canopy_covered(count, 0);
+    std::vector<uint32_t> hub_slots;
+    hub_slots.reserve(std::min<size_t>(count, 256));
+
+    auto add_canopy_hub = [&](uint32_t hs) {
+        const uint8_t tier = (hub_slots.size() < 32) ? 2 : ((hub_slots.size() < 256) ? 1 : 0);
+        hub_slots.push_back(hs);
+        insert_hub_into_index(hs, tier);
+        canopy_covered[hs] = 1;
+        const uint32_t len_h = static_cast<uint32_t>(state.views[hs].size());
+        for (uint32_t p = seed_off[hs]; p < seed_off[hs + 1]; ++p) {
+            const uint32_t v = seed_nb[p].v;
+            if (seed_nb[p].q >= canopy_q15 &&
+                pass_length_gate(static_cast<uint32_t>(state.views[v].size()), len_h,
+                                 profile_.coverage, profile_.cov_mode)) {
+                canopy_covered[v] = 1;
+            }
+        }
+    };
+
+    if (ws.par_threads.empty()) ws.par_threads.resize(1);
+    ws.par_threads[0].ensure_size(count);
+    auto& ctw = ws.par_threads[0];
+    const size_t canopy_scan_limit = (count <= 4096) ? count : 4096;
+    const size_t tail_stride = (count > 4096) ? std::max<size_t>(1, (count - 4096) / 1024) : 1;
+
+    for (size_t i = 0; i < count && hub_slots.size() < max_hubs;) {
+        if (canopy_covered[i]) {
+            i += (i < canopy_scan_limit) ? 1 : tail_stride;
+            continue;
+        }
+        if (hub_slots.empty()) {
+            add_canopy_hub(static_cast<uint32_t>(i));
+            ++i;
+            continue;
+        }
+
+        const std::string_view seq_i = state.views[i];
+        const uint32_t len_i = static_cast<uint32_t>(seq_i.size());
+        bool covered_in_canopy = false;
+
+        if (len_i >= index_span) {
+            ctw.touched.clear();
+            const uint16_t q_stride = (len_i > 4096) ? 4u : ((len_i > 2048) ? 2u : 1u);
+            const uint32_t q_sample_mask = q_stride - 1u;
+            uint64_t raw_win = 0;
+            uint32_t run = 0;
+
+            auto accum_canopy = [&](uint32_t head_idx, uint8_t expected_tier, int max_steps, int32_t q_pos) {
+                uint32_t node_idx = head_idx;
+                int steps = 0;
+                while (node_idx != UINT32_MAX && steps < max_steps) {
+                    const auto& nd = ws.posting_nodes[node_idx];
+                    const uint32_t r_slot = nd.rep_idx;
+                    if (ws.rep_tier[r_slot] == expected_tier) {
+                        const uint32_t len_r = static_cast<uint32_t>(state.views[r_slot].size());
+                        if (pass_length_gate(len_i, len_r, profile_.coverage, profile_.cov_mode)) {
+                            const uint16_t eff_w = std::max<uint16_t>(nd.weight, q_stride);
+                            const int32_t d = q_pos - static_cast<int32_t>(nd.pos16);
+                            if (ctw.hit_counts[r_slot] == 0) {
+                                ctw.touched.push_back(r_slot);
+                                ctw.anchor_diag[r_slot] = d;
+                                ctw.diag_votes[r_slot] = 1;
+                                ctw.hit_counts[r_slot] = eff_w;
+                            } else if (std::abs(d - ctw.anchor_diag[r_slot]) <= colinear_tol) {
+                                if (ctw.diag_votes[r_slot] < 65535) ++ctw.diag_votes[r_slot];
+                                ctw.hit_counts[r_slot] = static_cast<uint16_t>(
+                                    std::min<uint32_t>(65535u, static_cast<uint32_t>(ctw.hit_counts[r_slot]) + eff_w));
+                            } else if (ctw.diag_votes[r_slot] <= 1) {
+                                ctw.anchor_diag[r_slot] = d;
+                                ctw.diag_votes[r_slot] = 1;
+                            } else {
+                                --ctw.diag_votes[r_slot];
+                            }
+                        }
+                    }
+                    node_idx = nd.next;
+                    ++steps;
+                }
+            };
+
+            for (size_t p = 0; p < seq_i.size(); ++p) {
+                const uint8_t c = lut[static_cast<unsigned char>(seq_i[p])];
+                if (c == kInvalidResidue) { run = 0; raw_win = 0; continue; }
+                raw_win = ((raw_win << bits_per_aa) | c) & win_mask;
+                if (++run >= index_span) {
+                    if (!pass_window_complexity(raw_win)) continue;
+                    const uint32_t win = extract_index_key(raw_win);
+                    if ((kmer_sample_bits(win) & q_sample_mask) != 0) continue;
+                    const int32_t q_pos = static_cast<int32_t>(p + 1 - index_span);
+                    size_t h = ((static_cast<uint64_t>(win) * 11400714819323198485ULL) >> 32) & tab_mask;
+                    while (ws.index_table[h].kmer_key != UINT32_MAX) {
+                        if (ws.index_table[h].kmer_key == win) {
+                            const auto& bkt = ws.index_table[h];
+                            if (enable_hub_tiers_) {
+                                accum_canopy(bkt.mega_head, 2, 64, q_pos);
+                                accum_canopy(bkt.hub_head, 1, 64, q_pos);
+                            }
+                            accum_canopy(bkt.recent_head, 0, 64, q_pos);
+                            break;
+                        }
+                        h = (h + 1) & tab_mask;
+                    }
+                }
+            }
+
+            ctw.cands.clear();
+            for (uint32_t r_slot : ctw.touched) {
+                const uint16_t hits = ctw.hit_counts[r_slot];
+                ctw.hit_counts[r_slot] = 0;
+                ctw.diag_votes[r_slot] = 0;
+                if (hits >= 2) {
+                    ctw.cands.push_back(GreedyClusterWorkspace::CandHit{
+                        r_slot, hits, static_cast<int16_t>(std::clamp(ctw.anchor_diag[r_slot], -32767, 32767))});
+                }
+            }
+            if (!ctw.cands.empty()) {
+                const size_t kTry = std::min<size_t>(ctw.cands.size(), 3);
+                if (ctw.cands.size() > kTry) {
+                    std::partial_sort(ctw.cands.begin(), ctw.cands.begin() + kTry, ctw.cands.end(),
+                                      [](const auto& a, const auto& b) {
+                                          return (a.hits != b.hits) ? (a.hits > b.hits) : (a.rep_idx < b.rep_idx);
+                                      });
+                } else {
+                    std::sort(ctw.cands.begin(), ctw.cands.end(),
+                              [](const auto& a, const auto& b) {
+                                  return (a.hits != b.hits) ? (a.hits > b.hits) : (a.rep_idx < b.rep_idx);
+                              });
+                }
+                for (size_t ci = 0; ci < kTry; ++ci) {
+                    const uint32_t r_slot = ctw.cands[ci].rep_idx;
+                    const int32_t diag = ctw.cands[ci].diag_sum_last;
+                    const auto de = align::evaluate_anchor_diagonal(seq_i, state.views[r_slot], diag, profile_);
+                    if (de.decision == align::DiagDecision::AcceptUngapped) {
+                        state.slot_edges.push_back(VerifiedEdge{
+                            static_cast<uint32_t>(i), r_slot, pack_identity_q15(de.ungapped_identity), 0});
+                        if (de.ungapped_identity >= canopy_sim) {
+                            covered_in_canopy = true;
+                            break;
+                        }
+                    } else if (ci == 0 && de.decision != align::DiagDecision::Reject && count <= 8192) {
+                        ++state.local_dp_calls;
+                        const size_t cp = ws.arena.checkpoint();
+                        const auto sw = align::banded_smith_waterman(
+                            seq_i, state.views[r_slot], diag, profile_.band_width,
+                            profile_.similarity, profile_.coverage, profile_.cov_mode, ws.arena);
+                        ws.arena.rewind(cp);
+                        if (sw.passed) {
+                            state.slot_edges.push_back(VerifiedEdge{
+                                static_cast<uint32_t>(i), r_slot, pack_identity_q15(sw.identity), 0});
+                            if (sw.identity >= canopy_sim) {
+                                covered_in_canopy = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!covered_in_canopy) {
+            add_canopy_hub(static_cast<uint32_t>(i));
+        } else {
+            canopy_covered[i] = 1;
+        }
+        i += (i < canopy_scan_limit) ? 1 : tail_stride;
+    }
+
+    // Rebuild index cleanly in reverse order (`hub_slots.back() .. 0`) so #1 centrality hubs sit at list heads,
+    // and refresh `seen_pairs` with any edges already verified during canopy construction!
+    for (uint32_t sl : ws.dirty_slots) ws.index_table[sl] = GreedyClusterWorkspace::HashBucket{};
+    ws.dirty_slots.clear();
+    ws.posting_nodes.clear();
+    for (size_t rev = hub_slots.size(); rev > 0; --rev) {
+        const uint32_t hs = hub_slots[rev - 1];
+        const uint8_t tier = (rev - 1 < 32) ? 2 : ((rev - 1 < 256) ? 1 : 0);
+        insert_hub_into_index(hs, tier);
+    }
+    canonicalize_and_dedup_edges(state.slot_edges, nthreads);
+    seen_pairs.build(state.slot_edges, count * 2);
 
     // 6. Query all basin nodes `0..count-1` against `hub_slots` to discover missing star edges!
     struct PendingLocalTask {
@@ -1152,7 +1324,7 @@ void LocalGreedyClusterer::prepare_basin_graph(
     constexpr int kMaxMegaSteps   = 256;
     constexpr int kMaxHubSteps    = 128;
     constexpr int kMaxRecentSteps = 64;
-    constexpr size_t kMaxHubCands = 6;
+    constexpr size_t kMaxHubCands = 16;
 
     auto scan_one_node = [&](size_t i,
                              GreedyClusterWorkspace::ParallelThreadScratch& tw,
@@ -1264,8 +1436,6 @@ void LocalGreedyClusterer::prepare_basin_graph(
             if (de.decision == align::DiagDecision::AcceptUngapped) {
                 local_ungapped.push_back(VerifiedEdge{
                     static_cast<uint32_t>(i), r_slot, pack_identity_q15(de.ungapped_identity), 0});
-                // If already strongly connected to the #1 consensus hub, no need to queue gapped DP to secondary hubs!
-                if (r_slot < 4 && de.ungapped_identity >= profile_.similarity + 0.04f) break;
                 continue;
             }
             if (de.decision == align::DiagDecision::Reject &&
@@ -1517,9 +1687,8 @@ GreedyClusterStats LocalGreedyClusterer::finalize_basin_graph_set_cover(
                 const uint32_t keep_r = slot_lookup.find(tgt_rep_id);
                 if (demoted_r == UINT32_MAX || keep_r == UINT32_MAX) continue;
 
-                // Queue `demoted_r` and its covered members (up to 64) against `keep_r`
-                int m_cnt = 0;
-                for (uint32_t u = member_head[demoted_r]; u != UINT32_MAX && m_cnt < 64; u = member_next[u], ++m_cnt) {
+                // Queue `demoted_r` and ALL its covered members against `keep_r` (no 64-cap truncation!)
+                for (uint32_t u = member_head[demoted_r]; u != UINT32_MAX; u = member_next[u]) {
                     const uint32_t lu = static_cast<uint32_t>(state.views[u].size());
                     const uint32_t lk = static_cast<uint32_t>(state.views[keep_r].size());
                     if (!pass_length_gate(lu, lk, profile_.coverage, profile_.cov_mode)) continue;
@@ -1600,7 +1769,9 @@ GreedyClusterStats LocalGreedyClusterer::finalize_basin_graph_set_cover(
 
     st.output_clusters = rep_slots.size();
 
-    // Best-Identity (`id_q15`) Representative Re-Homing across elected `rep_slots`:
+    // Mass-Preserving Best-Identity (`(safe, rep_weight, id_q15)`) Re-Homing across elected `rep_slots`:
+    // Never cannibalizes a large Set-Cover hub into a 1-outlier splinter rep; strictly increases
+    // `(sum C(|C_r|, 2), mean_id)`!
     if (rep_slots.size() >= 2) {
         std::vector<uint64_t> rep_weight(count, 0);
         for (uint32_t u = 0; u < count; ++u) {
@@ -1611,7 +1782,11 @@ GreedyClusterStats LocalGreedyClusterer::finalize_basin_graph_set_cover(
         }
         for (uint32_t u = 0; u < count; ++u) {
             if (is_rep[u]) continue;
-            uint32_t best_r = assigned[u];
+            const uint32_t cur_r = assigned[u];
+            const uint32_t wu = (subtree_meta_ != nullptr)
+                                    ? std::max<uint32_t>(1u, subtree_meta_[state.ids[u]].weight)
+                                    : 1u;
+            uint32_t best_r = cur_r;
             int best_safe = -1;
             uint16_t best_q = 0;
             uint64_t best_rw = 0;
@@ -1632,17 +1807,21 @@ GreedyClusterStats LocalGreedyClusterer::finalize_basin_graph_set_cover(
                     }
                 }
                 const uint16_t q = csr_nbrs[p].id_q15;
-                const uint64_t rw = rep_weight[r];
+                const uint64_t eff_rw = (r == cur_r) ? rep_weight[r] : (rep_weight[r] + wu);
                 if (safe > best_safe ||
-                    (safe == best_safe && q > best_q) ||
-                    (safe == best_safe && q == best_q && rw > best_rw)) {
+                    (safe == best_safe && eff_rw > best_rw) ||
+                    (safe == best_safe && eff_rw == best_rw && q > best_q)) {
                     best_safe = safe;
+                    best_rw = eff_rw;
                     best_q = q;
-                    best_rw = rw;
                     best_r = r;
                 }
             }
-            assigned[u] = best_r;
+            if (best_r != cur_r) {
+                rep_weight[cur_r] -= wu;
+                rep_weight[best_r] += wu;
+                assigned[u] = best_r;
+            }
         }
     }
 

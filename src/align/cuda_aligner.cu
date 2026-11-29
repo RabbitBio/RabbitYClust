@@ -112,7 +112,8 @@ __device__ __forceinline__ void dev_finalize_result(int32_t best_score,
     }
 }
 
-// Kernel 1: Band-offset Gotoh Smith-Waterman (`band_width in [1..64]`, ZERO global DP traffic!)
+// Kernel 1: Band-offset Gotoh Smith-Waterman (`band_width in [1..kMaxHalfBand]`, templated band frame!)
+template <int kMaxHalfBand>
 __global__ void kernel_banded_sw(const uint8_t* __restrict__ d_enc,
                                  const uint64_t* __restrict__ d_offsets,
                                  const uint32_t* __restrict__ d_lengths,
@@ -126,12 +127,16 @@ __global__ void kernel_banded_sw(const uint8_t* __restrict__ d_enc,
     if (idx >= num_tasks) return;
 
     const AlignPairTask task = d_tasks[idx];
-    if (task.band_width == 0 || task.band_width > kMaxGpuBandHalfWidth) return;
+    if (task.band_width == 0 || task.band_width > kMaxHalfBand) return;
 
     const uint32_t qid = task.query_id;
     const uint32_t tid = task.target_id;
     const int32_t qlen = static_cast<int32_t>(d_lengths[qid]);
     const int32_t tlen = static_cast<int32_t>(d_lengths[tid]);
+    if (qlen > static_cast<int32_t>(kMaxGpuUnbandedLen) ||
+        tlen > static_cast<int32_t>(kMaxGpuUnbandedLen)) {
+        return;
+    }
 
     if (!dev_pass_length_gate(static_cast<uint32_t>(qlen), static_cast<uint32_t>(tlen), min_cov, cov_mode)) {
         d_results[idx] = AlignPairResult{};
@@ -150,10 +155,10 @@ __global__ void kernel_banded_sw(const uint8_t* __restrict__ d_enc,
                                       : static_cast<uint32_t>(static_cast<float>(max(qlen, tlen)) * min_cov - 1e-3f);
     const uint32_t min_req_matches = static_cast<uint32_t>(static_cast<float>(min_req_cols) * min_sim - 1e-3f);
 
-    int32_t H_band[2 * kMaxGpuBandHalfWidth + 1];
-    int32_t F_band[2 * kMaxGpuBandHalfWidth + 1];
-    GpuCellMeta H_meta[2 * kMaxGpuBandHalfWidth + 1];
-    GpuCellMeta F_meta[2 * kMaxGpuBandHalfWidth + 1];
+    int32_t H_band[2 * kMaxHalfBand + 1];
+    int32_t F_band[2 * kMaxHalfBand + 1];
+    GpuCellMeta H_meta[2 * kMaxHalfBand + 1];
+    GpuCellMeta F_meta[2 * kMaxHalfBand + 1];
 
     for (int32_t b = 0; b < W; ++b) {
         const int32_t j = b - center_diag - bw;
@@ -765,9 +770,8 @@ void CudaBatchAligner::align_batch_streaming(const AlignPairTask* tasks,
                             const AlignPairTask& t = tasks[s_begin + k];
                             const uint32_t qlen = provider_->length(t.query_id);
                             const uint32_t tlen = provider_->length(t.target_id);
-                            const bool gpu_ok = (t.band_width == 0)
-                                                    ? (qlen <= kMaxGpuUnbandedLen && tlen <= kMaxGpuUnbandedLen)
-                                                    : (t.band_width <= kMaxGpuBandHalfWidth);
+                            const bool len_ok = (qlen <= kMaxGpuUnbandedLen && tlen <= kMaxGpuUnbandedLen);
+                            const bool gpu_ok = len_ok && ((t.band_width == 0) || (t.band_width <= kMaxGpuBandHalfWidth));
                             if (gpu_ok) {
                                 ctx.wave_ids.push_back(t.query_id);
                                 ctx.wave_ids.push_back(t.target_id);
@@ -852,11 +856,12 @@ void CudaBatchAligner::align_batch_streaming(const AlignPairTask* tasks,
                         std::vector<uint32_t> unbanded_local;
                         std::vector<size_t> local_fallbacks;
                         bool has_banded = false;
+                        uint16_t max_bw = 0;
 
                         uint32_t len_hist[257] = {};
                         for (size_t k = 0; k < s_n; ++k) {
                             const uint32_t ql = provider_->length(tasks[s_begin + k].query_id);
-                            const uint32_t bin = std::min<uint32_t>(255u, ql >> 4u);
+                            const uint32_t bin = 255u - std::min<uint32_t>(255u, ql >> 4u);
                             ++len_hist[bin + 1];
                         }
                         for (size_t b = 1; b <= 256; ++b) len_hist[b] += len_hist[b - 1];
@@ -864,7 +869,7 @@ void CudaBatchAligner::align_batch_streaming(const AlignPairTask* tasks,
                         ctx.sorted_order.resize(s_n);
                         for (size_t k = 0; k < s_n; ++k) {
                             const uint32_t ql = provider_->length(tasks[s_begin + k].query_id);
-                            const uint32_t bin = std::min<uint32_t>(255u, ql >> 4u);
+                            const uint32_t bin = 255u - std::min<uint32_t>(255u, ql >> 4u);
                             ctx.sorted_order[len_hist[bin]++] = static_cast<uint32_t>(k);
                         }
 
@@ -873,9 +878,8 @@ void CudaBatchAligner::align_batch_streaming(const AlignPairTask* tasks,
                             AlignPairTask t = tasks[s_begin + k];
                             const uint32_t qlen = provider_->length(t.query_id);
                             const uint32_t tlen = provider_->length(t.target_id);
-                            const bool gpu_ok = (t.band_width == 0)
-                                                    ? (qlen <= kMaxGpuUnbandedLen && tlen <= kMaxGpuUnbandedLen)
-                                                    : (t.band_width <= kMaxGpuBandHalfWidth);
+                            const bool len_ok = (qlen <= kMaxGpuUnbandedLen && tlen <= kMaxGpuUnbandedLen);
+                            const bool gpu_ok = len_ok && ((t.band_width == 0) || (t.band_width <= kMaxGpuBandHalfWidth));
                             if (!gpu_ok) {
                                 t.band_width = kMaxGpuBandHalfWidth + 1;
                                 ctx.remapped_tasks[pos] = t;
@@ -891,6 +895,7 @@ void CudaBatchAligner::align_batch_streaming(const AlignPairTask* tasks,
                                 unbanded_local.push_back(static_cast<uint32_t>(pos));
                             } else {
                                 has_banded = true;
+                                if (t.band_width > max_bw) max_bw = t.band_width;
                             }
                         }
 
@@ -929,10 +934,22 @@ void CudaBatchAligner::align_batch_streaming(const AlignPairTask* tasks,
                             if (has_banded) {
                                 const uint32_t threads = 128;
                                 const uint32_t blocks = static_cast<uint32_t>((s_n + threads - 1) / threads);
-                                kernel_banded_sw<<<blocks, threads>>>(
-                                    ctx.d_enc, ctx.d_offsets, ctx.d_lengths,
-                                    ctx.d_tasks, ctx.d_results, s_n,
-                                    min_similarity_, min_coverage_, cmode);
+                                if (max_bw <= 20) {
+                                    kernel_banded_sw<20><<<blocks, threads>>>(
+                                        ctx.d_enc, ctx.d_offsets, ctx.d_lengths,
+                                        ctx.d_tasks, ctx.d_results, s_n,
+                                        min_similarity_, min_coverage_, cmode);
+                                } else if (max_bw <= 36) {
+                                    kernel_banded_sw<36><<<blocks, threads>>>(
+                                        ctx.d_enc, ctx.d_offsets, ctx.d_lengths,
+                                        ctx.d_tasks, ctx.d_results, s_n,
+                                        min_similarity_, min_coverage_, cmode);
+                                } else {
+                                    kernel_banded_sw<64><<<blocks, threads>>>(
+                                        ctx.d_enc, ctx.d_offsets, ctx.d_lengths,
+                                        ctx.d_tasks, ctx.d_results, s_n,
+                                        min_similarity_, min_coverage_, cmode);
+                                }
                                 YCLUST_CUDA_CHECK(cudaGetLastError());
                             }
 
@@ -1054,11 +1071,12 @@ void CudaBatchAligner::align_batch(const AlignPairTask* tasks,
                     std::vector<uint32_t> unbanded_local;
                     std::vector<size_t> local_cpu_fallbacks;
                     bool has_banded = false;
+                    uint16_t max_bw = 0;
 
                     uint32_t len_hist[257] = {};
                     for (size_t k = 0; k < chunk_n; ++k) {
                         const uint32_t ql = host_lengths_[tasks[chunk_begin + k].query_id];
-                        const uint32_t bin = std::min<uint32_t>(255u, ql >> 4u);
+                        const uint32_t bin = 255u - std::min<uint32_t>(255u, ql >> 4u);
                         ++len_hist[bin + 1];
                     }
                     for (size_t b = 1; b <= 256; ++b) len_hist[b] += len_hist[b - 1];
@@ -1067,7 +1085,7 @@ void CudaBatchAligner::align_batch(const AlignPairTask* tasks,
                     ctx.sorted_tasks.resize(chunk_n);
                     for (size_t k = 0; k < chunk_n; ++k) {
                         const AlignPairTask& t = tasks[chunk_begin + k];
-                        const uint32_t bin = std::min<uint32_t>(255u, host_lengths_[t.query_id] >> 4u);
+                        const uint32_t bin = 255u - std::min<uint32_t>(255u, host_lengths_[t.query_id] >> 4u);
                         const uint32_t pos = len_hist[bin]++;
                         ctx.sorted_order[pos] = static_cast<uint32_t>(k);
                         ctx.sorted_tasks[pos] = t;
@@ -1077,15 +1095,18 @@ void CudaBatchAligner::align_batch(const AlignPairTask* tasks,
                         const AlignPairTask& t = ctx.sorted_tasks[pos];
                         const uint32_t qlen = host_lengths_[t.query_id];
                         const uint32_t tlen = host_lengths_[t.target_id];
+                        const bool len_ok = (qlen <= kMaxGpuUnbandedLen && tlen <= kMaxGpuUnbandedLen);
                         if (t.band_width == 0) {
-                            if (qlen <= kMaxGpuUnbandedLen && tlen <= kMaxGpuUnbandedLen) {
+                            if (len_ok) {
                                 unbanded_local.push_back(static_cast<uint32_t>(pos));
                             } else {
                                 local_cpu_fallbacks.push_back(chunk_begin + ctx.sorted_order[pos]);
                             }
-                        } else if (t.band_width <= kMaxGpuBandHalfWidth) {
+                        } else if (len_ok && t.band_width <= kMaxGpuBandHalfWidth) {
                             has_banded = true;
+                            if (t.band_width > max_bw) max_bw = t.band_width;
                         } else {
+                            ctx.sorted_tasks[pos].band_width = kMaxGpuBandHalfWidth + 1;
                             local_cpu_fallbacks.push_back(chunk_begin + ctx.sorted_order[pos]);
                         }
                     }
@@ -1097,10 +1118,22 @@ void CudaBatchAligner::align_batch(const AlignPairTask* tasks,
                     if (has_banded) {
                         const uint32_t threads = 128;
                         const uint32_t blocks = static_cast<uint32_t>((chunk_n + threads - 1) / threads);
-                        kernel_banded_sw<<<blocks, threads>>>(
-                            ctx.d_enc, ctx.d_offsets, ctx.d_lengths,
-                            ctx.d_tasks, ctx.d_results, chunk_n,
-                            min_similarity_, min_coverage_, cmode);
+                        if (max_bw <= 20) {
+                            kernel_banded_sw<20><<<blocks, threads>>>(
+                                ctx.d_enc, ctx.d_offsets, ctx.d_lengths,
+                                ctx.d_tasks, ctx.d_results, chunk_n,
+                                min_similarity_, min_coverage_, cmode);
+                        } else if (max_bw <= 36) {
+                            kernel_banded_sw<36><<<blocks, threads>>>(
+                                ctx.d_enc, ctx.d_offsets, ctx.d_lengths,
+                                ctx.d_tasks, ctx.d_results, chunk_n,
+                                min_similarity_, min_coverage_, cmode);
+                        } else {
+                            kernel_banded_sw<64><<<blocks, threads>>>(
+                                ctx.d_enc, ctx.d_offsets, ctx.d_lengths,
+                                ctx.d_tasks, ctx.d_results, chunk_n,
+                                min_similarity_, min_coverage_, cmode);
+                        }
                         YCLUST_CUDA_CHECK(cudaGetLastError());
                     }
 

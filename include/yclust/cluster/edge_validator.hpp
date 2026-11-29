@@ -126,7 +126,7 @@ private:
 // tandem-repeat bridges and Pass-1 exact ungapped matches!
 class RootPairNegCache {
 public:
-    static constexpr uint8_t kDefaultThreshold = 3;
+    static constexpr uint8_t kDefaultThreshold = 6;
 
     explicit RootPairNegCache(size_t log2_slots = 22)
         : mask_((1ULL << log2_slots) - 1ULL),

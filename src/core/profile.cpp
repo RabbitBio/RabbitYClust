@@ -331,7 +331,24 @@ void SimilarityProfile::configure_adaptive_schedule(uint64_t active_sequences,
         return;
     }
     if (eff_n < 2500000.0) {
-        // Preserve `from_similarity`'s interleaved 4x w=7 (`kCoarse7`) + 4x w=6 (`kFine6`) schedule!
+        if (eff_n >= 500000.0 && similarity < 0.62f) {
+            // At ~0.5M..2.5M active centroids in twilight zone (e.g., 1M NR s=0.50), interleave
+            // 6 complementary w=7 patterns + 2 complementary w=6 patterns over 40 rounds: preserves
+            // 10 full w=6 twilight rounds while avoiding 800k-pair w=6 bucket blowups!
+            constexpr uint16_t kW7[6] = {
+                0b00111010111u, 0b00110110111u, 0b01101011011u,
+                0b01011011011u, 0b01110100111u, 0b11010101011u};
+            constexpr uint16_t kW6[2] = {0b00011010111u, 0b00110101011u};
+            seed_span = 11;
+            seed_weight = 7;
+            num_seed_patterns = 8;
+            seed_pattern_bits = kW7[0];
+            for (int b = 0; b < 6; ++b) block_seed_plans[b] = simd::make_seed_extract_plan(kW7[b], 11);
+            for (int b = 0; b < 2; ++b) block_seed_plans[6 + b] = simd::make_seed_extract_plan(kW6[b], 11);
+            seed_plan = simd::make_seed_extract_plan(seed_pattern_bits, seed_span);
+            num_hashes = 32;
+        }
+        // Otherwise preserve `from_similarity`'s interleaved 4x w=7 (`kCoarse7`) + 4x w=6 (`kFine6`) schedule!
         return;
     }
     if (eff_n >= 180000000.0) {

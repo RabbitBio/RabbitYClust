@@ -204,7 +204,7 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
             const uint64_t r_lo = std::min(ri, rj);
             const uint64_t r_hi = std::max(ri, rj);
             const uint64_t r_pair = (r_lo << 32) | r_hi;
-            if (ws.bucket_tested_root_pairs.size() <= 256 &&
+            if (is_hot_bucket && ws.bucket_tested_root_pairs.size() <= 256 &&
                 std::find(ws.bucket_tested_root_pairs.begin(),
                           ws.bucket_tested_root_pairs.end(),
                           r_pair) != ws.bucket_tested_root_pairs.end()) {
@@ -221,19 +221,16 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
 
             if (exact_pos && neg_cache_ != nullptr && neg_cache_->contains(seq_i, seq_j, diag)) {
                 ++st.pairs_neg_cache_skipped;
-                if (ws.bucket_tested_root_pairs.size() < 256) ws.bucket_tested_root_pairs.push_back(r_pair);
-                ++failed_probes;
                 continue;
             }
             if (exact_pos && root_neg_cache_ != nullptr &&
                 root_neg_cache_->is_saturated(orig_ri, orig_rj, diag)) {
                 ++st.pairs_root_neg_skipped;
-                if (ws.bucket_tested_root_pairs.size() < 256) ws.bucket_tested_root_pairs.push_back(r_pair);
-                ++failed_probes;
                 continue;
             }
 
             bool edge_ok = false;
+            bool dp_tested = false;
             if (exact_pos) {
                 const auto diag_eval = align::evaluate_anchor_diagonal(
                     seq_views[i], seq_views[j], diag, basin_prof);
@@ -243,12 +240,9 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
                 } else if (diag_eval.decision == align::DiagDecision::Reject) {
                     ++st.pairs_diag_rejected;
                     if (neg_cache_ != nullptr) neg_cache_->insert(seq_i, seq_j, diag);
-                    if (root_neg_cache_ != nullptr &&
-                        diag_eval.ungapped_identity < basin_prof.similarity - 0.12f) {
-                        root_neg_cache_->record_clear_reject(orig_ri, orig_rj, diag);
-                    }
                     ++failed_probes;
                 } else {
+                    dp_tested = true;
                     ++st.pairs_banded_dp;
                     const auto t_dp0 = std::chrono::steady_clock::now();
                     const auto sw = align::banded_smith_waterman(
@@ -266,14 +260,15 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
                             static_cast<float>(sw.q_aligned_span) / static_cast<float>(len_i),
                             static_cast<float>(sw.t_aligned_span) / static_cast<float>(len_j));
                         if (root_neg_cache_ != nullptr &&
-                            (sw.identity < basin_prof.similarity - 0.08f ||
-                             min_c < basin_prof.coverage - 0.12f)) {
+                            (sw.identity < basin_prof.similarity - 0.22f ||
+                             min_c < basin_prof.coverage - 0.22f)) {
                             root_neg_cache_->record_clear_reject(orig_ri, orig_rj, diag);
                         }
                         ++failed_probes;
                     }
                 }
             } else {
+                dp_tested = true;
                 ++st.pairs_banded_dp;
                 const auto t_dp0 = std::chrono::steady_clock::now();
                 const auto sw = align::banded_smith_waterman(
@@ -290,7 +285,9 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
                 }
             }
 
-            if (ws.bucket_tested_root_pairs.size() < 256) ws.bucket_tested_root_pairs.push_back(r_pair);
+            if (is_hot_bucket && (edge_ok || dp_tested) && ws.bucket_tested_root_pairs.size() < 256) {
+                ws.bucket_tested_root_pairs.push_back(r_pair);
+            }
 
             if (edge_ok) {
                 out_edges.emplace_back(seq_i, seq_j);
@@ -499,11 +496,12 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
                 continue;
             }
 
-            // Deduplicate `(local_root_i, local_root_j)` within the same bucket (matching validate_bucket!)
+            // Deduplicate `(local_root_i, local_root_j)` only in hot buckets (`m > 64`) and NEVER
+            // on cached sequence-pair misses or ungapped anchor rejects (so `A1` is never shadowed by `A0`!)
             const uint64_t r_lo = std::min(ri, rj);
             const uint64_t r_hi = std::max(ri, rj);
             const uint64_t r_pair = (r_lo << 32) | r_hi;
-            if (ws.bucket_tested_root_pairs.size() <= 256 &&
+            if (is_hot_bucket && ws.bucket_tested_root_pairs.size() <= 256 &&
                 std::find(ws.bucket_tested_root_pairs.begin(),
                           ws.bucket_tested_root_pairs.end(),
                           r_pair) != ws.bucket_tested_root_pairs.end()) {
@@ -521,15 +519,11 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
 
             if (exact_pos && neg_cache_ != nullptr && neg_cache_->contains(seq_i, seq_j, diag)) {
                 ++st.pairs_neg_cache_skipped;
-                if (ws.bucket_tested_root_pairs.size() < 256) ws.bucket_tested_root_pairs.push_back(r_pair);
-                ++probes_emitted;
                 continue;
             }
             if (exact_pos && root_neg_cache_ != nullptr &&
                 root_neg_cache_->is_saturated(orig_ri, orig_rj, diag)) {
                 ++st.pairs_root_neg_skipped;
-                if (ws.bucket_tested_root_pairs.size() < 256) ws.bucket_tested_root_pairs.push_back(r_pair);
-                ++probes_emitted;
                 continue;
             }
 
@@ -542,23 +536,22 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
                     ++st.validated_edges;
                     ws.local_uf[rj] = ri;
                     ws.settled[j] = 1;
-                    if (ws.bucket_tested_root_pairs.size() < 256) ws.bucket_tested_root_pairs.push_back(r_pair);
+                    if (is_hot_bucket && ws.bucket_tested_root_pairs.size() < 256) {
+                        ws.bucket_tested_root_pairs.push_back(r_pair);
+                    }
                     continue;
                 }
                 if (diag_eval.decision == align::DiagDecision::Reject) {
                     ++st.pairs_diag_rejected;
                     if (neg_cache_ != nullptr) neg_cache_->insert(seq_i, seq_j, diag);
-                    if (root_neg_cache_ != nullptr &&
-                        diag_eval.ungapped_identity < basin_prof.similarity - 0.12f) {
-                        root_neg_cache_->record_clear_reject(orig_ri, orig_rj, diag);
-                    }
-                    if (ws.bucket_tested_root_pairs.size() < 256) ws.bucket_tested_root_pairs.push_back(r_pair);
                     ++probes_emitted;
                     continue;
                 }
             }
 
-            if (ws.bucket_tested_root_pairs.size() < 256) ws.bucket_tested_root_pairs.push_back(r_pair);
+            if (is_hot_bucket && ws.bucket_tested_root_pairs.size() < 256) {
+                ws.bucket_tested_root_pairs.push_back(r_pair);
+            }
             ++probes_emitted;
             ++st.pairs_banded_dp;
             out_gpu_tasks.push_back(AlignPairTask{
