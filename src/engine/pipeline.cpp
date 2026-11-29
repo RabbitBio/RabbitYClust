@@ -1818,19 +1818,25 @@ PipelineStats ClusteringPipeline::run_end_to_end(
                 std::vector<CentroidSubtreeMeta> cur_sub_meta;
                 if (stg_prof.cluster_mode == ClusterMode::SetCover) {
                     cur_sub_meta.resize(static_cast<size_t>(total_n));
+                    #pragma omp parallel for schedule(static) num_threads(nthreads)
                     for (uint64_t i = 0; i < total_n; ++i) {
-                        const uint32_t len_i = provider.length(static_cast<LocalSeqId>(i));
                         cur_sub_meta[static_cast<size_t>(i)] = CentroidSubtreeMeta{0u, UINT32_MAX, 0u};
-                        (void)len_i;
                     }
+                    #pragma omp parallel for schedule(static) num_threads(nthreads)
                     for (uint64_t i = 0; i < total_n; ++i) {
                         LocalSeqId r = direct_parent[static_cast<size_t>(i)];
                         while (direct_parent[r] != r) r = direct_parent[r];
                         const uint32_t len_i = provider.length(static_cast<LocalSeqId>(i));
                         auto& m = cur_sub_meta[r];
-                        ++m.weight;
-                        if (len_i < m.min_len) m.min_len = len_i;
-                        if (len_i > m.max_len) m.max_len = len_i;
+                        __atomic_fetch_add(&m.weight, 1u, __ATOMIC_RELAXED);
+                        uint32_t cur_lo = __atomic_load_n(&m.min_len, __ATOMIC_RELAXED);
+                        while (len_i < cur_lo &&
+                               !__atomic_compare_exchange_n(&m.min_len, &cur_lo, len_i, true,
+                                                            __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+                        uint32_t cur_hi = __atomic_load_n(&m.max_len, __ATOMIC_RELAXED);
+                        while (len_i > cur_hi &&
+                               !__atomic_compare_exchange_n(&m.max_len, &cur_hi, len_i, true,
+                                                            __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
                     }
                 }
 

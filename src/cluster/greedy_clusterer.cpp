@@ -1061,16 +1061,22 @@ GreedyClusterStats LocalGreedyClusterer::cluster_group_parallel(
                               __builtin_popcountll(ws.sig_hi[qi] & ws.sig_hi[r_slot]);
             if (static_cast<float>(inter) < min_sig_ratio * static_cast<float>(min_bits)) return false;
         }
+        const size_t cp = arena.checkpoint();
         const int32_t diag = align::estimate_best_diagonal(seq_i, seq_r, arena, lut);
         const auto de = align::evaluate_anchor_diagonal(seq_i, seq_r, diag, profile_);
-        if (de.decision == align::DiagDecision::AcceptUngapped) return true;
+        if (de.decision == align::DiagDecision::AcceptUngapped) {
+            arena.rewind(cp);
+            return true;
+        }
         if (de.decision == align::DiagDecision::NeedBandedDp) {
             ++dp_cnt;
             const auto sw = align::banded_smith_waterman(
                 seq_i, seq_r, diag, profile_.band_width,
                 profile_.similarity, profile_.coverage, profile_.cov_mode, arena);
+            arena.rewind(cp);
             return sw.passed;
         }
+        arena.rewind(cp);
         return false;
     };
 
@@ -1255,11 +1261,16 @@ GreedyClusterStats LocalGreedyClusterer::cluster_group_parallel(
                             assigned_slot[i] = r_slot;
                             break;
                         }
-                        if (de.decision == align::DiagDecision::Reject && ch.hits < 5) continue;
+                        if (de.decision == align::DiagDecision::Reject &&
+                            ch.hits < std::max<uint32_t>(5u, len_i / 100u)) {
+                            continue;
+                        }
                         ++total_dp;
+                        const size_t cp = tw.arena.checkpoint();
                         const auto sw = align::banded_smith_waterman(
                             seq_i, seq_r, diag, profile_.band_width,
                             profile_.similarity, profile_.coverage, profile_.cov_mode, tw.arena);
+                        tw.arena.rewind(cp);
                         if (sw.passed) {
                             assigned_slot[i] = r_slot;
                             break;
