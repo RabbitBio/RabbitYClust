@@ -51,6 +51,12 @@ public:
         cov_mode_ = cov_mode;
     }
 
+    // Configure helper CPU thread cap for streaming sequence unpack / ultra-long fallbacks (0 = auto).
+    // Setting a small cap (e.g., 8) enables lock-free CPU/GPU double-buffering without OpenMP contention!
+    void set_host_helper_threads(int threads) noexcept {
+        host_helper_threads_ = threads;
+    }
+
     void align_batch(const AlignPairTask* tasks,
                      AlignPairResult* results,
                      size_t count) override;
@@ -76,6 +82,7 @@ private:
     float min_coverage_ = 0.80f;
     CoverageMode cov_mode_ = CoverageMode::Bidirectional;
     int num_gpus_ = 0;
+    int host_helper_threads_ = 0;
     std::string backend_name_;
 
     // Host fallback buffers for Resident Mode when `provider_ == nullptr` (`std::vector<std::string>` ctor)

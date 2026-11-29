@@ -569,6 +569,7 @@ void test_set_cover_cluster_mode_star_consolidation() {
         std::cout << "[Stage3] Cascade s=0.70 SetCover clusters=" << cst.total_clusters
                   << ", max_size=" << cst.largest_cluster_size << " (expected >= 40)\n";
         YCLUST_REQUIRE(cst.largest_cluster_size >= 40);
+        YCLUST_REQUIRE(cst.inherited_lsh_edges > 0);
         for (size_t i = 0; i < cseqs.size(); ++i) {
             if (crep[i] != i) {
                 const auto sw = yclust::align::exact_smith_waterman(
@@ -576,6 +577,40 @@ void test_set_cover_cluster_mode_star_consolidation() {
                 YCLUST_REQUIRE(sw.passed);
             }
         }
+
+        // Verify Pure-CPU vs Multi-GPU end-to-end equivalence & 100% Exact-SW purity!
+        {
+            yclust::PipelineOptions gopts = copts;
+            gopts.use_gpu = true;
+            std::vector<yclust::LocalSeqId> grep_out;
+            const auto gst = yclust::ClusteringPipeline::run_end_to_end(cprov, gopts, grep_out);
+            YCLUST_REQUIRE(gst.total_clusters == cst.total_clusters);
+            YCLUST_REQUIRE(gst.largest_cluster_size == cst.largest_cluster_size);
+            for (size_t i = 0; i < cseqs.size(); ++i) {
+                if (grep_out[i] != i) {
+                    const auto sw = yclust::align::exact_smith_waterman(
+                        cseqs[i], cseqs[grep_out[i]], 0.70f, 0.80f, yclust::CoverageMode::Bidirectional, arena);
+                    YCLUST_REQUIRE(sw.passed);
+                }
+            }
+        }
+
+        // Verify `yclust_audit` native `.aastore` streaming mode (`--recall-queries 0`) AND ground-truth mode
+        const fs::path ctsv = fs::temp_directory_path() / "yclust_stage3_csc.tsv";
+        yclust::ClusteringPipeline::write_cluster_tsv(
+            cprov, crep, ctsv, yclust::OutputFormat::YClustMemberRep, 2);
+        if (fs::exists("./yclust_audit")) {
+            const std::string cmd_stream =
+                "./yclust_audit -i " + tmp_db.string() + " -c " + ctsv.string() +
+                " -s 0.70 --cov 0.80 --recall-queries 0 --no-progress > /dev/null";
+            YCLUST_REQUIRE(std::system(cmd_stream.c_str()) == 0);
+
+            const std::string cmd_gt =
+                "./yclust_audit -i " + tmp_db.string() + " -c " + ctsv.string() +
+                " -s 0.70 --cov 0.80 --recall-queries 10 --no-progress > /dev/null";
+            YCLUST_REQUIRE(std::system(cmd_gt.c_str()) == 0);
+        }
+        fs::remove(ctsv);
         fs::remove(tmp_fa);
         fs::remove_all(tmp_db);
     }

@@ -1,9 +1,12 @@
 #include "CLI11.hpp"
+#include "ips2ra.hpp"
 #include "kseq.h"
 #include "yclust/align/cuda_aligner.hpp"
 #include "yclust/align/exact_sw.hpp"
 #include "yclust/core/arena.hpp"
+#include "yclust/core/progress.hpp"
 #include "yclust/core/types.hpp"
+#include "yclust/store/seq_provider.hpp"
 
 #include <zlib.h>
 #include <omp.h>
@@ -12,6 +15,9 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -19,6 +25,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -223,6 +230,373 @@ double compute_nmi(const std::vector<uint32_t>& labels_a,
     return (2.0 * mi) / (h_a + h_b);
 }
 
+inline uint64_t hash64_name(std::string_view s) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    h ^= (h >> 33);
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= (h >> 33);
+    h *= 0xc4ceb9fe1a85ec53ULL;
+    h ^= (h >> 33);
+    return h;
+}
+
+FastaDB load_aastore_into_fastadb(const std::string& db_path, uint32_t min_len, int threads) {
+    yclust::SeqProvider provider(
+        db_path, yclust::SeqProviderOptions{64ULL * 1024 * 1024 * 1024, static_cast<size_t>(std::max(1, threads)), true});
+    const auto& store = provider.raw_store();
+    const uint64_t total_n = provider.num_sequences();
+
+    FastaDB db;
+    db.names.reserve(static_cast<size_t>(total_n));
+    db.seqs.reserve(static_cast<size_t>(total_n));
+    db.name_to_id.reserve(static_cast<size_t>(total_n));
+
+    std::vector<aastore::SequenceId> cids;
+    constexpr uint64_t kChunk = 65536;
+    aastore::ReadOptions ro{};
+    ro.threads = static_cast<size_t>(std::max(1, threads));
+    ro.input_sorted = true;
+    yclust::ScratchArena arena(32ULL * 1024 * 1024);
+    std::vector<aastore::SequenceId> id_sc;
+    std::vector<std::string_view> views;
+
+    for (uint64_t b0 = 0; b0 < total_n; b0 += kChunk) {
+        const uint64_t b1 = std::min<uint64_t>(total_n, b0 + kChunk);
+        const size_t cnt = static_cast<size_t>(b1 - b0);
+        cids.resize(cnt);
+        std::vector<yclust::LocalSeqId> lids(cnt);
+        size_t chars = 0;
+        for (size_t k = 0; k < cnt; ++k) {
+            cids[k] = b0 + k;
+            lids[k] = static_cast<yclust::LocalSeqId>(b0 + k);
+            chars += provider.length(lids[k]);
+        }
+        arena.reset();
+        arena.ensure_capacity(chars + cnt * sizeof(char*) + 65536);
+        views.resize(cnt);
+        provider.fetch_into_arena(lids.data(), cnt, arena, views.data(), id_sc, true, ro.threads);
+        const auto names = store.has_names()
+                               ? store.batch_get_records(cids, aastore::RecordFields::Name, ro)
+                               : aastore::RecordBatch{};
+
+        for (size_t k = 0; k < cnt; ++k) {
+            if (views[k].size() < min_len) continue;
+            const uint32_t id = static_cast<uint32_t>(db.seqs.size());
+            std::string nm = store.has_names() ? std::string(names.name_view(k)) : std::to_string(b0 + k);
+            if (!nm.empty() && nm[0] == '>') nm.erase(0, 1);
+            db.name_to_id[nm] = id;
+            db.names.push_back(std::move(nm));
+            db.seqs.emplace_back(views[k]);
+        }
+    }
+    return db;
+}
+
+// Zero-OOM Streaming `.aastore` Auditor for 1M .. 707M+ sequences (`--recall-queries 0`):
+// Streams TSV once (`< 8 GiB` RAM on 707M!), auto-detects `<member>\t<rep>` vs `<rep>\t<member>`,
+// computes exact cluster counts / N*HHI / Top10 / 11-bin histogram via IPS2Ra parallel radix sort,
+// resolves sampled sequence IDs in parallel AAStore chunks, and runs Exact Unbanded SW on Multi-GPU / OpenMP!
+int run_streaming_aastore_audit(const std::string& db_path,
+                                const std::vector<std::string>& clstr_paths,
+                                const std::string& clstr_format,
+                                float similarity,
+                                float coverage,
+                                yclust::CoverageMode cov_mode,
+                                uint32_t purity_samples,
+                                int threads,
+                                uint64_t seed,
+                                bool no_gpu,
+                                bool show_progress) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const int nthreads = std::max(1, threads);
+    yclust::SeqProvider provider(db_path, yclust::SeqProviderOptions{0ULL, static_cast<size_t>(nthreads), false});
+    const auto& store = provider.raw_store();
+    const uint64_t total_n = store.size();
+
+    std::unique_ptr<yclust::IBatchAligner> gpu_aligner;
+#ifdef YCLUST_HAS_CUDA
+    if (!no_gpu && yclust::CudaBatchAligner::available_gpu_count() > 0) {
+        gpu_aligner = std::make_unique<yclust::CudaBatchAligner>(
+            provider, similarity, coverage, cov_mode, 0, /*force_streaming=*/(total_n > 20000000ULL));
+        std::cout << "Audit Backend         : " << gpu_aligner->backend_name() << "\n";
+    }
+#endif
+
+    for (const std::string& tsv_path : clstr_paths) {
+        const auto tc0 = std::chrono::steady_clock::now();
+        FILE* fp = std::fopen(tsv_path.c_str(), "rb");
+        if (!fp) {
+            std::cerr << "Error opening cluster file: " << tsv_path << "\n";
+            return 2;
+        }
+        std::vector<char> fbuf(32 * 1024 * 1024);
+        std::setvbuf(fp, fbuf.data(), _IOFBF, fbuf.size());
+
+        std::string fmt = clstr_format;
+        std::vector<std::pair<std::string, std::string>> head_lines;
+        char line[8192];
+        if (fmt == "auto") {
+            std::unordered_set<uint64_t> seen1, seen2;
+            uint64_t dup1 = 0, dup2 = 0;
+            while (head_lines.size() < 8192 && std::fgets(line, sizeof(line), fp)) {
+                if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') continue;
+                char* sep = std::strpbrk(line, "\t ");
+                if (!sep) continue;
+                *sep = '\0';
+                char* c2 = sep + 1;
+                while (*c2 == '\t' || *c2 == ' ') ++c2;
+                size_t l2 = std::strlen(c2);
+                while (l2 > 0 && (c2[l2 - 1] == '\n' || c2[l2 - 1] == '\r' || c2[l2 - 1] == ' ')) c2[--l2] = '\0';
+                std::string s1 = strip_gt(line);
+                std::string s2 = strip_gt(std::string(c2, l2));
+                if (!seen1.insert(hash64_name(s1)).second) ++dup1;
+                if (!seen2.insert(hash64_name(s2)).second) ++dup2;
+                head_lines.emplace_back(std::move(s1), std::move(s2));
+            }
+            fmt = (dup1 > dup2) ? "mmseqs" : "yclust";
+        }
+
+        std::vector<uint64_t> rep_hashes;
+        rep_hashes.reserve(static_cast<size_t>(total_n + 1024));
+        std::vector<std::pair<std::string, std::string>> sampled;
+        sampled.reserve(purity_samples);
+        std::mt19937_64 rng(seed);
+        uint64_t non_singletons = 0;
+
+        yclust::ProgressBar sbar("Stream Cluster TSV", total_n, show_progress);
+        auto ingest_pair = [&](std::string_view c1, std::string_view c2) {
+            const std::string_view mem = (fmt == "mmseqs") ? c2 : c1;
+            const std::string_view rep = (fmt == "mmseqs") ? c1 : c2;
+            rep_hashes.push_back(hash64_name(rep));
+            if (mem == rep) return;
+            ++non_singletons;
+            if (purity_samples == 0) return;
+            if (sampled.size() < purity_samples) {
+                sampled.emplace_back(std::string(mem), std::string(rep));
+            } else {
+                const uint64_t j = rng() % non_singletons;
+                if (j < purity_samples) {
+                    sampled[static_cast<size_t>(j)] = {std::string(mem), std::string(rep)};
+                }
+            }
+        };
+
+        for (const auto& kv : head_lines) {
+            ingest_pair(kv.first, kv.second);
+        }
+        sbar.add(head_lines.size());
+        std::vector<std::pair<std::string, std::string>>().swap(head_lines);
+
+        uint64_t batch_prog = 0;
+        while (std::fgets(line, sizeof(line), fp)) {
+            if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') continue;
+            char* sep = std::strpbrk(line, "\t ");
+            if (!sep) continue;
+            *sep = '\0';
+            char* c2 = sep + 1;
+            while (*c2 == '\t' || *c2 == ' ') ++c2;
+            size_t l2 = std::strlen(c2);
+            while (l2 > 0 && (c2[l2 - 1] == '\n' || c2[l2 - 1] == '\r' || c2[l2 - 1] == ' ')) c2[--l2] = '\0';
+            std::string_view sv1(line);
+            if (!sv1.empty() && sv1.front() == '>') sv1.remove_prefix(1);
+            std::string_view sv2(c2, l2);
+            if (!sv2.empty() && sv2.front() == '>') sv2.remove_prefix(1);
+            ingest_pair(sv1, sv2);
+            if (++batch_prog == 65536) {
+                sbar.add(65536);
+                batch_prog = 0;
+            }
+        }
+        if (batch_prog > 0) sbar.add(batch_prog);
+        sbar.finish();
+        std::fclose(fp);
+
+        const uint64_t total_rows = rep_hashes.size();
+        ips2ra::parallel::sort(
+            rep_hashes.begin(), rep_hashes.end(), [](uint64_t x) noexcept { return x; }, nthreads);
+
+        constexpr size_t kBinLo[11] = {1, 2, 3, 5, 9, 17, 33, 65, 129, 513, 2049};
+        constexpr size_t kBinHi[11] = {1, 2, 4, 8, 16, 32, 64, 128, 512, 2048, SIZE_MAX};
+        constexpr const char* kBinLbl[11] = {
+            "1", "2", "3-4", "5-8", "9-16", "17-32", "33-64", "65-128", "129-512", "513-2k", ">2k"};
+        uint64_t b_cl[11] = {};
+        uint64_t b_sq[11] = {};
+        uint64_t total_clusters = 0, singletons = 0;
+        double sum_sq = 0.0;
+        std::vector<std::pair<uint64_t, uint64_t>> top10;
+
+        size_t s = 0;
+        while (s < rep_hashes.size()) {
+            size_t e = s + 1;
+            while (e < rep_hashes.size() && rep_hashes[e] == rep_hashes[s]) ++e;
+            const uint64_t sz = e - s;
+            ++total_clusters;
+            if (sz == 1) ++singletons;
+            sum_sq += static_cast<double>(sz) * static_cast<double>(sz);
+            for (int b = 0; b < 11; ++b) {
+                if (sz >= kBinLo[b] && sz <= kBinHi[b]) {
+                    ++b_cl[b];
+                    b_sq[b] += sz;
+                    break;
+                }
+            }
+            if (top10.size() < 10 || sz > top10.back().first) {
+                top10.emplace_back(sz, rep_hashes[s]);
+                std::sort(top10.begin(), top10.end(),
+                          [](const auto& a, const auto& b) { return a.first > b.first; });
+                if (top10.size() > 10) top10.resize(10);
+            }
+            s = e;
+        }
+        std::vector<uint64_t>().swap(rep_hashes);
+
+        // Resolve sampled member/rep names AND Top-10 representative names in parallel AAStore chunks
+        constexpr size_t kBloomBits = 1ULL << 23;
+        std::vector<uint64_t> bloom(kBloomBits / 64, 0ULL);
+        std::unordered_map<std::string, std::atomic<uint32_t>> needed;
+        needed.reserve(sampled.size() * 2 + 1024);
+        for (const auto& kv : sampled) {
+            needed[kv.first].store(UINT32_MAX, std::memory_order_relaxed);
+            needed[kv.second].store(UINT32_MAX, std::memory_order_relaxed);
+            const uint64_t h1 = hash64_name(kv.first) & (kBloomBits - 1);
+            const uint64_t h2 = hash64_name(kv.second) & (kBloomBits - 1);
+            bloom[h1 >> 6] |= (1ULL << (h1 & 63));
+            bloom[h2 >> 6] |= (1ULL << (h2 & 63));
+        }
+        std::vector<std::string> top10_names(top10.size(), "?");
+
+        if (store.has_names()) {
+            constexpr uint64_t kNameChunk = 4194304;
+            const uint64_t num_chunks = (total_n + kNameChunk - 1) / kNameChunk;
+            aastore::ReadOptions ro{};
+            ro.threads = static_cast<size_t>(nthreads);
+            ro.input_sorted = true;
+            yclust::ProgressBar nbar("Resolve AAStore IDs", total_n, show_progress);
+
+            for (uint64_t c = 0; c < num_chunks; ++c) {
+                const uint64_t b0 = c * kNameChunk;
+                const uint64_t b1 = std::min<uint64_t>(total_n, b0 + kNameChunk);
+                const size_t cnt = static_cast<size_t>(b1 - b0);
+                std::vector<aastore::SequenceId> cids(cnt);
+                #pragma omp parallel for schedule(static) num_threads(nthreads)
+                for (size_t k = 0; k < cnt; ++k) cids[k] = b0 + k;
+                const auto names = store.batch_get_records(cids, aastore::RecordFields::Name, ro);
+
+                #pragma omp parallel for schedule(static) num_threads(nthreads)
+                for (size_t k = 0; k < cnt; ++k) {
+                    std::string_view sv = names.name_view(k);
+                    if (!sv.empty() && sv.front() == '>') sv.remove_prefix(1);
+                    const uint64_t hfull = hash64_name(sv);
+                    for (size_t ti = 0; ti < top10.size(); ++ti) {
+                        if (top10[ti].second == hfull) {
+                            #pragma omp critical
+                            { top10_names[ti] = std::string(sv); }
+                        }
+                    }
+                    const uint64_t hb = hfull & (kBloomBits - 1);
+                    if ((bloom[hb >> 6] & (1ULL << (hb & 63))) == 0) continue;
+                    auto it = needed.find(std::string(sv));
+                    if (it != needed.end()) {
+                        it->second.store(static_cast<uint32_t>(b0 + k), std::memory_order_relaxed);
+                    }
+                }
+                nbar.add(cnt);
+            }
+            nbar.finish();
+        } else {
+            for (auto& kv : needed) {
+                if (!kv.first.empty() && std::all_of(kv.first.begin(), kv.first.end(), ::isdigit)) {
+                    const uint64_t idx = std::stoull(kv.first);
+                    if (idx < total_n) kv.second.store(static_cast<uint32_t>(idx), std::memory_order_relaxed);
+                }
+            }
+        }
+
+        std::vector<yclust::AlignPairTask> ptasks;
+        ptasks.reserve(sampled.size());
+        for (const auto& kv : sampled) {
+            const uint32_t mid = needed[kv.first].load(std::memory_order_relaxed);
+            const uint32_t rid = needed[kv.second].load(std::memory_order_relaxed);
+            if (mid != UINT32_MAX && rid != UINT32_MAX) {
+                ptasks.push_back(yclust::AlignPairTask{mid, rid, 0, 0});
+            }
+        }
+
+        uint64_t passed = 0;
+        const size_t valid_pairs = ptasks.size();
+        double sum_id = 0.0;
+        if (valid_pairs > 0) {
+            if (gpu_aligner) {
+                std::vector<yclust::AlignPairResult> pres(valid_pairs);
+                gpu_aligner->align_batch(ptasks.data(), pres.data(), valid_pairs);
+                for (size_t k = 0; k < valid_pairs; ++k) {
+                    sum_id += pres[k].identity;
+                    if (pres[k].passed) ++passed;
+                }
+            } else {
+                #pragma omp parallel num_threads(nthreads) reduction(+:passed, sum_id)
+                {
+                    yclust::ScratchArena arena(16ULL * 1024 * 1024);
+                    std::vector<aastore::SequenceId> sc;
+                    #pragma omp for schedule(dynamic, 16)
+                    for (size_t k = 0; k < valid_pairs; ++k) {
+                        const uint32_t mid = ptasks[k].query_id;
+                        const uint32_t rid = ptasks[k].target_id;
+                        arena.reset();
+                        arena.ensure_capacity(provider.length(mid) + provider.length(rid) + (4ULL * 1024 * 1024));
+                        yclust::LocalSeqId pids[2] = {mid, rid};
+                        std::string_view views[2];
+                        provider.fetch_into_arena(pids, 2, arena, views, sc, false);
+                        const auto sw = yclust::align::exact_smith_waterman(
+                            views[0], views[1], similarity, coverage, cov_mode, arena);
+                        sum_id += sw.identity;
+                        if (sw.passed) ++passed;
+                    }
+                }
+            }
+        }
+
+        const double file_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count();
+        std::cout << "================ Audit: " << tsv_path << " ================\n"
+                  << "Sequences (N)         : " << total_rows << "\n"
+                  << "Total Clusters        : " << total_clusters << "\n"
+                  << "Singleton Clusters    : " << singletons << " ("
+                  << std::fixed << std::setprecision(2)
+                  << (total_clusters ? (100.0 * singletons / total_clusters) : 0.0) << "%)\n"
+                  << "Largest Cluster Size  : " << (top10.empty() ? 0 : top10[0].first)
+                  << " (" << (top10_names.empty() ? "?" : top10_names[0]) << ")\n"
+                  << "N*HHI Concentration   : " << std::setprecision(2)
+                  << (total_rows ? (sum_sq / total_rows) : 0.0) << "\n"
+                  << "Top10Clusters         :";
+        for (size_t ti = 0; ti < top10.size(); ++ti) {
+            std::cout << " " << top10_names[ti] << "=" << top10[ti].first;
+        }
+        std::cout << "\nSizeHistogram (bin:clusters:seqs):";
+        for (int b = 0; b < 11; ++b) {
+            std::cout << " " << kBinLbl[b] << ":" << b_cl[b] << ":" << b_sq[b];
+        }
+        std::cout << "\n";
+        if (valid_pairs > 0) {
+            std::cout << "Member->Rep Purity    : " << std::fixed << std::setprecision(3)
+                      << (100.0 * passed / valid_pairs) << "% ("
+                      << passed << "/" << valid_pairs
+                      << ", mean_id=" << std::setprecision(4) << (sum_id / valid_pairs) << ")\n";
+        } else {
+            std::cout << "Member->Rep Purity    : N/A (0 non-singleton members)\n";
+        }
+        std::cout << "File Audit Time       : " << std::setprecision(2) << file_sec << " s\n";
+    }
+
+    const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::cout << "Audit Elapsed Time    : " << std::fixed << std::setprecision(3) << elapsed << " s\n"
+              << "====================================================================\n";
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -242,8 +616,9 @@ int main(int argc, char* argv[]) {
     int threads = omp_get_max_threads();
     uint64_t seed = 42;
     bool no_gpu = false;
+    bool no_progress = false;
 
-    app.add_option("-i,--input", fasta_path, "Input FASTA / FASTA.gz file")->required();
+    app.add_option("-i,--input", fasta_path, "Input FASTA / FASTA.gz file OR .aastore directory")->required();
     app.add_option("-c,--clusters", clstr_paths, "One or more evaluated clustering result files")->required();
     app.add_option("--format", clstr_format, "Cluster format: auto | yclust | mmseqs | cdhit");
     app.add_option("--ref-clusters", ref_clstr_path, "Optional reference cluster file for NMI comparison");
@@ -257,14 +632,23 @@ int main(int argc, char* argv[]) {
     app.add_option("-t,--threads", threads, "OpenMP thread count");
     app.add_option("--seed", seed, "Random seed for stratified sampling");
     app.add_flag("--no-gpu", no_gpu, "Force CPU OpenMP execution even when CUDA GPUs are available");
+    app.add_flag("--no-progress", no_progress, "Disable runtime progress bars");
 
     CLI11_PARSE(app, argc, argv);
 
     omp_set_num_threads(std::max(1, threads));
     const auto cov_mode = static_cast<yclust::CoverageMode>(std::clamp(cov_mode_int, 0, 2));
+    const bool is_aastore_dir = std::filesystem::is_directory(fasta_path);
+
+    if (is_aastore_dir && recall_queries == 0 && ref_clstr_path.empty() && min_len == 0) {
+        return run_streaming_aastore_audit(
+            fasta_path, clstr_paths, clstr_format, similarity, coverage, cov_mode,
+            purity_samples, threads, seed, no_gpu, !no_progress);
+    }
 
     const auto t0 = std::chrono::steady_clock::now();
-    const FastaDB db = load_fasta(fasta_path, min_len);
+    const FastaDB db = is_aastore_dir ? load_aastore_into_fastadb(fasta_path, min_len, threads)
+                                      : load_fasta(fasta_path, min_len);
     const uint32_t n = static_cast<uint32_t>(db.seqs.size());
     if (n == 0) {
         std::cerr << "Error: 0 sequences loaded from " << fasta_path << "\n";

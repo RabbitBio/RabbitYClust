@@ -138,6 +138,12 @@ int main(int argc, char* argv[]) {
     bool ez_keep_db = false;
     bool ez_use_gpu = false;
     bool ez_no_progress = false;
+    bool ez_no_edge_inherit = false;
+    bool ez_no_dyn_setcover = false;
+    bool ez_no_root_neg = false;
+    bool ez_no_2d_key = false;
+    bool ez_no_hub_tiers = false;
+    bool ez_no_boundary_check = false;
 
     auto* sub_easy = app.add_subcommand("easy-cluster", "End-to-end FASTA/.aastore -> sketch -> cluster pipeline");
     sub_easy->add_option("-i,--input", ez_in, "Input FASTA file OR prebuilt .aastore directory")->required();
@@ -164,6 +170,12 @@ int main(int argc, char* argv[]) {
     sub_easy->add_flag("--keep-db", ez_keep_db, "Keep generated .aastore directory when input is FASTA");
     sub_easy->add_flag("--gpu", ez_use_gpu, "Use CUDA Multi-GPU batch Smith-Waterman edge validation");
     sub_easy->add_flag("--no-progress", ez_no_progress, "Disable runtime progress bars");
+    sub_easy->add_flag("--no-edge-inherit", ez_no_edge_inherit, "Ablation: disable LSH verified-edge inheritance into FinalCluster");
+    sub_easy->add_flag("--no-dynamic-setcover", ez_no_dyn_setcover, "Ablation: use static centrality First-Fit instead of sparse-graph dynamic Set-Cover");
+    sub_easy->add_flag("--no-root-neg-cache", ez_no_root_neg, "Ablation: disable component root-pair negative cache");
+    sub_easy->add_flag("--no-2d-keying", ez_no_2d_key, "Ablation: disable alternating half-shifted 2D length/position LSH keying");
+    sub_easy->add_flag("--no-hub-tiers", ez_no_hub_tiers, "Ablation: disable 3-tier mega/hub/recent k-mer inverted index");
+    sub_easy->add_flag("--no-boundary-check", ez_no_boundary_check, "Ablation: disable multi-hop cascade boundary re-homing");
 
     CLI11_PARSE(app, argc, argv);
 
@@ -370,6 +382,12 @@ int main(int argc, char* argv[]) {
         popts.enable_rep_consolidation = ez_consolidate_reps;
         popts.use_gpu = ez_use_gpu;
         popts.show_progress = !ez_no_progress;
+        popts.enable_lsh_edge_inheritance = !ez_no_edge_inherit;
+        popts.enable_dynamic_graph_set_cover = !ez_no_dyn_setcover;
+        popts.enable_root_neg_cache = !ez_no_root_neg;
+        popts.enable_length_pos_keying = !ez_no_2d_key;
+        popts.enable_hub_tier_index = !ez_no_hub_tiers;
+        popts.enable_boundary_check = !ez_no_boundary_check;
         popts.blacklist_path = ez_blacklist;
         popts.output_format = ez_mmseqs_fmt ? yclust::OutputFormat::MmseqsRepMember
                                             : yclust::OutputFormat::YClustMemberRep;

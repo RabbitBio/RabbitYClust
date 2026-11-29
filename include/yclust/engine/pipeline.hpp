@@ -43,6 +43,14 @@ struct PipelineOptions {
     bool verbose = true;
     bool show_progress = true;
 
+    // Core SOTA engine toggles (enabled by default; configurable for controlled ablations)
+    bool enable_lsh_edge_inheritance = true;
+    bool enable_dynamic_graph_set_cover = true;
+    bool enable_root_neg_cache = true;
+    bool enable_length_pos_keying = true;
+    bool enable_hub_tier_index = true;
+    bool enable_boundary_check = true;
+
     std::string blacklist_path;
     OutputFormat output_format = OutputFormat::YClustMemberRep;
 };
@@ -61,7 +69,7 @@ struct PipelineStats {
     double lsh_sort_scan_seconds = 0.0;       // Radix sort + bucket discovery + Union-Find flatten
     double edge_filter_seconds = 0.0;         // Bucket dedup + metadata gates + SIMD false-edge filter
     double edge_align_seconds = 0.0;          // GPU/CPU Banded Smith-Waterman edge validation
-    double intra_basin_greedy_seconds = 0.0;  // Phase 4 intra-basin greedy clustering
+    double intra_basin_greedy_seconds = 0.0;  // Phase 4 intra-basin greedy / graph Set-Cover clustering
     double boundary_check_seconds = 0.0;      // Multi-hop cascade boundary false-edge check & re-homing
     double final_cluster_seconds = 0.0;       // intra_basin_greedy_seconds + boundary_check_seconds
     double output_seconds = 0.0;
@@ -71,8 +79,11 @@ struct PipelineStats {
     uint64_t lsh_buckets_evaluated = 0;
     uint64_t lsh_ungapped_accepted = 0;
     uint64_t lsh_diag_rejected = 0;
+    uint64_t lsh_root_neg_skipped = 0;
     uint64_t lsh_banded_dp_calls = 0;
     uint64_t lsh_banded_dp_rejected = 0;
+    uint64_t inherited_lsh_edges = 0;
+    uint64_t fast_star_basins_resolved = 0;
     uint64_t greedy_banded_dp_calls = 0;
     uint64_t boundary_checked_members = 0;
     uint64_t boundary_drifted_members = 0;

@@ -16,8 +16,6 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
     if (count <= 1) return st;
     ++st.buckets_seen;
 
-    // 1. Fast O(count) check: if all colliding entries already belong to the same Union-Find root,
-    // skip the entire bucket immediately without sorting or reading sequences!
     const LocalSeqId first_root = items[0].prior_root;
     bool all_same_root = true;
     for (size_t i = 1; i < count; ++i) {
@@ -31,8 +29,6 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
         return st;
     }
 
-    // 2. Deduplicate by `prior_root`: keep at most `kMaxRepsPerPriorRoot` longest representatives
-    // per prior component so a 10,000-member bucket with 2 prior components shrinks to <=4 items!
     ws.dedup_items.assign(items, items + count);
     std::sort(ws.dedup_items.begin(), ws.dedup_items.end(), [&](const BucketItem& a, const BucketItem& b) {
         if (a.prior_root != b.prior_root) return a.prior_root < b.prior_root;
@@ -41,6 +37,7 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
         return (la != lb) ? (la > lb) : (a.seq_id < b.seq_id);
     });
 
+    ws.group_orig_root.clear();
     size_t write_idx = 0;
     LocalSeqId cur_r = kInvalidLocalId;
     size_t cur_r_cnt = 0;
@@ -48,12 +45,13 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
     for (size_t i = 0; i < ws.dedup_items.size(); ++i) {
         if (ws.dedup_items[i].prior_root != cur_r) {
             cur_r = ws.dedup_items[i].prior_root;
+            ws.group_orig_root.push_back(cur_r);
             cur_r_cnt = 0;
             ++num_prior_groups;
         }
         if (cur_r_cnt < kMaxRepsPerPriorRoot) {
             BucketItem it = ws.dedup_items[i];
-            it.prior_root = num_prior_groups - 1;  // Compact 0-based local UF group ID!
+            it.prior_root = num_prior_groups - 1;
             ws.dedup_items[write_idx++] = it;
             ++cur_r_cnt;
         }
@@ -62,20 +60,13 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
     const size_t m = ws.dedup_items.size();
     if (m <= 1 || num_prior_groups <= 1) return st;
 
-    // Sort deduplicated candidates by descending sequence length so longest sequences act as pivots
     std::sort(ws.dedup_items.begin(), ws.dedup_items.end(), [&](const BucketItem& a, const BucketItem& b) {
         const uint32_t la = provider_.length(a.seq_id);
         const uint32_t lb = provider_.length(b.seq_id);
         return (la != lb) ? (la > lb) : (a.seq_id < b.seq_id);
     });
 
-    // Enforce bidirectional length coherence during undirected transitive basin formation even if user
-    // requested TargetShort coverage, preventing short single-domain peptides from bridging giant
-    // multi-domain proteins across rounds!
     const CoverageMode basin_cov_mode = CoverageMode::Bidirectional;
-
-    // 3. Pure metadata pre-scan: check if ANY cross-root pair passes length & geometric overhang gates
-    // before touching RabbitAAStore!
     bool any_viable_pair = false;
     const size_t scan_pivots = std::min<size_t>(m, kMaxPivotsPerBucket);
     for (size_t i = 0; i < scan_pivots && !any_viable_pair; ++i) {
@@ -100,7 +91,6 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
         return st;
     }
 
-    // 4. Batched zero-allocation sequence decode into ScratchArena + O(1) local Disjoint-Set
     ws.arena.reset();
     size_t total_seq_bytes = 0;
     ws.fetch_ids.resize(m);
@@ -118,7 +108,6 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
         }
         return g;
     };
-    // Ensure arena holds decoded sequences + banded DP scratch without reallocating mid-bucket
     ws.arena.ensure_capacity(total_seq_bytes + m * sizeof(char*) + m * sizeof(std::string_view) +
                              (4ULL * 1024 * 1024));
 
@@ -126,10 +115,10 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
     provider_.fetch_into_arena(
         ws.fetch_ids.data(), m, ws.arena, seq_views, ws.aastore_id_scratch, /*input_sorted=*/false);
 
-    // 5. Two-Pass Intra-Bucket Pivot Condensation (strictly O(1) root union — zero O(m^2) relabel!)
     SimilarityProfile basin_prof = profile_;
     basin_prof.cov_mode = basin_cov_mode;
 
+    const float min_ungapped_accept = std::max(basin_prof.similarity, 0.80f);
     size_t ungapped_pivots = 0;
     for (size_t i = 0; i < m; ++i) {
         if (ws.settled[i]) continue;
@@ -164,7 +153,7 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
 
             const uint32_t matches = align::count_exact_matches_simd(
                 seq_views[i].data() + q_start, seq_views[j].data() + t_start, u_overlap);
-            if (static_cast<float>(matches) >= basin_prof.similarity * static_cast<float>(u_overlap)) {
+            if (static_cast<float>(matches) >= min_ungapped_accept * static_cast<float>(u_overlap)) {
                 ++st.pairs_diag_accepted;
                 out_edges.emplace_back(ws.dedup_items[i].seq_id, ws.dedup_items[j].seq_id);
                 ++st.validated_edges;
@@ -174,7 +163,6 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
         }
     }
 
-    //    Sub-Pass B: Gapped Banded-SW only between surviving distinct sub-cluster roots!
     ws.settled.assign(m, 0);
     ws.bucket_tested_root_pairs.clear();
     const bool is_hot_bucket = (m > kMaxPivotsPerBucket);
@@ -183,6 +171,7 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
     for (size_t i = 0; i < m; ++i) {
         if (ws.settled[i]) continue;
         uint32_t ri = local_find(ws.dedup_items[i].prior_root);
+        const LocalSeqId orig_ri = ws.group_orig_root[ws.dedup_items[i].prior_root];
 
         const uint32_t len_i = static_cast<uint32_t>(seq_views[i].size());
         const uint16_t pos_i = ws.dedup_items[i].pos16;
@@ -212,7 +201,6 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
                 continue;
             }
 
-            // Avoid testing the same `(root_i, root_j)` pair multiple times within the same bucket
             const uint64_t r_lo = std::min(ri, rj);
             const uint64_t r_hi = std::max(ri, rj);
             const uint64_t r_pair = (r_lo << 32) | r_hi;
@@ -224,6 +212,7 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
             }
 
             const LocalSeqId seq_j = ws.dedup_items[j].seq_id;
+            const LocalSeqId orig_rj = ws.group_orig_root[ws.dedup_items[j].prior_root];
             const bool exact_pos = (pos_i < PackedSketch::kPosOverflow) &&
                                    (pos_j < PackedSketch::kPosOverflow);
             const int32_t diag = exact_pos
@@ -232,6 +221,13 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
 
             if (exact_pos && neg_cache_ != nullptr && neg_cache_->contains(seq_i, seq_j, diag)) {
                 ++st.pairs_neg_cache_skipped;
+                if (ws.bucket_tested_root_pairs.size() < 256) ws.bucket_tested_root_pairs.push_back(r_pair);
+                ++failed_probes;
+                continue;
+            }
+            if (exact_pos && root_neg_cache_ != nullptr &&
+                root_neg_cache_->is_saturated(orig_ri, orig_rj, diag)) {
+                ++st.pairs_root_neg_skipped;
                 if (ws.bucket_tested_root_pairs.size() < 256) ws.bucket_tested_root_pairs.push_back(r_pair);
                 ++failed_probes;
                 continue;
@@ -247,6 +243,10 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
                 } else if (diag_eval.decision == align::DiagDecision::Reject) {
                     ++st.pairs_diag_rejected;
                     if (neg_cache_ != nullptr) neg_cache_->insert(seq_i, seq_j, diag);
+                    if (root_neg_cache_ != nullptr &&
+                        diag_eval.ungapped_identity < basin_prof.similarity - 0.12f) {
+                        root_neg_cache_->record_clear_reject(orig_ri, orig_rj, diag);
+                    }
                     ++failed_probes;
                 } else {
                     ++st.pairs_banded_dp;
@@ -262,6 +262,14 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
                         ++st.pairs_banded_accepted;
                     } else {
                         if (neg_cache_ != nullptr) neg_cache_->insert(seq_i, seq_j, diag);
+                        const float min_c = std::min(
+                            static_cast<float>(sw.q_aligned_span) / static_cast<float>(len_i),
+                            static_cast<float>(sw.t_aligned_span) / static_cast<float>(len_j));
+                        if (root_neg_cache_ != nullptr &&
+                            (sw.identity < basin_prof.similarity - 0.08f ||
+                             min_c < basin_prof.coverage - 0.12f)) {
+                            root_neg_cache_->record_clear_reject(orig_ri, orig_rj, diag);
+                        }
                         ++failed_probes;
                     }
                 }
@@ -300,7 +308,7 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
     const BucketItem* items,
     size_t count,
     EdgeValidatorWorkspace& ws,
-    std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_ungapped_edges,
+    std::vector<VerifiedEdge>& out_ungapped_edges,
     std::vector<AlignPairTask>& out_gpu_tasks) const {
     EdgeValidationStats st{};
     if (count <= 1) return st;
@@ -327,6 +335,7 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
         return (la != lb) ? (la > lb) : (a.seq_id < b.seq_id);
     });
 
+    ws.group_orig_root.clear();
     size_t write_idx = 0;
     LocalSeqId cur_r = kInvalidLocalId;
     size_t cur_r_cnt = 0;
@@ -334,6 +343,7 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
     for (size_t i = 0; i < ws.dedup_items.size(); ++i) {
         if (ws.dedup_items[i].prior_root != cur_r) {
             cur_r = ws.dedup_items[i].prior_root;
+            ws.group_orig_root.push_back(cur_r);
             cur_r_cnt = 0;
             ++num_prior_groups;
         }
@@ -437,9 +447,14 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
 
             const uint32_t matches = align::count_exact_matches_simd(
                 seq_views[i].data() + q_start, seq_views[j].data() + t_start, u_overlap);
-            if (static_cast<float>(matches) >= min_ungapped_accept * static_cast<float>(u_overlap)) {
+            const float uid = static_cast<float>(matches) / static_cast<float>(u_overlap);
+            if (uid >= min_ungapped_accept) {
                 ++st.pairs_diag_accepted;
-                out_ungapped_edges.emplace_back(ws.dedup_items[i].seq_id, ws.dedup_items[j].seq_id);
+                out_ungapped_edges.push_back(VerifiedEdge{
+                    ws.dedup_items[i].seq_id,
+                    ws.dedup_items[j].seq_id,
+                    pack_identity_q15(uid),
+                    0});
                 ++st.validated_edges;
                 ws.local_uf[rj] = ri;
                 ws.settled[j] = 1;
@@ -449,12 +464,14 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
 
     // Pass 2: Emit surviving distinct-root `NeedBandedDp` pairs across ALL items with linear probe cap
     ws.settled.assign(m, 0);
+    ws.bucket_tested_root_pairs.clear();
     const bool is_hot_bucket = (m > kMaxPivotsPerBucket);
     const size_t max_probes_per_item = is_hot_bucket ? 20u : m;
 
     for (size_t i = 0; i < m; ++i) {
         if (ws.settled[i]) continue;
         uint32_t ri = local_find(ws.dedup_items[i].prior_root);
+        const LocalSeqId orig_ri = ws.group_orig_root[ws.dedup_items[i].prior_root];
 
         const uint32_t len_i = static_cast<uint32_t>(seq_views[i].size());
         const uint16_t pos_i = ws.dedup_items[i].pos16;
@@ -482,8 +499,20 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
                 continue;
             }
 
+            // Deduplicate `(local_root_i, local_root_j)` within the same bucket (matching validate_bucket!)
+            const uint64_t r_lo = std::min(ri, rj);
+            const uint64_t r_hi = std::max(ri, rj);
+            const uint64_t r_pair = (r_lo << 32) | r_hi;
+            if (ws.bucket_tested_root_pairs.size() <= 256 &&
+                std::find(ws.bucket_tested_root_pairs.begin(),
+                          ws.bucket_tested_root_pairs.end(),
+                          r_pair) != ws.bucket_tested_root_pairs.end()) {
+                continue;
+            }
+
             const LocalSeqId seq_i = ws.dedup_items[i].seq_id;
             const LocalSeqId seq_j = ws.dedup_items[j].seq_id;
+            const LocalSeqId orig_rj = ws.group_orig_root[ws.dedup_items[j].prior_root];
             const bool exact_pos = (pos_i < PackedSketch::kPosOverflow) &&
                                    (pos_j < PackedSketch::kPosOverflow);
             int32_t diag = exact_pos
@@ -492,6 +521,14 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
 
             if (exact_pos && neg_cache_ != nullptr && neg_cache_->contains(seq_i, seq_j, diag)) {
                 ++st.pairs_neg_cache_skipped;
+                if (ws.bucket_tested_root_pairs.size() < 256) ws.bucket_tested_root_pairs.push_back(r_pair);
+                ++probes_emitted;
+                continue;
+            }
+            if (exact_pos && root_neg_cache_ != nullptr &&
+                root_neg_cache_->is_saturated(orig_ri, orig_rj, diag)) {
+                ++st.pairs_root_neg_skipped;
+                if (ws.bucket_tested_root_pairs.size() < 256) ws.bucket_tested_root_pairs.push_back(r_pair);
                 ++probes_emitted;
                 continue;
             }
@@ -500,20 +537,28 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
                 const auto diag_eval = align::evaluate_anchor_diagonal(seq_views[i], seq_views[j], diag, basin_prof);
                 if (diag_eval.decision == align::DiagDecision::AcceptUngapped) {
                     ++st.pairs_diag_accepted;
-                    out_ungapped_edges.emplace_back(seq_i, seq_j);
+                    out_ungapped_edges.push_back(VerifiedEdge{
+                        seq_i, seq_j, pack_identity_q15(diag_eval.ungapped_identity), 0});
                     ++st.validated_edges;
                     ws.local_uf[rj] = ri;
                     ws.settled[j] = 1;
+                    if (ws.bucket_tested_root_pairs.size() < 256) ws.bucket_tested_root_pairs.push_back(r_pair);
                     continue;
                 }
                 if (diag_eval.decision == align::DiagDecision::Reject) {
                     ++st.pairs_diag_rejected;
                     if (neg_cache_ != nullptr) neg_cache_->insert(seq_i, seq_j, diag);
+                    if (root_neg_cache_ != nullptr &&
+                        diag_eval.ungapped_identity < basin_prof.similarity - 0.12f) {
+                        root_neg_cache_->record_clear_reject(orig_ri, orig_rj, diag);
+                    }
+                    if (ws.bucket_tested_root_pairs.size() < 256) ws.bucket_tested_root_pairs.push_back(r_pair);
                     ++probes_emitted;
                     continue;
                 }
             }
 
+            if (ws.bucket_tested_root_pairs.size() < 256) ws.bucket_tested_root_pairs.push_back(r_pair);
             ++probes_emitted;
             ++st.pairs_banded_dp;
             out_gpu_tasks.push_back(AlignPairTask{

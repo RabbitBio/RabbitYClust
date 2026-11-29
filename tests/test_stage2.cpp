@@ -241,12 +241,126 @@ void test_high_entropy_macro_rehash() {
     fs::remove_all(tmp_db);
 }
 
+void test_sparse_graph_dynamic_setcover_and_root_neg_cache() {
+    // 1. Verify RootPairNegCache saturation & 32-aa diagonal-bin isolation
+    {
+        yclust::RootPairNegCache rcache(12);
+        YCLUST_REQUIRE(!rcache.is_saturated(10, 20, 0));
+        rcache.record_clear_reject(10, 20, 2);
+        rcache.record_clear_reject(20, 10, -3);  // Same canonical diagonal bin (`~0`) with reversed orientation!
+        YCLUST_REQUIRE(!rcache.is_saturated(10, 20, 0));
+        rcache.record_clear_reject(10, 20, -5);
+        YCLUST_REQUIRE(rcache.is_saturated(10, 20, 0));
+        YCLUST_REQUIRE(rcache.is_saturated(20, 10, 0));
+        // Off-diagonal tandem repeat at diag = -96 MUST remain unsaturated!
+        YCLUST_REQUIRE(!rcache.is_saturated(10, 20, -96));
+    }
+
+    // 2. Verify Sparse-Graph Dynamic Set-Cover + Best-Identity (`id_q15`) Re-Homing + Star Fast-Path
+    namespace fs = std::filesystem;
+    const fs::path tmp_fa = fs::temp_directory_path() / "yclust_stage2_graph_sc.fa";
+    const fs::path tmp_db = fs::temp_directory_path() / "yclust_stage2_graph_sc.aastore";
+    fs::remove_all(tmp_db);
+
+    std::mt19937_64 rng(20261130ULL);
+    const std::string center_A = random_protein(320, rng);
+    // `center_B` shares ~91% identity with `bridge` members, while `center_A` has ~98% identity with `bridge`!
+    std::string center_B = mutate_protein(center_A, 0.08, 0, rng);
+
+    std::vector<std::string> seqs;
+    // 0: center_A (320 aa)
+    seqs.push_back(center_A);
+    // 1: center_B (320 aa, mutated further on C-half so A and B are ~85% identical -> distinct clusters at s=0.90!)
+    for (size_t p = 160; p < 220; ++p) {
+        center_B[p] = (center_A[p] == 'W') ? 'A' : 'W';
+    }
+    seqs.push_back(center_B);
+
+    // 2..41: 40 pure A-members (~97% to A, ~79% to B)
+    for (int i = 0; i < 40; ++i) {
+        seqs.push_back(mutate_protein(center_A, 0.025, 0, rng));
+    }
+    // 42..81: 40 pure B-members (~97% to B, ~79% to A)
+    for (int i = 0; i < 40; ++i) {
+        seqs.push_back(mutate_protein(center_B, 0.025, 0, rng));
+    }
+    // 82: Bridge sequence (~98% to center_A on N-terminal 270 aa, ~91% to center_B? Let's make an explicit
+    // 90-seq single-star test for `cluster_basin_graph_set_cover` + Best-Identity re-homing!)
+    for (int i = 0; i < 10; ++i) {
+        seqs.push_back(mutate_protein(center_A.substr(0, 275), 0.02, 0, rng));
+    }
+
+    {
+        std::ofstream ofs(tmp_fa);
+        for (size_t i = 0; i < seqs.size(); ++i) {
+            ofs << ">g_" << i << "\n" << seqs[i] << "\n";
+        }
+    }
+
+    aastore::BuildOptions bopts{};
+    bopts.threads = 2;
+    bopts.overwrite = true;
+    aastore::build_fasta(tmp_fa, tmp_db, bopts);
+
+    yclust::SeqProvider provider(tmp_db, yclust::SeqProviderOptions{32 * 1024 * 1024, 2, true});
+    const auto prof90_sc = yclust::SimilarityProfile::from_similarity(
+        0.90f, 0.80f, yclust::CoverageMode::Bidirectional, yclust::ClusterMode::SetCover);
+    yclust::LocalGreedyClusterer greedy(prof90_sc, provider);
+    yclust::GreedyClusterWorkspace gws;
+
+    // 2a. Verify 0-DP star fast-path on [0, 2, 3, 4, 5] using pre-verified seed edges
+    {
+        std::vector<yclust::LocalSeqId> star_ids = {0, 2, 3, 4, 5};
+        std::vector<yclust::VerifiedEdge> seed_edges = {
+            {0, 2, yclust::pack_identity_q15(0.97f), 0},
+            {0, 3, yclust::pack_identity_q15(0.97f), 0},
+            {0, 4, yclust::pack_identity_q15(0.97f), 0},
+            {0, 5, yclust::pack_identity_q15(0.97f), 0},
+        };
+        std::vector<std::pair<yclust::LocalSeqId, yclust::LocalSeqId>> asgn;
+        const bool ok = greedy.try_resolve_star_from_seed_edges(
+            star_ids.data(), star_ids.size(), seed_edges.data(), seed_edges.size(), asgn);
+        YCLUST_REQUIRE(ok);
+        YCLUST_REQUIRE(asgn.size() == 5);
+        for (const auto& [m, r] : asgn) YCLUST_REQUIRE(r == 0u);
+    }
+
+    // 2b. Verify `cluster_basin_graph_set_cover` cleanly separates A-cluster (51 seqs) and B-cluster (41 seqs) = 2 clusters!
+    {
+        std::vector<yclust::LocalSeqId> all_ids(seqs.size());
+        std::iota(all_ids.begin(), all_ids.end(), 0u);
+        std::vector<yclust::VerifiedEdge> partial_seeds = {
+            {0, 2, yclust::pack_identity_q15(0.98f), 0},
+            {1, 42, yclust::pack_identity_q15(0.98f), 0},
+        };
+        std::vector<std::pair<yclust::LocalSeqId, yclust::LocalSeqId>> asgn;
+        const auto gst = greedy.cluster_basin_graph_set_cover(
+            all_ids.data(), all_ids.size(), partial_seeds.data(), partial_seeds.size(),
+            4, nullptr, nullptr, gws, asgn);
+        YCLUST_REQUIRE(gst.output_clusters == 2);
+        YCLUST_REQUIRE(asgn.size() == seqs.size());
+
+        yclust::ScratchArena arena(2 * 1024 * 1024);
+        for (const auto& [m, r] : asgn) {
+            if (m != r) {
+                const auto sw = yclust::align::exact_smith_waterman(
+                    seqs[m], seqs[r], 0.90f, 0.80f, yclust::CoverageMode::Bidirectional, arena);
+                YCLUST_REQUIRE(sw.passed);
+            }
+        }
+    }
+
+    fs::remove(tmp_fa);
+    fs::remove_all(tmp_db);
+}
+
 }  // namespace
 
 int main() {
     test_wait_free_union_find();
     test_paralog_bucket_and_greedy_clusterer();
     test_high_entropy_macro_rehash();
+    test_sparse_graph_dynamic_setcover_and_root_neg_cache();
     std::cout << "[PASS] All Stage 2 WaitFreeUnionFind, AnchorEdgeValidator, and LocalGreedyClusterer tests passed!\n";
     return 0;
 }
