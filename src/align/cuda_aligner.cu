@@ -753,353 +753,370 @@ void CudaBatchAligner::align_batch_streaming(const AlignPairTask* tasks,
                                    ? std::max(1, host_helper_threads_)
                                    : std::max(active_gpus, hw_threads);
 
-    for (size_t wave_base = 0; wave_base < count; wave_base += wave_stride) {
-        const size_t wave_n = std::min<size_t>(wave_stride, count - wave_base);
+    std::vector<std::vector<uint32_t>> gpu_unbanded_local(static_cast<size_t>(active_gpus));
+    std::vector<uint8_t> gpu_has_banded(static_cast<size_t>(active_gpus), 0);
+    std::vector<uint16_t> gpu_max_bw(static_cast<size_t>(active_gpus), 0);
+    std::vector<size_t> dec_batch_off(static_cast<size_t>(active_gpus + 1), 0);
+    std::vector<size_t> remap_chunk_off(static_cast<size_t>(active_gpus + 1), 0);
 
-        // Step 1: Per-GPU unique sequence compaction & task ID remapping (pure std::thread -> zero OpenMP nesting!)
-        {
-            std::vector<std::thread> workers;
-            workers.reserve(static_cast<size_t>(active_gpus));
+    constexpr size_t kDecBatch = 4096;
+    constexpr size_t kRemapChunk = 8192;
+
+    // Single persistent OpenMP parallel region across ALL streaming waves:
+    // eliminates 100% of per-wave pthread creation/join syscalls and 4 MiB ScratchArena mmap/munmap TLB shootdowns!
+    #pragma omp parallel num_threads(unpack_threads) if(!omp_in_parallel())
+    {
+        ScratchArena arena(4ULL * 1024 * 1024);
+        std::vector<aastore::SequenceId> scratch;
+        std::vector<std::string_view> views(kDecBatch);
+        std::vector<size_t> thread_fallbacks;
+        std::vector<std::vector<uint32_t>> thread_unbanded(static_cast<size_t>(active_gpus));
+        std::vector<uint8_t> thread_banded(static_cast<size_t>(active_gpus), 0);
+        std::vector<uint16_t> thread_bw(static_cast<size_t>(active_gpus), 0);
+
+        for (size_t wave_base = 0; wave_base < count; wave_base += wave_stride) {
+            const size_t wave_n = std::min<size_t>(wave_stride, count - wave_base);
+
+            // Step 1: Per-GPU unique sequence compaction, O(1) ID hash table, and warp-coherent length bucketing
+            #pragma omp for schedule(static, 1)
             for (int g = 0; g < active_gpus; ++g) {
-                workers.emplace_back([&, g]() {
-                    const size_t s_begin = wave_base + (wave_n * static_cast<size_t>(g)) / static_cast<size_t>(active_gpus);
-                    const size_t s_end   = wave_base + (wave_n * static_cast<size_t>(g + 1)) / static_cast<size_t>(active_gpus);
-                    const size_t s_n     = s_end - s_begin;
-                    auto& ctx = *gpus_[static_cast<size_t>(g)];
+                const size_t s_begin = wave_base + (wave_n * static_cast<size_t>(g)) / static_cast<size_t>(active_gpus);
+                const size_t s_end   = wave_base + (wave_n * static_cast<size_t>(g + 1)) / static_cast<size_t>(active_gpus);
+                const size_t s_n     = s_end - s_begin;
+                auto& ctx = *gpus_[static_cast<size_t>(g)];
 
-                    ctx.wave_ids.clear();
-                    ctx.remapped_tasks.resize(s_n);
-                    if (s_n > 0) {
-                        ctx.wave_ids.reserve(s_n * 2);
-                        for (size_t k = 0; k < s_n; ++k) {
-                            const AlignPairTask& t = tasks[s_begin + k];
-                            const uint32_t qlen = provider_->length(t.query_id);
-                            const uint32_t tlen = provider_->length(t.target_id);
-                            const uint32_t max_len = (t.band_width == 0) ? kMaxGpuUnbandedLen : kMaxGpuBandedLen;
-                            const bool gpu_ok = (qlen <= max_len && tlen <= max_len) &&
-                                                ((t.band_width == 0) || (t.band_width <= kMaxGpuBandHalfWidth));
-                            if (gpu_ok) {
-                                ctx.wave_ids.push_back(t.query_id);
-                                ctx.wave_ids.push_back(t.target_id);
-                            }
-                        }
-                        std::sort(ctx.wave_ids.begin(), ctx.wave_ids.end());
-                        ctx.wave_ids.erase(std::unique(ctx.wave_ids.begin(), ctx.wave_ids.end()), ctx.wave_ids.end());
+                ctx.wave_ids.clear();
+                ctx.remapped_tasks.resize(s_n);
+                gpu_unbanded_local[static_cast<size_t>(g)].clear();
+                gpu_has_banded[static_cast<size_t>(g)] = 0;
+                gpu_max_bw[static_cast<size_t>(g)] = 0;
 
-                        const size_t u_cnt = ctx.wave_ids.size();
-                        ctx.h_offsets.resize(u_cnt);
-                        ctx.h_lengths.resize(u_cnt);
-                        uint64_t cur_off = 0;
-                        for (size_t u = 0; u < u_cnt; ++u) {
-                            const uint32_t len = provider_->length(ctx.wave_ids[u]);
-                            ctx.h_offsets[u] = cur_off;
-                            ctx.h_lengths[u] = len;
-                            cur_off += len;
-                        }
-                        ctx.h_enc.resize(static_cast<size_t>(cur_off));
-
-                        // Build L3-resident O(1) open-addressing hash map (<= 2M slots for 512K tasks)
-                        size_t hcap = 4096;
-                        while (hcap < u_cnt * 2 + 16) hcap <<= 1;
-                        ctx.id_hash_mask = hcap - 1;
-                        ctx.id_hash_keys.assign(hcap, UINT32_MAX);
-                        ctx.id_hash_vals.resize(hcap);
-                        for (size_t u = 0; u < u_cnt; ++u) {
-                            const uint32_t gid = ctx.wave_ids[u];
-                            size_t sl = ((static_cast<uint64_t>(gid) * 11400714819323198485ULL) >> 32) & ctx.id_hash_mask;
-                            while (ctx.id_hash_keys[sl] != UINT32_MAX) sl = (sl + 1) & ctx.id_hash_mask;
-                            ctx.id_hash_keys[sl] = gid;
-                            ctx.id_hash_vals[sl] = static_cast<uint32_t>(u);
+                if (s_n > 0) {
+                    ctx.wave_ids.reserve(s_n * 2);
+                    uint32_t len_hist[257] = {};
+                    for (size_t k = 0; k < s_n; ++k) {
+                        const AlignPairTask& t = tasks[s_begin + k];
+                        const uint32_t qlen = provider_->length(t.query_id);
+                        const uint32_t tlen = provider_->length(t.target_id);
+                        const uint32_t bin = 255u - std::min<uint32_t>(255u, qlen >> 4u);
+                        ++len_hist[bin + 1];
+                        const uint32_t max_len = (t.band_width == 0) ? kMaxGpuUnbandedLen : kMaxGpuBandedLen;
+                        const bool gpu_ok = (qlen <= max_len && tlen <= max_len) &&
+                                            ((t.band_width == 0) || (t.band_width <= kMaxGpuBandHalfWidth));
+                        if (gpu_ok) {
+                            ctx.wave_ids.push_back(t.query_id);
+                            ctx.wave_ids.push_back(t.target_id);
                         }
                     }
-                });
-            }
-            for (auto& th : workers) th.join();
-        }
-
-        // Step 2: Lock-free std::thread sorted 5-bit decode & 1-byte packing across all active GPU shards
-        for (int g = 0; g < active_gpus; ++g) {
-            auto& ctx = *gpus_[static_cast<size_t>(g)];
-            const size_t u_cnt = ctx.wave_ids.size();
-            if (u_cnt == 0) continue;
-
-            constexpr size_t kDecBatch = 4096;
-            const size_t num_b = (u_cnt + kDecBatch - 1) / kDecBatch;
-            const int nth = std::min<int>(unpack_threads, static_cast<int>(num_b));
-            std::atomic<size_t> next_b{0};
-            std::vector<std::thread> dec_workers;
-            dec_workers.reserve(static_cast<size_t>(nth));
-            for (int w = 0; w < nth; ++w) {
-                dec_workers.emplace_back([&]() {
-                    ScratchArena arena(4ULL * 1024 * 1024);
-                    std::vector<aastore::SequenceId> scratch;
-                    std::vector<std::string_view> views(kDecBatch);
-                    while (true) {
-                        const size_t b = next_b.fetch_add(1, std::memory_order_relaxed);
-                        if (b >= num_b) break;
-                        const size_t start = b * kDecBatch;
-                        const size_t cnt = std::min<size_t>(kDecBatch, u_cnt - start);
-                        arena.reset();
-                        size_t bytes = 0;
-                        for (size_t k = 0; k < cnt; ++k) bytes += ctx.h_lengths[start + k];
-                        arena.ensure_capacity(bytes + cnt * sizeof(char*) + 65536);
-                        provider_->fetch_into_arena(
-                            ctx.wave_ids.data() + start, cnt, arena, views.data(), scratch, /*input_sorted=*/true);
-
-                        for (size_t k = 0; k < cnt; ++k) {
-                            const uint64_t off = ctx.h_offsets[start + k];
-                            const std::string_view sv = views[k];
-                            for (size_t p = 0; p < sv.size(); ++p) {
-                                ctx.h_enc[off + p] = pack_aa_byte(static_cast<unsigned char>(sv[p]), mat);
-                            }
-                        }
+                    for (size_t b = 1; b <= 256; ++b) len_hist[b] += len_hist[b - 1];
+                    ctx.sorted_order.resize(s_n);
+                    for (size_t k = 0; k < s_n; ++k) {
+                        const uint32_t ql = provider_->length(tasks[s_begin + k].query_id);
+                        const uint32_t bin = 255u - std::min<uint32_t>(255u, ql >> 4u);
+                        ctx.sorted_order[len_hist[bin]++] = static_cast<uint32_t>(k);
                     }
-                });
-            }
-            for (auto& th : dec_workers) th.join();
-        }
 
-        // Step 2.5: Parallel 64-core length-bucket sort + `lower_bound` task ID remapping across all shards
-        std::vector<std::vector<uint32_t>> gpu_unbanded_local(static_cast<size_t>(active_gpus));
-        std::vector<uint8_t> gpu_has_banded(static_cast<size_t>(active_gpus), 0);
-        std::vector<uint16_t> gpu_max_bw(static_cast<size_t>(active_gpus), 0);
+                    std::sort(ctx.wave_ids.begin(), ctx.wave_ids.end());
+                    ctx.wave_ids.erase(std::unique(ctx.wave_ids.begin(), ctx.wave_ids.end()), ctx.wave_ids.end());
 
-        for (int g = 0; g < active_gpus; ++g) {
-            const size_t s_begin = wave_base + (wave_n * static_cast<size_t>(g)) / static_cast<size_t>(active_gpus);
-            const size_t s_end   = wave_base + (wave_n * static_cast<size_t>(g + 1)) / static_cast<size_t>(active_gpus);
-            const size_t s_n     = s_end - s_begin;
-            if (s_n == 0) continue;
-
-            auto& ctx = *gpus_[static_cast<size_t>(g)];
-            uint32_t len_hist[257] = {};
-            for (size_t k = 0; k < s_n; ++k) {
-                const uint32_t ql = provider_->length(tasks[s_begin + k].query_id);
-                const uint32_t bin = 255u - std::min<uint32_t>(255u, ql >> 4u);
-                ++len_hist[bin + 1];
-            }
-            for (size_t b = 1; b <= 256; ++b) len_hist[b] += len_hist[b - 1];
-
-            ctx.sorted_order.resize(s_n);
-            for (size_t k = 0; k < s_n; ++k) {
-                const uint32_t ql = provider_->length(tasks[s_begin + k].query_id);
-                const uint32_t bin = 255u - std::min<uint32_t>(255u, ql >> 4u);
-                ctx.sorted_order[len_hist[bin]++] = static_cast<uint32_t>(k);
-            }
-
-            constexpr size_t kRemapChunk = 8192;
-            const size_t num_rc = (s_n + kRemapChunk - 1) / kRemapChunk;
-            const int nth = std::min<int>(unpack_threads, static_cast<int>(num_rc));
-            std::atomic<size_t> next_rc{0};
-            std::mutex shard_mtx;
-            std::vector<std::thread> rm_workers;
-            rm_workers.reserve(static_cast<size_t>(nth));
-            for (int w = 0; w < nth; ++w) {
-                rm_workers.emplace_back([&]() {
-                    std::vector<uint32_t> loc_unbanded;
-                    std::vector<size_t> loc_fb;
-                    bool loc_banded = false;
-                    uint16_t loc_bw = 0;
-                    while (true) {
-                        const size_t rc = next_rc.fetch_add(1, std::memory_order_relaxed);
-                        if (rc >= num_rc) break;
-                        const size_t p_lo = rc * kRemapChunk;
-                        const size_t p_hi = std::min<size_t>(s_n, p_lo + kRemapChunk);
-                        const size_t hmask = ctx.id_hash_mask;
-                        const uint32_t* __restrict__ hkeys = ctx.id_hash_keys.data();
-                        const uint32_t* __restrict__ hvals = ctx.id_hash_vals.data();
-                        auto lookup_local = [&](uint32_t gid) noexcept -> uint32_t {
-                            size_t sl = ((static_cast<uint64_t>(gid) * 11400714819323198485ULL) >> 32) & hmask;
-                            while (hkeys[sl] != gid) sl = (sl + 1) & hmask;
-                            return hvals[sl];
-                        };
-                        for (size_t pos = p_lo; pos < p_hi; ++pos) {
-                            const size_t k = ctx.sorted_order[pos];
-                            AlignPairTask t = tasks[s_begin + k];
-                            const uint32_t qlen = provider_->length(t.query_id);
-                            const uint32_t tlen = provider_->length(t.target_id);
-                            const uint32_t max_len = (t.band_width == 0) ? kMaxGpuUnbandedLen : kMaxGpuBandedLen;
-                            const bool gpu_ok = (qlen <= max_len && tlen <= max_len) &&
-                                                ((t.band_width == 0) || (t.band_width <= kMaxGpuBandHalfWidth));
-                            if (!gpu_ok) {
-                                t.band_width = kMaxGpuBandHalfWidth + 1;
-                                ctx.remapped_tasks[pos] = t;
-                                loc_fb.push_back(s_begin + k);
-                                continue;
-                            }
-                            t.query_id = lookup_local(t.query_id);
-                            t.target_id = lookup_local(t.target_id);
-                            ctx.remapped_tasks[pos] = t;
-                            if (t.band_width == 0) {
-                                loc_unbanded.push_back(static_cast<uint32_t>(pos));
-                            } else {
-                                loc_banded = true;
-                                if (t.band_width > loc_bw) loc_bw = t.band_width;
-                            }
-                        }
+                    const size_t u_cnt = ctx.wave_ids.size();
+                    ctx.h_offsets.resize(u_cnt);
+                    ctx.h_lengths.resize(u_cnt);
+                    uint64_t cur_off = 0;
+                    for (size_t u = 0; u < u_cnt; ++u) {
+                        const uint32_t len = provider_->length(ctx.wave_ids[u]);
+                        ctx.h_offsets[u] = cur_off;
+                        ctx.h_lengths[u] = len;
+                        cur_off += len;
                     }
-                    if (loc_banded || !loc_unbanded.empty() || !loc_fb.empty()) {
-                        std::lock_guard<std::mutex> lk(shard_mtx);
-                        if (loc_banded) {
-                            gpu_has_banded[static_cast<size_t>(g)] = 1;
-                            if (loc_bw > gpu_max_bw[static_cast<size_t>(g)]) {
-                                gpu_max_bw[static_cast<size_t>(g)] = loc_bw;
-                            }
-                        }
-                        if (!loc_unbanded.empty()) {
-                            auto& dst = gpu_unbanded_local[static_cast<size_t>(g)];
-                            dst.insert(dst.end(), loc_unbanded.begin(), loc_unbanded.end());
-                        }
-                        if (!loc_fb.empty()) {
-                            std::lock_guard<std::mutex> fblk(fallback_mtx);
-                            cpu_fallback_indices.insert(cpu_fallback_indices.end(), loc_fb.begin(), loc_fb.end());
-                        }
-                    }
-                });
-            }
-            for (auto& th : rm_workers) th.join();
-        }
+                    ctx.h_enc.resize(static_cast<size_t>(cur_off));
 
-        // Step 3: Upload compact wave buffers to all GPUs concurrently and execute SW kernels
-        {
-            std::vector<std::thread> gpu_workers;
-            gpu_workers.reserve(static_cast<size_t>(active_gpus));
-            for (int g = 0; g < active_gpus; ++g) {
-                gpu_workers.emplace_back([&, g]() {
-                    const size_t s_begin = wave_base + (wave_n * static_cast<size_t>(g)) / static_cast<size_t>(active_gpus);
-                    const size_t s_end   = wave_base + (wave_n * static_cast<size_t>(g + 1)) / static_cast<size_t>(active_gpus);
-                    const size_t s_n     = s_end - s_begin;
-
-                    if (s_n > 0) {
-                        auto& ctx = *gpus_[static_cast<size_t>(g)];
-                        YCLUST_CUDA_CHECK(cudaSetDevice(ctx.device_id));
-                        const auto& unbanded_local = gpu_unbanded_local[static_cast<size_t>(g)];
-                        const bool has_banded = (gpu_has_banded[static_cast<size_t>(g)] != 0);
-                        const uint16_t max_bw = gpu_max_bw[static_cast<size_t>(g)];
-
-                        const size_t u_cnt = ctx.wave_ids.size();
-                        const size_t enc_bytes = ctx.h_enc.size();
-                        if (u_cnt > 0) {
-                            if (ctx.enc_cap < std::max<size_t>(1, enc_bytes)) {
-                                if (ctx.d_enc) cudaFree(ctx.d_enc);
-                                ctx.enc_cap = std::max<size_t>(enc_bytes + (enc_bytes >> 2), 64ULL * 1024 * 1024);
-                                YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_enc, ctx.enc_cap));
-                            }
-                            if (ctx.seq_cap < u_cnt) {
-                                if (ctx.d_offsets) cudaFree(ctx.d_offsets);
-                                if (ctx.d_lengths) cudaFree(ctx.d_lengths);
-                                ctx.seq_cap = std::max<size_t>(u_cnt + (u_cnt >> 2), 65536);
-                                YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_offsets, ctx.seq_cap * sizeof(uint64_t)));
-                                YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_lengths, ctx.seq_cap * sizeof(uint32_t)));
-                            }
-                            if (ctx.task_cap < s_n) {
-                                if (ctx.d_tasks) cudaFree(ctx.d_tasks);
-                                if (ctx.d_results) cudaFree(ctx.d_results);
-                                if (ctx.d_unbanded_idx) cudaFree(ctx.d_unbanded_idx);
-                                ctx.task_cap = std::max<size_t>(s_n, 65536);
-                                YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_tasks, ctx.task_cap * sizeof(AlignPairTask)));
-                                YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_results, ctx.task_cap * sizeof(AlignPairResult)));
-                                YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_unbanded_idx, ctx.task_cap * sizeof(uint32_t)));
-                            }
-
-                            if (enc_bytes > 0) {
-                                YCLUST_CUDA_CHECK(cudaMemcpy(ctx.d_enc, ctx.h_enc.data(), enc_bytes, cudaMemcpyHostToDevice));
-                            }
-                            YCLUST_CUDA_CHECK(cudaMemcpy(ctx.d_offsets, ctx.h_offsets.data(), u_cnt * sizeof(uint64_t), cudaMemcpyHostToDevice));
-                            YCLUST_CUDA_CHECK(cudaMemcpy(ctx.d_lengths, ctx.h_lengths.data(), u_cnt * sizeof(uint32_t), cudaMemcpyHostToDevice));
-                            YCLUST_CUDA_CHECK(cudaMemcpy(ctx.d_tasks, ctx.remapped_tasks.data(), s_n * sizeof(AlignPairTask), cudaMemcpyHostToDevice));
-
-                            if (has_banded) {
-                                const uint32_t threads = 128;
-                                const uint32_t blocks = static_cast<uint32_t>((s_n + threads - 1) / threads);
-                                if (max_bw <= 20) {
-                                    kernel_banded_sw<20><<<blocks, threads>>>(
-                                        ctx.d_enc, ctx.d_offsets, ctx.d_lengths,
-                                        ctx.d_tasks, ctx.d_results, s_n,
-                                        min_similarity_, min_coverage_, cmode);
-                                } else if (max_bw <= 36) {
-                                    kernel_banded_sw<36><<<blocks, threads>>>(
-                                        ctx.d_enc, ctx.d_offsets, ctx.d_lengths,
-                                        ctx.d_tasks, ctx.d_results, s_n,
-                                        min_similarity_, min_coverage_, cmode);
-                                } else {
-                                    kernel_banded_sw<64><<<blocks, threads>>>(
-                                        ctx.d_enc, ctx.d_offsets, ctx.d_lengths,
-                                        ctx.d_tasks, ctx.d_results, s_n,
-                                        min_similarity_, min_coverage_, cmode);
-                                }
-                                YCLUST_CUDA_CHECK(cudaGetLastError());
-                            }
-
-                            if (!unbanded_local.empty()) {
-                                if (!ctx.d_H_pool) {
-                                    const size_t pool_elems = static_cast<size_t>(kPersistentExactThreads) * (kMaxGpuUnbandedLen + 1);
-                                    YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_H_pool, pool_elems * sizeof(int32_t)));
-                                    YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_F_pool, pool_elems * sizeof(int32_t)));
-                                    YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_Hm_pool, pool_elems * sizeof(GpuCellMeta)));
-                                    YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_Fm_pool, pool_elems * sizeof(GpuCellMeta)));
-                                    YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_work_counter, sizeof(uint32_t)));
-                                }
-                                YCLUST_CUDA_CHECK(cudaMemset(ctx.d_work_counter, 0, sizeof(uint32_t)));
-                                YCLUST_CUDA_CHECK(cudaMemcpy(
-                                    ctx.d_unbanded_idx, unbanded_local.data(),
-                                    unbanded_local.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
-                                const uint32_t threads = 128;
-                                const uint32_t blocks = kPersistentExactThreads / threads;
-                                kernel_exact_unbanded_sw<<<blocks, threads>>>(
-                                    ctx.d_enc, ctx.d_offsets, ctx.d_lengths,
-                                    ctx.d_tasks, ctx.d_unbanded_idx, unbanded_local.size(),
-                                    ctx.d_work_counter,
-                                    ctx.d_H_pool, ctx.d_F_pool, ctx.d_Hm_pool, ctx.d_Fm_pool,
-                                    ctx.d_results, min_similarity_, min_coverage_, cmode);
-                                YCLUST_CUDA_CHECK(cudaGetLastError());
-                            }
-
-                            YCLUST_CUDA_CHECK(cudaDeviceSynchronize());
-                            ctx.sorted_results.resize(s_n);
-                            YCLUST_CUDA_CHECK(cudaMemcpy(
-                                ctx.sorted_results.data(), ctx.d_results, s_n * sizeof(AlignPairResult), cudaMemcpyDeviceToHost));
-                            for (size_t pos = 0; pos < s_n; ++pos) {
-                                results[s_begin + ctx.sorted_order[pos]] = ctx.sorted_results[pos];
-                            }
-                        }
-                    }
-                });
-            }
-            for (auto& th : gpu_workers) th.join();
-        }
-    }
-
-    if (!cpu_fallback_indices.empty()) {
-        const int fb_threads = std::min<int>(unpack_threads, static_cast<int>(cpu_fallback_indices.size()));
-        std::atomic<size_t> next_idx{0};
-        std::vector<std::thread> fb_workers;
-        fb_workers.reserve(static_cast<size_t>(fb_threads));
-        for (int w = 0; w < fb_threads; ++w) {
-            fb_workers.emplace_back([&]() {
-                ScratchArena arena(8ULL * 1024 * 1024);
-                std::vector<aastore::SequenceId> id_sc;
-                while (true) {
-                    const size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
-                    if (idx >= cpu_fallback_indices.size()) break;
-                    const size_t k = cpu_fallback_indices[idx];
-                    const AlignPairTask& t = tasks[k];
-                    arena.reset();
-                    arena.ensure_capacity(provider_->length(t.query_id) + provider_->length(t.target_id) + 65536);
-                    LocalSeqId pids[2] = {t.query_id, t.target_id};
-                    std::string_view pviews[2];
-                    provider_->fetch_into_arena(pids, 2, arena, pviews, id_sc, false);
-                    if (t.band_width == 0) {
-                        results[k] = align::exact_smith_waterman(
-                            pviews[0], pviews[1], min_similarity_, min_coverage_, cov_mode_, arena);
-                    } else {
-                        results[k] = align::banded_smith_waterman(
-                            pviews[0], pviews[1], t.diag_hint, t.band_width,
-                            min_similarity_, min_coverage_, cov_mode_, arena);
+                    size_t hcap = 4096;
+                    while (hcap < u_cnt * 2 + 16) hcap <<= 1;
+                    ctx.id_hash_mask = hcap - 1;
+                    ctx.id_hash_keys.assign(hcap, UINT32_MAX);
+                    ctx.id_hash_vals.resize(hcap);
+                    for (size_t u = 0; u < u_cnt; ++u) {
+                        const uint32_t gid = ctx.wave_ids[u];
+                        size_t sl = ((static_cast<uint64_t>(gid) * 11400714819323198485ULL) >> 32) & ctx.id_hash_mask;
+                        while (ctx.id_hash_keys[sl] != UINT32_MAX) sl = (sl + 1) & ctx.id_hash_mask;
+                        ctx.id_hash_keys[sl] = gid;
+                        ctx.id_hash_vals[sl] = static_cast<uint32_t>(u);
                     }
                 }
-            });
+            }
+
+            #pragma omp single
+            {
+                dec_batch_off[0] = 0;
+                remap_chunk_off[0] = 0;
+                for (int g = 0; g < active_gpus; ++g) {
+                    const size_t u_cnt = gpus_[static_cast<size_t>(g)]->wave_ids.size();
+                    dec_batch_off[static_cast<size_t>(g + 1)] =
+                        dec_batch_off[static_cast<size_t>(g)] + ((u_cnt + kDecBatch - 1) / kDecBatch);
+
+                    const size_t s_begin = wave_base + (wave_n * static_cast<size_t>(g)) / static_cast<size_t>(active_gpus);
+                    const size_t s_end   = wave_base + (wave_n * static_cast<size_t>(g + 1)) / static_cast<size_t>(active_gpus);
+                    const size_t s_n     = s_end - s_begin;
+                    remap_chunk_off[static_cast<size_t>(g + 1)] =
+                        remap_chunk_off[static_cast<size_t>(g)] + ((s_n + kRemapChunk - 1) / kRemapChunk);
+                }
+            }
+
+            // Step 2: Flat 64-core sorted 5-bit decode & 1-byte packing across all active GPU shards (`nowait` into Step 2.5!)
+            const size_t total_dec_b = dec_batch_off[static_cast<size_t>(active_gpus)];
+            #pragma omp for schedule(dynamic, 1) nowait
+            for (size_t fb = 0; fb < total_dec_b; ++fb) {
+                int g = 0;
+                while (g + 1 < active_gpus && fb >= dec_batch_off[static_cast<size_t>(g + 1)]) ++g;
+                auto& ctx = *gpus_[static_cast<size_t>(g)];
+                const size_t u_cnt = ctx.wave_ids.size();
+                const size_t b = fb - dec_batch_off[static_cast<size_t>(g)];
+                const size_t start = b * kDecBatch;
+                const size_t cnt = std::min<size_t>(kDecBatch, u_cnt - start);
+                arena.reset();
+                size_t bytes = 0;
+                for (size_t k = 0; k < cnt; ++k) bytes += ctx.h_lengths[start + k];
+                arena.ensure_capacity(bytes + cnt * sizeof(char*) + 65536);
+                provider_->fetch_into_arena(
+                    ctx.wave_ids.data() + start, cnt, arena, views.data(), scratch, /*input_sorted=*/true);
+
+                for (size_t k = 0; k < cnt; ++k) {
+                    const uint64_t off = ctx.h_offsets[start + k];
+                    const std::string_view sv = views[k];
+                    for (size_t p = 0; p < sv.size(); ++p) {
+                        ctx.h_enc[off + p] = pack_aa_byte(static_cast<unsigned char>(sv[p]), mat);
+                    }
+                }
+            }
+
+            // Step 2.5: Flat 64-core O(1) hash task ID remapping across all active GPU shards
+            for (int g = 0; g < active_gpus; ++g) {
+                thread_unbanded[static_cast<size_t>(g)].clear();
+                thread_banded[static_cast<size_t>(g)] = 0;
+                thread_bw[static_cast<size_t>(g)] = 0;
+            }
+            const size_t total_rm_c = remap_chunk_off[static_cast<size_t>(active_gpus)];
+            #pragma omp for schedule(dynamic, 1)
+            for (size_t frc = 0; frc < total_rm_c; ++frc) {
+                int g = 0;
+                while (g + 1 < active_gpus && frc >= remap_chunk_off[static_cast<size_t>(g + 1)]) ++g;
+                const size_t sg = static_cast<size_t>(g);
+                const size_t s_begin = wave_base + (wave_n * sg) / static_cast<size_t>(active_gpus);
+                const size_t s_end   = wave_base + (wave_n * (sg + 1)) / static_cast<size_t>(active_gpus);
+                const size_t s_n     = s_end - s_begin;
+                const size_t rc      = frc - remap_chunk_off[sg];
+                const size_t p_lo    = rc * kRemapChunk;
+                const size_t p_hi    = std::min<size_t>(s_n, p_lo + kRemapChunk);
+
+                auto& ctx = *gpus_[sg];
+                const size_t hmask = ctx.id_hash_mask;
+                const uint32_t* __restrict__ hkeys = ctx.id_hash_keys.data();
+                const uint32_t* __restrict__ hvals = ctx.id_hash_vals.data();
+                auto lookup_local = [&](uint32_t gid) noexcept -> uint32_t {
+                    size_t sl = ((static_cast<uint64_t>(gid) * 11400714819323198485ULL) >> 32) & hmask;
+                    while (hkeys[sl] != gid) sl = (sl + 1) & hmask;
+                    return hvals[sl];
+                };
+
+                bool loc_banded = false;
+                uint16_t loc_bw = 0;
+                auto& loc_ub = thread_unbanded[sg];
+                for (size_t pos = p_lo; pos < p_hi; ++pos) {
+                    const size_t k = ctx.sorted_order[pos];
+                    AlignPairTask t = tasks[s_begin + k];
+                    const uint32_t qlen = provider_->length(t.query_id);
+                    const uint32_t tlen = provider_->length(t.target_id);
+                    const uint32_t max_len = (t.band_width == 0) ? kMaxGpuUnbandedLen : kMaxGpuBandedLen;
+                    const bool gpu_ok = (qlen <= max_len && tlen <= max_len) &&
+                                        ((t.band_width == 0) || (t.band_width <= kMaxGpuBandHalfWidth));
+                    if (!gpu_ok) {
+                        t.band_width = kMaxGpuBandHalfWidth + 1;
+                        ctx.remapped_tasks[pos] = t;
+                        thread_fallbacks.push_back(s_begin + k);
+                        continue;
+                    }
+                    t.query_id = lookup_local(t.query_id);
+                    t.target_id = lookup_local(t.target_id);
+                    ctx.remapped_tasks[pos] = t;
+                    if (t.band_width == 0) {
+                        loc_ub.push_back(static_cast<uint32_t>(pos));
+                    } else {
+                        loc_banded = true;
+                        if (t.band_width > loc_bw) loc_bw = t.band_width;
+                    }
+                }
+                if (loc_banded) {
+                    thread_banded[sg] = 1;
+                    if (loc_bw > thread_bw[sg]) thread_bw[sg] = loc_bw;
+                }
+            }
+
+            bool any_th_meta = false;
+            for (int g = 0; g < active_gpus; ++g) {
+                if (thread_banded[static_cast<size_t>(g)] || !thread_unbanded[static_cast<size_t>(g)].empty()) {
+                    any_th_meta = true;
+                    break;
+                }
+            }
+            if (any_th_meta) {
+                #pragma omp critical
+                {
+                    for (int g = 0; g < active_gpus; ++g) {
+                        const size_t sg = static_cast<size_t>(g);
+                        if (thread_banded[sg]) {
+                            gpu_has_banded[sg] = 1;
+                            if (thread_bw[sg] > gpu_max_bw[sg]) gpu_max_bw[sg] = thread_bw[sg];
+                        }
+                        if (!thread_unbanded[sg].empty()) {
+                            auto& dst = gpu_unbanded_local[sg];
+                            dst.insert(dst.end(), thread_unbanded[sg].begin(), thread_unbanded[sg].end());
+                        }
+                    }
+                }
+            }
+            #pragma omp barrier
+
+            // Step 3: Upload compact wave buffers to all GPUs concurrently and execute SW kernels
+            #pragma omp for schedule(static, 1)
+            for (int g = 0; g < active_gpus; ++g) {
+                const size_t s_begin = wave_base + (wave_n * static_cast<size_t>(g)) / static_cast<size_t>(active_gpus);
+                const size_t s_end   = wave_base + (wave_n * static_cast<size_t>(g + 1)) / static_cast<size_t>(active_gpus);
+                const size_t s_n     = s_end - s_begin;
+                if (s_n == 0) continue;
+
+                auto& ctx = *gpus_[static_cast<size_t>(g)];
+                YCLUST_CUDA_CHECK(cudaSetDevice(ctx.device_id));
+                const auto& unbanded_local = gpu_unbanded_local[static_cast<size_t>(g)];
+                const bool has_banded = (gpu_has_banded[static_cast<size_t>(g)] != 0);
+                const uint16_t max_bw = gpu_max_bw[static_cast<size_t>(g)];
+
+                const size_t u_cnt = ctx.wave_ids.size();
+                const size_t enc_bytes = ctx.h_enc.size();
+                if (u_cnt > 0) {
+                    if (ctx.enc_cap < std::max<size_t>(1, enc_bytes)) {
+                        if (ctx.d_enc) cudaFree(ctx.d_enc);
+                        ctx.enc_cap = std::max<size_t>(enc_bytes + (enc_bytes >> 2), 64ULL * 1024 * 1024);
+                        YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_enc, ctx.enc_cap));
+                    }
+                    if (ctx.seq_cap < u_cnt) {
+                        if (ctx.d_offsets) cudaFree(ctx.d_offsets);
+                        if (ctx.d_lengths) cudaFree(ctx.d_lengths);
+                        ctx.seq_cap = std::max<size_t>(u_cnt + (u_cnt >> 2), 65536);
+                        YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_offsets, ctx.seq_cap * sizeof(uint64_t)));
+                        YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_lengths, ctx.seq_cap * sizeof(uint32_t)));
+                    }
+                    if (ctx.task_cap < s_n) {
+                        if (ctx.d_tasks) cudaFree(ctx.d_tasks);
+                        if (ctx.d_results) cudaFree(ctx.d_results);
+                        if (ctx.d_unbanded_idx) cudaFree(ctx.d_unbanded_idx);
+                        ctx.task_cap = std::max<size_t>(s_n, 65536);
+                        YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_tasks, ctx.task_cap * sizeof(AlignPairTask)));
+                        YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_results, ctx.task_cap * sizeof(AlignPairResult)));
+                        YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_unbanded_idx, ctx.task_cap * sizeof(uint32_t)));
+                    }
+
+                    if (enc_bytes > 0) {
+                        YCLUST_CUDA_CHECK(cudaMemcpy(ctx.d_enc, ctx.h_enc.data(), enc_bytes, cudaMemcpyHostToDevice));
+                    }
+                    YCLUST_CUDA_CHECK(cudaMemcpy(ctx.d_offsets, ctx.h_offsets.data(), u_cnt * sizeof(uint64_t), cudaMemcpyHostToDevice));
+                    YCLUST_CUDA_CHECK(cudaMemcpy(ctx.d_lengths, ctx.h_lengths.data(), u_cnt * sizeof(uint32_t), cudaMemcpyHostToDevice));
+                    YCLUST_CUDA_CHECK(cudaMemcpy(ctx.d_tasks, ctx.remapped_tasks.data(), s_n * sizeof(AlignPairTask), cudaMemcpyHostToDevice));
+
+                    if (has_banded) {
+                        const uint32_t threads = 128;
+                        const uint32_t blocks = static_cast<uint32_t>((s_n + threads - 1) / threads);
+                        if (max_bw <= 20) {
+                            kernel_banded_sw<20><<<blocks, threads>>>(
+                                ctx.d_enc, ctx.d_offsets, ctx.d_lengths,
+                                ctx.d_tasks, ctx.d_results, s_n,
+                                min_similarity_, min_coverage_, cmode);
+                        } else if (max_bw <= 36) {
+                            kernel_banded_sw<36><<<blocks, threads>>>(
+                                ctx.d_enc, ctx.d_offsets, ctx.d_lengths,
+                                ctx.d_tasks, ctx.d_results, s_n,
+                                min_similarity_, min_coverage_, cmode);
+                        } else {
+                            kernel_banded_sw<64><<<blocks, threads>>>(
+                                ctx.d_enc, ctx.d_offsets, ctx.d_lengths,
+                                ctx.d_tasks, ctx.d_results, s_n,
+                                min_similarity_, min_coverage_, cmode);
+                        }
+                        YCLUST_CUDA_CHECK(cudaGetLastError());
+                    }
+
+                    if (!unbanded_local.empty()) {
+                        if (!ctx.d_H_pool) {
+                            const size_t pool_elems = static_cast<size_t>(kPersistentExactThreads) * (kMaxGpuUnbandedLen + 1);
+                            YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_H_pool, pool_elems * sizeof(int32_t)));
+                            YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_F_pool, pool_elems * sizeof(int32_t)));
+                            YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_Hm_pool, pool_elems * sizeof(GpuCellMeta)));
+                            YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_Fm_pool, pool_elems * sizeof(GpuCellMeta)));
+                            YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_work_counter, sizeof(uint32_t)));
+                        }
+                        YCLUST_CUDA_CHECK(cudaMemset(ctx.d_work_counter, 0, sizeof(uint32_t)));
+                        YCLUST_CUDA_CHECK(cudaMemcpy(
+                            ctx.d_unbanded_idx, unbanded_local.data(),
+                            unbanded_local.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+                        const uint32_t threads = 128;
+                        const uint32_t blocks = kPersistentExactThreads / threads;
+                        kernel_exact_unbanded_sw<<<blocks, threads>>>(
+                            ctx.d_enc, ctx.d_offsets, ctx.d_lengths,
+                            ctx.d_tasks, ctx.d_unbanded_idx, unbanded_local.size(),
+                            ctx.d_work_counter,
+                            ctx.d_H_pool, ctx.d_F_pool, ctx.d_Hm_pool, ctx.d_Fm_pool,
+                            ctx.d_results, min_similarity_, min_coverage_, cmode);
+                        YCLUST_CUDA_CHECK(cudaGetLastError());
+                    }
+
+                    YCLUST_CUDA_CHECK(cudaDeviceSynchronize());
+                    ctx.sorted_results.resize(s_n);
+                    YCLUST_CUDA_CHECK(cudaMemcpy(
+                        ctx.sorted_results.data(), ctx.d_results, s_n * sizeof(AlignPairResult), cudaMemcpyDeviceToHost));
+                }
+            }
+
+            // Step 3.5: 64-core parallel result scatter back to original task indices
+            for (int g = 0; g < active_gpus; ++g) {
+                auto& ctx = *gpus_[static_cast<size_t>(g)];
+                if (ctx.wave_ids.empty()) continue;
+                const size_t s_begin = wave_base + (wave_n * static_cast<size_t>(g)) / static_cast<size_t>(active_gpus);
+                const size_t s_end   = wave_base + (wave_n * static_cast<size_t>(g + 1)) / static_cast<size_t>(active_gpus);
+                const size_t s_n     = s_end - s_begin;
+                #pragma omp for schedule(static) nowait
+                for (size_t pos = 0; pos < s_n; ++pos) {
+                    results[s_begin + ctx.sorted_order[pos]] = ctx.sorted_results[pos];
+                }
+            }
+            #pragma omp barrier
         }
-        for (auto& th : fb_workers) th.join();
+
+        if (!thread_fallbacks.empty()) {
+            std::lock_guard<std::mutex> lk(fallback_mtx);
+            cpu_fallback_indices.insert(cpu_fallback_indices.end(), thread_fallbacks.begin(), thread_fallbacks.end());
+        }
+        #pragma omp barrier
+
+        if (!cpu_fallback_indices.empty()) {
+            #pragma omp for schedule(dynamic, 1)
+            for (size_t idx = 0; idx < cpu_fallback_indices.size(); ++idx) {
+                const size_t k = cpu_fallback_indices[idx];
+                const AlignPairTask& t = tasks[k];
+                arena.reset();
+                arena.ensure_capacity(provider_->length(t.query_id) + provider_->length(t.target_id) + 65536);
+                LocalSeqId pids[2] = {t.query_id, t.target_id};
+                std::string_view pviews[2];
+                provider_->fetch_into_arena(pids, 2, arena, pviews, scratch, false);
+                if (t.band_width == 0) {
+                    results[k] = align::exact_smith_waterman(
+                        pviews[0], pviews[1], min_similarity_, min_coverage_, cov_mode_, arena);
+                } else {
+                    results[k] = align::banded_smith_waterman(
+                        pviews[0], pviews[1], t.diag_hint, t.band_width,
+                        min_similarity_, min_coverage_, cov_mode_, arena);
+                }
+            }
+        }
     }
 }
 

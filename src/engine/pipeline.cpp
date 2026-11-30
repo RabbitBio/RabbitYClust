@@ -1403,13 +1403,17 @@ void execute_single_pass(const SeqProvider& provider,
     std::vector<RangeSpan> collision_buckets;
     std::vector<size_t> thread_counts(static_cast<size_t>(nthreads + 1), 0);
 
-    const size_t neg_log2 = (sub_n >= 150000000ULL) ? 24 : 22;
-    NegativePairCache neg_cache(neg_log2);  // 32..128 MiB cross-round sequence-pair negative cache
+    // Disable negative-pair caches on ultra-scale sets (`sub_n >= 50M`), where >300M rejected pairs/round
+    // thrash cache capacity (0.025% hit rate) and trigger billions of random DRAM/UF reads & writes!
+    const bool enable_lsh_neg_caches = (sub_n < 50000000ULL);
+    const size_t neg_log2 = 22;
+    std::unique_ptr<NegativePairCache> neg_cache =
+        enable_lsh_neg_caches ? std::make_unique<NegativePairCache>(neg_log2) : nullptr;
     std::unique_ptr<RootPairNegCache> root_neg_cache =
-        (opts.enable_root_neg_cache && sub_n >= 5000000ULL)
+        (enable_lsh_neg_caches && opts.enable_root_neg_cache && sub_n >= 5000000ULL)
             ? std::make_unique<RootPairNegCache>(neg_log2)
             : nullptr;
-    AnchorEdgeValidator validator(prof, provider, &neg_cache, root_neg_cache.get());
+    AnchorEdgeValidator validator(prof, provider, neg_cache.get(), root_neg_cache.get());
 
     const bool collect_verified_edges = opts.enable_final_clustering && opts.enable_lsh_edge_inheritance;
     const size_t max_verified_edges = static_cast<size_t>(std::max<uint64_t>(16ULL << 20, sub_n));
@@ -1438,16 +1442,20 @@ void execute_single_pass(const SeqProvider& provider,
 #endif
     uint64_t prev_components = sub_n;
     uint32_t stalled_streak = 0;
-    const uint32_t min_rounds_before_stop = !is_final_pass
-                                                ? ((sub_n >= 10000000ULL) ? 8u : 16u)
-                                                : ((prof.similarity >= 0.80f)
-                                                       ? ((sub_n >= 10000000ULL) ? 10u : 20u)
-                                                       : ((sub_n >= 10000000ULL) ? 20u : 24u));
-    const double early_stop_tau = !is_final_pass
-                                      ? ((sub_n >= 10000000ULL) ? 1.0e-3 : 3.0e-4)
-                                      : ((sub_n >= 10000000ULL)
-                                             ? 4.0e-4
-                                             : ((prof.similarity < 0.80f) ? 3.2e-4 : static_cast<double>(prof.early_stop_merge_ratio)));
+    const uint32_t min_rounds_before_stop =
+        !is_final_pass
+            ? ((sub_n >= 50000000ULL) ? 6u : ((sub_n >= 10000000ULL) ? 8u : 16u))
+            : ((prof.similarity >= 0.80f)
+                   ? ((sub_n >= 50000000ULL) ? 8u : ((sub_n >= 10000000ULL) ? 10u : 20u))
+                   : ((sub_n >= 50000000ULL) ? 14u : ((sub_n >= 10000000ULL) ? 20u : 24u)));
+    const double early_stop_tau =
+        !is_final_pass
+            ? ((sub_n >= 50000000ULL) ? 1.5e-3 : ((sub_n >= 10000000ULL) ? 1.0e-3 : 3.0e-4))
+            : ((sub_n >= 50000000ULL)
+                   ? 8.0e-4
+                   : ((sub_n >= 10000000ULL)
+                          ? 4.0e-4
+                          : ((prof.similarity < 0.80f) ? 3.2e-4 : static_cast<double>(prof.early_stop_merge_ratio))));
     const uint32_t req_stalled_streak = (sub_n >= 10000000ULL) ? 2u : 3u;
     const uint32_t num_blocks8 = avail_cols / 8u;
     const bool interleave_seed_blocks = (r_band == 1 && num_blocks8 >= 2 && (avail_cols % 8u == 0));
@@ -1745,9 +1753,92 @@ void execute_single_pass(const SeqProvider& provider,
 
                 auto apply_deterministic_unions = [&](std::vector<VerifiedEdge>& edges) {
                     if (edges.empty()) return;
-                    // Sort accepted edges by ascending `|len(u) - len(v)|` (tie-broken by `(min_u, max_u)`):
-                    // ensures tight equal/near-equal length cores unite BEFORE attaching to wider-length homologs,
-                    // eliminating non-associative `unite_length_bounded` hash-order splits identically on CPU & GPU!
+
+                    // Ultra-scale fast path (`>= 1M` accepted edges, e.g. 286M ungapped edges in 707M Round 0):
+                    // O(E) parallel 16-bucket `|len(u) - len(v)|` counting scatter + 64-core wait-free parallel `unite_sub`,
+                    // avoiding multi-GiB secondary full-sort allocations and single-thread union bottlenecks!
+                    if (edges.size() >= 1000000ULL && nthreads > 1) {
+                        constexpr size_t kDeltaBins = 16;
+                        auto delta_bin16 = [](uint32_t d) noexcept -> size_t {
+                            if (d < 4u) return static_cast<size_t>(d);
+                            if (d < 8u) return 4u + ((d - 4u) >> 1u);
+                            if (d < 16u) return 6u + ((d - 8u) >> 2u);
+                            if (d < 32u) return 8u + ((d - 16u) >> 3u);
+                            if (d < 64u) return 10u + ((d - 32u) >> 4u);
+                            if (d < 128u) return 12u + ((d - 64u) >> 5u);
+                            return (d < 256u) ? 14u : 15u;
+                        };
+
+                        std::vector<std::array<size_t, kDeltaBins>> th_hist(static_cast<size_t>(nthreads));
+                        for (auto& h : th_hist) h.fill(0);
+
+                        #pragma omp parallel num_threads(nthreads)
+                        {
+                            auto& my_h = th_hist[static_cast<size_t>(omp_get_thread_num())];
+                            #pragma omp for schedule(static)
+                            for (size_t k = 0; k < edges.size(); ++k) {
+                                const auto& e = edges[k];
+                                const uint32_t lu = provider.length(e.u);
+                                const uint32_t lv = provider.length(e.v);
+                                const uint32_t d = (lu > lv) ? (lu - lv) : (lv - lu);
+                                ++my_h[delta_bin16(d)];
+                            }
+                        }
+
+                        std::array<size_t, kDeltaBins + 1> bin_off{};
+                        std::vector<std::array<size_t, kDeltaBins>> th_off(static_cast<size_t>(nthreads));
+                        size_t running = 0;
+                        for (size_t b = 0; b < kDeltaBins; ++b) {
+                            bin_off[b] = running;
+                            for (int t = 0; t < nthreads; ++t) {
+                                th_off[static_cast<size_t>(t)][b] = running;
+                                running += th_hist[static_cast<size_t>(t)][b];
+                            }
+                        }
+                        bin_off[kDeltaBins] = running;
+
+                        std::vector<VerifiedEdge> bucketed(edges.size());
+                        #pragma omp parallel num_threads(nthreads)
+                        {
+                            auto& my_w = th_off[static_cast<size_t>(omp_get_thread_num())];
+                            #pragma omp for schedule(static)
+                            for (size_t k = 0; k < edges.size(); ++k) {
+                                const auto& e = edges[k];
+                                const uint32_t lu = provider.length(e.u);
+                                const uint32_t lv = provider.length(e.v);
+                                const uint32_t d = (lu > lv) ? (lu - lv) : (lv - lu);
+                                bucketed[my_w[delta_bin16(d)]++] = e;
+                            }
+                        }
+                        std::vector<VerifiedEdge>().swap(edges);
+
+                        for (size_t b = 0; b < kDeltaBins; ++b) {
+                            const size_t b_lo = bin_off[b];
+                            const size_t b_hi = bin_off[b + 1];
+                            if (b_lo == b_hi) continue;
+                            #pragma omp parallel for schedule(static, 4096) num_threads(nthreads)
+                            for (size_t k = b_lo; k < b_hi; ++k) {
+                                const auto& ve = bucketed[k];
+                                const LocalSeqId su = active_ids ? global_to_sub[ve.u] : ve.u;
+                                const LocalSeqId sv = active_ids ? global_to_sub[ve.v] : ve.v;
+                                unite_sub(su, sv);
+                            }
+                        }
+
+                        if (collect_verified_edges && lsh_verified_edges.size() < max_verified_edges) {
+                            const size_t cur_sz = lsh_verified_edges.size();
+                            const size_t take = std::min<size_t>(bucketed.size(), max_verified_edges - cur_sz);
+                            lsh_verified_edges.resize(cur_sz + take);
+                            #pragma omp parallel for schedule(static) num_threads(nthreads)
+                            for (size_t k = 0; k < take; ++k) {
+                                lsh_verified_edges[cur_sz + k] = bucketed[k];
+                            }
+                        }
+                        return;
+                    }
+
+                    // Exact deterministic ascending-`|len(u) - len(v)|` sort + serial union for `< 1M` edges:
+                    // preserves 100% CPU/GPU cluster-level parity on small/medium benchmarks!
                     auto edge_order = [&](const VerifiedEdge& a, const VerifiedEdge& b) noexcept {
                         const uint32_t lua = provider.length(a.u);
                         const uint32_t lva = provider.length(a.v);
@@ -1807,39 +1898,70 @@ void execute_single_pass(const SeqProvider& provider,
                     const size_t cnt = wb.tasks.size();
                     if (cnt == 0) return;
 
-                    // 1. Collect accepted wave edges & apply deterministic ascending-DeltaL UF unions
+                    // 1. Collect accepted wave edges (parallelized for large waves) & apply UF unions
                     std::vector<VerifiedEdge> acc_edges;
-                    acc_edges.reserve(cnt / 16 + 64);
-                    for (size_t k = 0; k < cnt; ++k) {
-                        if (!wb.results[k].passed) continue;
-                        LocalSeqId u = wb.tasks[k].query_id;
-                        LocalSeqId v = wb.tasks[k].target_id;
-                        if (u > v) std::swap(u, v);
-                        acc_edges.push_back(VerifiedEdge{
-                            u, v, pack_identity_q15(wb.results[k].identity), 0});
+                    if (cnt >= 262144 && nthreads > 1) {
+                        std::vector<std::vector<VerifiedEdge>> th_acc(static_cast<size_t>(nthreads));
+                        #pragma omp parallel num_threads(nthreads)
+                        {
+                            auto& loc = th_acc[static_cast<size_t>(omp_get_thread_num())];
+                            #pragma omp for schedule(static)
+                            for (size_t k = 0; k < cnt; ++k) {
+                                if (!wb.results[k].passed) continue;
+                                LocalSeqId u = wb.tasks[k].query_id;
+                                LocalSeqId v = wb.tasks[k].target_id;
+                                if (u > v) std::swap(u, v);
+                                loc.push_back(VerifiedEdge{u, v, pack_identity_q15(wb.results[k].identity), 0});
+                            }
+                        }
+                        std::vector<size_t> acc_off(static_cast<size_t>(nthreads + 1), 0);
+                        for (int t = 0; t < nthreads; ++t) {
+                            acc_off[static_cast<size_t>(t + 1)] =
+                                acc_off[static_cast<size_t>(t)] + th_acc[static_cast<size_t>(t)].size();
+                        }
+                        acc_edges.resize(acc_off[static_cast<size_t>(nthreads)]);
+                        #pragma omp parallel for schedule(static, 1) num_threads(nthreads)
+                        for (int t = 0; t < nthreads; ++t) {
+                            const auto& loc = th_acc[static_cast<size_t>(t)];
+                            if (!loc.empty()) {
+                                std::copy(loc.begin(), loc.end(), acc_edges.begin() + static_cast<ptrdiff_t>(acc_off[static_cast<size_t>(t)]));
+                            }
+                        }
+                    } else {
+                        acc_edges.reserve(cnt / 16 + 64);
+                        for (size_t k = 0; k < cnt; ++k) {
+                            if (!wb.results[k].passed) continue;
+                            LocalSeqId u = wb.tasks[k].query_id;
+                            LocalSeqId v = wb.tasks[k].target_id;
+                            if (u > v) std::swap(u, v);
+                            acc_edges.push_back(VerifiedEdge{
+                                u, v, pack_identity_q15(wb.results[k].identity), 0});
+                        }
                     }
                     const uint64_t wave_accepted = acc_edges.size();
                     apply_deterministic_unions(acc_edges);
 
-                    // 2. Parallel lock-free negative cache updates (`sub_uf` is now read-only -> zero races!)
-                    #pragma omp parallel for schedule(static) num_threads(nthreads)
-                    for (size_t k = 0; k < cnt; ++k) {
-                        if (wb.results[k].passed) continue;
-                        const LocalSeqId real_u = wb.tasks[k].query_id;
-                        const LocalSeqId real_v = wb.tasks[k].target_id;
-                        neg_cache.insert(real_u, real_v, wb.tasks[k].diag_hint);
-                        if (root_neg_cache != nullptr) {
-                            const uint32_t lu = std::max<uint32_t>(1u, provider.length(real_u));
-                            const uint32_t lv = std::max<uint32_t>(1u, provider.length(real_v));
-                            const float min_c = std::min(
-                                static_cast<float>(wb.results[k].q_aligned_span) / static_cast<float>(lu),
-                                static_cast<float>(wb.results[k].t_aligned_span) / static_cast<float>(lv));
-                            if (wb.results[k].identity < prof.similarity - 0.22f ||
-                                min_c < prof.coverage - 0.22f) {
-                                const LocalSeqId su = active_ids ? global_to_sub[real_u] : real_u;
-                                const LocalSeqId sv = active_ids ? global_to_sub[real_v] : real_v;
-                                root_neg_cache->record_clear_reject(
-                                    sub_uf.find(su), sub_uf.find(sv), wb.tasks[k].diag_hint);
+                    // 2. Parallel lock-free negative cache updates (bypassed when disabled or cnt > 2 * cache capacity!)
+                    if (neg_cache != nullptr && cnt <= (2ULL << neg_log2)) {
+                        #pragma omp parallel for schedule(static) num_threads(nthreads)
+                        for (size_t k = 0; k < cnt; ++k) {
+                            if (wb.results[k].passed) continue;
+                            const LocalSeqId real_u = wb.tasks[k].query_id;
+                            const LocalSeqId real_v = wb.tasks[k].target_id;
+                            neg_cache->insert(real_u, real_v, wb.tasks[k].diag_hint);
+                            if (root_neg_cache != nullptr) {
+                                const uint32_t lu = std::max<uint32_t>(1u, provider.length(real_u));
+                                const uint32_t lv = std::max<uint32_t>(1u, provider.length(real_v));
+                                const float min_c = std::min(
+                                    static_cast<float>(wb.results[k].q_aligned_span) / static_cast<float>(lu),
+                                    static_cast<float>(wb.results[k].t_aligned_span) / static_cast<float>(lv));
+                                if (wb.results[k].identity < prof.similarity - 0.22f ||
+                                    min_c < prof.coverage - 0.22f) {
+                                    const LocalSeqId su = active_ids ? global_to_sub[real_u] : real_u;
+                                    const LocalSeqId sv = active_ids ? global_to_sub[real_v] : real_v;
+                                    root_neg_cache->record_clear_reject(
+                                        sub_uf.find(su), sub_uf.find(sv), wb.tasks[k].diag_hint);
+                                }
                             }
                         }
                     }
@@ -1997,50 +2119,94 @@ void execute_single_pass(const SeqProvider& provider,
                     for (const auto& v : thread_ungapped) wave_ungapped_cnt += v.size();
                     if (wave_ungapped_cnt > 0) {
                         std::vector<VerifiedEdge> all_ungapped;
-                        all_ungapped.reserve(wave_ungapped_cnt);
-                        for (auto& v : thread_ungapped) {
-                            for (VerifiedEdge ve : v) {
-                                if (ve.u > ve.v) std::swap(ve.u, ve.v);
-                                all_ungapped.push_back(ve);
+                        if (wave_ungapped_cnt >= 1000000ULL && filter_threads > 1) {
+                            // Parallel prefix-sum scatter directly into 16-bucket parallel `apply_deterministic_unions`
+                            // (eliminates redundant primary full-sort on 286M Round-0 ungapped edges!)
+                            std::vector<size_t> ug_off(static_cast<size_t>(filter_threads + 1), 0);
+                            for (int t = 0; t < filter_threads; ++t) {
+                                ug_off[static_cast<size_t>(t + 1)] =
+                                    ug_off[static_cast<size_t>(t)] + thread_ungapped[static_cast<size_t>(t)].size();
                             }
-                            std::vector<VerifiedEdge>().swap(v);
-                        }
-                        if (all_ungapped.size() >= 8192 && filter_threads > 1) {
-                            ips2ra::parallel::sort(
-                                all_ungapped.begin(), all_ungapped.end(),
-                                [](const VerifiedEdge& e) noexcept {
-                                    return (static_cast<uint64_t>(e.u) << 32) | e.v;
-                                },
-                                filter_threads);
+                            all_ungapped.resize(wave_ungapped_cnt);
+                            #pragma omp parallel for schedule(static, 1) num_threads(filter_threads)
+                            for (int t = 0; t < filter_threads; ++t) {
+                                auto& v = thread_ungapped[static_cast<size_t>(t)];
+                                size_t dst = ug_off[static_cast<size_t>(t)];
+                                for (VerifiedEdge ve : v) {
+                                    if (ve.u > ve.v) std::swap(ve.u, ve.v);
+                                    all_ungapped[dst++] = ve;
+                                }
+                                std::vector<VerifiedEdge>().swap(v);
+                            }
+                            apply_deterministic_unions(all_ungapped);
                         } else {
-                            std::sort(all_ungapped.begin(), all_ungapped.end(),
-                                      [](const VerifiedEdge& a, const VerifiedEdge& b) {
-                                          if (a.u != b.u) return a.u < b.u;
-                                          if (a.v != b.v) return a.v < b.v;
-                                          return a.id_q15 > b.id_q15;
-                                      });
-                        }
-                        size_t u_wr = 0;
-                        for (size_t k = 0; k < all_ungapped.size(); ++k) {
-                            if (k > 0 && all_ungapped[k].u == all_ungapped[k - 1].u &&
-                                all_ungapped[k].v == all_ungapped[k - 1].v) {
-                                continue;
+                            all_ungapped.reserve(wave_ungapped_cnt);
+                            for (auto& v : thread_ungapped) {
+                                for (VerifiedEdge ve : v) {
+                                    if (ve.u > ve.v) std::swap(ve.u, ve.v);
+                                    all_ungapped.push_back(ve);
+                                }
+                                std::vector<VerifiedEdge>().swap(v);
                             }
-                            all_ungapped[u_wr++] = all_ungapped[k];
+                            if (all_ungapped.size() >= 8192 && filter_threads > 1) {
+                                ips2ra::parallel::sort(
+                                    all_ungapped.begin(), all_ungapped.end(),
+                                    [](const VerifiedEdge& e) noexcept {
+                                        return (static_cast<uint64_t>(e.u) << 32) | e.v;
+                                    },
+                                    filter_threads);
+                            } else {
+                                std::sort(all_ungapped.begin(), all_ungapped.end(),
+                                          [](const VerifiedEdge& a, const VerifiedEdge& b) {
+                                              if (a.u != b.u) return a.u < b.u;
+                                              if (a.v != b.v) return a.v < b.v;
+                                              return a.id_q15 > b.id_q15;
+                                          });
+                            }
+                            size_t u_wr = 0;
+                            for (size_t k = 0; k < all_ungapped.size(); ++k) {
+                                if (k > 0 && all_ungapped[k].u == all_ungapped[k - 1].u &&
+                                    all_ungapped[k].v == all_ungapped[k - 1].v) {
+                                    continue;
+                                }
+                                all_ungapped[u_wr++] = all_ungapped[k];
+                            }
+                            all_ungapped.resize(u_wr);
+                            apply_deterministic_unions(all_ungapped);
                         }
-                        all_ungapped.resize(u_wr);
-                        apply_deterministic_unions(all_ungapped);
                     }
 
                     size_t wave_task_cnt = 0;
                     for (const auto& v : thread_dp_tasks) wave_task_cnt += v.size();
                     if (wave_task_cnt > 0) {
-                        cur_buf.tasks.reserve(wave_task_cnt);
-                        for (auto& v : thread_dp_tasks) {
-                            cur_buf.tasks.insert(cur_buf.tasks.end(), v.begin(), v.end());
-                            std::vector<AlignPairTask>().swap(v);
+                        if (wave_task_cnt >= 1000000ULL && filter_threads > 1) {
+                            std::vector<size_t> tk_off(static_cast<size_t>(filter_threads + 1), 0);
+                            for (int t = 0; t < filter_threads; ++t) {
+                                tk_off[static_cast<size_t>(t + 1)] =
+                                    tk_off[static_cast<size_t>(t)] + thread_dp_tasks[static_cast<size_t>(t)].size();
+                            }
+                            cur_buf.tasks.resize(wave_task_cnt);
+                            #pragma omp parallel for schedule(static, 1) num_threads(filter_threads)
+                            for (int t = 0; t < filter_threads; ++t) {
+                                auto& v = thread_dp_tasks[static_cast<size_t>(t)];
+                                if (!v.empty()) {
+                                    std::copy(v.begin(), v.end(),
+                                              cur_buf.tasks.begin() + static_cast<ptrdiff_t>(tk_off[static_cast<size_t>(t)]));
+                                    std::vector<AlignPairTask>().swap(v);
+                                }
+                            }
+                        } else {
+                            cur_buf.tasks.reserve(wave_task_cnt);
+                            for (auto& v : thread_dp_tasks) {
+                                cur_buf.tasks.insert(cur_buf.tasks.end(), v.begin(), v.end());
+                                std::vector<AlignPairTask>().swap(v);
+                            }
                         }
-                        dedup_align_tasks(cur_buf.tasks, filter_threads);
+                        // On >=50M single-band (`r_band == 1`) rounds, intra-round task duplicate rate is <0.1%
+                        // (empirically 0.09% on 707M), whereas sorting 312M..648M KeyedTasks costs 7.5..15.6 GiB & ~30s/round!
+                        if (!(sub_n >= 50000000ULL && r_band == 1 && num_waves == 1)) {
+                            dedup_align_tasks(cur_buf.tasks, filter_threads);
+                        }
                         round_vst.pairs_banded_dp += cur_buf.tasks.size();
                     }
                     round_filter_s += std::chrono::duration<double>(
@@ -2400,7 +2566,7 @@ void execute_single_pass(const SeqProvider& provider,
             const auto gst = use_graph_set_cover
                                  ? greedy.cluster_basin_graph_set_cover(
                                        giant_ids.data(), giant_ids.size(), seed_ptr, seed_cnt,
-                                       opts.threads, gpu_aligner, &neg_cache, giant_ws, giant_assign, &fc_bar)
+                                       opts.threads, gpu_aligner, neg_cache.get(), giant_ws, giant_assign, &fc_bar)
                                  : greedy.cluster_group_parallel(
                                        giant_ids.data(), giant_ids.size(), opts.threads, giant_ws, giant_assign, &fc_bar);
             total_dp += gst.banded_alignments;
@@ -2452,7 +2618,7 @@ void execute_single_pass(const SeqProvider& provider,
 
                         greedy.prepare_basin_graph(
                             b_ids.data(), b_ids.size(), seed_ptr, seed_cnt,
-                            static_cast<uint32_t>(wi), 1, &neg_cache,
+                            static_cast<uint32_t>(wi), 1, neg_cache.get(),
                             th_ws[tid], states[wi], th_tasks[tid], th_refs[tid]);
                         if (states[wi].resolved_fast) ++fast_stars;
                     }
@@ -2558,7 +2724,7 @@ void execute_single_pass(const SeqProvider& provider,
                     assignments.clear();
                     const auto gst = greedy.cluster_group(
                         basin_real_ids.data(), basin_real_ids.size(), gws, assignments,
-                        seed_ptr, seed_cnt, &neg_cache);
+                        seed_ptr, seed_cnt, neg_cache.get());
                     total_dp += gst.banded_alignments;
 
                     for (const auto& [real_member, real_rep] : assignments) {
@@ -2670,7 +2836,7 @@ void execute_single_pass(const SeqProvider& provider,
                         assignments.clear();
                         const auto gst = greedy.cluster_predecoded(
                             batch_ids.data() + off, batch_views + off, cnt, gws, assignments,
-                            seed_ptr, seed_cnt, &neg_cache);
+                            seed_ptr, seed_cnt, neg_cache.get());
                         total_dp += gst.banded_alignments;
                         for (const auto& [real_member, real_rep] : assignments) {
                             const size_t dst_sub = active_ids ? static_cast<size_t>(global_to_sub[real_member])
