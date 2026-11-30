@@ -93,6 +93,7 @@ int main(int argc, char* argv[]) {
     bool cl_no_edge_val = false;
     bool cl_no_final = false;
     bool cl_mmseqs_fmt = false;
+    bool cl_fast = false;
     bool cl_use_gpu = false;
     bool cl_no_progress = false;
 
@@ -116,6 +117,7 @@ int main(int argc, char* argv[]) {
     sub_cluster->add_flag("--no-edge-validate", cl_no_edge_val, "Disable per-round bad-edge breaking");
     sub_cluster->add_flag("-f,--no-final-cluster", cl_no_final, "Disable Phase 4 intra-basin greedy refinement");
     sub_cluster->add_flag("--mmseqs-tsv", cl_mmseqs_fmt, "Output `<rep>\\t<member>` order instead of `<member>\\t<rep>`");
+    sub_cluster->add_flag("--fast", cl_fast, "Fast linear O(L) ungapped + 1-shift splice mode for s >= 0.85 (skips banded SW DP)");
     sub_cluster->add_flag("--gpu", cl_use_gpu, "Use CUDA Multi-GPU batch Smith-Waterman edge validation");
     sub_cluster->add_flag("--no-progress", cl_no_progress, "Disable runtime progress bars");
 
@@ -142,6 +144,7 @@ int main(int argc, char* argv[]) {
     bool ez_consolidate_reps = false;
     bool ez_mmseqs_fmt = false;
     bool ez_keep_db = false;
+    bool ez_fast = false;
     bool ez_use_gpu = false;
     bool ez_no_progress = false;
     bool ez_no_edge_inherit = false;
@@ -178,6 +181,7 @@ int main(int argc, char* argv[]) {
     sub_easy->add_flag("--consolidate-reps", ez_consolidate_reps, "Run exhaustive sliding-window representative consolidation (for small dereplicated sparse sets)");
     sub_easy->add_flag("--mmseqs-tsv", ez_mmseqs_fmt, "Output `<rep>\\t<member>` order instead of `<member>\\t<rep>`");
     sub_easy->add_flag("--keep-db", ez_keep_db, "Keep generated .aastore directory when input is FASTA");
+    sub_easy->add_flag("--fast", ez_fast, "Fast linear O(L) ungapped + 1-shift splice mode for s >= 0.85 (skips banded SW DP)");
     sub_easy->add_flag("--gpu", ez_use_gpu, "Use CUDA Multi-GPU batch Smith-Waterman edge validation");
     sub_easy->add_flag("--no-progress", ez_no_progress, "Disable runtime progress bars");
     sub_easy->add_flag("--no-edge-inherit", ez_no_edge_inherit, "Ablation: disable LSH verified-edge inheritance into FinalCluster");
@@ -310,6 +314,7 @@ int main(int argc, char* argv[]) {
         popts.memory_limit_bytes = sp_opts.memory_limit_bytes;
         popts.enable_edge_validation = !cl_no_edge_val;
         popts.enable_final_clustering = !cl_no_final;
+        popts.fast_mode = cl_fast;
         popts.use_gpu = cl_use_gpu;
         popts.show_progress = !cl_no_progress;
         popts.output_format = cl_mmseqs_fmt ? yclust::OutputFormat::MmseqsRepMember
@@ -390,6 +395,7 @@ int main(int argc, char* argv[]) {
         popts.enable_final_clustering = !ez_no_final;
         popts.allow_micro_core_cascade = !ez_no_cascade;
         popts.enable_rep_consolidation = ez_consolidate_reps;
+        popts.fast_mode = ez_fast;
         popts.use_gpu = ez_use_gpu;
         popts.show_progress = !ez_no_progress;
         popts.enable_lsh_edge_inheritance = !ez_no_edge_inherit;

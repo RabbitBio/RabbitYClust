@@ -51,6 +51,7 @@ struct SimilarityProfile {
     uint16_t band_width = 16;
     float ungapped_accept_identity = 0.92f;   // Fast-path accept threshold on anchor diagonal
     int16_t ungapped_reject_blosum_per_100aa = 40;  // Fast-path reject score threshold
+    bool fast_mode = false;                   // Opt-in O(L) zero-DP ungapped + 1-shift splice mode (--fast)
 
     // Whether top-level pipeline runs a fast 0.92 micro-core condensation pre-pass first
     bool enable_micro_core_prepass = false;

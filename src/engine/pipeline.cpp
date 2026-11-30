@@ -457,6 +457,11 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
             return true;
         }
         if (de.decision != align::DiagDecision::Reject || seed_hits >= 4) {
+            if (prof.fast_mode) {
+                const auto fs = align::evaluate_fast_single_shift_splice(seq_q, seq_t, diag, prof, arena);
+                arena.rewind(cp);
+                return fs.passed;
+            }
             const auto sw = align::banded_smith_waterman(
                 seq_q, seq_t, diag, prof.band_width,
                 prof.similarity, prof.coverage, prof.cov_mode, arena);
@@ -922,6 +927,16 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
                         for (uint8_t ci = 0; ci < cnt; ++ci) {
                             const std::string_view vt = rep_views[pc[ci].cand_slot];
                             const size_t cp = th_sws.arena.checkpoint();
+                            if (prof.fast_mode) {
+                                const auto fs = align::evaluate_fast_single_shift_splice(
+                                    vq, vt, pc[ci].diag, prof, th_sws.arena);
+                                th_sws.arena.rewind(cp);
+                                if (fs.passed) {
+                                    proposed_hit[k] = pc[ci].cand_slot;
+                                    break;
+                                }
+                                continue;
+                            }
                             const auto sw = align::banded_smith_waterman(
                                 vq, vt, pc[ci].diag, prof.band_width,
                                 prof.similarity, prof.coverage, prof.cov_mode, th_sws.arena);
@@ -1145,7 +1160,7 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
                         std::string_view pviews[2];
                         provider.fetch_into_arena(pair_ids, 2, arena, pviews, id_sc, false);
                         bool ok = verify_pair_fast(pviews[0], pviews[1], align::kUnknownDiagHint, 4, arena);
-                        if (!ok && gpu_aligner == nullptr) {
+                        if (!ok && gpu_aligner == nullptr && !prof.fast_mode) {
                             const size_t cp = arena.checkpoint();
                             const int32_t wide_diag = std::clamp(
                                 (static_cast<int32_t>(lm) - static_cast<int32_t>(lnr)) / 2, -32767, 32767);
@@ -1446,20 +1461,22 @@ void execute_single_pass(const SeqProvider& provider,
             : CoverageMode::Bidirectional;
 
     std::unique_ptr<IBatchAligner> owned_gpu_aligner;
-    IBatchAligner* gpu_aligner = external_gpu_aligner;
+    IBatchAligner* gpu_aligner = (opts.fast_mode || prof.fast_mode) ? nullptr : external_gpu_aligner;
 #ifdef YCLUST_HAS_CUDA
-    if (gpu_aligner != nullptr) {
-        static_cast<CudaBatchAligner*>(gpu_aligner)->set_criteria(
-            prof.similarity, prof.coverage, lsh_cov_mode);
-        static_cast<CudaBatchAligner*>(gpu_aligner)->set_host_helper_threads(0);
-    } else if (opts.use_gpu && CudaBatchAligner::available_gpu_count() > 0) {
-        owned_gpu_aligner = std::make_unique<CudaBatchAligner>(
-            provider, prof.similarity, prof.coverage, lsh_cov_mode,
-            /*max_gpus=*/0, /*force_streaming=*/(prof.similarity >= 0.85f));
-        gpu_aligner = owned_gpu_aligner.get();
-        if (opts.verbose) {
-            std::cerr << "  [GPU] Initialized " << gpu_aligner->backend_name()
-                      << " for batch banded Gotoh edge validation\n";
+    if (!opts.fast_mode && !prof.fast_mode) {
+        if (gpu_aligner != nullptr) {
+            static_cast<CudaBatchAligner*>(gpu_aligner)->set_criteria(
+                prof.similarity, prof.coverage, lsh_cov_mode);
+            static_cast<CudaBatchAligner*>(gpu_aligner)->set_host_helper_threads(0);
+        } else if (opts.use_gpu && CudaBatchAligner::available_gpu_count() > 0) {
+            owned_gpu_aligner = std::make_unique<CudaBatchAligner>(
+                provider, prof.similarity, prof.coverage, lsh_cov_mode,
+                /*max_gpus=*/0, /*force_streaming=*/(prof.similarity >= 0.85f));
+            gpu_aligner = owned_gpu_aligner.get();
+            if (opts.verbose) {
+                std::cerr << "  [GPU] Initialized " << gpu_aligner->backend_name()
+                          << " for batch banded Gotoh edge validation\n";
+            }
         }
     }
 #endif
@@ -1751,7 +1768,7 @@ void execute_single_pass(const SeqProvider& provider,
                 }
 #endif
                 const size_t num_waves =
-                    gpu_is_streaming
+                    (gpu_is_streaming || prof.fast_mode)
                         ? 1
                         : ((sub_n < 5000000ULL || nb < 32768 || prof.similarity >= 0.85f)
                                ? 1
@@ -2094,7 +2111,7 @@ void execute_single_pass(const SeqProvider& provider,
                         std::vector<VerifiedEdge> ungapped_edges;
                         EdgeValidationStats local_vst{};
 
-                        #pragma omp for schedule(dynamic, 16)
+                        #pragma omp for schedule(dynamic, 1)
                         for (size_t wi = 0; wi < wave_buckets; ++wi) {
                             const size_t bi = w + wi * num_waves;
                             const auto& span = collision_buckets[bi];
@@ -2646,9 +2663,12 @@ void execute_single_pass(const SeqProvider& provider,
     ProgressBar fc_bar(fc_label, total_basin_seqs, opts.verbose && opts.show_progress);
 
     const uint32_t micro_cutoff = static_cast<uint32_t>(LocalGreedyClusterer::kMicroGroupThreshold);
+    const uint32_t giant_cutoff =
+        (prof.fast_mode && use_graph_set_cover)
+            ? 256u
+            : static_cast<uint32_t>(LocalGreedyClusterer::kParallelBasinThreshold);
     size_t giant_end = 0;
-    while (giant_end < basins.size() &&
-           basins[giant_end].length >= LocalGreedyClusterer::kParallelBasinThreshold) {
+    while (giant_end < basins.size() && basins[giant_end].length >= giant_cutoff) {
         ++giant_end;
     }
     size_t micro_begin = giant_end;
@@ -3039,8 +3059,15 @@ PipelineStats ClusteringPipeline::run_from_sketch_file(
         throw std::runtime_error("Sequence count mismatch between .aastore DB and .sketch file");
     }
 
-    const SimilarityProfile prof = SimilarityProfile::from_similarity(
+    if (opts.fast_mode && opts.similarity < 0.80f) {
+        std::cerr << "[WARN] --fast is designed for high similarity (s >= 0.85); at s="
+                  << std::fixed << std::setprecision(2) << opts.similarity
+                  << " (< 0.80), skipping banded SW DP reduces recall on multi-indel homologs.\n";
+    }
+
+    SimilarityProfile prof = SimilarityProfile::from_similarity(
         opts.similarity, opts.coverage, opts.cov_mode, opts.cluster_mode);
+    prof.fast_mode = opts.fast_mode;
     DiskSketchSource disk_src(sketch_path, hdr);
 
     PipelineStats stats{};
@@ -3055,8 +3082,15 @@ PipelineStats ClusteringPipeline::run_end_to_end(
     const PipelineOptions& opts,
     std::vector<LocalSeqId>& out_rep_of) {
     const auto t0 = std::chrono::steady_clock::now();
+    if (opts.fast_mode && opts.similarity < 0.80f) {
+        std::cerr << "[WARN] --fast is designed for high similarity (s >= 0.85); at s="
+                  << std::fixed << std::setprecision(2) << opts.similarity
+                  << " (< 0.80), skipping banded SW DP reduces recall on multi-indel homologs.\n";
+    }
+
     SimilarityProfile target_prof = SimilarityProfile::from_similarity(
         opts.similarity, opts.coverage, opts.cov_mode, opts.cluster_mode);
+    target_prof.fast_mode = opts.fast_mode;
     if (opts.kmer_weight_override > 0 || opts.alphabet_override > 0) {
         target_prof.apply_seed_override(opts.kmer_weight_override, opts.alphabet_override);
     }
@@ -3069,7 +3103,7 @@ PipelineStats ClusteringPipeline::run_end_to_end(
 
     std::unique_ptr<IBatchAligner> shared_gpu;
 #ifdef YCLUST_HAS_CUDA
-    if (opts.use_gpu && CudaBatchAligner::available_gpu_count() > 0) {
+    if (opts.use_gpu && !opts.fast_mode && CudaBatchAligner::available_gpu_count() > 0) {
         shared_gpu = std::make_unique<CudaBatchAligner>(
             provider, target_prof.similarity, target_prof.coverage, CoverageMode::Bidirectional,
             /*max_gpus=*/0, /*force_streaming=*/(target_prof.similarity >= 0.85f));
@@ -3155,6 +3189,7 @@ PipelineStats ClusteringPipeline::run_end_to_end(
             SimilarityProfile stg_prof =
                 is_last ? target_prof
                         : SimilarityProfile::from_similarity(stg.sim, stg.cov, stg.mode, opts.cluster_mode);
+            stg_prof.fast_mode = opts.fast_mode;
             const double h2_stg = sample_renyi_collision_entropy(
                 provider, (si == 0) ? nullptr : &active_reps, stg_prof);
             if (!is_last || (opts.kmer_weight_override == 0 && opts.alphabet_override == 0)) {
@@ -3469,21 +3504,28 @@ PipelineStats ClusteringPipeline::run_end_to_end(
                             const auto de = align::evaluate_anchor_diagonal(v_m, v_fr, diag, target_prof);
                             if (de.decision == align::DiagDecision::AcceptUngapped) continue;
 
-                            const auto sw = align::banded_smith_waterman(
-                                v_m, v_fr, diag, target_prof.band_width,
-                                target_prof.similarity, target_prof.coverage, target_prof.cov_mode, arena);
-                            bool passed = sw.passed;
-                            if (!passed && !gpu_screened) {
-                                // Exact wide-band fallback matching GPU Step 2 (`d_hint = clamp((lm - lfr)/2)`, `bw = 64`):
-                                // eliminates off-diagonal / indel false-negative rejections in Pure-CPU BoundaryCheck!
-                                arena.rewind(sw_cp);
-                                const int32_t lm = static_cast<int32_t>(v_m.size());
-                                const int32_t lfr = static_cast<int32_t>(v_fr.size());
-                                const int32_t wide_diag = std::clamp((lm - lfr) / 2, -32767, 32767);
-                                const auto sw_wide = align::banded_smith_waterman(
-                                    v_m, v_fr, wide_diag, 64,
+                            bool passed = false;
+                            if (target_prof.fast_mode) {
+                                const auto fs = align::evaluate_fast_single_shift_splice(
+                                    v_m, v_fr, diag, target_prof, arena);
+                                passed = fs.passed;
+                            } else {
+                                const auto sw = align::banded_smith_waterman(
+                                    v_m, v_fr, diag, target_prof.band_width,
                                     target_prof.similarity, target_prof.coverage, target_prof.cov_mode, arena);
-                                passed = sw_wide.passed;
+                                passed = sw.passed;
+                                if (!passed && !gpu_screened) {
+                                    // Exact wide-band fallback matching GPU Step 2 (`d_hint = clamp((lm - lfr)/2)`, `bw = 64`):
+                                    // eliminates off-diagonal / indel false-negative rejections in Pure-CPU BoundaryCheck!
+                                    arena.rewind(sw_cp);
+                                    const int32_t lm = static_cast<int32_t>(v_m.size());
+                                    const int32_t lfr = static_cast<int32_t>(v_fr.size());
+                                    const int32_t wide_diag = std::clamp((lm - lfr) / 2, -32767, 32767);
+                                    const auto sw_wide = align::banded_smith_waterman(
+                                        v_m, v_fr, wide_diag, 64,
+                                        target_prof.similarity, target_prof.coverage, target_prof.cov_mode, arena);
+                                    passed = sw_wide.passed;
+                                }
                             }
                             if (!passed) {
                                 local_drifted.emplace_back(verify_pairs[c0 + k].fr, verify_pairs[c0 + k].m_id);

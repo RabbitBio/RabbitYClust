@@ -39,6 +39,7 @@ struct PipelineOptions {
     bool enable_final_clustering = true;
     bool allow_micro_core_cascade = true;
     bool enable_rep_consolidation = false;  // Opt-in exhaustive sliding-window rep pass (--consolidate-reps)
+    bool fast_mode = false;                 // Opt-in O(L) zero-DP ungapped + 1-shift splice mode (--fast)
     bool use_gpu = false;
     bool verbose = true;
     bool show_progress = true;

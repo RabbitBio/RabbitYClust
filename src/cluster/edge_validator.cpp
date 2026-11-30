@@ -245,6 +245,18 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
                     ++st.pairs_diag_rejected;
                     if (neg_cache_ != nullptr) neg_cache_->insert(seq_i, seq_j, diag);
                     ++failed_probes;
+                } else if (basin_prof.fast_mode) {
+                    dp_tested = true;
+                    const auto fs = align::evaluate_fast_single_shift_splice(
+                        seq_views[i], seq_views[j], diag, basin_prof, ws.arena);
+                    if (fs.passed) {
+                        edge_ok = true;
+                        ++st.pairs_diag_accepted;
+                    } else {
+                        ++st.pairs_diag_rejected;
+                        if (neg_cache_ != nullptr) neg_cache_->insert(seq_i, seq_j, diag);
+                        ++failed_probes;
+                    }
                 } else {
                     dp_tested = true;
                     ++st.pairs_banded_dp;
@@ -270,6 +282,19 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
                         }
                         ++failed_probes;
                     }
+                }
+            } else if (basin_prof.fast_mode) {
+                dp_tested = true;
+                const int32_t est_d = align::estimate_best_diagonal(
+                    seq_views[i], seq_views[j], ws.arena, basin_prof.alphabet_lut);
+                const auto fs = align::evaluate_fast_single_shift_splice(
+                    seq_views[i], seq_views[j], est_d, basin_prof, ws.arena);
+                if (fs.passed) {
+                    edge_ok = true;
+                    ++st.pairs_diag_accepted;
+                } else {
+                    ++st.pairs_diag_rejected;
+                    ++failed_probes;
                 }
             } else {
                 dp_tested = true;
@@ -561,6 +586,33 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
                 ws.bucket_tested_root_pairs.push_back(r_pair);
             }
             ++probes_emitted;
+
+            if (basin_prof.fast_mode) {
+                const auto fs = align::evaluate_fast_single_shift_splice(
+                    seq_views[i], seq_views[j], diag, basin_prof, ws.arena);
+                if (fs.passed) {
+                    ++st.pairs_diag_accepted;
+                    out_ungapped_edges.push_back(VerifiedEdge{
+                        seq_i, seq_j, pack_identity_q15(fs.identity), 0});
+                    ++st.validated_edges;
+                    ws.local_uf[rj] = ri;
+                    ws.settled[j] = 1;
+                } else {
+                    ++st.pairs_diag_rejected;
+                    if (exact_pos && neg_cache_ != nullptr) neg_cache_->insert(seq_i, seq_j, diag);
+                    if (exact_pos && root_neg_cache_ != nullptr) {
+                        const float min_c = std::min(
+                            static_cast<float>(fs.q_aligned_span) / static_cast<float>(len_i),
+                            static_cast<float>(fs.t_aligned_span) / static_cast<float>(len_j));
+                        if (fs.identity < basin_prof.similarity - 0.22f ||
+                            min_c < basin_prof.coverage - 0.22f) {
+                            root_neg_cache_->record_clear_reject(orig_ri, orig_rj, diag);
+                        }
+                    }
+                }
+                continue;
+            }
+
             ++st.pairs_banded_dp;
             out_gpu_tasks.push_back(AlignPairTask{
                 ws.dedup_items[i].seq_id,

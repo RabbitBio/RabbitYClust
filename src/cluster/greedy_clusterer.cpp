@@ -12,6 +12,21 @@ namespace yclust {
 
 namespace {
 
+inline AlignPairResult eval_gapped_or_fast(std::string_view seq_q,
+                                           std::string_view seq_t,
+                                           int32_t diag,
+                                           const SimilarityProfile& prof,
+                                           ScratchArena& arena,
+                                           uint64_t& dp_counter) noexcept {
+    if (prof.fast_mode) {
+        return align::evaluate_fast_single_shift_splice(seq_q, seq_t, diag, prof, arena);
+    }
+    ++dp_counter;
+    return align::banded_smith_waterman(
+        seq_q, seq_t, diag, prof.band_width,
+        prof.similarity, prof.coverage, prof.cov_mode, arena);
+}
+
 // Compute a 128-bit (2 x 64-bit) 3-mer Bloom signature using the active profile's alphabet
 inline void compute_sig128(std::string_view seq,
                            const uint8_t* lut,
@@ -463,10 +478,8 @@ void LocalGreedyClusterer::cluster_micro_group(
                 break;
             }
             if (diag_eval.decision == align::DiagDecision::NeedBandedDp) {
-                ++st.banded_alignments;
-                const auto sw = align::banded_smith_waterman(
-                    seq_i, seq_r, diag, profile_.band_width,
-                    profile_.similarity, profile_.coverage, profile_.cov_mode, ws.arena);
+                const auto sw = eval_gapped_or_fast(
+                    seq_i, seq_r, diag, profile_, ws.arena, st.banded_alignments);
                 ws.arena.rewind(cp);
                 if (sw.passed) {
                     assigned_rep = sorted_ids[r_idx];
@@ -576,10 +589,8 @@ void LocalGreedyClusterer::cluster_micro_set_cover(
                 ok = true;
                 id_q15 = pack_identity_q15(de.ungapped_identity);
             } else if (de.decision == align::DiagDecision::NeedBandedDp) {
-                ++st.banded_alignments;
-                const auto sw = align::banded_smith_waterman(
-                    seq_j, seq_i, diag, profile_.band_width,
-                    profile_.similarity, profile_.coverage, profile_.cov_mode, ws.arena);
+                const auto sw = eval_gapped_or_fast(
+                    seq_j, seq_i, diag, profile_, ws.arena, st.banded_alignments);
                 if (sw.passed) {
                     ok = true;
                     id_q15 = pack_identity_q15(sw.identity);
@@ -1273,11 +1284,9 @@ void LocalGreedyClusterer::prepare_basin_graph(
                             break;
                         }
                     } else if (ci == 0 && de.decision != align::DiagDecision::Reject && count <= 8192) {
-                        ++state.local_dp_calls;
                         const size_t cp = ws.arena.checkpoint();
-                        const auto sw = align::banded_smith_waterman(
-                            seq_i, state.views[r_slot], diag, profile_.band_width,
-                            profile_.similarity, profile_.coverage, profile_.cov_mode, ws.arena);
+                        const auto sw = eval_gapped_or_fast(
+                            seq_i, state.views[r_slot], diag, profile_, ws.arena, state.local_dp_calls);
                         ws.arena.rewind(cp);
                         if (sw.passed) {
                             state.slot_edges.push_back(VerifiedEdge{
@@ -1442,6 +1451,15 @@ void LocalGreedyClusterer::prepare_basin_graph(
                 ch.hits < std::max<uint32_t>(5u, len_i / 100u)) {
                 continue;
             }
+            if (profile_.fast_mode) {
+                const auto fs = align::evaluate_fast_single_shift_splice(
+                    seq_i, state.views[r_slot], diag, profile_, tw.arena);
+                if (fs.passed) {
+                    local_ungapped.push_back(VerifiedEdge{
+                        static_cast<uint32_t>(i), r_slot, pack_identity_q15(fs.identity), 0});
+                }
+                continue;
+            }
             const uint64_t lo = std::min<uint32_t>(static_cast<uint32_t>(i), r_slot);
             const uint64_t hi = std::max<uint32_t>(static_cast<uint32_t>(i), r_slot);
             local_dp.push_back(PendingLocalTask{
@@ -1450,7 +1468,7 @@ void LocalGreedyClusterer::prepare_basin_graph(
     };
 
     std::vector<PendingLocalTask> all_pending;
-    if (nthreads > 1 && count >= 1024) {
+    if (nthreads > 1 && (count >= 1024 || (profile_.fast_mode && count >= 128))) {
         if (ws.par_threads.size() < static_cast<size_t>(nthreads)) {
             ws.par_threads.resize(static_cast<size_t>(nthreads));
         }
@@ -1734,11 +1752,20 @@ GreedyClusterStats LocalGreedyClusterer::finalize_basin_graph_set_cover(
                         state.views[u], state.views[keep_r], state.arena, profile_.alphabet_lut);
                     const auto de = align::evaluate_anchor_diagonal(
                         state.views[u], state.views[keep_r], diag, profile_);
-                    state.arena.rewind(cp);
                     if (de.decision == align::DiagDecision::AcceptUngapped) {
+                        state.arena.rewind(cp);
                         state.slot_edges.push_back(VerifiedEdge{
                             u, keep_r, pack_identity_q15(de.ungapped_identity), 0});
+                    } else if (profile_.fast_mode) {
+                        const auto fs = align::evaluate_fast_single_shift_splice(
+                            state.views[u], state.views[keep_r], diag, profile_, state.arena);
+                        state.arena.rewind(cp);
+                        if (fs.passed) {
+                            state.slot_edges.push_back(VerifiedEdge{
+                                u, keep_r, pack_identity_q15(fs.identity), 0});
+                        }
                     } else {
+                        state.arena.rewind(cp);
                         extra_tasks.push_back(AlignPairTask{
                             state.ids[u], state.ids[keep_r],
                             static_cast<int16_t>(std::clamp(diag, -32767, 32767)),
@@ -2242,11 +2269,9 @@ void LocalGreedyClusterer::cluster_macro_group(
                         ch.hits < std::max<uint32_t>(5u, len_i / 100u)) {
                         continue;
                     }
-                    ++st.banded_alignments;
                     const size_t cp = ws.arena.checkpoint();
-                    const auto sw = align::banded_smith_waterman(
-                        seq_i, seq_r, diag, profile_.band_width,
-                        profile_.similarity, profile_.coverage, profile_.cov_mode, ws.arena);
+                    const auto sw = eval_gapped_or_fast(
+                        seq_i, seq_r, diag, profile_, ws.arena, st.banded_alignments);
                     ws.arena.rewind(cp);
                     if (sw.passed) {
                         assigned_r_slot = r_slot;
@@ -2500,10 +2525,8 @@ GreedyClusterStats LocalGreedyClusterer::cluster_group_parallel(
             return true;
         }
         if (de.decision == align::DiagDecision::NeedBandedDp) {
-            ++dp_cnt;
-            const auto sw = align::banded_smith_waterman(
-                seq_i, seq_r, diag, profile_.band_width,
-                profile_.similarity, profile_.coverage, profile_.cov_mode, arena);
+            const auto sw = eval_gapped_or_fast(
+                seq_i, seq_r, diag, profile_, arena, dp_cnt);
             arena.rewind(cp);
             return sw.passed;
         }
@@ -2697,12 +2720,12 @@ GreedyClusterStats LocalGreedyClusterer::cluster_group_parallel(
                             ch.hits < std::max<uint32_t>(5u, len_i / 100u)) {
                             continue;
                         }
-                        ++total_dp;
+                        uint64_t loc_dp = 0;
                         const size_t cp = tw.arena.checkpoint();
-                        const auto sw = align::banded_smith_waterman(
-                            seq_i, seq_r, diag, profile_.band_width,
-                            profile_.similarity, profile_.coverage, profile_.cov_mode, tw.arena);
+                        const auto sw = eval_gapped_or_fast(
+                            seq_i, seq_r, diag, profile_, tw.arena, loc_dp);
                         tw.arena.rewind(cp);
+                        total_dp += loc_dp;
                         if (sw.passed) {
                             assigned_slot[i] = r_slot;
                             break;
@@ -2900,12 +2923,12 @@ GreedyClusterStats LocalGreedyClusterer::cluster_group_parallel(
                             break;
                         }
                         if (de.decision == align::DiagDecision::Reject && ch.hits < 5) continue;
-                        ++total_dp;
+                        uint64_t loc_dp = 0;
                         const size_t cp = tw.arena.checkpoint();
-                        const auto sw = align::banded_smith_waterman(
-                            seq_i, seq_r, diag, profile_.band_width,
-                            profile_.similarity, profile_.coverage, profile_.cov_mode, tw.arena);
+                        const auto sw = eval_gapped_or_fast(
+                            seq_i, seq_r, diag, profile_, tw.arena, loc_dp);
                         tw.arena.rewind(cp);
+                        total_dp += loc_dp;
                         if (sw.passed) {
                             first_intra_hit[si] = sj;
                             break;

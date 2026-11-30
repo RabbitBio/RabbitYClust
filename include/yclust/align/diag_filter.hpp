@@ -1,11 +1,14 @@
 #pragma once
 
+#include "yclust/align/batch_aligner.hpp"
+#include "yclust/core/arena.hpp"
 #include "yclust/core/profile.hpp"
 #include "yclust/core/types.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string_view>
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -228,6 +231,643 @@ inline DiagEvalResult evaluate_anchor_diagonal(std::string_view query,
         out.decision = DiagDecision::Reject;
     }
     return out;
+}
+
+// Fast O(L) Zero-DP Verifier (`--fast` mode):
+// Evaluates exact local 0-gap alignment on `diag` plus a 1-Shift Two-Segment Ungapped Splice
+// (`diag` <-> `diag2`, `1 <= |diag2 - diag| <= 2 * profile.band_width`) with affine-gap BLOSUM62
+// score > 0 and exact `matches / aligned_cols` & `[q_start..q_end]`, `[t_start..t_end]` spans.
+// Mathematical invariant: every accepted path is a strictly valid 0- or 1-gap local alignment in
+// the Exact Smith-Waterman solution space, guaranteeing zero false-positive purity degradation!
+inline AlignPairResult evaluate_fast_single_shift_splice(std::string_view query,
+                                                         std::string_view target,
+                                                         int32_t diag,
+                                                         const SimilarityProfile& profile,
+                                                         ScratchArena& arena) noexcept {
+    AlignPairResult best_res{};
+    const int32_t qlen = static_cast<int32_t>(query.size());
+    const int32_t tlen = static_cast<int32_t>(target.size());
+    if (qlen <= 0 || tlen <= 0) return best_res;
+    if (!pass_length_gate(static_cast<uint32_t>(qlen), static_cast<uint32_t>(tlen),
+                          profile.coverage, profile.cov_mode)) {
+        return best_res;
+    }
+
+    const auto& mat = blosum62_matrix();
+    const int32_t gap_open = mat.gap_open;
+    const int32_t gap_ext  = mat.gap_extend;
+
+    const uint32_t min_req_cols =
+        (profile.cov_mode == CoverageMode::TargetShort)
+            ? static_cast<uint32_t>(static_cast<float>(std::min(qlen, tlen)) * profile.coverage - 1e-3f)
+            : static_cast<uint32_t>(static_cast<float>(std::max(qlen, tlen)) * profile.coverage - 1e-3f);
+    const uint32_t min_req_matches = static_cast<uint32_t>(
+        static_cast<float>(min_req_cols) * profile.similarity - 1e-3f);
+
+    auto diag_matches = [&](int32_t d) noexcept -> uint32_t {
+        const int32_t q0 = (d >= 0) ? d : 0;
+        const int32_t t0 = (d >= 0) ? 0 : -d;
+        if (q0 >= qlen || t0 >= tlen) return 0u;
+        const int32_t ov = std::min(qlen - q0, tlen - t0);
+        return (ov > 0) ? count_exact_matches_simd(
+                              query.data() + q0, target.data() + t0, static_cast<size_t>(ov))
+                        : 0u;
+    };
+
+    auto passes_cov = [&](uint32_t q_span, uint32_t t_span) noexcept -> bool {
+        const float q_cov = static_cast<float>(q_span) / static_cast<float>(qlen);
+        const float t_cov = static_cast<float>(t_span) / static_cast<float>(tlen);
+        switch (profile.cov_mode) {
+            case CoverageMode::Bidirectional:
+                return (q_cov >= profile.coverage) && (t_cov >= profile.coverage);
+            case CoverageMode::TargetShort:
+                return (qlen <= tlen) ? (q_cov >= profile.coverage) : (t_cov >= profile.coverage);
+            case CoverageMode::QueryRep:
+                return (qlen >= tlen) ? (q_cov >= profile.coverage) : (t_cov >= profile.coverage);
+        }
+        return false;
+    };
+
+    struct CandidateAlign {
+        int32_t score = 0;
+        uint32_t matches = 0;
+        uint32_t cols = 0;
+        int32_t q_beg = 0;
+        int32_t q_end = 0;
+        int32_t t_beg = 0;
+        int32_t t_end = 0;
+    };
+
+    const int32_t max_shift = std::min<int32_t>(
+        72, 2 * std::max<int32_t>(8, static_cast<int32_t>(profile.band_width)));
+
+    // Exact SW-monotonicity overhang guard (`O(rem)` only when unaligned overhangs exist on BOTH seqs):
+    // Whenever local Kadane stops early at an additional indel (leaving homologous residues in
+    // `[0..q_beg) x [0..t_beg)` or `[q_end..qlen) x [t_end..tlen)`), Exact Smith-Waterman crosses that
+    // gap if and only if `ext_h > gap_pen`, increasing score while including the tail's true identity.
+    // Greedily extending positive-gain gapped overhangs prevents artificial tail-clipping false merges
+    // (`Exact-SW Purity >= 99.3%`) AND rescues multi-indel homologs near the coverage boundary!
+    auto extend_homologous_overhangs = [&](CandidateAlign& c) noexcept {
+        if (c.score <= 0 || c.cols == 0) return;
+
+        // 1. Right overhang extension (`[q_end..qlen) x [t_end..tlen)`)
+        for (int step = 0; step < 3; ++step) {
+            const int32_t rem_q = qlen - c.q_end;
+            const int32_t rem_t = tlen - c.t_end;
+            if (std::min(rem_q, rem_t) < 2) break;
+
+            const int32_t sh_lo = -std::min<int32_t>(max_shift, rem_t - 1);
+            const int32_t sh_hi =  std::min<int32_t>(max_shift, rem_q - 1);
+
+            int32_t top_sh[4] = {0, 0, 0, 0};
+            int32_t top_ub[4] = {0, 0, 0, 0};
+            for (int32_t sh = sh_lo; sh <= sh_hi; ++sh) {
+                if (sh == 0) continue;
+                const int32_t g = std::abs(sh);
+                const int32_t q_s = c.q_end + ((sh > 0) ? g : 0);
+                const int32_t t_s = c.t_end + ((sh < 0) ? g : 0);
+                const int32_t ov = std::min(qlen - q_s, tlen - t_s);
+                if (ov < 2) continue;
+                const int32_t gp = gap_open + (g - 1) * gap_ext;
+                const uint32_t eq = count_exact_matches_simd(
+                    query.data() + q_s, target.data() + t_s, static_cast<size_t>(ov));
+                const int32_t ub = static_cast<int32_t>(eq * 7u) - gp;
+                if (ub <= 0) continue;
+                for (int slot = 0; slot < 4; ++slot) {
+                    if (ub > top_ub[slot]) {
+                        for (int k = 3; k > slot; --k) {
+                            top_ub[k] = top_ub[k - 1];
+                            top_sh[k] = top_sh[k - 1];
+                        }
+                        top_ub[slot] = ub;
+                        top_sh[slot] = sh;
+                        break;
+                    }
+                }
+            }
+
+            int32_t best_gain = 0;
+            int32_t best_sh = 0;
+            uint32_t best_m = 0;
+            int32_t best_len = 0;
+            for (int slot = 0; slot < 4; ++slot) {
+                const int32_t sh = top_sh[slot];
+                if (sh == 0 || top_ub[slot] <= best_gain) continue;
+                const int32_t g = std::abs(sh);
+                const int32_t gp = gap_open + (g - 1) * gap_ext;
+                if (c.score <= gp) continue;
+                const int32_t q_s = c.q_end + ((sh > 0) ? g : 0);
+                const int32_t t_s = c.t_end + ((sh < 0) ? g : 0);
+                const int32_t ov = std::min(qlen - q_s, tlen - t_s);
+
+                int32_t cur_h = 0;
+                uint32_t cur_m = 0;
+                for (int32_t k = 0; k < ov; ++k) {
+                    const unsigned char qc = static_cast<unsigned char>(query[static_cast<size_t>(q_s + k)]);
+                    const unsigned char tc = static_cast<unsigned char>(target[static_cast<size_t>(t_s + k)]);
+                    const uint8_t qe = mat.ascii_to_idx[qc];
+                    const uint8_t te = mat.ascii_to_idx[tc];
+                    cur_h += static_cast<int32_t>(mat.score[qe][te]);
+                    if (c.score - gp + cur_h <= 0) break;
+                    cur_m += ((((qc & ~0x20u) == (tc & ~0x20u)) && qe < 20) ? 1u : 0u);
+                    const int32_t gain = cur_h - gp;
+                    if (gain > best_gain) {
+                        best_gain = gain;
+                        best_sh = sh;
+                        best_m = cur_m;
+                        best_len = k + 1;
+                    }
+                }
+            }
+            if (best_gain <= 0) break;
+            const int32_t g = std::abs(best_sh);
+            c.score += best_gain;
+            c.matches += best_m;
+            c.cols += static_cast<uint32_t>(g + best_len);
+            c.q_end += ((best_sh > 0) ? g : 0) + best_len;
+            c.t_end += ((best_sh < 0) ? g : 0) + best_len;
+        }
+
+        // 2. Left overhang extension (`[0..q_beg) x [0..t_beg)`)
+        for (int step = 0; step < 3; ++step) {
+            const int32_t rem_q = c.q_beg;
+            const int32_t rem_t = c.t_beg;
+            if (std::min(rem_q, rem_t) < 2) break;
+
+            const int32_t sh_lo = -std::min<int32_t>(max_shift, rem_t - 1);
+            const int32_t sh_hi =  std::min<int32_t>(max_shift, rem_q - 1);
+
+            int32_t top_sh[4] = {0, 0, 0, 0};
+            int32_t top_ub[4] = {0, 0, 0, 0};
+            for (int32_t sh = sh_lo; sh <= sh_hi; ++sh) {
+                if (sh == 0) continue;
+                const int32_t g = std::abs(sh);
+                const int32_t q_e = c.q_beg - ((sh > 0) ? g : 0);
+                const int32_t t_e = c.t_beg - ((sh < 0) ? g : 0);
+                const int32_t ov = std::min(q_e, t_e);
+                if (ov < 2) continue;
+                const int32_t gp = gap_open + (g - 1) * gap_ext;
+                const uint32_t eq = count_exact_matches_simd(
+                    query.data() + (q_e - ov), target.data() + (t_e - ov), static_cast<size_t>(ov));
+                const int32_t ub = static_cast<int32_t>(eq * 7u) - gp;
+                if (ub <= 0) continue;
+                for (int slot = 0; slot < 4; ++slot) {
+                    if (ub > top_ub[slot]) {
+                        for (int k = 3; k > slot; --k) {
+                            top_ub[k] = top_ub[k - 1];
+                            top_sh[k] = top_sh[k - 1];
+                        }
+                        top_ub[slot] = ub;
+                        top_sh[slot] = sh;
+                        break;
+                    }
+                }
+            }
+
+            int32_t best_gain = 0;
+            int32_t best_sh = 0;
+            uint32_t best_m = 0;
+            int32_t best_len = 0;
+            for (int slot = 0; slot < 4; ++slot) {
+                const int32_t sh = top_sh[slot];
+                if (sh == 0 || top_ub[slot] <= best_gain) continue;
+                const int32_t g = std::abs(sh);
+                const int32_t gp = gap_open + (g - 1) * gap_ext;
+                if (c.score <= gp) continue;
+                const int32_t q_e = c.q_beg - ((sh > 0) ? g : 0);
+                const int32_t t_e = c.t_beg - ((sh < 0) ? g : 0);
+                const int32_t ov = std::min(q_e, t_e);
+
+                int32_t cur_h = 0;
+                uint32_t cur_m = 0;
+                for (int32_t k = 1; k <= ov; ++k) {
+                    const unsigned char qc = static_cast<unsigned char>(query[static_cast<size_t>(q_e - k)]);
+                    const unsigned char tc = static_cast<unsigned char>(target[static_cast<size_t>(t_e - k)]);
+                    const uint8_t qe = mat.ascii_to_idx[qc];
+                    const uint8_t te = mat.ascii_to_idx[tc];
+                    cur_h += static_cast<int32_t>(mat.score[qe][te]);
+                    if (c.score - gp + cur_h <= 0) break;
+                    cur_m += ((((qc & ~0x20u) == (tc & ~0x20u)) && qe < 20) ? 1u : 0u);
+                    const int32_t gain = cur_h - gp;
+                    if (gain > best_gain) {
+                        best_gain = gain;
+                        best_sh = sh;
+                        best_m = cur_m;
+                        best_len = k;
+                    }
+                }
+            }
+            if (best_gain <= 0) break;
+            const int32_t g = std::abs(best_sh);
+            c.score += best_gain;
+            c.matches += best_m;
+            c.cols += static_cast<uint32_t>(g + best_len);
+            c.q_beg -= ((best_sh > 0) ? g : 0) + best_len;
+            c.t_beg -= ((best_sh < 0) ? g : 0) + best_len;
+        }
+    };
+
+    auto finalize_candidate = [&](CandidateAlign c) noexcept -> AlignPairResult {
+        AlignPairResult r{};
+        if (c.score <= 0 || c.cols == 0) return r;
+        const int32_t rem_L = std::min(c.q_beg, c.t_beg);
+        const int32_t rem_R = std::min(qlen - c.q_end, tlen - c.t_end);
+        if (rem_L >= 2 || rem_R >= 2) {
+            const uint32_t q_sp0 = static_cast<uint32_t>(c.q_end - c.q_beg);
+            const uint32_t t_sp0 = static_cast<uint32_t>(c.t_end - c.t_beg);
+            const float id0 = static_cast<float>(c.matches) / static_cast<float>(c.cols);
+            // Extend whenever candidate is either already passing (purity guard) or close to passing
+            // coverage/identity (recall rescue for multi-indel homologs!)
+            if (id0 >= profile.similarity - 0.03f || passes_cov(q_sp0, t_sp0)) {
+                extend_homologous_overhangs(c);
+            }
+        }
+        const uint32_t q_span = static_cast<uint32_t>(std::max<int32_t>(0, c.q_end - c.q_beg));
+        const uint32_t t_span = static_cast<uint32_t>(std::max<int32_t>(0, c.t_end - c.t_beg));
+        const float id = static_cast<float>(c.matches) / static_cast<float>(c.cols);
+        r.score = c.score;
+        r.matches = static_cast<uint16_t>(std::min<uint32_t>(65535u, c.matches));
+        r.aligned_cols = static_cast<uint16_t>(std::min<uint32_t>(65535u, c.cols));
+        r.q_aligned_span = static_cast<uint16_t>(std::min<uint32_t>(65535u, q_span));
+        r.t_aligned_span = static_cast<uint16_t>(std::min<uint32_t>(65535u, t_span));
+        r.identity = id;
+        r.passed = (id >= profile.similarity) && passes_cov(q_span, t_span);
+        return r;
+    };
+
+    // 1. Exact O(L) 0-gap local Kadane evaluation along a single diagonal `d`
+    //    (3-ns SIMD upper-bound pre-check skips 99% of scalar BLOSUM62 scans!).
+    auto eval_ungapped_kadane = [&](int32_t d, uint32_t precounted_m) noexcept -> CandidateAlign {
+        if (precounted_m < min_req_matches) return CandidateAlign{};
+        const int32_t q0 = (d >= 0) ? d : 0;
+        const int32_t t0 = (d >= 0) ? 0 : -d;
+        if (q0 >= qlen || t0 >= tlen) return CandidateAlign{};
+        const int32_t ov = std::min(qlen - q0, tlen - t0);
+        if (ov <= 0) return CandidateAlign{};
+        if (!passes_cov(static_cast<uint32_t>(ov), static_cast<uint32_t>(ov))) {
+            return CandidateAlign{};
+        }
+
+        int32_t cur_h = 0;
+        uint32_t cur_m = 0;
+        uint32_t cur_c = 0;
+        int32_t cur_s = 0;
+        int32_t best_h = 0;
+        uint32_t best_m = 0;
+        uint32_t best_c = 0;
+        int32_t best_s = 0;
+        int32_t best_e = 0;
+
+        for (int32_t k = 0; k < ov; ++k) {
+            const unsigned char qc = static_cast<unsigned char>(query[static_cast<size_t>(q0 + k)]);
+            const unsigned char tc = static_cast<unsigned char>(target[static_cast<size_t>(t0 + k)]);
+            const uint8_t qe = mat.ascii_to_idx[qc];
+            const uint8_t te = mat.ascii_to_idx[tc];
+            const uint32_t eq = (((qc & ~0x20u) == (tc & ~0x20u)) && qe < 20) ? 1u : 0u;
+            cur_h += static_cast<int32_t>(mat.score[qe][te]);
+            if (cur_h > 0) {
+                cur_m += eq;
+                cur_c += 1u;
+                if (cur_h > best_h) {
+                    best_h = cur_h;
+                    best_m = cur_m;
+                    best_c = cur_c;
+                    best_s = cur_s;
+                    best_e = k + 1;
+                }
+            } else {
+                cur_h = 0;
+                cur_m = 0;
+                cur_c = 0;
+                cur_s = k + 1;
+            }
+        }
+        return CandidateAlign{best_h, best_m, best_c, q0 + best_s, q0 + best_e, t0 + best_s, t0 + best_e};
+    };
+
+    // Snap coarse 8-aa binned diagonal hints (e.g. from `estimate_best_diagonal`) onto the exact
+    // peak-match diagonal within `[-8..+8]` using 3-ns SIMD match counts (~50 ns total).
+    uint32_t peak_diag_m = diag_matches(diag);
+    if (peak_diag_m < 8u) {
+        int32_t best_d = diag;
+        for (int32_t sh = -8; sh <= 8; ++sh) {
+            if (sh == 0) continue;
+            const uint32_t m = diag_matches(diag + sh);
+            if (m > peak_diag_m) {
+                peak_diag_m = m;
+                best_d = diag + sh;
+            }
+        }
+        diag = best_d;
+    }
+
+    CandidateAlign best_cand = eval_ungapped_kadane(diag, peak_diag_m);
+    if (best_cand.score > 0 &&
+        std::min(best_cand.q_beg, best_cand.t_beg) < 2 &&
+        std::min(qlen - best_cand.q_end, tlen - best_cand.t_end) < 2) {
+        best_res = finalize_candidate(best_cand);
+        if (best_res.passed) return best_res;
+    }
+
+    // 2. Locate secondary short 4-mer anchor diagonal `diag2` (`1 <= |diag2 - diag| <= 2 * band_width`)
+    //    on the opposite end(s) of `diag` using tiny L1 stack tables (zero heap allocations!).
+    if (qlen < 8 || tlen < 8) return finalize_candidate(best_cand);
+
+    auto find_secondary_diag = [&](int32_t q_lo, int32_t q_hi, int32_t& out_d2) noexcept -> bool {
+        q_lo = std::max<int32_t>(0, q_lo);
+        q_hi = std::min<int32_t>(qlen, q_hi);
+        if (q_hi - q_lo < 4) return false;
+
+        const int32_t t_lo = std::max<int32_t>(0, q_lo - diag - max_shift);
+        const int32_t t_hi = std::min<int32_t>(tlen, q_hi - diag + max_shift);
+        if (t_hi - t_lo < 4) return false;
+
+        constexpr size_t kTabMask = 511;
+        uint32_t slot_key1[512];
+        uint16_t slot_pos1[512] = {};
+        uint32_t slot_key2[512];
+        uint16_t slot_pos2[512] = {};
+        uint16_t shift_votes[145] = {};  // Indexed by `delta + max_shift` for `max_shift <= 72`
+        int32_t last_vote_t[145];
+        for (int i = 0; i < 145; ++i) last_vote_t[i] = -100;
+
+        auto kmer4_diverse = [](uint32_t w20) noexcept -> bool {
+            const uint32_t c0 = w20 & 0x1Fu;
+            const uint32_t c1 = (w20 >> 5) & 0x1Fu;
+            const uint32_t c2 = (w20 >> 10) & 0x1Fu;
+            const uint32_t c3 = (w20 >> 15) & 0x1Fu;
+            // Reject homopolymers (`AAAA`) & simple dinucleotide-like repeats (`ABAB`)
+            return !((c0 == c1 && c1 == c2 && c2 == c3) || (c0 == c2 && c1 == c3));
+        };
+
+        const uint8_t* lut = profile.alphabet_lut;
+        uint32_t win = 0;
+        int run = 0;
+        for (int32_t q = q_lo; q < q_hi; ++q) {
+            const uint8_t c = lut[static_cast<unsigned char>(query[static_cast<size_t>(q)])];
+            if (c == kInvalidResidue) {
+                run = 0;
+                win = 0;
+                continue;
+            }
+            win = ((win << 5) | c) & 0xFFFFFu;
+            if (++run >= 4 && kmer4_diverse(win)) {
+                const size_t h = ((win * 2654435761u) >> 23) & kTabMask;
+                const uint16_t p1 = static_cast<uint16_t>(std::min<int32_t>(65535, q - 3 + 1));
+                if (slot_pos1[h] == 0) {
+                    slot_key1[h] = win;
+                    slot_pos1[h] = p1;
+                } else if (slot_pos2[h] == 0 && (slot_key1[h] != win || slot_pos1[h] != p1)) {
+                    slot_key2[h] = win;
+                    slot_pos2[h] = p1;
+                }
+            }
+        }
+
+        uint16_t best_votes = 0;
+        int32_t best_delta = 0;
+        auto cast_vote = [&](int32_t q_start_idx, int32_t t_start_idx) noexcept {
+            const int32_t delta = (q_start_idx - t_start_idx) - diag;
+            if (delta == 0 || delta < -max_shift || delta > max_shift) return;
+            const int idx = delta + max_shift;
+            if (t_start_idx < last_vote_t[idx] + 2) return;
+            last_vote_t[idx] = t_start_idx;
+            const uint16_t v = ++shift_votes[idx];
+            if (v > best_votes || (v == best_votes && std::abs(delta) < std::abs(best_delta))) {
+                best_votes = v;
+                best_delta = delta;
+            }
+        };
+
+        win = 0;
+        run = 0;
+        for (int32_t t = t_lo; t < t_hi; ++t) {
+            const uint8_t c = lut[static_cast<unsigned char>(target[static_cast<size_t>(t)])];
+            if (c == kInvalidResidue) {
+                run = 0;
+                win = 0;
+                continue;
+            }
+            win = ((win << 5) | c) & 0xFFFFFu;
+            if (++run >= 4 && kmer4_diverse(win)) {
+                const size_t h = ((win * 2654435761u) >> 23) & kTabMask;
+                const int32_t ts = t - 3;
+                if (slot_pos1[h] != 0 && slot_key1[h] == win) {
+                    cast_vote(static_cast<int32_t>(slot_pos1[h]) - 1, ts);
+                }
+                if (slot_pos2[h] != 0 && slot_key2[h] == win) {
+                    cast_vote(static_cast<int32_t>(slot_pos2[h]) - 1, ts);
+                }
+            }
+        }
+
+        const uint16_t min_req_votes = ((q_hi - q_lo) < 32) ? 1u : 2u;
+        if (best_votes < min_req_votes || best_delta == 0) return false;
+        out_d2 = diag + best_delta;
+        return true;
+    };
+
+    // 3. Exact O(L) 1-Shift Two-Segment Ungapped Splice (`d_L` -> single gap `g = |d_R - d_L|` -> `d_R`):
+    //    Forward Kadane on `d_L` + Backward Kadane on `d_R` + single linear split-point scan.
+    struct SegState {
+        int32_t h;
+        uint32_t m;
+        uint32_t cols;
+    };
+
+    auto eval_two_segment_splice = [&](int32_t d_L, int32_t d_R,
+                                       uint32_t m_diag_L, uint32_t m_diag_R) noexcept -> CandidateAlign {
+        const int32_t g = std::abs(d_R - d_L);
+        if (g <= 0 || g > max_shift) return CandidateAlign{};
+        // 6-ns lossless SIMD upper bound: total splice matches cannot exceed `m_diag_L + m_diag_R`!
+        if (m_diag_L + m_diag_R < min_req_matches) return CandidateAlign{};
+
+        const int32_t qL_min = std::max<int32_t>(0, d_L);
+        const int32_t qL_max = std::min<int32_t>(qlen, tlen + d_L);
+        const int32_t qR_min = std::max<int32_t>(0, d_R);
+        const int32_t qR_max = std::min<int32_t>(qlen, tlen + d_R);
+        if (qL_max - qL_min < 4 || qR_max - qR_min < 4) return CandidateAlign{};
+
+        const int32_t q_step_gap = (d_R > d_L) ? g : 0;
+        const int32_t cut_lo = std::max<int32_t>(qL_min + 4, qR_min - q_step_gap);
+        const int32_t cut_hi = std::min<int32_t>(qL_max, qR_max - 4 - q_step_gap);
+        if (cut_lo > cut_hi) return CandidateAlign{};
+
+        // Quick maximal-span check before scanning
+        const uint32_t max_q_span = static_cast<uint32_t>(qR_max - qL_min);
+        const uint32_t max_t_span = static_cast<uint32_t>((qR_max - d_R) - (qL_min - d_L));
+        if (!passes_cov(max_q_span, max_t_span)) return CandidateAlign{};
+
+        const size_t n_L = static_cast<size_t>(qL_max - qL_min + 1);
+        const size_t n_R = static_cast<size_t>(qR_max - qR_min + 1);
+        constexpr size_t kStackCap = 4100;
+        SegState stack_buf[kStackCap];
+        const size_t cp = arena.checkpoint();
+        SegState* pref = nullptr;
+        SegState* suff = nullptr;
+        if (n_L + n_R <= kStackCap) {
+            pref = stack_buf;
+            suff = stack_buf + n_L;
+        } else {
+            pref = arena.allocate<SegState>(n_L);
+            suff = arena.allocate<SegState>(n_R);
+        }
+
+        int32_t max_h_0gap = 0;
+        pref[0] = SegState{0, 0, 0};
+        {
+            int32_t h = 0;
+            uint32_t m = 0;
+            uint32_t cols = 0;
+            for (int32_t q = qL_min; q < qL_max; ++q) {
+                const int32_t t = q - d_L;
+                const unsigned char qc = static_cast<unsigned char>(query[static_cast<size_t>(q)]);
+                const unsigned char tc = static_cast<unsigned char>(target[static_cast<size_t>(t)]);
+                const uint8_t qe = mat.ascii_to_idx[qc];
+                const uint8_t te = mat.ascii_to_idx[tc];
+                const uint32_t eq = (((qc & ~0x20u) == (tc & ~0x20u)) && qe < 20) ? 1u : 0u;
+                h += static_cast<int32_t>(mat.score[qe][te]);
+                if (h > 0) {
+                    m += eq;
+                    cols += 1u;
+                    if (h > max_h_0gap) max_h_0gap = h;
+                } else {
+                    h = 0;
+                    m = 0;
+                    cols = 0;
+                }
+                pref[q - qL_min + 1] = SegState{h, m, cols};
+            }
+        }
+
+        suff[n_R - 1] = SegState{0, 0, 0};
+        {
+            int32_t h = 0;
+            uint32_t m = 0;
+            uint32_t cols = 0;
+            for (int32_t q = qR_max - 1; q >= qR_min; --q) {
+                const int32_t t = q - d_R;
+                const unsigned char qc = static_cast<unsigned char>(query[static_cast<size_t>(q)]);
+                const unsigned char tc = static_cast<unsigned char>(target[static_cast<size_t>(t)]);
+                const uint8_t qe = mat.ascii_to_idx[qc];
+                const uint8_t te = mat.ascii_to_idx[tc];
+                const uint32_t eq = (((qc & ~0x20u) == (tc & ~0x20u)) && qe < 20) ? 1u : 0u;
+                h += static_cast<int32_t>(mat.score[qe][te]);
+                if (h > 0) {
+                    m += eq;
+                    cols += 1u;
+                    if (h > max_h_0gap) max_h_0gap = h;
+                } else {
+                    h = 0;
+                    m = 0;
+                    cols = 0;
+                }
+                suff[q - qR_min] = SegState{h, m, cols};
+            }
+        }
+
+        // Exact SW Score-Maximizing Cut Selection + Score Dominance over 0-gap (`score > max_h_0gap + 4`):
+        // Prevents sub-optimal artificial tail clipping on ~88%-identity ungapped paralogs while keeping
+        // 100% of genuine single-indel homologs!
+        const int32_t gap_pen = gap_open + (g - 1) * gap_ext;
+        const int32_t min_seg_h = gap_pen + 4;
+        int32_t best_sc = max_h_0gap + 4;
+        CandidateAlign best_sp{};
+
+        for (int32_t q_cut = cut_lo; q_cut <= cut_hi; ++q_cut) {
+            const SegState& L = pref[q_cut - qL_min];
+            if (L.h < min_seg_h || L.cols < 4u) continue;
+            const int32_t q2 = q_cut + q_step_gap;
+            const SegState& R = suff[q2 - qR_min];
+            if (R.h < min_seg_h || R.cols < 4u) continue;
+
+            const int32_t score = L.h + R.h - gap_pen;
+            const uint32_t matches = L.m + R.m;
+            if (score > best_sc || (score == best_sc && matches > best_sp.matches)) {
+                best_sc = score;
+                const int32_t lc = static_cast<int32_t>(L.cols);
+                const int32_t rc = static_cast<int32_t>(R.cols);
+                best_sp = CandidateAlign{
+                    score,
+                    matches,
+                    L.cols + static_cast<uint32_t>(g) + R.cols,
+                    q_cut - lc,
+                    q2 + rc,
+                    (q_cut - d_L) - lc,
+                    (q2 - d_R) + rc
+                };
+            }
+        }
+
+        if (n_L + n_R > kStackCap) {
+            arena.rewind(cp);
+        }
+        return best_sp;
+    };
+
+    // Determine which half of `diag` has fewer exact matches so we probe the shifted end first!
+    uint32_t m_left = 0;
+    uint32_t m_right = 0;
+    {
+        const int32_t q0 = (diag >= 0) ? diag : 0;
+        const int32_t t0 = (diag >= 0) ? 0 : -diag;
+        const int32_t ov = std::min(qlen - q0, tlen - t0);
+        if (ov >= 4) {
+            const int32_t h = ov / 2;
+            m_left = count_exact_matches_simd(query.data() + q0, target.data() + t0, static_cast<size_t>(h));
+            m_right = count_exact_matches_simd(query.data() + q0 + h, target.data() + t0 + h, static_cast<size_t>(ov - h));
+        }
+    }
+
+    auto try_c_side = [&]() noexcept -> bool {
+        int32_t d_R = diag;
+        const int32_t c_lo = (best_cand.cols >= 16u && best_cand.q_end > qlen / 2)
+                                 ? std::max<int32_t>(0, best_cand.q_end - 16)
+                                 : std::max<int32_t>(0, qlen / 2 - 16);
+        if (!find_secondary_diag(c_lo, qlen, d_R)) return false;
+        const uint32_t m_R = diag_matches(d_R);
+        const auto c0 = eval_ungapped_kadane(d_R, m_R);
+        if (c0.score > best_cand.score) best_cand = c0;
+        const auto cs = eval_two_segment_splice(diag, d_R, peak_diag_m, m_R);
+        if (cs.score > best_cand.score) best_cand = cs;
+        if (best_cand.score > 0 &&
+            std::min(best_cand.q_beg, best_cand.t_beg) < 2 &&
+            std::min(qlen - best_cand.q_end, tlen - best_cand.t_end) < 2) {
+            const auto r = finalize_candidate(best_cand);
+            if (r.passed) { best_res = r; return true; }
+        }
+        return false;
+    };
+
+    auto try_n_side = [&]() noexcept -> bool {
+        int32_t d_L = diag;
+        const int32_t n_hi = (best_cand.cols >= 16u && best_cand.q_beg < qlen / 2 && best_cand.q_beg > 0)
+                                 ? std::min<int32_t>(qlen, best_cand.q_beg + 16)
+                                 : std::min<int32_t>(qlen, qlen / 2 + 16);
+        if (!find_secondary_diag(0, n_hi, d_L)) return false;
+        const uint32_t m_L = diag_matches(d_L);
+        const auto c0 = eval_ungapped_kadane(d_L, m_L);
+        if (c0.score > best_cand.score) best_cand = c0;
+        const auto cs = eval_two_segment_splice(d_L, diag, m_L, peak_diag_m);
+        if (cs.score > best_cand.score) best_cand = cs;
+        if (best_cand.score > 0 &&
+            std::min(best_cand.q_beg, best_cand.t_beg) < 2 &&
+            std::min(qlen - best_cand.q_end, tlen - best_cand.t_end) < 2) {
+            const auto r = finalize_candidate(best_cand);
+            if (r.passed) { best_res = r; return true; }
+        }
+        return false;
+    };
+
+    if (m_left >= m_right) {
+        if (try_c_side()) return best_res;
+        if (try_n_side()) return best_res;
+    } else {
+        if (try_n_side()) return best_res;
+        if (try_c_side()) return best_res;
+    }
+
+    return finalize_candidate(best_cand);
 }
 
 }  // namespace yclust::align

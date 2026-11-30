@@ -1,4 +1,5 @@
 #include "aastore/store.hpp"
+#include "yclust/align/diag_filter.hpp"
 #include "yclust/align/exact_sw.hpp"
 #include "yclust/core/arena.hpp"
 #include "yclust/engine/pipeline.hpp"
@@ -800,6 +801,178 @@ void test_connected_component_mode_and_mode_validation() {
     fs::remove(bad_tsv);
 }
 
+void test_fast_mode_single_shift_splice_and_zero_dp() {
+    namespace fs = std::filesystem;
+    std::mt19937_64 rng(20261202ULL);
+    yclust::ScratchArena arena(2 * 1024 * 1024);
+
+    auto prof = yclust::SimilarityProfile::from_similarity(
+        0.90f, 0.80f, yclust::CoverageMode::Bidirectional, yclust::ClusterMode::SetCover);
+    prof.fast_mode = true;
+
+    // 1. Direct kernel verification of `evaluate_fast_single_shift_splice`:
+    //    (a) 300-aa base + 5-aa internal insertion at pos 150 + ~3% point mutations -> MUST fail pure
+    //        ungapped diagonal check (`AcceptUngapped`) yet PASS 1-shift splice from BOTH N-anchor (`diag=0`)
+    //        and C-anchor (`diag=+5`)!
+    const std::string ref300 = random_protein(300, rng);
+    const std::string mut300 = evolve_homolog(ref300, 0.03, rng);
+    const std::string ins305 = mut300.substr(0, 150) + "GSGSG" + mut300.substr(150);
+    const std::string del296 = mut300.substr(0, 140) + mut300.substr(144);
+
+    const auto de_ins0 = yclust::align::evaluate_anchor_diagonal(ins305, ref300, 0, prof);
+    YCLUST_REQUIRE(de_ins0.decision == yclust::align::DiagDecision::NeedBandedDp);
+
+    const auto fs_ins_n = yclust::align::evaluate_fast_single_shift_splice(ins305, ref300, 0, prof, arena);
+    const auto fs_ins_c = yclust::align::evaluate_fast_single_shift_splice(ins305, ref300, 5, prof, arena);
+    YCLUST_REQUIRE(fs_ins_n.passed && fs_ins_n.identity >= 0.90f);
+    YCLUST_REQUIRE(fs_ins_c.passed && fs_ins_c.identity >= 0.90f);
+
+    const auto fs_del_n = yclust::align::evaluate_fast_single_shift_splice(del296, ref300, 0, prof, arena);
+    const auto fs_del_c = yclust::align::evaluate_fast_single_shift_splice(del296, ref300, -4, prof, arena);
+    YCLUST_REQUIRE(fs_del_n.passed && fs_del_n.identity >= 0.90f);
+    YCLUST_REQUIRE(fs_del_c.passed && fs_del_c.identity >= 0.90f);
+
+    //    (b) Non-similar (~80% identity) decoy sharing an exact 12-aa anchor + partial-coverage chimeric pair
+    //        MUST be strictly rejected (`passed == false`)!
+    std::string decoy300 = evolve_homolog(ref300, 0.22, rng);
+    decoy300.replace(60, 12, ref300.substr(60, 12));
+    const auto ex_decoy = yclust::align::exact_smith_waterman(
+        decoy300, ref300, 0.90f, 0.80f, yclust::CoverageMode::Bidirectional, arena);
+    YCLUST_REQUIRE(!ex_decoy.passed);
+    const auto fs_decoy = yclust::align::evaluate_fast_single_shift_splice(decoy300, ref300, 0, prof, arena);
+    YCLUST_REQUIRE(!fs_decoy.passed);
+
+    const std::string chimera300 = ref300.substr(0, 180) + random_protein(120, rng);  // 60% cov < 80%!
+    const auto fs_chimera = yclust::align::evaluate_fast_single_shift_splice(chimera300, ref300, 0, prof, arena);
+    YCLUST_REQUIRE(!fs_chimera.passed);
+
+    //    (c) Tail-indel ~87.7%-identity paralog (`250 aa` at 91.2% id [228/250] + 2-aa insertion +
+    //        `50 aa` homologous tail at 74% id [37/50] -> Exact-SW extends across all 302 cols at
+    //        `265/302 = 87.75% < 90%` and REJECTS):
+    //        SW-monotonicity overhang guard MUST prevent artificial 250-aa local truncation!
+    std::string p_head = ref300.substr(0, 250);
+    for (size_t k = 5; k < 250; k += 11) {  // 23 deterministic substitutions -> 227/250 = 90.8% >= 90%
+        p_head[k] = (p_head[k] == 'A') ? 'W' : 'A';
+    }
+    std::string p_tail = ref300.substr(250, 50);
+    for (size_t k = 2; k < 50; k += 4) {    // 12 deterministic substitutions -> 38/50 = 76.0% homologous
+        p_tail[k] = (p_tail[k] == 'G') ? 'Y' : 'G';
+    }
+    const std::string tail_paralog = p_head + "GS" + p_tail;
+    const auto ex_tpara = yclust::align::exact_smith_waterman(
+        tail_paralog, ref300, 0.90f, 0.80f, yclust::CoverageMode::Bidirectional, arena);
+    YCLUST_REQUIRE(!ex_tpara.passed);
+    const auto fs_tpara = yclust::align::evaluate_fast_single_shift_splice(
+        tail_paralog, ref300, 0, prof, arena);
+    YCLUST_REQUIRE(!fs_tpara.passed);
+
+    // 2. End-to-end pipeline `--fast` verification across Mode 0, Mode 1, and Mode 2 (`LSH_SW == 0 && Greedy_SW == 0`):
+    const fs::path tmp_fa = fs::temp_directory_path() / "yclust_stage3_fast.fa";
+    const fs::path tmp_db = fs::temp_directory_path() / "yclust_stage3_fast.aastore";
+    const fs::path tmp_tsv = fs::temp_directory_path() / "yclust_stage3_fast.tsv";
+    const fs::path warn_log = fs::temp_directory_path() / "yclust_stage3_fast_warn.log";
+    fs::remove(tmp_fa);
+    fs::remove_all(tmp_db);
+    fs::remove(tmp_tsv);
+    fs::remove(warn_log);
+
+    std::vector<std::string> seqs;
+    // Family A (20 homologs: 8 ungapped + 6 single-insertion + 6 single-deletion, all >= 93% Exact-SW to refA)
+    const std::string refA = random_protein(320, rng);
+    seqs.push_back(refA);
+    for (int i = 0; i < 7; ++i) {
+        seqs.push_back(evolve_homolog(refA, 0.025, rng));
+    }
+    for (int i = 0; i < 6; ++i) {
+        const std::string m = evolve_homolog(refA, 0.02, rng);
+        const size_t cut = 60 + static_cast<size_t>(i * 30);
+        seqs.push_back(m.substr(0, cut) + "AGST" + m.substr(cut));  // +4 aa single insertion
+    }
+    for (int i = 0; i < 6; ++i) {
+        const std::string m = evolve_homolog(refA, 0.02, rng);
+        const size_t cut = 50 + static_cast<size_t>(i * 30);
+        seqs.push_back(m.substr(0, cut) + m.substr(cut + 4));        // -4 aa single deletion
+    }
+    // Add 10 ~78%-identity decoys sharing an exact 10-mer motif with refA (must NOT merge into Family A!)
+    for (int i = 0; i < 10; ++i) {
+        std::string dec = evolve_homolog(refA, 0.24, rng);
+        dec.replace(100, 10, refA.substr(100, 10));
+        seqs.push_back(dec);
+    }
+
+    {
+        std::ofstream ofs(tmp_fa);
+        for (size_t i = 0; i < seqs.size(); ++i) {
+            ofs << ">fast_" << i << "\n" << seqs[i] << "\n";
+        }
+    }
+    aastore::BuildOptions bopts{};
+    bopts.threads = 2;
+    bopts.overwrite = true;
+    aastore::build_fasta(tmp_fa, tmp_db, bopts);
+    yclust::SeqProvider provider(tmp_db, yclust::SeqProviderOptions{32 * 1024 * 1024, 2, true});
+
+    for (auto cmode : {yclust::ClusterMode::SetCover,
+                       yclust::ClusterMode::ConnectedComponent,
+                       yclust::ClusterMode::LongestFirst}) {
+        yclust::PipelineOptions fopts{};
+        fopts.similarity = 0.90f;
+        fopts.coverage = 0.80f;
+        fopts.cluster_mode = cmode;
+        fopts.fast_mode = true;
+        fopts.use_gpu = true;  // Must still skip GPU init & achieve 0 banded DP!
+        fopts.threads = 4;
+        fopts.verbose = false;
+
+        std::vector<yclust::LocalSeqId> frep;
+        const auto fst = yclust::ClusteringPipeline::run_end_to_end(provider, fopts, frep);
+        YCLUST_REQUIRE(fst.lsh_banded_dp_calls == 0);
+        YCLUST_REQUIRE(fst.greedy_banded_dp_calls == 0);
+        if (cmode != yclust::ClusterMode::LongestFirst) {
+            // SetCover (consensus 320-aa center, 1 indel from every +4/-4 variant) & ConnectedComponent
+            // unify all 20 homologs into 1 cluster!
+            YCLUST_REQUIRE(fst.largest_cluster_size == 20);
+        } else {
+            // LongestFirst elects a 324-aa +4 insertion variant first (2 disjoint indels away from other
+            // insertion/deletion sites), so verify it still absorbs ungapped/1-indel members cleanly!
+            YCLUST_REQUIRE(fst.largest_cluster_size >= 9);
+        }
+
+        // Verify 100% Exact-SW purity on Mode 0 & Mode 2 (zero decoys merged!)
+        if (cmode != yclust::ClusterMode::ConnectedComponent) {
+            for (size_t i = 0; i < seqs.size(); ++i) {
+                if (frep[i] != i) {
+                    const auto sw = yclust::align::exact_smith_waterman(
+                        seqs[i], seqs[frep[i]], 0.90f, 0.80f, yclust::CoverageMode::Bidirectional, arena);
+                    YCLUST_REQUIRE(sw.passed);
+                }
+            }
+        }
+        // Decoys [20..29] must never merge with Family A [0..19] even in Mode 1!
+        for (size_t d = 20; d < 30; ++d) {
+            YCLUST_REQUIRE(frep[d] >= 20);
+        }
+    }
+
+    // 3. CLI `--fast` check + `< 0.80` stderr warning check
+    if (fs::exists("./yclust")) {
+        const std::string cmd_fast_warn =
+            "./yclust easy-cluster -i " + tmp_db.string() + " -o " + tmp_tsv.string() +
+            " -s 0.70 --cov 0.80 --fast -t 2 --no-progress > /dev/null 2> " + warn_log.string();
+        YCLUST_REQUIRE(std::system(cmd_fast_warn.c_str()) == 0);
+        YCLUST_REQUIRE(fs::exists(tmp_tsv));
+        std::ifstream ifs(warn_log);
+        std::string err_txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        YCLUST_REQUIRE(err_txt.find("[WARN] --fast") != std::string::npos);
+    }
+
+    fs::remove(tmp_fa);
+    fs::remove_all(tmp_db);
+    fs::remove(tmp_tsv);
+    fs::remove(warn_log);
+    std::cout << "[Stage3] --fast zero-DP 1-shift splice & decoy rejection tests passed!\n";
+}
+
 }  // namespace
 
 int main() {
@@ -809,6 +982,7 @@ int main() {
     test_giant_hub_outlier_flood_and_polyprotein_shift();
     test_set_cover_cluster_mode_star_consolidation();
     test_connected_component_mode_and_mode_validation();
-    std::cout << "[PASS] All Stage 3 single-seq, end-to-end 0.90/0.50 cascade, hub-flood, set-cover, mode-1 CC, and X/low-complexity tests passed!\n";
+    test_fast_mode_single_shift_splice_and_zero_dp();
+    std::cout << "[PASS] All Stage 3 single-seq, end-to-end 0.90/0.50 cascade, hub-flood, set-cover, mode-1 CC, --fast, and X/low-complexity tests passed!\n";
     return 0;
 }
