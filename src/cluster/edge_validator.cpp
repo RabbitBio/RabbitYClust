@@ -66,7 +66,10 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
         return (la != lb) ? (la > lb) : (a.seq_id < b.seq_id);
     });
 
-    const CoverageMode basin_cov_mode = CoverageMode::Bidirectional;
+    const CoverageMode basin_cov_mode =
+        (profile_.cluster_mode == ClusterMode::ConnectedComponent)
+            ? profile_.cov_mode
+            : CoverageMode::Bidirectional;
     bool any_viable_pair = false;
     const size_t scan_pivots = std::min<size_t>(m, kMaxPivotsPerBucket);
     for (size_t i = 0; i < scan_pivots && !any_viable_pair; ++i) {
@@ -149,7 +152,8 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
             if (q_start >= static_cast<int32_t>(len_i) || t_start >= static_cast<int32_t>(len_j)) continue;
             const uint32_t u_overlap = static_cast<uint32_t>(
                 std::min(static_cast<int32_t>(len_i) - q_start, static_cast<int32_t>(len_j) - t_start));
-            if (static_cast<float>(u_overlap) < basin_prof.coverage * static_cast<float>(len_i)) continue;
+            const uint32_t req_u_len = (basin_cov_mode == CoverageMode::TargetShort) ? len_j : len_i;
+            if (static_cast<float>(u_overlap) < basin_prof.coverage * static_cast<float>(req_u_len)) continue;
 
             const uint32_t matches = align::count_exact_matches_simd(
                 seq_views[i].data() + q_start, seq_views[j].data() + t_start, u_overlap);
@@ -361,7 +365,10 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
         return (la != lb) ? (la > lb) : (a.seq_id < b.seq_id);
     });
 
-    const CoverageMode basin_cov_mode = CoverageMode::Bidirectional;
+    const CoverageMode basin_cov_mode =
+        (profile_.cluster_mode == ClusterMode::ConnectedComponent)
+            ? profile_.cov_mode
+            : CoverageMode::Bidirectional;
     bool any_viable_pair = false;
     const size_t scan_pivots = std::min<size_t>(m, kMaxPivotsPerBucket);
     for (size_t i = 0; i < scan_pivots && !any_viable_pair; ++i) {
@@ -440,7 +447,8 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
             if (q_start >= static_cast<int32_t>(len_i) || t_start >= static_cast<int32_t>(len_j)) continue;
             const uint32_t u_overlap = static_cast<uint32_t>(
                 std::min(static_cast<int32_t>(len_i) - q_start, static_cast<int32_t>(len_j) - t_start));
-            if (static_cast<float>(u_overlap) < basin_prof.coverage * static_cast<float>(len_i)) continue;
+            const uint32_t req_u_len = (basin_cov_mode == CoverageMode::TargetShort) ? len_j : len_i;
+            if (static_cast<float>(u_overlap) < basin_prof.coverage * static_cast<float>(req_u_len)) continue;
 
             const uint32_t matches = align::count_exact_matches_simd(
                 seq_views[i].data() + q_start, seq_views[j].data() + t_start, u_overlap);

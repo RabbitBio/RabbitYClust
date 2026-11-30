@@ -1350,7 +1350,7 @@ void execute_single_pass(const SeqProvider& provider,
     // (widened to `cov^3 * L` in bidirectional SetCover mode so 2-hop `[cov*C, C/cov]` stars stay in one basin!)
     WaitFreeUnionFind sub_uf(sub_n);
     const float uf_min_span_ratio =
-        (prof.cov_mode == CoverageMode::TargetShort)
+        (prof.cov_mode == CoverageMode::TargetShort || prof.cluster_mode == ClusterMode::ConnectedComponent)
             ? 0.0f
             : ((prof.cluster_mode == ClusterMode::SetCover && prof.cov_mode == CoverageMode::Bidirectional)
                    ? (prof.coverage * prof.coverage * prof.coverage * prof.coverage)
@@ -1415,23 +1415,29 @@ void execute_single_pass(const SeqProvider& provider,
             : nullptr;
     AnchorEdgeValidator validator(prof, provider, neg_cache.get(), root_neg_cache.get());
 
-    const bool collect_verified_edges = opts.enable_final_clustering && opts.enable_lsh_edge_inheritance;
+    const bool run_final_clustering = opts.enable_final_clustering && cluster_mode_runs_final(prof.cluster_mode);
+    const bool collect_verified_edges = run_final_clustering && opts.enable_lsh_edge_inheritance;
     const size_t max_verified_edges = static_cast<size_t>(std::max<uint64_t>(16ULL << 20, sub_n));
     std::vector<VerifiedEdge> lsh_verified_edges;
     if (collect_verified_edges) {
         lsh_verified_edges.reserve(static_cast<size_t>(std::min<uint64_t>(sub_n / 2 + 1024, 32ULL << 20)));
     }
 
+    const CoverageMode lsh_cov_mode =
+        (prof.cluster_mode == ClusterMode::ConnectedComponent)
+            ? prof.cov_mode
+            : CoverageMode::Bidirectional;
+
     std::unique_ptr<IBatchAligner> owned_gpu_aligner;
     IBatchAligner* gpu_aligner = external_gpu_aligner;
 #ifdef YCLUST_HAS_CUDA
     if (gpu_aligner != nullptr) {
         static_cast<CudaBatchAligner*>(gpu_aligner)->set_criteria(
-            prof.similarity, prof.coverage, CoverageMode::Bidirectional);
+            prof.similarity, prof.coverage, lsh_cov_mode);
         static_cast<CudaBatchAligner*>(gpu_aligner)->set_host_helper_threads(0);
     } else if (opts.use_gpu && CudaBatchAligner::available_gpu_count() > 0) {
         owned_gpu_aligner = std::make_unique<CudaBatchAligner>(
-            provider, prof.similarity, prof.coverage, CoverageMode::Bidirectional,
+            provider, prof.similarity, prof.coverage, lsh_cov_mode,
             /*max_gpus=*/0, /*force_streaming=*/(prof.similarity >= 0.85f));
         gpu_aligner = owned_gpu_aligner.get();
         if (opts.verbose) {
@@ -2045,7 +2051,7 @@ void execute_single_pass(const SeqProvider& provider,
 
                             wb.results[idx] = align::banded_smith_waterman(
                                 v_q, v_t, t.diag_hint, t.band_width,
-                                prof.similarity, prof.coverage, CoverageMode::Bidirectional, arena);
+                                prof.similarity, prof.coverage, lsh_cov_mode, arena);
                         }
                     }
                 };
@@ -2340,7 +2346,7 @@ void execute_single_pass(const SeqProvider& provider,
     // ---- Phase 4: Final Intra-Basin Clustering (Sparse Homology Graph + Dynamic Set-Cover / Greedy) ----
     const auto t_final_start = std::chrono::steady_clock::now();
 
-    if (!opts.enable_final_clustering) {
+    if (!run_final_clustering) {
         std::vector<VerifiedEdge>().swap(lsh_verified_edges);
         std::vector<RootMemberPair> pairs(static_cast<size_t>(sub_n));
         #pragma omp parallel for schedule(static) num_threads(nthreads)
@@ -2354,24 +2360,100 @@ void execute_single_pass(const SeqProvider& provider,
             [](const RootMemberPair& p) noexcept { return p.root_id; },
             nthreads);
 
-        size_t s = 0;
-        while (s < pairs.size()) {
-            size_t e = s + 1;
-            while (e < pairs.size() && pairs[e].root_id == pairs[s].root_id) ++e;
-            LocalSeqId best_real_rep = map_to_seq_id(pairs[s].seq_id);
-            uint32_t best_len = provider.length(best_real_rep);
-            for (size_t k = s + 1; k < e; ++k) {
-                const LocalSeqId cand_id = map_to_seq_id(pairs[k].seq_id);
-                const uint32_t clen = provider.length(cand_id);
-                if (clen > best_len || (clen == best_len && cand_id < best_real_rep)) {
-                    best_len = clen;
-                    best_real_rep = cand_id;
+        const size_t np = pairs.size();
+        uint64_t cc_components = 0;
+        uint64_t cc_non_singleton = 0;
+        uint64_t cc_basin_seqs = 0;
+        uint64_t cc_gt_1k = 0;
+        uint64_t cc_gt_10k = 0;
+        uint64_t cc_gt_100k = 0;
+        std::vector<std::vector<uint32_t>> th_ns_sizes(static_cast<size_t>(nthreads));
+
+        #pragma omp parallel num_threads(nthreads) \
+            reduction(+:cc_components, cc_non_singleton, cc_basin_seqs, cc_gt_1k, cc_gt_10k, cc_gt_100k)
+        {
+            const size_t nt = static_cast<size_t>(omp_get_num_threads());
+            const size_t t = static_cast<size_t>(omp_get_thread_num());
+            auto& loc_sizes = th_ns_sizes[t];
+            auto run_aligned = [&](size_t pos) noexcept -> size_t {
+                if (pos == 0 || pos >= np || pairs[pos].root_id != pairs[pos - 1].root_id) {
+                    return pos;
+                }
+                const LocalSeqId split_root = pairs[pos].root_id;
+                const auto it = std::upper_bound(
+                    pairs.begin() + static_cast<ptrdiff_t>(pos),
+                    pairs.end(),
+                    split_root,
+                    [](LocalSeqId val, const RootMemberPair& p) noexcept { return val < p.root_id; });
+                return static_cast<size_t>(it - pairs.begin());
+            };
+            const size_t lo = run_aligned((np * t) / nt);
+            const size_t hi = run_aligned((np * (t + 1)) / nt);
+            size_t s = lo;
+            while (s < hi) {
+                size_t e = s + 1;
+                while (e < np && pairs[e].root_id == pairs[s].root_id) ++e;
+                LocalSeqId best_real_rep = map_to_seq_id(pairs[s].seq_id);
+                uint32_t best_len = provider.length(best_real_rep);
+                for (size_t k = s + 1; k < e; ++k) {
+                    const LocalSeqId cand_id = map_to_seq_id(pairs[k].seq_id);
+                    const uint32_t clen = provider.length(cand_id);
+                    if (clen > best_len || (clen == best_len && cand_id < best_real_rep)) {
+                        best_len = clen;
+                        best_real_rep = cand_id;
+                    }
+                }
+                for (size_t k = s; k < e; ++k) {
+                    out_active_rep[pairs[k].seq_id] = best_real_rep;
+                }
+                ++cc_components;
+                const uint32_t comp_len = static_cast<uint32_t>(e - s);
+                if (comp_len > 1) {
+                    ++cc_non_singleton;
+                    cc_basin_seqs += comp_len;
+                    if (comp_len > 1024) ++cc_gt_1k;
+                    if (comp_len > 10000) ++cc_gt_10k;
+                    if (comp_len > 100000) ++cc_gt_100k;
+                    if (is_final_pass) loc_sizes.push_back(comp_len);
+                }
+                s = e;
+            }
+        }
+
+        if (is_final_pass) {
+            stats_accum.non_singleton_basins = cc_non_singleton;
+            stats_accum.sequences_in_basins = cc_basin_seqs;
+            stats_accum.basins_gt_1k = cc_gt_1k;
+            stats_accum.basins_gt_10k = cc_gt_10k;
+            stats_accum.basins_gt_100k = cc_gt_100k;
+            if (cc_non_singleton > 0) {
+                std::vector<uint32_t> ns_sizes;
+                ns_sizes.reserve(static_cast<size_t>(cc_non_singleton));
+                for (const auto& v : th_ns_sizes) {
+                    ns_sizes.insert(ns_sizes.end(), v.begin(), v.end());
+                }
+                ips2ra::parallel::sort(
+                    ns_sizes.begin(), ns_sizes.end(),
+                    [](uint32_t x) noexcept { return UINT32_MAX - x; }, nthreads);
+                const size_t nb = ns_sizes.size();
+                stats_accum.basin_max = ns_sizes[0];
+                stats_accum.basin_p50 = ns_sizes[(nb - 1) - static_cast<size_t>(0.50 * static_cast<double>(nb - 1))];
+                stats_accum.basin_p90 = ns_sizes[(nb - 1) - static_cast<size_t>(0.90 * static_cast<double>(nb - 1))];
+                stats_accum.basin_p99 = ns_sizes[(nb - 1) - static_cast<size_t>(0.99 * static_cast<double>(nb - 1))];
+                for (size_t k = 0; k < std::min<size_t>(5, nb); ++k) {
+                    stats_accum.basin_top5[k] = ns_sizes[k];
                 }
             }
-            for (size_t k = s; k < e; ++k) {
-                out_active_rep[pairs[k].seq_id] = best_real_rep;
-            }
-            s = e;
+        }
+
+        const double cc_sec = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - t_final_start).count();
+        stats_accum.final_cluster_seconds += cc_sec;
+        if (opts.verbose) {
+            std::cerr << "  [" << (pass_tag.empty() ? std::string("ConnectedComponent")
+                                                     : ("ConnectedComponent " + pass_tag))
+                      << "] Emitted " << cc_components << " components (" << cc_non_singleton
+                      << " non-singleton) in " << std::fixed << std::setprecision(3) << cc_sec << " s\n";
         }
         return;
     }
@@ -3195,7 +3277,8 @@ PipelineStats ClusteringPipeline::run_end_to_end(
         }
 
         // ---- End-to-End Multi-Hop Cascade Boundary Re-Verification ----
-        if (opts.enable_final_clustering && opts.enable_boundary_check && !multi_hop_members.empty()) {
+        if (opts.enable_final_clustering && cluster_mode_runs_final(target_prof.cluster_mode) &&
+            opts.enable_boundary_check && !multi_hop_members.empty()) {
             const auto t_bv0 = std::chrono::steady_clock::now();
             struct BoundaryTriple {
                 uint64_t sort_key;  // (uint64_t(fr) << 32) | m_id -> groups all members sharing `fr`!
@@ -3524,8 +3607,10 @@ PipelineStats ClusteringPipeline::run_end_to_end(
 
         // Post-BoundaryCheck Sliding-Window Consolidation: rescues both isolated twilight doublets
         // and any boundary-evicted cascade members into compatible surviving representatives!
-        if (opts.enable_rep_consolidation ||
-            (opts.enable_final_clustering && target_prof.similarity < 0.62f && total_n <= 5000000ULL)) {
+        // (Skipped in `--cluster-mode 1` where single-linkage connected components are emitted directly.)
+        if (cluster_mode_runs_final(target_prof.cluster_mode) &&
+            (opts.enable_rep_consolidation ||
+             (opts.enable_final_clustering && target_prof.similarity < 0.62f && total_n <= 5000000ULL))) {
             const auto t_sc0 = std::chrono::steady_clock::now();
             consolidate_surviving_reps_sliding_window(
                 provider, target_prof, /*active_ids=*/nullptr, out_rep_of,

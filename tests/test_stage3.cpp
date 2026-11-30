@@ -646,6 +646,160 @@ void test_set_cover_cluster_mode_star_consolidation() {
     }
 }
 
+void test_connected_component_mode_and_mode_validation() {
+    namespace fs = std::filesystem;
+
+    // 1. Strict C++ API validation: invalid `--cluster-mode` / `--cov-mode` MUST throw (never fall back to mode 2!)
+    YCLUST_REQUIRE(yclust::parse_cluster_mode(0) == yclust::ClusterMode::SetCover);
+    YCLUST_REQUIRE(yclust::parse_cluster_mode(1) == yclust::ClusterMode::ConnectedComponent);
+    YCLUST_REQUIRE(yclust::parse_cluster_mode(2) == yclust::ClusterMode::LongestFirst);
+
+    for (int bad_mode : {-1, 3, 4, 99}) {
+        bool threw = false;
+        try {
+            (void)yclust::parse_cluster_mode(bad_mode);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        YCLUST_REQUIRE(threw);
+    }
+    for (int bad_cov : {-1, 3, 42}) {
+        bool threw = false;
+        try {
+            (void)yclust::parse_coverage_mode(bad_cov);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        YCLUST_REQUIRE(threw);
+    }
+    {
+        bool threw_prof = false;
+        try {
+            (void)yclust::SimilarityProfile::from_similarity(
+                0.90f, 0.80f, yclust::CoverageMode::Bidirectional,
+                static_cast<yclust::ClusterMode>(99));
+        } catch (const std::invalid_argument&) {
+            threw_prof = true;
+        }
+        YCLUST_REQUIRE(threw_prof);
+    }
+
+    // 2. `--cluster-mode 1` (ConnectedComponent) vs `--cluster-mode 2` (LongestFirst) on a 2-hop chain:
+    //    seq 0 (`400 aa`) -- seq 1 (`330 aa`, 330/400 = 0.825 >= 0.80) -- seq 2 (`272 aa`, 272/330 = 0.824 >= 0.80),
+    //    while `272/400 = 0.68 < 0.80` (no direct edge between seq 0 and seq 2!), plus unrelated singleton seq 3 (`350 aa`).
+    const fs::path tmp_fa = fs::temp_directory_path() / "yclust_stage3_cc_mode1.fa";
+    const fs::path tmp_db = fs::temp_directory_path() / "yclust_stage3_cc_mode1.aastore";
+    const fs::path tmp_tsv = fs::temp_directory_path() / "yclust_stage3_cc_mode1.tsv";
+    const fs::path bad_tsv = fs::temp_directory_path() / "yclust_stage3_bad_mode.tsv";
+    fs::remove(tmp_fa);
+    fs::remove_all(tmp_db);
+    fs::remove(tmp_tsv);
+    fs::remove(bad_tsv);
+
+    std::mt19937_64 rng(20261201ULL);
+    const std::string base400 = random_protein(400, rng);
+    const std::string chain_b = evolve_homolog(base400.substr(0, 330), 0.02, rng);
+    const std::string chain_c = evolve_homolog(chain_b.substr(0, 272), 0.02, rng);
+    const std::string unrel_u = random_protein(350, rng);
+
+    std::vector<std::string> seqs;
+    // Replicate chain members slightly so LSH collisions & non-singleton statistics are exercised cleanly
+    seqs.push_back(base400);                              // 0: 400 aa (longest in chain -> expected CC rep!)
+    seqs.push_back(evolve_homolog(base400, 0.01, rng));   // 1: 400 aa
+    seqs.push_back(chain_b);                              // 2: 330 aa bridge
+    seqs.push_back(evolve_homolog(chain_b, 0.01, rng));   // 3: 330 aa bridge
+    seqs.push_back(chain_c);                              // 4: 272 aa tail (`272/400 = 0.68 < 0.80`)
+    seqs.push_back(evolve_homolog(chain_c, 0.01, rng));   // 5: 272 aa tail
+    seqs.push_back(unrel_u);                              // 6: 350 aa unrelated singleton
+
+    {
+        std::ofstream ofs(tmp_fa);
+        for (size_t i = 0; i < seqs.size(); ++i) {
+            ofs << ">cc_" << i << "\n" << seqs[i] << "\n";
+        }
+    }
+
+    aastore::BuildOptions bopts{};
+    bopts.threads = 2;
+    bopts.overwrite = true;
+    aastore::build_fasta(tmp_fa, tmp_db, bopts);
+    yclust::SeqProvider provider(tmp_db, yclust::SeqProviderOptions{32 * 1024 * 1024, 2, true});
+
+    // Mode 2 (`LongestFirst`): `400 aa` absorbs `330 aa`, leaving `272 aa` as a separate cluster -> 3 clusters (4 + 2 + 1)
+    yclust::PipelineOptions opts_m2{};
+    opts_m2.similarity = 0.90f;
+    opts_m2.coverage = 0.80f;
+    opts_m2.cluster_mode = yclust::ClusterMode::LongestFirst;
+    opts_m2.threads = 2;
+    opts_m2.verbose = false;
+    std::vector<yclust::LocalSeqId> rep_m2;
+    const auto st_m2 = yclust::ClusteringPipeline::run_end_to_end(provider, opts_m2, rep_m2);
+    YCLUST_REQUIRE(st_m2.total_clusters == 3);
+    YCLUST_REQUIRE(st_m2.largest_cluster_size == 4);
+
+    // Mode 1 (`ConnectedComponent`): merges the entire connected component `{0..5}` under longest rep `0` -> 2 clusters (6 + 1)
+    // with ZERO FinalCluster greedy DP calls and ZERO retained LSH edge overhead!
+    yclust::PipelineOptions opts_m1 = opts_m2;
+    opts_m1.cluster_mode = yclust::ClusterMode::ConnectedComponent;
+    std::vector<yclust::LocalSeqId> rep_m1;
+    const auto st_m1 = yclust::ClusteringPipeline::run_end_to_end(provider, opts_m1, rep_m1);
+    std::cout << "[Stage3] ConnectedComponent (mode 1) clusters=" << st_m1.total_clusters
+              << ", max_size=" << st_m1.largest_cluster_size
+              << ", basins=" << st_m1.non_singleton_basins << " (expected 2 clusters, max 6)\n";
+    YCLUST_REQUIRE(st_m1.total_clusters == 2);
+    YCLUST_REQUIRE(st_m1.largest_cluster_size == 6);
+    YCLUST_REQUIRE(st_m1.non_singleton_basins == 1);
+    YCLUST_REQUIRE(st_m1.basin_max == 6);
+    YCLUST_REQUIRE(st_m1.greedy_banded_dp_calls == 0);
+    YCLUST_REQUIRE(st_m1.inherited_lsh_edges == 0);
+    for (size_t i = 0; i < 6; ++i) {
+        YCLUST_REQUIRE(rep_m1[i] == 0);
+    }
+    YCLUST_REQUIRE(rep_m1[6] == 6);
+
+    // Also verify Mode 1 through multi-stage cascade (`s = 0.50`) skips BoundaryCheck & SlideConsolidate cleanly
+    yclust::PipelineOptions opts_m1_50 = opts_m1;
+    opts_m1_50.similarity = 0.50f;
+    opts_m1_50.allow_micro_core_cascade = true;
+    std::vector<yclust::LocalSeqId> rep_m1_50;
+    const auto st_m1_50 = yclust::ClusteringPipeline::run_end_to_end(provider, opts_m1_50, rep_m1_50);
+    YCLUST_REQUIRE(st_m1_50.total_clusters == 2);
+    YCLUST_REQUIRE(st_m1_50.largest_cluster_size == 6);
+    YCLUST_REQUIRE(st_m1_50.boundary_checked_members == 0);
+
+    // 3. CLI binary (`./yclust`) end-to-end validation: invalid modes MUST fail with non-zero exit status!
+    if (fs::exists("./yclust")) {
+        const std::string cmd_bad3 =
+            "./yclust easy-cluster -i " + tmp_fa.string() + " -o " + bad_tsv.string() +
+            " -s 0.90 --cov 0.80 --cluster-mode 3 --no-progress > /dev/null 2>&1";
+        YCLUST_REQUIRE(std::system(cmd_bad3.c_str()) != 0);
+        YCLUST_REQUIRE(!fs::exists(bad_tsv));
+
+        const std::string cmd_bad_neg =
+            "./yclust easy-cluster -i " + tmp_fa.string() + " -o " + bad_tsv.string() +
+            " -s 0.90 --cov 0.80 --cluster-mode -1 --no-progress > /dev/null 2>&1";
+        YCLUST_REQUIRE(std::system(cmd_bad_neg.c_str()) != 0);
+        YCLUST_REQUIRE(!fs::exists(bad_tsv));
+
+        const std::string cmd_bad_cov =
+            "./yclust easy-cluster -i " + tmp_fa.string() + " -o " + bad_tsv.string() +
+            " -s 0.90 --cov 0.80 --cov-mode 5 --no-progress > /dev/null 2>&1";
+        YCLUST_REQUIRE(std::system(cmd_bad_cov.c_str()) != 0);
+        YCLUST_REQUIRE(!fs::exists(bad_tsv));
+
+        const std::string cmd_ok_m1 =
+            "./yclust easy-cluster -i " + tmp_db.string() + " -o " + tmp_tsv.string() +
+            " -s 0.90 --cov 0.80 --cluster-mode 1 -t 2 --no-progress > /dev/null 2>&1";
+        YCLUST_REQUIRE(std::system(cmd_ok_m1.c_str()) == 0);
+        YCLUST_REQUIRE(fs::exists(tmp_tsv));
+    }
+
+    fs::remove(tmp_fa);
+    fs::remove_all(tmp_db);
+    fs::remove(tmp_tsv);
+    fs::remove(bad_tsv);
+}
+
 }  // namespace
 
 int main() {
@@ -654,6 +808,7 @@ int main() {
     test_x_runs_and_low_complexity_immunity();
     test_giant_hub_outlier_flood_and_polyprotein_shift();
     test_set_cover_cluster_mode_star_consolidation();
-    std::cout << "[PASS] All Stage 3 single-seq, end-to-end 0.90/0.50 cascade, hub-flood, set-cover, and X/low-complexity tests passed!\n";
+    test_connected_component_mode_and_mode_validation();
+    std::cout << "[PASS] All Stage 3 single-seq, end-to-end 0.90/0.50 cascade, hub-flood, set-cover, mode-1 CC, and X/low-complexity tests passed!\n";
     return 0;
 }

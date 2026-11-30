@@ -47,7 +47,8 @@ int main(int argc, char* argv[]) {
     sub_info->add_option("-d,--db", info_db, "Optional .aastore database path to inspect");
     sub_info->add_option("-s,--similarity", info_sim, "Target sequence similarity in [0.50, 0.99]");
     sub_info->add_option("-c,--coverage", info_cov, "Target alignment coverage in [0.10, 1.00]");
-    sub_info->add_option("--cov-mode", info_cov_mode, "Coverage mode: 0=bidirectional, 1=short, 2=rep");
+    sub_info->add_option("--cov-mode", info_cov_mode, "Coverage mode: 0=bidirectional, 1=short, 2=rep")
+        ->check(CLI::IsMember({0, 1, 2}));
 
     // ---- Subcommand: sketch (Columnar KHF MinHash Sketcher with Anchor Positions) ----
     std::string sketch_db;
@@ -67,7 +68,8 @@ int main(int argc, char* argv[]) {
     sub_sketch->add_option("-o,--output", sketch_out, "Output .sketch file path")->required();
     sub_sketch->add_option("-s,--similarity", sketch_sim, "Target similarity in [0.50, 0.99] (default 0.90)");
     sub_sketch->add_option("-c,--coverage", sketch_cov, "Target coverage in [0.10, 1.00] (default 0.80)");
-    sub_sketch->add_option("--cov-mode", sketch_cov_mode, "Coverage mode: 0=bidirectional, 1=short, 2=rep");
+    sub_sketch->add_option("--cov-mode", sketch_cov_mode, "Coverage mode: 0=bidirectional, 1=short, 2=rep")
+        ->check(CLI::IsMember({0, 1, 2}));
     sub_sketch->add_option("-m,--num-hashes", sketch_m_override, "Override hash count M (0 = profile auto)");
     sub_sketch->add_option("--min-len", sketch_min_len, "Minimum sequence length (default 11)");
     sub_sketch->add_option("-b,--blacklist", sketch_blacklist, "Optional high-frequency k-mer blacklist file");
@@ -100,8 +102,12 @@ int main(int argc, char* argv[]) {
     sub_cluster->add_option("-o,--output", cl_out, "Output cluster TSV path")->required();
     sub_cluster->add_option("-s,--similarity", cl_sim, "Target similarity in [0.50, 0.99] (default 0.90)");
     sub_cluster->add_option("--cov", cl_cov, "Target alignment coverage in [0.10, 1.00] (default 0.80)");
-    sub_cluster->add_option("--cov-mode", cl_cov_mode, "Coverage mode: 0=bidirectional, 1=short, 2=rep");
-    sub_cluster->add_option("--cluster-mode", cl_cluster_mode, "Centroid mode: 0=set-cover (degree-first), 2=longest-first (default)");
+    sub_cluster->add_option("--cov-mode", cl_cov_mode, "Coverage mode: 0=bidirectional, 1=short, 2=rep")
+        ->check(CLI::IsMember({0, 1, 2}));
+    sub_cluster->add_option(
+        "--cluster-mode", cl_cluster_mode,
+        "Clustering mode: 0=set-cover, 1=connected-component (fast coarse single-linkage, non-pairwise), 2=longest-first (default)")
+        ->check(CLI::IsMember({0, 1, 2}));
     sub_cluster->add_option("-m,--num-hashes", cl_m_override, "Max hash columns to stream (0 = all in sketch)");
     sub_cluster->add_option("-r,--band-size", cl_r_override, "Hashes per band R (default 1)");
     sub_cluster->add_option("--radix-bits", cl_radix_bits, "MSB radix partition bits 0..8 (0 = auto)");
@@ -151,8 +157,12 @@ int main(int argc, char* argv[]) {
     sub_easy->add_option("--tmp-dir", ez_tmp_dir, "Temporary directory if building .aastore from FASTA");
     sub_easy->add_option("-s,--similarity", ez_sim, "Target similarity in [0.50, 0.99] (default 0.90)");
     sub_easy->add_option("--cov", ez_cov, "Target alignment coverage in [0.10, 1.00] (default 0.80)");
-    sub_easy->add_option("--cov-mode", ez_cov_mode, "Coverage mode: 0=bidirectional, 1=short, 2=rep");
-    sub_easy->add_option("--cluster-mode", ez_cluster_mode, "Centroid mode: 0=set-cover (degree-first), 2=longest-first (default)");
+    sub_easy->add_option("--cov-mode", ez_cov_mode, "Coverage mode: 0=bidirectional, 1=short, 2=rep")
+        ->check(CLI::IsMember({0, 1, 2}));
+    sub_easy->add_option(
+        "--cluster-mode", ez_cluster_mode,
+        "Clustering mode: 0=set-cover, 1=connected-component (fast coarse single-linkage, non-pairwise), 2=longest-first (default)")
+        ->check(CLI::IsMember({0, 1, 2}));
     sub_easy->add_option("--min-len", ez_min_len, "Minimum sequence length (default 11)");
     sub_easy->add_option("-k,--kmer-weight", ez_kmer_weight, "Override k-mer / spaced-seed weight 5..12 (0 = auto)");
     sub_easy->add_option("--alphabet-size", ez_alphabet_size, "Override alphabet classes: 12, 15, or 20 (0 = auto)");
@@ -201,7 +211,7 @@ int main(int argc, char* argv[]) {
     }
 
     if (*sub_info) {
-        const auto mode = static_cast<yclust::CoverageMode>(std::clamp(info_cov_mode, 0, 2));
+        const auto mode = yclust::parse_coverage_mode(info_cov_mode);
         const auto prof = yclust::SimilarityProfile::from_similarity(info_sim, info_cov, mode);
 
         std::cout << "=== RabbitYClust v2.0 Runtime & Profile Diagnostics ===\n"
@@ -229,7 +239,7 @@ int main(int argc, char* argv[]) {
     }
 
     if (*sub_sketch) {
-        const auto mode = static_cast<yclust::CoverageMode>(std::clamp(sketch_cov_mode, 0, 2));
+        const auto mode = yclust::parse_coverage_mode(sketch_cov_mode);
         const auto prof = yclust::SimilarityProfile::from_similarity(sketch_sim, sketch_cov, mode);
 
         yclust::SeqProviderOptions sp_opts{};
@@ -279,7 +289,8 @@ int main(int argc, char* argv[]) {
     }
 
     if (*sub_cluster) {
-        const auto mode = static_cast<yclust::CoverageMode>(std::clamp(cl_cov_mode, 0, 2));
+        const auto mode = yclust::parse_coverage_mode(cl_cov_mode);
+        const auto cl_mode = yclust::parse_cluster_mode(cl_cluster_mode);
         yclust::SeqProviderOptions sp_opts{};
         sp_opts.memory_limit_bytes = static_cast<uint64_t>(std::max(0.0, cl_mem_gib) * 1024.0 * 1024.0 * 1024.0);
         sp_opts.io_threads = cl_threads;
@@ -291,8 +302,7 @@ int main(int argc, char* argv[]) {
         popts.similarity = cl_sim;
         popts.coverage = cl_cov;
         popts.cov_mode = mode;
-        popts.cluster_mode = (cl_cluster_mode == 0) ? yclust::ClusterMode::SetCover
-                                                    : yclust::ClusterMode::LongestFirst;
+        popts.cluster_mode = cl_mode;
         popts.max_rounds_override = cl_m_override;
         popts.hashes_per_band_override = cl_r_override;
         popts.radix_bits = cl_radix_bits;
@@ -331,6 +341,8 @@ int main(int argc, char* argv[]) {
 
     if (*sub_easy) {
         namespace fs = std::filesystem;
+        const auto mode = yclust::parse_coverage_mode(ez_cov_mode);
+        const auto cl_mode = yclust::parse_cluster_mode(ez_cluster_mode);
         const auto t_wall0 = std::chrono::steady_clock::now();
         const bool input_is_db = fs::is_directory(ez_in);
         fs::path db_path = ez_in;
@@ -354,7 +366,6 @@ int main(int argc, char* argv[]) {
             created_temp_db = true;
         }
 
-        const auto mode = static_cast<yclust::CoverageMode>(std::clamp(ez_cov_mode, 0, 2));
         yclust::SeqProviderOptions sp_opts{};
         sp_opts.memory_limit_bytes = static_cast<uint64_t>(std::max(0.0, ez_mem_gib) * 1024.0 * 1024.0 * 1024.0);
         sp_opts.io_threads = ez_threads;
@@ -366,8 +377,7 @@ int main(int argc, char* argv[]) {
         popts.similarity = ez_sim;
         popts.coverage = ez_cov;
         popts.cov_mode = mode;
-        popts.cluster_mode = (ez_cluster_mode == 0) ? yclust::ClusterMode::SetCover
-                                                    : yclust::ClusterMode::LongestFirst;
+        popts.cluster_mode = cl_mode;
         popts.min_seq_len = ez_min_len;
         popts.kmer_weight_override = static_cast<uint8_t>(ez_kmer_weight);
         popts.alphabet_override = static_cast<uint8_t>(ez_alphabet_size);

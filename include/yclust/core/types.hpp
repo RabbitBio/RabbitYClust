@@ -3,6 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
+#include <string>
 
 namespace yclust {
 
@@ -71,11 +73,51 @@ enum class CoverageMode : uint8_t {
     QueryRep      = 2   // Alignment covers >= cov of longer/representative sequence (CD-HIT -aL style)
 };
 
-// Intra-basin centroid selection mode (aligned with MMseqs2 --cluster-mode conventions)
+// Intra-basin centroid selection mode (aligned with MMseqs2 --cluster-mode conventions):
+// - 0 (`SetCover`) & 2 (`LongestFirst`) are the main pairwise/star-verified benchmark modes.
+// - 1 (`ConnectedComponent`) is an optional fast coarse single-linkage mode for family/superfamily
+//   or downstream MSA/structure pre-grouping (does NOT guarantee intra-cluster pairwise similarity).
 enum class ClusterMode : uint8_t {
-    SetCover     = 0,  // Degree / consensus-centrality first (maximizes pairwise co-clustering under cov-mode 0)
-    LongestFirst = 2   // Longest sequence first (CD-HIT / UniRef90 / UniRef50 canonical seed definition, default)
+    SetCover           = 0,  // Greedy Set-Cover (degree / consensus-centrality first; MMseqs2 mode 0)
+    ConnectedComponent = 1,  // Connected components of verified homology edges (single-linkage, skips FinalCluster)
+    LongestFirst       = 2   // Longest sequence first (CD-HIT / UniRef canonical seed definition, default)
 };
+
+inline constexpr bool is_valid_coverage_mode(int raw) noexcept {
+    return raw == 0 || raw == 1 || raw == 2;
+}
+
+inline CoverageMode parse_coverage_mode(int raw) {
+    switch (raw) {
+        case 0: return CoverageMode::Bidirectional;
+        case 1: return CoverageMode::TargetShort;
+        case 2: return CoverageMode::QueryRep;
+        default:
+            throw std::invalid_argument(
+                "Invalid --cov-mode value " + std::to_string(raw) +
+                " (expected 0=bidirectional, 1=short, or 2=rep)");
+    }
+}
+
+inline constexpr bool is_valid_cluster_mode(int raw) noexcept {
+    return raw == 0 || raw == 1 || raw == 2;
+}
+
+inline ClusterMode parse_cluster_mode(int raw) {
+    switch (raw) {
+        case 0: return ClusterMode::SetCover;
+        case 1: return ClusterMode::ConnectedComponent;
+        case 2: return ClusterMode::LongestFirst;
+        default:
+            throw std::invalid_argument(
+                "Invalid --cluster-mode value " + std::to_string(raw) +
+                " (expected 0=set-cover, 1=connected-component, or 2=longest-first)");
+    }
+}
+
+inline constexpr bool cluster_mode_runs_final(ClusterMode m) noexcept {
+    return m != ClusterMode::ConnectedComponent;
+}
 
 // Check whether two sequence lengths can ever satisfy the coverage mode without massive indels.
 inline constexpr bool pass_length_gate(uint32_t len_a,
