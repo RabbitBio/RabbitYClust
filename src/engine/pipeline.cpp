@@ -1179,98 +1179,238 @@ void execute_single_pass(const SeqProvider& provider,
                         unite_sub(head_sub, sort_entries[span.offset + k].seq_id);
                     }
                 }
-            } else if (gpu_aligner != nullptr) {
-                // Double-Buffered Interleaved CPU/GPU Wave Pipeline:
-                // Overlaps CPU bucket pre-filtering + SIMD ungapped condensation of Wave `w`
-                // 100% concurrently with Multi-GPU Gotoh SW execution of Wave `w - 1`, while feeding
-                // `sub_uf` merges and dual negative-cache updates back between waves inside the SAME round!
+            } else {
+                // Unified Wave-Synchronized LSH Edge Validation Pipeline (100% Algorithmic Symmetry across GPU & CPU!):
+                // - Both GPU (`gpu_aligner != nullptr`) and Pure-CPU (`gpu_aligner == nullptr`) execute the exact same
+                //   wave decomposition, canonical task deduplication, and deterministic task-order wave-end union +
+                //   `lsh_verified_edges` collection!
+                // - On GPU: double-buffers CPU bucket pre-filtering of Wave `w` concurrently with Multi-GPU SW of Wave `w - 1`.
+                // - On CPU: schedules deduplicated wave tasks across 64 cores via an LPT index permutation (preserving L1
+                //   query reuse & eliminating stragglers) WITHOUT non-deterministic intra-wave `ru == rv` short-circuits,
+                //   guaranteeing identical homology basin chord density for FinalCluster Dynamic Set-Cover!
                 const size_t nb = collision_buckets.size();
                 const size_t num_waves =
                     (sub_n < 5000000ULL || nb < 32768 || prof.similarity >= 0.85f)
                         ? 1
                         : ((sub_n >= 50000000ULL) ? 8 : 4);
-                const int filter_threads = (num_waves > 1 && nthreads > 12) ? (nthreads - 6) : nthreads;
+                const int filter_threads =
+                    (gpu_aligner != nullptr && num_waves > 1 && nthreads > 12) ? (nthreads - 6) : nthreads;
 #ifdef YCLUST_HAS_CUDA
-                static_cast<CudaBatchAligner*>(gpu_aligner)->set_host_helper_threads(
-                    (num_waves > 1) ? 8 : 0);
+                if (gpu_aligner != nullptr) {
+                    static_cast<CudaBatchAligner*>(gpu_aligner)->set_host_helper_threads(
+                        (num_waves > 1) ? 8 : 0);
+                }
 #endif
-                struct GpuWaveBuf {
+                struct WaveBuf {
                     std::vector<AlignPairTask> tasks;
                     std::vector<AlignPairResult> results;
                 };
-                GpuWaveBuf bufs[2];
+                WaveBuf bufs[2];
+                WaveBuf* bg_wb = nullptr;
                 std::thread bg_gpu_thread;
-                double gpu_only_wall_s = 0.0;
+                double align_only_wall_s = 0.0;
 
-                auto apply_gpu_wave_results = [&](GpuWaveBuf& wb) {
+                auto apply_deterministic_unions = [&](std::vector<VerifiedEdge>& edges) {
+                    if (edges.empty()) return;
+                    // Sort accepted edges by ascending `|len(u) - len(v)|` (tie-broken by `(min_u, max_u)`):
+                    // ensures tight equal/near-equal length cores unite BEFORE attaching to wider-length homologs,
+                    // eliminating non-associative `unite_length_bounded` hash-order splits identically on CPU & GPU!
+                    auto edge_order = [&](const VerifiedEdge& a, const VerifiedEdge& b) noexcept {
+                        const uint32_t lua = provider.length(a.u);
+                        const uint32_t lva = provider.length(a.v);
+                        const uint32_t da = (lua > lva) ? (lua - lva) : (lva - lua);
+                        const uint32_t lub = provider.length(b.u);
+                        const uint32_t lvb = provider.length(b.v);
+                        const uint32_t db = (lub > lvb) ? (lub - lvb) : (lvb - lub);
+                        if (da != db) return da < db;
+                        if (a.u != b.u) return a.u < b.u;
+                        return a.v < b.v;
+                    };
+                    if (edges.size() >= 16384 && nthreads > 1) {
+                        struct KeyedVerEdge {
+                            uint64_t key;
+                            VerifiedEdge e;
+                        };
+                        std::vector<KeyedVerEdge> kv(edges.size());
+                        #pragma omp parallel for schedule(static) num_threads(nthreads)
+                        for (size_t k = 0; k < edges.size(); ++k) {
+                            const auto& e = edges[k];
+                            const uint32_t lu = provider.length(e.u);
+                            const uint32_t lv = provider.length(e.v);
+                            const uint32_t d = std::min<uint32_t>(65535u, (lu > lv) ? (lu - lv) : (lv - lu));
+                            kv[k] = KeyedVerEdge{(static_cast<uint64_t>(d) << 48) |
+                                                     (static_cast<uint64_t>(e.u) << 16) |
+                                                     (e.v & 0xFFFFu),
+                                                 e};
+                        }
+                        ips2ra::parallel::sort(
+                            kv.begin(), kv.end(), [](const KeyedVerEdge& x) noexcept { return x.key; }, nthreads);
+                        size_t s = 0;
+                        while (s < kv.size()) {
+                            size_t e = s + 1;
+                            while (e < kv.size() && kv[e].key == kv[s].key) ++e;
+                            for (size_t k = s; k < e; ++k) edges[k] = kv[k].e;
+                            if (e - s > 1) {
+                                std::sort(edges.begin() + static_cast<ptrdiff_t>(s),
+                                          edges.begin() + static_cast<ptrdiff_t>(e),
+                                          edge_order);
+                            }
+                            s = e;
+                        }
+                    } else {
+                        std::sort(edges.begin(), edges.end(), edge_order);
+                    }
+                    for (const auto& ve : edges) {
+                        const LocalSeqId su = active_ids ? global_to_sub[ve.u] : ve.u;
+                        const LocalSeqId sv = active_ids ? global_to_sub[ve.v] : ve.v;
+                        unite_sub(su, sv);
+                        if (collect_verified_edges && lsh_verified_edges.size() < max_verified_edges) {
+                            lsh_verified_edges.push_back(ve);
+                        }
+                    }
+                };
+
+                auto apply_wave_results = [&](WaveBuf& wb) {
                     const size_t cnt = wb.tasks.size();
                     if (cnt == 0) return;
-                    uint64_t gpu_accepted = 0;
-                    std::vector<std::vector<VerifiedEdge>> th_edges(
-                        collect_verified_edges ? static_cast<size_t>(nthreads) : 0);
 
-                    #pragma omp parallel num_threads(nthreads) reduction(+:gpu_accepted)
-                    {
-                        const size_t tid = static_cast<size_t>(omp_get_thread_num());
-                        #pragma omp for schedule(static)
-                        for (size_t k = 0; k < cnt; ++k) {
-                            const LocalSeqId real_u = wb.tasks[k].query_id;
-                            const LocalSeqId real_v = wb.tasks[k].target_id;
-                            const LocalSeqId su = active_ids ? global_to_sub[real_u] : real_u;
-                            const LocalSeqId sv = active_ids ? global_to_sub[real_v] : real_v;
-                            if (wb.results[k].passed) {
-                                unite_sub(su, sv);
-                                ++gpu_accepted;
-                                if (collect_verified_edges) {
-                                    th_edges[tid].push_back(VerifiedEdge{
-                                        real_u, real_v, pack_identity_q15(wb.results[k].identity), 0});
-                                }
-                            } else {
-                                neg_cache.insert(real_u, real_v, wb.tasks[k].diag_hint);
-                                if (root_neg_cache != nullptr) {
-                                    const uint32_t lu = std::max<uint32_t>(1u, provider.length(real_u));
-                                    const uint32_t lv = std::max<uint32_t>(1u, provider.length(real_v));
-                                    const float min_c = std::min(
-                                        static_cast<float>(wb.results[k].q_aligned_span) / static_cast<float>(lu),
-                                        static_cast<float>(wb.results[k].t_aligned_span) / static_cast<float>(lv));
-                                    if (wb.results[k].identity < prof.similarity - 0.22f ||
-                                        min_c < prof.coverage - 0.22f) {
-                                        root_neg_cache->record_clear_reject(
-                                            sub_uf.find(su), sub_uf.find(sv), wb.tasks[k].diag_hint);
-                                    }
-                                }
+                    // 1. Collect accepted wave edges & apply deterministic ascending-DeltaL UF unions
+                    std::vector<VerifiedEdge> acc_edges;
+                    acc_edges.reserve(cnt / 16 + 64);
+                    for (size_t k = 0; k < cnt; ++k) {
+                        if (!wb.results[k].passed) continue;
+                        LocalSeqId u = wb.tasks[k].query_id;
+                        LocalSeqId v = wb.tasks[k].target_id;
+                        if (u > v) std::swap(u, v);
+                        acc_edges.push_back(VerifiedEdge{
+                            u, v, pack_identity_q15(wb.results[k].identity), 0});
+                    }
+                    const uint64_t wave_accepted = acc_edges.size();
+                    apply_deterministic_unions(acc_edges);
+
+                    // 2. Parallel lock-free negative cache updates (`sub_uf` is now read-only -> zero races!)
+                    #pragma omp parallel for schedule(static) num_threads(nthreads)
+                    for (size_t k = 0; k < cnt; ++k) {
+                        if (wb.results[k].passed) continue;
+                        const LocalSeqId real_u = wb.tasks[k].query_id;
+                        const LocalSeqId real_v = wb.tasks[k].target_id;
+                        neg_cache.insert(real_u, real_v, wb.tasks[k].diag_hint);
+                        if (root_neg_cache != nullptr) {
+                            const uint32_t lu = std::max<uint32_t>(1u, provider.length(real_u));
+                            const uint32_t lv = std::max<uint32_t>(1u, provider.length(real_v));
+                            const float min_c = std::min(
+                                static_cast<float>(wb.results[k].q_aligned_span) / static_cast<float>(lu),
+                                static_cast<float>(wb.results[k].t_aligned_span) / static_cast<float>(lv));
+                            if (wb.results[k].identity < prof.similarity - 0.22f ||
+                                min_c < prof.coverage - 0.22f) {
+                                const LocalSeqId su = active_ids ? global_to_sub[real_u] : real_u;
+                                const LocalSeqId sv = active_ids ? global_to_sub[real_v] : real_v;
+                                root_neg_cache->record_clear_reject(
+                                    sub_uf.find(su), sub_uf.find(sv), wb.tasks[k].diag_hint);
                             }
                         }
                     }
-                    if (collect_verified_edges && lsh_verified_edges.size() < max_verified_edges) {
-                        for (auto& v : th_edges) {
-                            const size_t room = max_verified_edges - lsh_verified_edges.size();
-                            const size_t take = std::min(room, v.size());
-                            lsh_verified_edges.insert(lsh_verified_edges.end(), v.begin(), v.begin() + take);
-                            if (lsh_verified_edges.size() >= max_verified_edges) break;
+
+                    round_vst.pairs_banded_accepted += wave_accepted;
+                    round_vst.validated_edges += wave_accepted;
+                    wb.tasks.clear();
+                };
+
+                auto run_cpu_wave_align = [&](WaveBuf& wb) {
+                    const size_t cnt = wb.tasks.size();
+                    if (cnt == 0) return;
+                    wb.results.resize(cnt);
+
+                    // Build LPT scheduling permutation `(UINT32_MAX - lprod_tier, query_id, orig_idx)` so 64 CPU
+                    // threads schedule longest pairs first and reuse `cached_qid` in L1 cache while writing results
+                    // back into canonical `wb.results[orig_idx]`!
+                    struct LptOrder {
+                        uint64_t sort_key;
+                        uint32_t orig_idx;
+                        uint32_t pad;
+                    };
+                    std::vector<LptOrder> lpt(cnt);
+                    #pragma omp parallel for schedule(static) num_threads(nthreads)
+                    for (size_t k = 0; k < cnt; ++k) {
+                        const auto& t = wb.tasks[k];
+                        const uint64_t lprod = static_cast<uint64_t>(provider.length(t.query_id)) *
+                                               static_cast<uint64_t>(provider.length(t.target_id));
+                        const uint32_t tier = static_cast<uint32_t>(std::min<uint64_t>(UINT32_MAX, lprod >> 8));
+                        lpt[k] = LptOrder{
+                            (static_cast<uint64_t>(UINT32_MAX - tier) << 32) | t.query_id,
+                            static_cast<uint32_t>(k),
+                            0};
+                    }
+                    if (cnt >= 4096 && nthreads > 1) {
+                        ips2ra::parallel::sort(
+                            lpt.begin(), lpt.end(),
+                            [](const LptOrder& x) noexcept { return x.sort_key; }, nthreads);
+                    } else {
+                        std::sort(lpt.begin(), lpt.end(), [](const LptOrder& a, const LptOrder& b) {
+                            return (a.sort_key != b.sort_key) ? (a.sort_key < b.sort_key) : (a.orig_idx < b.orig_idx);
+                        });
+                    }
+
+                    #pragma omp parallel num_threads(nthreads)
+                    {
+                        ScratchArena arena(4ULL * 1024 * 1024);
+                        std::vector<aastore::SequenceId> id_sc;
+                        LocalSeqId cached_qid = kInvalidLocalId;
+                        std::string cached_qseq;
+
+                        #pragma omp for schedule(dynamic, 16)
+                        for (size_t k = 0; k < cnt; ++k) {
+                            const uint32_t idx = lpt[k].orig_idx;
+                            const auto& t = wb.tasks[idx];
+                            const LocalSeqId real_u = t.query_id;
+                            const LocalSeqId real_v = t.target_id;
+
+                            arena.reset();
+                            const uint32_t lu = provider.length(real_u);
+                            const uint32_t lv = provider.length(real_v);
+                            arena.ensure_capacity(lu + lv + 262144);
+
+                            std::string_view v_q;
+                            std::string_view v_t;
+                            if (real_u == cached_qid) {
+                                LocalSeqId one_id[1] = {real_v};
+                                std::string_view one_v[1];
+                                provider.fetch_into_arena(one_id, 1, arena, one_v, id_sc, false);
+                                v_q = cached_qseq;
+                                v_t = one_v[0];
+                            } else {
+                                LocalSeqId two_ids[2] = {real_u, real_v};
+                                std::string_view two_v[2];
+                                provider.fetch_into_arena(two_ids, 2, arena, two_v, id_sc, false);
+                                cached_qid = real_u;
+                                cached_qseq.assign(two_v[0].data(), two_v[0].size());
+                                v_q = cached_qseq;
+                                v_t = two_v[1];
+                            }
+
+                            wb.results[idx] = align::banded_smith_waterman(
+                                v_q, v_t, t.diag_hint, t.band_width,
+                                prof.similarity, prof.coverage, CoverageMode::Bidirectional, arena);
                         }
                     }
-                    round_vst.pairs_banded_accepted += gpu_accepted;
-                    round_vst.validated_edges += gpu_accepted;
-                    wb.tasks.clear();
                 };
 
                 const auto t_pipe0 = std::chrono::steady_clock::now();
                 for (size_t w = 0; w < num_waves; ++w) {
-                    GpuWaveBuf& cur_buf = bufs[w & 1];
+                    WaveBuf& cur_buf = bufs[w & 1];
                     cur_buf.tasks.clear();
 
-                    // 1. Filter Wave `w` on CPU (runs concurrently with `bg_gpu_thread` on Wave `w - 1`!)
+                    // 1. Filter Wave `w` on CPU (runs concurrently with `bg_gpu_thread` on Wave `w - 1` when GPU is active!)
                     const auto t_ef0 = std::chrono::steady_clock::now();
-                    std::vector<std::vector<AlignPairTask>> thread_gpu_tasks(static_cast<size_t>(filter_threads));
-                    std::vector<std::vector<VerifiedEdge>> thread_ver_edges(
-                        collect_verified_edges ? static_cast<size_t>(filter_threads) : 0);
+                    std::vector<std::vector<AlignPairTask>> thread_dp_tasks(static_cast<size_t>(filter_threads));
+                    std::vector<std::vector<VerifiedEdge>> thread_ungapped(static_cast<size_t>(filter_threads));
 
                     const size_t wave_buckets = (w < nb) ? ((nb - 1 - w) / num_waves + 1) : 0;
                     #pragma omp parallel num_threads(filter_threads)
                     {
                         const size_t tid = static_cast<size_t>(omp_get_thread_num());
-                        auto& my_tasks = thread_gpu_tasks[tid];
+                        auto& my_tasks = thread_dp_tasks[tid];
+                        auto& my_ungapped = thread_ungapped[tid];
                         EdgeValidatorWorkspace vws;
                         std::vector<BucketItem> bucket_items;
                         std::vector<VerifiedEdge> ungapped_edges;
@@ -1309,13 +1449,8 @@ void execute_single_pass(const SeqProvider& provider,
                                 bucket_items.data(), bucket_items.size(), vws, ungapped_edges, my_tasks);
                             local_vst.pairs_banded_dp -= (my_tasks.size() - before_dp);
 
-                            for (const auto& ve : ungapped_edges) {
-                                const LocalSeqId su = active_ids ? global_to_sub[ve.u] : ve.u;
-                                const LocalSeqId sv = active_ids ? global_to_sub[ve.v] : ve.v;
-                                unite_sub(su, sv);
-                                if (collect_verified_edges) {
-                                    thread_ver_edges[tid].push_back(ve);
-                                }
+                            if (!ungapped_edges.empty()) {
+                                my_ungapped.insert(my_ungapped.end(), ungapped_edges.begin(), ungapped_edges.end());
                             }
                         }
 
@@ -1325,288 +1460,112 @@ void execute_single_pass(const SeqProvider& provider,
                         }
                     }
 
+                    size_t wave_ungapped_cnt = 0;
+                    for (const auto& v : thread_ungapped) wave_ungapped_cnt += v.size();
+                    if (wave_ungapped_cnt > 0) {
+                        std::vector<VerifiedEdge> all_ungapped;
+                        all_ungapped.reserve(wave_ungapped_cnt);
+                        for (auto& v : thread_ungapped) {
+                            for (VerifiedEdge ve : v) {
+                                if (ve.u > ve.v) std::swap(ve.u, ve.v);
+                                all_ungapped.push_back(ve);
+                            }
+                            std::vector<VerifiedEdge>().swap(v);
+                        }
+                        if (all_ungapped.size() >= 8192 && filter_threads > 1) {
+                            ips2ra::parallel::sort(
+                                all_ungapped.begin(), all_ungapped.end(),
+                                [](const VerifiedEdge& e) noexcept {
+                                    return (static_cast<uint64_t>(e.u) << 32) | e.v;
+                                },
+                                filter_threads);
+                        } else {
+                            std::sort(all_ungapped.begin(), all_ungapped.end(),
+                                      [](const VerifiedEdge& a, const VerifiedEdge& b) {
+                                          if (a.u != b.u) return a.u < b.u;
+                                          if (a.v != b.v) return a.v < b.v;
+                                          return a.id_q15 > b.id_q15;
+                                      });
+                        }
+                        size_t u_wr = 0;
+                        for (size_t k = 0; k < all_ungapped.size(); ++k) {
+                            if (k > 0 && all_ungapped[k].u == all_ungapped[k - 1].u &&
+                                all_ungapped[k].v == all_ungapped[k - 1].v) {
+                                continue;
+                            }
+                            all_ungapped[u_wr++] = all_ungapped[k];
+                        }
+                        all_ungapped.resize(u_wr);
+                        apply_deterministic_unions(all_ungapped);
+                    }
+
                     size_t wave_task_cnt = 0;
-                    for (const auto& v : thread_gpu_tasks) wave_task_cnt += v.size();
+                    for (const auto& v : thread_dp_tasks) wave_task_cnt += v.size();
                     if (wave_task_cnt > 0) {
                         cur_buf.tasks.reserve(wave_task_cnt);
-                        for (auto& v : thread_gpu_tasks) {
+                        for (auto& v : thread_dp_tasks) {
                             cur_buf.tasks.insert(cur_buf.tasks.end(), v.begin(), v.end());
                             std::vector<AlignPairTask>().swap(v);
                         }
                         dedup_align_tasks(cur_buf.tasks, filter_threads);
                         round_vst.pairs_banded_dp += cur_buf.tasks.size();
                     }
-                    if (collect_verified_edges && lsh_verified_edges.size() < max_verified_edges) {
-                        for (auto& v : thread_ver_edges) {
-                            const size_t room = max_verified_edges - lsh_verified_edges.size();
-                            const size_t take = std::min(room, v.size());
-                            lsh_verified_edges.insert(lsh_verified_edges.end(), v.begin(), v.begin() + take);
-                            if (lsh_verified_edges.size() >= max_verified_edges) break;
-                        }
-                    }
                     round_filter_s += std::chrono::duration<double>(
                         std::chrono::steady_clock::now() - t_ef0).count();
 
-                    // 2. Join previous GPU wave `w - 1` and apply its UF unions & negative cache updates!
+                    // 2. Join previous GPU wave `w - 1` (if active) and apply its UF unions & negative cache updates!
                     if (bg_gpu_thread.joinable()) {
                         const auto t_wait0 = std::chrono::steady_clock::now();
                         bg_gpu_thread.join();
-                        apply_gpu_wave_results(bufs[(w - 1) & 1]);
-                        gpu_only_wall_s += std::chrono::duration<double>(
+                        apply_wave_results(*bg_wb);
+                        bg_wb = nullptr;
+                        align_only_wall_s += std::chrono::duration<double>(
                             std::chrono::steady_clock::now() - t_wait0).count();
                     }
 
-                    // 3. Dispatch current GPU wave `w` (async if `w + 1 < num_waves`, sync on final wave)
+                    // 3. Dispatch current wave `w` (async GPU double-buffer vs synchronous final GPU wave / Pure-CPU wave)
                     if (!cur_buf.tasks.empty()) {
-                        cur_buf.results.resize(cur_buf.tasks.size());
-                        if (w + 1 < num_waves) {
-                            bg_gpu_thread = std::thread([&gpu_aligner, &cur_buf]() {
+                        if (gpu_aligner != nullptr) {
+                            cur_buf.results.resize(cur_buf.tasks.size());
+                            if (w + 1 < num_waves) {
+                                WaveBuf* wbp = &cur_buf;
+                                bg_wb = wbp;
+                                bg_gpu_thread = std::thread([gpu_aligner, wbp]() {
+                                    gpu_aligner->align_batch(
+                                        wbp->tasks.data(), wbp->results.data(), wbp->tasks.size());
+                                });
+                            } else {
+#ifdef YCLUST_HAS_CUDA
+                                static_cast<CudaBatchAligner*>(gpu_aligner)->set_host_helper_threads(0);
+#endif
+                                const auto t_last0 = std::chrono::steady_clock::now();
                                 gpu_aligner->align_batch(
                                     cur_buf.tasks.data(), cur_buf.results.data(), cur_buf.tasks.size());
-                            });
+                                apply_wave_results(cur_buf);
+                                align_only_wall_s += std::chrono::duration<double>(
+                                    std::chrono::steady_clock::now() - t_last0).count();
+                            }
                         } else {
-#ifdef YCLUST_HAS_CUDA
-                            static_cast<CudaBatchAligner*>(gpu_aligner)->set_host_helper_threads(0);
-#endif
-                            const auto t_last0 = std::chrono::steady_clock::now();
-                            gpu_aligner->align_batch(
-                                cur_buf.tasks.data(), cur_buf.results.data(), cur_buf.tasks.size());
-                            apply_gpu_wave_results(cur_buf);
-                            gpu_only_wall_s += std::chrono::duration<double>(
-                                std::chrono::steady_clock::now() - t_last0).count();
+                            const auto t_cpu0 = std::chrono::steady_clock::now();
+                            run_cpu_wave_align(cur_buf);
+                            apply_wave_results(cur_buf);
+                            align_only_wall_s += std::chrono::duration<double>(
+                                std::chrono::steady_clock::now() - t_cpu0).count();
                         }
                     }
                 }
                 if (bg_gpu_thread.joinable()) {
                     const auto t_wait0 = std::chrono::steady_clock::now();
                     bg_gpu_thread.join();
-                    apply_gpu_wave_results(bufs[(num_waves - 1) & 1]);
-                    gpu_only_wall_s += std::chrono::duration<double>(
+                    apply_wave_results(*bg_wb);
+                    bg_wb = nullptr;
+                    align_only_wall_s += std::chrono::duration<double>(
                         std::chrono::steady_clock::now() - t_wait0).count();
                 }
                 const double pipe_wall_s = std::chrono::duration<double>(
                     std::chrono::steady_clock::now() - t_pipe0).count();
-                round_align_s += std::min(pipe_wall_s, gpu_only_wall_s);
-                round_filter_s = std::max(0.0, pipe_wall_s - std::min(pipe_wall_s, gpu_only_wall_s));
-            } else {
-                // Pure-CPU Flat 64-Core Pair-Parallel Pipeline (5x-8x faster than bucket-serial CPU DP!):
-                // Phase A: Bucket pre-filtering + 3-ns SIMD ungapped condensation across 64 threads
-                const auto t_ef0 = std::chrono::steady_clock::now();
-                std::vector<std::vector<AlignPairTask>> thread_cpu_tasks(static_cast<size_t>(nthreads));
-                std::vector<std::vector<VerifiedEdge>> thread_ver_edges(
-                    collect_verified_edges ? static_cast<size_t>(nthreads) : 0);
-
-                #pragma omp parallel num_threads(nthreads)
-                {
-                    const size_t tid = static_cast<size_t>(omp_get_thread_num());
-                    auto& my_tasks = thread_cpu_tasks[tid];
-                    EdgeValidatorWorkspace vws;
-                    std::vector<BucketItem> bucket_items;
-                    std::vector<VerifiedEdge> ungapped_edges;
-                    EdgeValidationStats local_vst{};
-
-                    #pragma omp for schedule(dynamic, 16)
-                    for (size_t bi = 0; bi < collision_buckets.size(); ++bi) {
-                        const auto& span = collision_buckets[bi];
-                        const uint32_t hc = span.head_count;
-                        bucket_items.resize(hc + span.length);
-                        for (uint32_t h = 0; h < hc; ++h) {
-                            const auto& se = sort_entries[span.head_offset + h];
-                            const LocalSeqId sub_idx = se.seq_id;
-                            const LocalSeqId real_seq_id = map_to_seq_id(sub_idx);
-                            bucket_items[h] = BucketItem{
-                                real_seq_id,
-                                sub_uf.find(sub_idx),
-                                provider.compact_length(real_seq_id),
-                                se.pos16};
-                        }
-                        for (uint32_t k = 0; k < span.length; ++k) {
-                            const auto& se = sort_entries[span.offset + k];
-                            const LocalSeqId sub_idx = se.seq_id;
-                            const LocalSeqId real_seq_id = map_to_seq_id(sub_idx);
-                            bucket_items[hc + k] = BucketItem{
-                                real_seq_id,
-                                sub_uf.find(sub_idx),
-                                provider.compact_length(real_seq_id),
-                                se.pos16};
-                        }
-
-                        ungapped_edges.clear();
-                        const size_t before_dp = my_tasks.size();
-                        local_vst += validator.collect_gpu_tasks(
-                            bucket_items.data(), bucket_items.size(), vws, ungapped_edges, my_tasks);
-                        local_vst.pairs_banded_dp -= (my_tasks.size() - before_dp);
-
-                        for (const auto& ve : ungapped_edges) {
-                            const LocalSeqId su = active_ids ? global_to_sub[ve.u] : ve.u;
-                            const LocalSeqId sv = active_ids ? global_to_sub[ve.v] : ve.v;
-                            unite_sub(su, sv);
-                            if (collect_verified_edges) {
-                                thread_ver_edges[tid].push_back(ve);
-                            }
-                        }
-                    }
-
-                    #pragma omp critical
-                    {
-                        round_vst += local_vst;
-                    }
-                }
-
-                std::vector<AlignPairTask> all_tasks;
-                size_t total_cpu_tasks = 0;
-                for (const auto& v : thread_cpu_tasks) total_cpu_tasks += v.size();
-                if (total_cpu_tasks > 0) {
-                    all_tasks.reserve(total_cpu_tasks);
-                    for (auto& v : thread_cpu_tasks) {
-                        all_tasks.insert(all_tasks.end(), v.begin(), v.end());
-                        std::vector<AlignPairTask>().swap(v);
-                    }
-                    dedup_align_tasks(all_tasks, nthreads);
-
-                    // Sort descending by `(length_product_tier, query_id)` so longest protein pairs
-                    // schedule first (zero tail stragglers!) AND identical pivot `query_id`s stay adjacent!
-                    struct LptTask {
-                        uint64_t sort_key;
-                        AlignPairTask task;
-                    };
-                    std::vector<LptTask> lpt(all_tasks.size());
-                    #pragma omp parallel for schedule(static) num_threads(nthreads)
-                    for (size_t k = 0; k < all_tasks.size(); ++k) {
-                        const auto& t = all_tasks[k];
-                        const uint64_t lprod = static_cast<uint64_t>(provider.length(t.query_id)) *
-                                               static_cast<uint64_t>(provider.length(t.target_id));
-                        const uint32_t tier = static_cast<uint32_t>(std::min<uint64_t>(UINT32_MAX, lprod >> 8));
-                        lpt[k] = LptTask{
-                            (static_cast<uint64_t>(UINT32_MAX - tier) << 32) | t.query_id, t};
-                    }
-                    if (lpt.size() >= 4096 && nthreads > 1) {
-                        ips2ra::parallel::sort(
-                            lpt.begin(), lpt.end(),
-                            [](const LptTask& x) noexcept { return x.sort_key; }, nthreads);
-                    } else {
-                        std::sort(lpt.begin(), lpt.end(),
-                                  [](const LptTask& a, const LptTask& b) { return a.sort_key < b.sort_key; });
-                    }
-                    #pragma omp parallel for schedule(static) num_threads(nthreads)
-                    for (size_t k = 0; k < lpt.size(); ++k) all_tasks[k] = lpt[k].task;
-                }
-                if (collect_verified_edges && lsh_verified_edges.size() < max_verified_edges) {
-                    for (auto& v : thread_ver_edges) {
-                        const size_t room = max_verified_edges - lsh_verified_edges.size();
-                        const size_t take = std::min(room, v.size());
-                        lsh_verified_edges.insert(lsh_verified_edges.end(), v.begin(), v.begin() + take);
-                        if (lsh_verified_edges.size() >= max_verified_edges) break;
-                    }
-                }
-                round_filter_s += std::chrono::duration<double>(
-                    std::chrono::steady_clock::now() - t_ef0).count();
-
-                // Phase B: Flat 64-Core Dynamic Pair-Parallel Banded SW with online UF & cache short-circuit!
-                if (!all_tasks.empty()) {
-                    const auto t_ea0 = std::chrono::steady_clock::now();
-                    uint64_t cpu_dp_executed = 0;
-                    uint64_t cpu_dp_accepted = 0;
-                    uint64_t cpu_neg_skipped = 0;
-                    uint64_t cpu_root_skipped = 0;
-                    std::vector<std::vector<VerifiedEdge>> dp_ver_edges(
-                        collect_verified_edges ? static_cast<size_t>(nthreads) : 0);
-
-                    #pragma omp parallel num_threads(nthreads) \
-                        reduction(+:cpu_dp_executed, cpu_dp_accepted, cpu_neg_skipped, cpu_root_skipped)
-                    {
-                        const size_t tid = static_cast<size_t>(omp_get_thread_num());
-                        ScratchArena arena(4ULL * 1024 * 1024);
-                        std::vector<aastore::SequenceId> id_sc;
-                        LocalSeqId cached_qid = kInvalidLocalId;
-                        std::string cached_qseq;
-
-                        #pragma omp for schedule(dynamic, 16)
-                        for (size_t k = 0; k < all_tasks.size(); ++k) {
-                            const auto& t = all_tasks[k];
-                            const LocalSeqId real_u = t.query_id;
-                            const LocalSeqId real_v = t.target_id;
-                            const LocalSeqId su = active_ids ? global_to_sub[real_u] : real_u;
-                            const LocalSeqId sv = active_ids ? global_to_sub[real_v] : real_v;
-                            const LocalSeqId ru = sub_uf.find(su);
-                            const LocalSeqId rv = sub_uf.find(sv);
-                            if (ru == rv) continue;
-
-                            if (neg_cache.contains(real_u, real_v, t.diag_hint)) {
-                                ++cpu_neg_skipped;
-                                continue;
-                            }
-                            if (root_neg_cache != nullptr &&
-                                root_neg_cache->is_saturated(ru, rv, t.diag_hint)) {
-                                ++cpu_root_skipped;
-                                continue;
-                            }
-
-                            arena.reset();
-                            const uint32_t lu = provider.length(real_u);
-                            const uint32_t lv = provider.length(real_v);
-                            arena.ensure_capacity(lu + lv + 262144);
-
-                            std::string_view v_q;
-                            std::string_view v_t;
-                            if (real_u == cached_qid) {
-                                LocalSeqId one_id[1] = {real_v};
-                                std::string_view one_v[1];
-                                provider.fetch_into_arena(one_id, 1, arena, one_v, id_sc, false);
-                                v_q = cached_qseq;
-                                v_t = one_v[0];
-                            } else {
-                                LocalSeqId two_ids[2] = {real_u, real_v};
-                                std::string_view two_v[2];
-                                provider.fetch_into_arena(two_ids, 2, arena, two_v, id_sc, false);
-                                cached_qid = real_u;
-                                cached_qseq.assign(two_v[0].data(), two_v[0].size());
-                                v_q = cached_qseq;
-                                v_t = two_v[1];
-                            }
-
-                            ++cpu_dp_executed;
-                            const auto sw = align::banded_smith_waterman(
-                                v_q, v_t, t.diag_hint, t.band_width,
-                                prof.similarity, prof.coverage, CoverageMode::Bidirectional, arena);
-                            if (sw.passed) {
-                                unite_sub(su, sv);
-                                ++cpu_dp_accepted;
-                                if (collect_verified_edges) {
-                                    dp_ver_edges[tid].push_back(VerifiedEdge{
-                                        real_u, real_v, pack_identity_q15(sw.identity), 0});
-                                }
-                            } else {
-                                neg_cache.insert(real_u, real_v, t.diag_hint);
-                                if (root_neg_cache != nullptr) {
-                                    const float min_c = std::min(
-                                        static_cast<float>(sw.q_aligned_span) / static_cast<float>(std::max(1u, lu)),
-                                        static_cast<float>(sw.t_aligned_span) / static_cast<float>(std::max(1u, lv)));
-                                    if (sw.identity < prof.similarity - 0.22f ||
-                                        min_c < prof.coverage - 0.22f) {
-                                        root_neg_cache->record_clear_reject(ru, rv, t.diag_hint);
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if (collect_verified_edges && lsh_verified_edges.size() < max_verified_edges) {
-                        for (auto& v : dp_ver_edges) {
-                            const size_t room = max_verified_edges - lsh_verified_edges.size();
-                            const size_t take = std::min(room, v.size());
-                            lsh_verified_edges.insert(lsh_verified_edges.end(), v.begin(), v.begin() + take);
-                            if (lsh_verified_edges.size() >= max_verified_edges) break;
-                        }
-                    }
-                    round_vst.pairs_banded_dp += cpu_dp_executed;
-                    round_vst.pairs_banded_accepted += cpu_dp_accepted;
-                    round_vst.validated_edges += cpu_dp_accepted;
-                    round_vst.pairs_neg_cache_skipped += cpu_neg_skipped;
-                    round_vst.pairs_root_neg_skipped += cpu_root_skipped;
-                    round_align_s += std::chrono::duration<double>(
-                        std::chrono::steady_clock::now() - t_ea0).count();
-                }
+                round_align_s += std::min(pipe_wall_s, align_only_wall_s);
+                round_filter_s = std::max(0.0, pipe_wall_s - std::min(pipe_wall_s, align_only_wall_s));
             }
             lsh_bar.add(1);
         }
@@ -1861,6 +1820,13 @@ void execute_single_pass(const SeqProvider& provider,
     const bool use_graph_set_cover = opts.enable_dynamic_graph_set_cover &&
                                      (prof.cluster_mode == ClusterMode::SetCover) &&
                                      (prof.cov_mode != CoverageMode::TargetShort);
+#ifdef YCLUST_HAS_CUDA
+    if (gpu_aligner != nullptr) {
+        static_cast<CudaBatchAligner*>(gpu_aligner)->set_criteria(
+            prof.similarity, prof.coverage, prof.cov_mode);
+        static_cast<CudaBatchAligner*>(gpu_aligner)->set_host_helper_threads(0);
+    }
+#endif
 
     uint64_t total_dp = 0;
     uint64_t fast_stars = 0;
@@ -2584,11 +2550,13 @@ PipelineStats ClusteringPipeline::run_end_to_end(
 
             ProgressBar bv_bar("BoundaryCheck", multi_hop_members.size(), opts.verbose && opts.show_progress);
             bv_bar.add(multi_hop_members.size() - verify_pairs.size());
+            bool gpu_screened = false;
 
 #ifdef YCLUST_HAS_CUDA
             // Step 2: Multi-GPU Wave Screen (accepts ~80-85% of multi-hop pairs in seconds with exact Gotoh SW,
             // leaving only GPU-rejected pairs for 100% lossless wide-band/off-diagonal CPU verification!)
             if (shared_gpu != nullptr && verify_pairs.size() >= 4096) {
+                gpu_screened = true;
                 auto* bv_gpu = static_cast<CudaBatchAligner*>(shared_gpu.get());
                 bv_gpu->set_criteria(target_prof.similarity, target_prof.coverage, target_prof.cov_mode);
                 constexpr size_t kBvWave = 2097152;
@@ -2692,7 +2660,20 @@ PipelineStats ClusteringPipeline::run_end_to_end(
                             const auto sw = align::banded_smith_waterman(
                                 v_m, v_fr, diag, target_prof.band_width,
                                 target_prof.similarity, target_prof.coverage, target_prof.cov_mode, arena);
-                            if (!sw.passed) {
+                            bool passed = sw.passed;
+                            if (!passed && !gpu_screened) {
+                                // Exact wide-band fallback matching GPU Step 2 (`d_hint = clamp((lm - lfr)/2)`, `bw = 64`):
+                                // eliminates off-diagonal / indel false-negative rejections in Pure-CPU BoundaryCheck!
+                                arena.rewind(sw_cp);
+                                const int32_t lm = static_cast<int32_t>(v_m.size());
+                                const int32_t lfr = static_cast<int32_t>(v_fr.size());
+                                const int32_t wide_diag = std::clamp((lm - lfr) / 2, -32767, 32767);
+                                const auto sw_wide = align::banded_smith_waterman(
+                                    v_m, v_fr, wide_diag, 64,
+                                    target_prof.similarity, target_prof.coverage, target_prof.cov_mode, arena);
+                                passed = sw_wide.passed;
+                            }
+                            if (!passed) {
                                 local_drifted.emplace_back(verify_pairs[c0 + k].fr, verify_pairs[c0 + k].m_id);
                             }
                         }

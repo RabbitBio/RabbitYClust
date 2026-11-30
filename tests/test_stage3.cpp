@@ -578,7 +578,7 @@ void test_set_cover_cluster_mode_star_consolidation() {
             }
         }
 
-        // Verify Pure-CPU vs Multi-GPU end-to-end equivalence & 100% Exact-SW purity!
+        // Verify Pure-CPU vs Multi-GPU end-to-end equivalence & 100% Exact-SW purity at BOTH s=0.70 and s=0.50!
         {
             yclust::PipelineOptions gopts = copts;
             gopts.use_gpu = true;
@@ -590,6 +590,36 @@ void test_set_cover_cluster_mode_star_consolidation() {
                 if (grep_out[i] != i) {
                     const auto sw = yclust::align::exact_smith_waterman(
                         cseqs[i], cseqs[grep_out[i]], 0.70f, 0.80f, yclust::CoverageMode::Bidirectional, arena);
+                    YCLUST_REQUIRE(sw.passed);
+                }
+            }
+
+            // Also verify 3-stage s=0.50 SetCover CPU == GPU parity (including multi-hop BoundaryCheck & LSH chord density)
+            yclust::PipelineOptions copts50 = copts;
+            copts50.similarity = 0.50f;
+            copts50.use_gpu = false;
+            std::vector<yclust::LocalSeqId> crep50;
+            const auto cst50 = yclust::ClusteringPipeline::run_end_to_end(cprov, copts50, crep50);
+
+            yclust::PipelineOptions gopts50 = copts50;
+            gopts50.use_gpu = true;
+            std::vector<yclust::LocalSeqId> grep50;
+            const auto gst50 = yclust::ClusteringPipeline::run_end_to_end(cprov, gopts50, grep50);
+
+            std::cout << "[Stage3] Cascade s=0.50 SetCover CPU=(" << cst50.total_clusters << ", max="
+                      << cst50.largest_cluster_size << ") vs GPU=(" << gst50.total_clusters << ", max="
+                      << gst50.largest_cluster_size << ")\n";
+            YCLUST_REQUIRE(gst50.total_clusters == cst50.total_clusters);
+            YCLUST_REQUIRE(gst50.largest_cluster_size == cst50.largest_cluster_size);
+            for (size_t i = 0; i < cseqs.size(); ++i) {
+                if (crep50[i] != i) {
+                    const auto sw = yclust::align::exact_smith_waterman(
+                        cseqs[i], cseqs[crep50[i]], 0.50f, 0.80f, yclust::CoverageMode::Bidirectional, arena);
+                    YCLUST_REQUIRE(sw.passed);
+                }
+                if (grep50[i] != i) {
+                    const auto sw = yclust::align::exact_smith_waterman(
+                        cseqs[i], cseqs[grep50[i]], 0.50f, 0.80f, yclust::CoverageMode::Bidirectional, arena);
                     YCLUST_REQUIRE(sw.passed);
                 }
             }

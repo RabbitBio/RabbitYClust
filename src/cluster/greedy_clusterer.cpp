@@ -1481,15 +1481,27 @@ void LocalGreedyClusterer::prepare_basin_graph(
     }
 
     if (!all_pending.empty()) {
+        auto pend_less = [](const PendingLocalTask& a, const PendingLocalTask& b) noexcept {
+            return (a.pair_key != b.pair_key) ? (a.pair_key < b.pair_key) : (a.q_slot < b.q_slot);
+        };
         if (nthreads > 1 && all_pending.size() >= 16384) {
             ips2ra::parallel::sort(
                 all_pending.begin(), all_pending.end(),
                 [](const PendingLocalTask& p) noexcept { return p.pair_key; }, nthreads);
+            // Stabilize any equal-`pair_key` bidirectional twin pairs `(u,v)` vs `(v,u)` deterministically by `q_slot`!
+            size_t s = 0;
+            while (s < all_pending.size()) {
+                size_t e = s + 1;
+                while (e < all_pending.size() && all_pending[e].pair_key == all_pending[s].pair_key) ++e;
+                if (e - s > 1) {
+                    std::sort(all_pending.begin() + static_cast<ptrdiff_t>(s),
+                              all_pending.begin() + static_cast<ptrdiff_t>(e),
+                              pend_less);
+                }
+                s = e;
+            }
         } else {
-            std::sort(all_pending.begin(), all_pending.end(),
-                      [](const PendingLocalTask& a, const PendingLocalTask& b) {
-                          return a.pair_key < b.pair_key;
-                      });
+            std::sort(all_pending.begin(), all_pending.end(), pend_less);
         }
         for (size_t k = 0; k < all_pending.size(); ++k) {
             if (k > 0 && all_pending[k].pair_key == all_pending[k - 1].pair_key) continue;
@@ -1522,6 +1534,29 @@ GreedyClusterStats LocalGreedyClusterer::finalize_basin_graph_set_cover(
     st.banded_alignments = state.local_dp_calls;
     const int nthreads = static_cast<int>(std::max<size_t>(1, threads));
 
+    auto subtree_mostly_fits = [&](const CentroidSubtreeMeta& mm, uint32_t len_m, uint32_t len_r,
+                                   uint64_t& out_ov, uint64_t& out_span) noexcept -> bool {
+        out_ov = 1;
+        out_span = 1;
+        if (mm.weight <= 1u || profile_.cov_mode != CoverageMode::Bidirectional || profile_.coverage <= 0.0f) {
+            return true;
+        }
+        if (pass_length_gate(mm.min_len, len_r, profile_.coverage, profile_.cov_mode) &&
+            pass_length_gate(mm.max_len, len_r, profile_.coverage, profile_.cov_mode)) {
+            return true;
+        }
+        const uint32_t r_lo = static_cast<uint32_t>(std::ceil(static_cast<float>(len_r) * profile_.coverage));
+        const uint32_t r_hi = static_cast<uint32_t>(static_cast<float>(len_r) / profile_.coverage);
+        const uint32_t sub_lo = std::min(mm.min_len, len_m);
+        const uint32_t sub_hi = std::max(mm.max_len, len_m);
+        const uint32_t ov_lo = std::max(sub_lo, r_lo);
+        const uint32_t ov_hi = std::min(sub_hi, r_hi);
+        if (ov_hi < ov_lo) return false;
+        out_span = static_cast<uint64_t>(sub_hi - sub_lo) + 1ULL;
+        out_ov   = static_cast<uint64_t>(ov_hi - ov_lo) + 1ULL;
+        return (out_ov * 4ULL >= out_span * 3ULL);
+    };
+
     auto edge_cov_gain = [&](uint32_t r, uint32_t m) noexcept -> int64_t {
         const uint32_t len_r = static_cast<uint32_t>(state.views[r].size());
         const uint32_t len_m = static_cast<uint32_t>(state.views[m].size());
@@ -1529,10 +1564,11 @@ GreedyClusterStats LocalGreedyClusterer::finalize_basin_graph_set_cover(
         if (subtree_meta_ == nullptr) return 1024LL;
         const auto& mm = subtree_meta_[state.ids[m]];
         const uint32_t wm = std::max<uint32_t>(1u, mm.weight);
-        if (wm == 1u ||
-            (pass_length_gate(mm.min_len, len_r, profile_.coverage, profile_.cov_mode) &&
-             pass_length_gate(mm.max_len, len_r, profile_.coverage, profile_.cov_mode))) {
-            return static_cast<int64_t>(wm) * 1024LL;
+        uint64_t ov = 1;
+        uint64_t span = 1;
+        if (subtree_mostly_fits(mm, len_m, len_r, ov, span)) {
+            return std::max<int64_t>(
+                1024LL, static_cast<int64_t>((static_cast<uint64_t>(wm) * 1024ULL * ov) / span));
         }
         return 1024LL;
     };
@@ -1734,7 +1770,7 @@ GreedyClusterStats LocalGreedyClusterer::finalize_basin_graph_set_cover(
                             const auto [u, kr] = extra_refs[k];
                             const size_t cp = l_arena.checkpoint();
                             const auto sw = align::banded_smith_waterman(
-                                state.views[u], state.views[kr], extra_tasks[k].diag_hint, profile_.band_width,
+                                state.views[u], state.views[kr], extra_tasks[k].diag_hint, extra_tasks[k].band_width,
                                 profile_.similarity, profile_.coverage, profile_.cov_mode, l_arena);
                             l_arena.rewind(cp);
                             if (sw.passed) passed_q[k] = pack_identity_q15(sw.identity);
@@ -1751,7 +1787,7 @@ GreedyClusterStats LocalGreedyClusterer::finalize_basin_graph_set_cover(
                         const auto [u, kr] = extra_refs[k];
                         const size_t cp = state.arena.checkpoint();
                         const auto sw = align::banded_smith_waterman(
-                            state.views[u], state.views[kr], extra_tasks[k].diag_hint, profile_.band_width,
+                            state.views[u], state.views[kr], extra_tasks[k].diag_hint, extra_tasks[k].band_width,
                             profile_.similarity, profile_.coverage, profile_.cov_mode, state.arena);
                         state.arena.rewind(cp);
                         if (sw.passed) {
@@ -1800,9 +1836,9 @@ GreedyClusterStats LocalGreedyClusterer::finalize_basin_graph_set_cover(
                 int safe = 1;
                 if (subtree_meta_ != nullptr) {
                     const auto& mu = subtree_meta_[state.ids[u]];
-                    if (mu.weight > 1u &&
-                        (!pass_length_gate(mu.min_len, len_r, profile_.coverage, profile_.cov_mode) ||
-                         !pass_length_gate(mu.max_len, len_r, profile_.coverage, profile_.cov_mode))) {
+                    uint64_t ov = 1;
+                    uint64_t span = 1;
+                    if (!subtree_mostly_fits(mu, len_u, len_r, ov, span)) {
                         safe = 0;
                     }
                 }
