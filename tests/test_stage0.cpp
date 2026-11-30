@@ -182,7 +182,39 @@ void test_profiles_and_exact_sw() {
         YCLUST_REQUIRE(gres[2].matches == res_near.matches);
         YCLUST_REQUIRE(gres[2].aligned_cols == res_near.aligned_cols);
         YCLUST_REQUIRE(!gres[3].passed);
-        std::cout << "[Stage0-CUDA] Verified exact bit-for-bit parity on " << gpu.backend_name() << "!\n";
+
+        // Verify `< 0.80` 2-Tier Adaptive Band Escalation parity (`48-aa` internal insertion > `bw=36`!):
+        static constexpr const char* kAA20 = "ACDEFGHIKLMNPQRSTVWY";
+        std::string base360;
+        base360.reserve(360);
+        uint64_t rng = 0x9E3779B97F4A7C15ULL;
+        for (int i = 0; i < 360; ++i) {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            base360.push_back(kAA20[rng % 20]);
+        }
+        std::string ins408 = base360.substr(0, 180) +
+                             "GSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGS" +  // +48 aa > bw=36
+                             base360.substr(180);
+        std::vector<std::string> esc_seqs = {ins408, base360};
+        CudaBatchAligner gpu70(esc_seqs, 0.70f, 0.80f, CoverageMode::Bidirectional);
+        AlignPairTask esc_tasks[2] = {AlignPairTask{0, 1, 0, 36}, AlignPairTask{0, 1, 0, 128}};
+        AlignPairResult esc_gres[2]{};
+        gpu70.align_batch(esc_tasks, esc_gres, 2);
+        const auto esc_cres = align::banded_smith_waterman(
+            ins408, base360, 0, 36, 0.70f, 0.80f, CoverageMode::Bidirectional, arena);
+        const auto dir_cres = align::banded_smith_waterman(
+            ins408, base360, 0, 128, 0.70f, 0.80f, CoverageMode::Bidirectional, arena);
+        YCLUST_REQUIRE(esc_cres.passed && esc_cres.escalated);
+        YCLUST_REQUIRE(esc_gres[0].passed == esc_cres.passed && esc_gres[0].escalated);
+        YCLUST_REQUIRE(esc_gres[0].score == esc_cres.score);
+        YCLUST_REQUIRE(esc_gres[0].matches == esc_cres.matches);
+        YCLUST_REQUIRE(esc_gres[1].passed == dir_cres.passed && !esc_gres[1].escalated);
+        YCLUST_REQUIRE(esc_gres[1].score == dir_cres.score);
+        YCLUST_REQUIRE(esc_gres[1].matches == dir_cres.matches);
+        std::cout << "[Stage0-CUDA] Verified exact bit-for-bit parity (incl. <0.80 wide-band escalation) on "
+                  << gpu.backend_name() << "!\n";
     }
 #endif
 }
@@ -233,6 +265,52 @@ void test_aastore_roundtrip() {
         YCLUST_REQUIRE(sres[0].passed && sres[0].matches == 20);
         YCLUST_REQUIRE(!sres[1].passed);
         YCLUST_REQUIRE(sres[2].passed && sres[2].matches == 33);
+
+        // Also verify `< 0.80` wide-band escalation in `CUDA-Streaming` mode:
+        const fs::path esc_fa = fs::temp_directory_path() / "yclust_stage0_esc.fa";
+        const fs::path esc_db = fs::temp_directory_path() / "yclust_stage0_esc.aastore";
+        fs::remove_all(esc_db);
+        static constexpr const char* kAA20 = "ACDEFGHIKLMNPQRSTVWY";
+        std::string b360;
+        b360.reserve(360);
+        uint64_t rng = 0x9E3779B97F4A7C15ULL;
+        for (int i = 0; i < 360; ++i) {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            b360.push_back(kAA20[rng % 20]);
+        }
+        const std::string i408 = b360.substr(0, 180) +
+                                 "GSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGS" +
+                                 b360.substr(180);
+        {
+            std::ofstream ofs(esc_fa);
+            ofs << ">s0\n" << i408 << "\n>s1\n" << b360 << "\n";
+        }
+        aastore::build_fasta(esc_fa, esc_db, bopts);
+        yclust::SeqProvider eprov(esc_db, yclust::SeqProviderOptions{4 * 1024 * 1024, 1, false});
+        yclust::CudaBatchAligner sgpu70(
+            eprov, 0.70f, 0.80f, yclust::CoverageMode::Bidirectional, 0, /*force_streaming=*/true);
+        yclust::AlignPairTask et[2] = {yclust::AlignPairTask{0, 1, 0, 36}, yclust::AlignPairTask{0, 1, 0, 128}};
+        yclust::AlignPairResult er[2]{};
+        sgpu70.align_batch(et, er, 2);
+        yclust::ScratchArena earena(2 * 1024 * 1024);
+        const auto esc_cres = yclust::align::banded_smith_waterman(
+            i408, b360, 0, 36, 0.70f, 0.80f, yclust::CoverageMode::Bidirectional, earena);
+        const auto dir_cres = yclust::align::banded_smith_waterman(
+            i408, b360, 0, 128, 0.70f, 0.80f, yclust::CoverageMode::Bidirectional, earena);
+        YCLUST_REQUIRE(esc_cres.passed && esc_cres.escalated);
+        YCLUST_REQUIRE(er[0].passed == esc_cres.passed && er[0].escalated);
+        YCLUST_REQUIRE(er[0].score == esc_cres.score);
+        YCLUST_REQUIRE(er[0].matches == esc_cres.matches);
+        YCLUST_REQUIRE(er[0].aligned_cols == esc_cres.aligned_cols);
+        YCLUST_REQUIRE(er[1].passed == dir_cres.passed && !er[1].escalated);
+        YCLUST_REQUIRE(er[1].score == dir_cres.score);
+        YCLUST_REQUIRE(er[1].matches == dir_cres.matches);
+        std::cout << "[Stage0-CUDA-Streaming] Verified exact bit-for-bit parity (matches="
+                  << er[0].matches << ", score=" << er[0].score << ")!\n";
+        fs::remove(esc_fa);
+        fs::remove_all(esc_db);
     }
 #endif
 

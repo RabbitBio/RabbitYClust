@@ -873,23 +873,29 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
                 }
                 gpu_aligner->align_batch(tile_tasks.data(), tile_results.data(), total_tile_dp);
 
-                // Resolve highest-priority passing candidate (with wide-band CPU escalation parity for >32-aa indels!)
-                #pragma omp parallel num_threads(nthreads)
-                {
-                    ScratchArena esc_arena(1024ULL * 1024);
-                    #pragma omp for schedule(dynamic, 32)
-                    for (size_t k = 0; k < tile_n; ++k) {
-                        const uint8_t cnt = tile_pending_cnt[k];
-                        if (cnt == 0 || proposed_hit[k] != UINT32_MAX) continue;
-                        const uint32_t off = tile_task_off[k];
-                        const PendingSlideCand* pc = &tile_pending[k * kMaxCandsPerQuery];
-                        const std::string_view vq = rep_views[b_start + k];
-                        for (uint8_t ci = 0; ci < cnt; ++ci) {
-                            const auto& gr = tile_results[off + ci];
-                            if (gr.passed) {
-                                proposed_hit[k] = pc[ci].cand_slot;
-                                break;
-                            }
+                // Resolve highest-priority passing candidate (with GPU/CPU wide-band parity for un-escalated >32-aa indels!)
+                struct SlideWideRetry {
+                    uint32_t k;
+                    uint8_t ci;
+                    uint32_t cand_slot;
+                };
+                std::vector<SlideWideRetry> wide_retries;
+                std::vector<AlignPairTask> wide_tasks;
+
+                for (size_t k = 0; k < tile_n; ++k) {
+                    const uint8_t cnt = tile_pending_cnt[k];
+                    if (cnt == 0 || proposed_hit[k] != UINT32_MAX) continue;
+                    const uint32_t off = tile_task_off[k];
+                    const PendingSlideCand* pc = &tile_pending[k * kMaxCandsPerQuery];
+                    const std::string_view vq = rep_views[b_start + k];
+                    const LocalSeqId qid = reps[b_start + k];
+                    for (uint8_t ci = 0; ci < cnt; ++ci) {
+                        const auto& gr = tile_results[off + ci];
+                        if (gr.passed) {
+                            proposed_hit[k] = pc[ci].cand_slot;
+                            break;
+                        }
+                        if (!gr.escalated && prof.similarity < 0.80f && prof.band_width < 96) {
                             const std::string_view vt = rep_views[pc[ci].cand_slot];
                             const uint32_t req_q = static_cast<uint32_t>(
                                 static_cast<float>(vq.size()) * prof.coverage - 1e-3f);
@@ -898,19 +904,49 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
                             const bool span_clipped =
                                 (gr.q_aligned_span < req_q || gr.t_aligned_span < req_t) &&
                                 (static_cast<uint32_t>(gr.q_aligned_span) * 3u >= req_q);
-                            if (prof.similarity < 0.80f && prof.band_width < 96 &&
-                                span_clipped && gr.identity >= prof.similarity * 0.94f) {
-                                esc_arena.reset();
+                            if (span_clipped && gr.identity >= prof.similarity * 0.94f) {
                                 const uint16_t bw_wide = static_cast<uint16_t>(std::min<size_t>(
                                     192, std::max<size_t>(96, std::max(vq.size(), vt.size()) / 4)));
-                                const auto sw_w = align::banded_smith_waterman(
-                                    vq, vt, pc[ci].diag, bw_wide,
-                                    prof.similarity, prof.coverage, prof.cov_mode, esc_arena);
-                                if (sw_w.passed) {
-                                    proposed_hit[k] = pc[ci].cand_slot;
-                                    break;
-                                }
+                                wide_retries.push_back(SlideWideRetry{
+                                    static_cast<uint32_t>(k), ci, pc[ci].cand_slot});
+                                wide_tasks.push_back(AlignPairTask{
+                                    qid, reps[pc[ci].cand_slot],
+                                    static_cast<int16_t>(std::clamp(pc[ci].diag, -32767, 32767)),
+                                    bw_wide});
                             }
+                        }
+                    }
+                }
+
+                if (!wide_tasks.empty()) {
+                    std::vector<AlignPairResult> wide_results(wide_tasks.size());
+                    if (wide_tasks.size() >= 64) {
+                        gpu_aligner->align_batch(wide_tasks.data(), wide_results.data(), wide_tasks.size());
+                    } else {
+                        #pragma omp parallel num_threads(nthreads)
+                        {
+                            ScratchArena esc_arena(1024ULL * 1024);
+                            #pragma omp for schedule(dynamic, 4)
+                            for (size_t wi = 0; wi < wide_tasks.size(); ++wi) {
+                                esc_arena.reset();
+                                const auto& wr = wide_retries[wi];
+                                const auto& wt = wide_tasks[wi];
+                                wide_results[wi] = align::banded_smith_waterman(
+                                    rep_views[b_start + wr.k], rep_views[wr.cand_slot],
+                                    wt.diag_hint, wt.band_width,
+                                    prof.similarity, prof.coverage, prof.cov_mode, esc_arena);
+                            }
+                        }
+                    }
+                    // `wide_retries` is strictly ordered by `(k, ci)` ascending, and only contains `ci` before any
+                    // narrow-band hit on `k`, so the first passing `wi` for each `k` strictly outranks `proposed_hit[k]`!
+                    uint32_t resolved_k = UINT32_MAX;
+                    for (size_t wi = 0; wi < wide_retries.size(); ++wi) {
+                        const auto& wr = wide_retries[wi];
+                        if (wr.k == resolved_k) continue;
+                        if (wide_results[wi].passed) {
+                            proposed_hit[wr.k] = wr.cand_slot;
+                            resolved_k = wr.k;
                         }
                     }
                 }
@@ -945,25 +981,26 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
                                 proposed_hit[k] = pc[ci].cand_slot;
                                 break;
                             }
-                            const uint32_t req_q = static_cast<uint32_t>(
-                                static_cast<float>(vq.size()) * prof.coverage - 1e-3f);
-                            const uint32_t req_t = static_cast<uint32_t>(
-                                static_cast<float>(vt.size()) * prof.coverage - 1e-3f);
-                            const bool span_clipped =
-                                (sw.q_aligned_span < req_q || sw.t_aligned_span < req_t) &&
-                                (static_cast<uint32_t>(sw.q_aligned_span) * 3u >= req_q);
-                            if (prof.similarity < 0.80f && prof.band_width < 96 &&
-                                span_clipped && sw.identity >= prof.similarity * 0.94f) {
-                                const size_t cpw = th_sws.arena.checkpoint();
-                                const uint16_t bw_wide = static_cast<uint16_t>(std::min<size_t>(
-                                    192, std::max<size_t>(96, std::max(vq.size(), vt.size()) / 4)));
-                                const auto sw_w = align::banded_smith_waterman(
-                                    vq, vt, pc[ci].diag, bw_wide,
-                                    prof.similarity, prof.coverage, prof.cov_mode, th_sws.arena);
-                                th_sws.arena.rewind(cpw);
-                                if (sw_w.passed) {
-                                    proposed_hit[k] = pc[ci].cand_slot;
-                                    break;
+                            if (!sw.escalated && prof.similarity < 0.80f && prof.band_width < 96) {
+                                const uint32_t req_q = static_cast<uint32_t>(
+                                    static_cast<float>(vq.size()) * prof.coverage - 1e-3f);
+                                const uint32_t req_t = static_cast<uint32_t>(
+                                    static_cast<float>(vt.size()) * prof.coverage - 1e-3f);
+                                const bool span_clipped =
+                                    (sw.q_aligned_span < req_q || sw.t_aligned_span < req_t) &&
+                                    (static_cast<uint32_t>(sw.q_aligned_span) * 3u >= req_q);
+                                if (span_clipped && sw.identity >= prof.similarity * 0.94f) {
+                                    const size_t cpw = th_sws.arena.checkpoint();
+                                    const uint16_t bw_wide = static_cast<uint16_t>(std::min<size_t>(
+                                        192, std::max<size_t>(96, std::max(vq.size(), vt.size()) / 4)));
+                                    const auto sw_w = align::banded_smith_waterman(
+                                        vq, vt, pc[ci].diag, bw_wide,
+                                        prof.similarity, prof.coverage, prof.cov_mode, th_sws.arena);
+                                    th_sws.arena.rewind(cpw);
+                                    if (sw_w.passed) {
+                                        proposed_hit[k] = pc[ci].cand_slot;
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -1117,7 +1154,9 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
                 }
             }
 
+            bool gpu_checked = false;
             if (gpu_aligner != nullptr && cpu_check.size() >= 256) {
+                gpu_checked = true;
                 std::vector<AlignPairTask> th_tasks(cpu_check.size());
                 std::vector<AlignPairResult> th_res(cpu_check.size());
                 #pragma omp parallel for schedule(static) num_threads(nthreads)
@@ -1160,7 +1199,7 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
                         std::string_view pviews[2];
                         provider.fetch_into_arena(pair_ids, 2, arena, pviews, id_sc, false);
                         bool ok = verify_pair_fast(pviews[0], pviews[1], align::kUnknownDiagHint, 4, arena);
-                        if (!ok && gpu_aligner == nullptr && !prof.fast_mode) {
+                        if (!ok && !gpu_checked && !prof.fast_mode) {
                             const size_t cp = arena.checkpoint();
                             const int32_t wide_diag = std::clamp(
                                 (static_cast<int32_t>(lm) - static_cast<int32_t>(lnr)) / 2, -32767, 32767);
@@ -1768,11 +1807,10 @@ void execute_single_pass(const SeqProvider& provider,
                 }
 #endif
                 const size_t num_waves =
-                    (gpu_is_streaming || prof.fast_mode)
+                    (prof.fast_mode || sub_n < 5000000ULL || nb < 32768 ||
+                     prof.similarity >= 0.85f || sub_n >= 50000000ULL)
                         ? 1
-                        : ((sub_n < 5000000ULL || nb < 32768 || prof.similarity >= 0.85f)
-                               ? 1
-                               : ((sub_n >= 50000000ULL) ? 8 : 4));
+                        : 4;
                 const bool async_gpu_double_buf = (gpu_aligner != nullptr && num_waves > 1 && !gpu_is_streaming);
                 const int filter_threads =
                     (async_gpu_double_buf && nthreads > 12) ? (nthreads - 6) : nthreads;
@@ -1794,10 +1832,10 @@ void execute_single_pass(const SeqProvider& provider,
                 auto apply_deterministic_unions = [&](std::vector<VerifiedEdge>& edges) {
                     if (edges.empty()) return;
 
-                    // Ultra-scale fast path (`>= 1M` accepted edges, e.g. 286M ungapped edges in 707M Round 0):
+                    // Ultra-scale fast path (`>= 8M` accepted edges on `>= 50M` datasets, e.g. 286M ungapped edges in 707M Round 0):
                     // O(E) parallel 16-bucket `|len(u) - len(v)|` counting scatter + 64-core wait-free parallel `unite_sub`,
                     // avoiding multi-GiB secondary full-sort allocations and single-thread union bottlenecks!
-                    if (edges.size() >= 1000000ULL && nthreads > 1) {
+                    if (sub_n >= 50000000ULL && edges.size() >= 8000000ULL && nthreads > 1) {
                         constexpr size_t kDeltaBins = 16;
                         auto delta_bin16 = [](uint32_t d) noexcept -> size_t {
                             if (d < 4u) return static_cast<size_t>(d);
@@ -2159,7 +2197,7 @@ void execute_single_pass(const SeqProvider& provider,
                     for (const auto& v : thread_ungapped) wave_ungapped_cnt += v.size();
                     if (wave_ungapped_cnt > 0) {
                         std::vector<VerifiedEdge> all_ungapped;
-                        if (wave_ungapped_cnt >= 1000000ULL && filter_threads > 1) {
+                        if (sub_n >= 50000000ULL && wave_ungapped_cnt >= 8000000ULL && filter_threads > 1) {
                             // Parallel prefix-sum scatter directly into 16-bucket parallel `apply_deterministic_unions`
                             // (eliminates redundant primary full-sort on 286M Round-0 ungapped edges!)
                             std::vector<size_t> ug_off(static_cast<size_t>(filter_threads + 1), 0);

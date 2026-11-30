@@ -27,6 +27,7 @@ struct AlignPairResult {
     uint16_t q_aligned_span = 0;
     uint16_t t_aligned_span = 0;
     bool passed = false;
+    bool escalated = false;      // True if already evaluated with wide band (`bw >= 96`)
 };
 
 enum class AlignerBackendKind : uint8_t {

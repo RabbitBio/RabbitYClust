@@ -549,6 +549,16 @@ void test_set_cover_cluster_mode_star_consolidation() {
         cseqs.push_back(bridge285);
         cseqs.push_back(tail232);
 
+        // Second family with `46-aa` internal insertions (`> bw=36`), explicitly exercising `< 0.80`
+        // wide-band escalation parity between Pure-CPU and Multi-GPU across LSH + FinalCluster!
+        const std::string indel360 = random_protein(360, rng);
+        cseqs.push_back(indel360);
+        for (int i = 0; i < 8; ++i) {
+            const std::string m = evolve_homolog(indel360, 0.12, rng);
+            const std::string loop46 = random_protein(46, rng);
+            cseqs.push_back(m.substr(0, 180) + loop46 + m.substr(180));  // 406 aa (+46 internal indel)
+        }
+
         {
             std::ofstream ofs(tmp_fa);
             for (size_t i = 0; i < cseqs.size(); ++i) {
@@ -587,6 +597,7 @@ void test_set_cover_cluster_mode_star_consolidation() {
             const auto gst = yclust::ClusteringPipeline::run_end_to_end(cprov, gopts, grep_out);
             YCLUST_REQUIRE(gst.total_clusters == cst.total_clusters);
             YCLUST_REQUIRE(gst.largest_cluster_size == cst.largest_cluster_size);
+            YCLUST_REQUIRE(grep_out == crep);
             for (size_t i = 0; i < cseqs.size(); ++i) {
                 if (grep_out[i] != i) {
                     const auto sw = yclust::align::exact_smith_waterman(
@@ -612,6 +623,7 @@ void test_set_cover_cluster_mode_star_consolidation() {
                       << gst50.largest_cluster_size << ")\n";
             YCLUST_REQUIRE(gst50.total_clusters == cst50.total_clusters);
             YCLUST_REQUIRE(gst50.largest_cluster_size == cst50.largest_cluster_size);
+            YCLUST_REQUIRE(grep50 == crep50);
             for (size_t i = 0; i < cseqs.size(); ++i) {
                 if (crep50[i] != i) {
                     const auto sw = yclust::align::exact_smith_waterman(

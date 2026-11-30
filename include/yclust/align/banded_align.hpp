@@ -374,8 +374,10 @@ inline AlignPairResult banded_smith_waterman(std::string_view query,
         static_cast<uint32_t>(res.q_aligned_span) * 3u >= min_req_cols) {
         const uint16_t bw_wide = static_cast<uint16_t>(
             std::min<int32_t>(192, std::max<int32_t>(96, std::max(qlen, tlen) / 4)));
-        return banded_smith_waterman(
+        auto esc_res = banded_smith_waterman(
             query, target, center_diag, bw_wide, min_similarity, min_coverage, cov_mode, arena);
+        esc_res.escalated = true;
+        return esc_res;
     }
 
     return res;
