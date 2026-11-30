@@ -36,6 +36,7 @@ inline void check_cuda(cudaError_t err, const char* expr) {
 
 constexpr int32_t kGpuNegInf = -100000000;
 constexpr uint32_t kMaxGpuBandHalfWidth = 64;             // Supports band_width up to 64 (width 129)
+constexpr uint32_t kMaxGpuBandedLen = 32767;              // Banded register kernel fits uint16_t GpuCellMeta & int16_t diag
 constexpr uint32_t kMaxGpuUnbandedLen = 4096;             // Sequences > 4096 aa in unbanded mode fallback to CPU
 constexpr uint32_t kPersistentExactThreads = 16384;       // 16384 concurrent unbanded SW workers per GPU
 constexpr size_t kMaxResidentVramBytes = 12ULL * 1024 * 1024 * 1024;  // Switch to streaming above 12 GiB
@@ -133,8 +134,8 @@ __global__ void kernel_banded_sw(const uint8_t* __restrict__ d_enc,
     const uint32_t tid = task.target_id;
     const int32_t qlen = static_cast<int32_t>(d_lengths[qid]);
     const int32_t tlen = static_cast<int32_t>(d_lengths[tid]);
-    if (qlen > static_cast<int32_t>(kMaxGpuUnbandedLen) ||
-        tlen > static_cast<int32_t>(kMaxGpuUnbandedLen)) {
+    if (qlen > static_cast<int32_t>(kMaxGpuBandedLen) ||
+        tlen > static_cast<int32_t>(kMaxGpuBandedLen)) {
         return;
     }
 
@@ -540,6 +541,9 @@ struct CudaBatchAligner::GpuContext {
     std::vector<uint32_t> sorted_order;
     std::vector<AlignPairTask> sorted_tasks;
     std::vector<AlignPairResult> sorted_results;
+    std::vector<uint32_t> id_hash_keys;
+    std::vector<uint32_t> id_hash_vals;
+    size_t id_hash_mask = 0;
 
     ~GpuContext() {
         cudaSetDevice(device_id);
@@ -736,7 +740,7 @@ void CudaBatchAligner::align_batch_streaming(const AlignPairTask* tasks,
                                              size_t count) {
     if (count == 0 || provider_ == nullptr) return;
 
-    constexpr size_t kTasksPerGpuWave = 2097152;
+    constexpr size_t kTasksPerGpuWave = 524288;
     const int active_gpus = (count < 4096) ? 1 : num_gpus_;
     const size_t wave_stride = kTasksPerGpuWave * static_cast<size_t>(active_gpus);
     const auto& mat = blosum62_matrix();
@@ -771,8 +775,9 @@ void CudaBatchAligner::align_batch_streaming(const AlignPairTask* tasks,
                             const AlignPairTask& t = tasks[s_begin + k];
                             const uint32_t qlen = provider_->length(t.query_id);
                             const uint32_t tlen = provider_->length(t.target_id);
-                            const bool len_ok = (qlen <= kMaxGpuUnbandedLen && tlen <= kMaxGpuUnbandedLen);
-                            const bool gpu_ok = len_ok && ((t.band_width == 0) || (t.band_width <= kMaxGpuBandHalfWidth));
+                            const uint32_t max_len = (t.band_width == 0) ? kMaxGpuUnbandedLen : kMaxGpuBandedLen;
+                            const bool gpu_ok = (qlen <= max_len && tlen <= max_len) &&
+                                                ((t.band_width == 0) || (t.band_width <= kMaxGpuBandHalfWidth));
                             if (gpu_ok) {
                                 ctx.wave_ids.push_back(t.query_id);
                                 ctx.wave_ids.push_back(t.target_id);
@@ -792,6 +797,20 @@ void CudaBatchAligner::align_batch_streaming(const AlignPairTask* tasks,
                             cur_off += len;
                         }
                         ctx.h_enc.resize(static_cast<size_t>(cur_off));
+
+                        // Build L3-resident O(1) open-addressing hash map (<= 2M slots for 512K tasks)
+                        size_t hcap = 4096;
+                        while (hcap < u_cnt * 2 + 16) hcap <<= 1;
+                        ctx.id_hash_mask = hcap - 1;
+                        ctx.id_hash_keys.assign(hcap, UINT32_MAX);
+                        ctx.id_hash_vals.resize(hcap);
+                        for (size_t u = 0; u < u_cnt; ++u) {
+                            const uint32_t gid = ctx.wave_ids[u];
+                            size_t sl = ((static_cast<uint64_t>(gid) * 11400714819323198485ULL) >> 32) & ctx.id_hash_mask;
+                            while (ctx.id_hash_keys[sl] != UINT32_MAX) sl = (sl + 1) & ctx.id_hash_mask;
+                            ctx.id_hash_keys[sl] = gid;
+                            ctx.id_hash_vals[sl] = static_cast<uint32_t>(u);
+                        }
                     }
                 });
             }
@@ -885,23 +904,30 @@ void CudaBatchAligner::align_batch_streaming(const AlignPairTask* tasks,
                         if (rc >= num_rc) break;
                         const size_t p_lo = rc * kRemapChunk;
                         const size_t p_hi = std::min<size_t>(s_n, p_lo + kRemapChunk);
+                        const size_t hmask = ctx.id_hash_mask;
+                        const uint32_t* __restrict__ hkeys = ctx.id_hash_keys.data();
+                        const uint32_t* __restrict__ hvals = ctx.id_hash_vals.data();
+                        auto lookup_local = [&](uint32_t gid) noexcept -> uint32_t {
+                            size_t sl = ((static_cast<uint64_t>(gid) * 11400714819323198485ULL) >> 32) & hmask;
+                            while (hkeys[sl] != gid) sl = (sl + 1) & hmask;
+                            return hvals[sl];
+                        };
                         for (size_t pos = p_lo; pos < p_hi; ++pos) {
                             const size_t k = ctx.sorted_order[pos];
                             AlignPairTask t = tasks[s_begin + k];
                             const uint32_t qlen = provider_->length(t.query_id);
                             const uint32_t tlen = provider_->length(t.target_id);
-                            const bool len_ok = (qlen <= kMaxGpuUnbandedLen && tlen <= kMaxGpuUnbandedLen);
-                            const bool gpu_ok = len_ok && ((t.band_width == 0) || (t.band_width <= kMaxGpuBandHalfWidth));
+                            const uint32_t max_len = (t.band_width == 0) ? kMaxGpuUnbandedLen : kMaxGpuBandedLen;
+                            const bool gpu_ok = (qlen <= max_len && tlen <= max_len) &&
+                                                ((t.band_width == 0) || (t.band_width <= kMaxGpuBandHalfWidth));
                             if (!gpu_ok) {
                                 t.band_width = kMaxGpuBandHalfWidth + 1;
                                 ctx.remapped_tasks[pos] = t;
                                 loc_fb.push_back(s_begin + k);
                                 continue;
                             }
-                            t.query_id = static_cast<uint32_t>(
-                                std::lower_bound(ctx.wave_ids.begin(), ctx.wave_ids.end(), t.query_id) - ctx.wave_ids.begin());
-                            t.target_id = static_cast<uint32_t>(
-                                std::lower_bound(ctx.wave_ids.begin(), ctx.wave_ids.end(), t.target_id) - ctx.wave_ids.begin());
+                            t.query_id = lookup_local(t.query_id);
+                            t.target_id = lookup_local(t.target_id);
                             ctx.remapped_tasks[pos] = t;
                             if (t.band_width == 0) {
                                 loc_unbanded.push_back(static_cast<uint32_t>(pos));
@@ -1140,14 +1166,14 @@ void CudaBatchAligner::align_batch(const AlignPairTask* tasks,
                         const AlignPairTask& t = ctx.sorted_tasks[pos];
                         const uint32_t qlen = host_lengths_[t.query_id];
                         const uint32_t tlen = host_lengths_[t.target_id];
-                        const bool len_ok = (qlen <= kMaxGpuUnbandedLen && tlen <= kMaxGpuUnbandedLen);
                         if (t.band_width == 0) {
-                            if (len_ok) {
+                            if (qlen <= kMaxGpuUnbandedLen && tlen <= kMaxGpuUnbandedLen) {
                                 unbanded_local.push_back(static_cast<uint32_t>(pos));
                             } else {
                                 local_cpu_fallbacks.push_back(chunk_begin + ctx.sorted_order[pos]);
                             }
-                        } else if (len_ok && t.band_width <= kMaxGpuBandHalfWidth) {
+                        } else if (qlen <= kMaxGpuBandedLen && tlen <= kMaxGpuBandedLen &&
+                                   t.band_width <= kMaxGpuBandHalfWidth) {
                             has_banded = true;
                             if (t.band_width > max_bw) max_bw = t.band_width;
                         } else {

@@ -1720,9 +1720,11 @@ void execute_single_pass(const SeqProvider& provider,
                 }
 #endif
                 const size_t num_waves =
-                    (sub_n >= 50000000ULL && nb >= 32768)
-                        ? 8
-                        : ((sub_n < 5000000ULL || nb < 32768 || prof.similarity >= 0.85f) ? 1 : 4);
+                    gpu_is_streaming
+                        ? 1
+                        : ((sub_n < 5000000ULL || nb < 32768 || prof.similarity >= 0.85f)
+                               ? 1
+                               : ((sub_n >= 50000000ULL) ? 8 : 4));
                 const bool async_gpu_double_buf = (gpu_aligner != nullptr && num_waves > 1 && !gpu_is_streaming);
                 const int filter_threads =
                     (async_gpu_double_buf && nthreads > 12) ? (nthreads - 6) : nthreads;
