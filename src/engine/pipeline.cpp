@@ -1713,16 +1713,23 @@ void execute_single_pass(const SeqProvider& provider,
                 //   query reuse & eliminating stragglers) WITHOUT non-deterministic intra-wave `ru == rv` short-circuits,
                 //   guaranteeing identical homology basin chord density for FinalCluster Dynamic Set-Cover!
                 const size_t nb = collision_buckets.size();
+                bool gpu_is_streaming = false;
+#ifdef YCLUST_HAS_CUDA
+                if (gpu_aligner != nullptr) {
+                    gpu_is_streaming = static_cast<CudaBatchAligner*>(gpu_aligner)->is_streaming();
+                }
+#endif
                 const size_t num_waves =
-                    (sub_n < 5000000ULL || nb < 32768 || prof.similarity >= 0.85f)
-                        ? 1
-                        : ((sub_n >= 50000000ULL) ? 8 : 4);
+                    (sub_n >= 50000000ULL && nb >= 32768)
+                        ? 8
+                        : ((sub_n < 5000000ULL || nb < 32768 || prof.similarity >= 0.85f) ? 1 : 4);
+                const bool async_gpu_double_buf = (gpu_aligner != nullptr && num_waves > 1 && !gpu_is_streaming);
                 const int filter_threads =
-                    (gpu_aligner != nullptr && num_waves > 1 && nthreads > 12) ? (nthreads - 6) : nthreads;
+                    (async_gpu_double_buf && nthreads > 12) ? (nthreads - 6) : nthreads;
 #ifdef YCLUST_HAS_CUDA
                 if (gpu_aligner != nullptr) {
                     static_cast<CudaBatchAligner*>(gpu_aligner)->set_host_helper_threads(
-                        (num_waves > 1) ? 8 : 0);
+                        async_gpu_double_buf ? 8 : 0);
                 }
 #endif
                 struct WaveBuf {
@@ -2051,7 +2058,7 @@ void execute_single_pass(const SeqProvider& provider,
                     if (!cur_buf.tasks.empty()) {
                         if (gpu_aligner != nullptr) {
                             cur_buf.results.resize(cur_buf.tasks.size());
-                            if (w + 1 < num_waves) {
+                            if (async_gpu_double_buf && (w + 1 < num_waves)) {
                                 WaveBuf* wbp = &cur_buf;
                                 bg_wb = wbp;
                                 bg_gpu_thread = std::thread([gpu_aligner, wbp]() {
