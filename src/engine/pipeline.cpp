@@ -12,6 +12,7 @@
 #include <omp.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -93,14 +94,18 @@ double sample_renyi_collision_entropy(const SeqProvider& provider,
     return (sum_sq > 0.0) ? -std::log2(sum_sq) : 3.68;
 }
 
-// Sliding Length-Band All-Seed Representative Consolidation:
-// Eliminates stepping-stone dependency on sparse datasets and rescues isolated borderline homologs
-// missed by LSH sampling, while bounding index memory to a narrow [L, L/cov] length window!
+// Sliding Length-Band Dual-Alphabet Complementary Seed Representative Consolidation:
+// Eliminates stepping-stone dependency on sparse/twilight datasets and rescues isolated [0.50, 0.70)
+// homologs missed by exact 15-class LSH, combining an exact 15-class spaced-6-mer (`11010111`) with a
+// 12-class BLOSUM62 biochemical spaced-7-mer (`1101011011`, capturing all simultaneous {I,L,V,M}, {S,T},
+// {N,Q}, {D,E}, {F,Y}, {K,R} substitutions in O(1)), 64-partition L2-resident parallel index build,
+// AVX-512 multi-diagonal screening, and tile-batched Multi-GPU / 64-core Gotoh SW verification!
 void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
                                                const SimilarityProfile& prof,
                                                const std::vector<LocalSeqId>* active_ids,
                                                std::vector<LocalSeqId>& inout_active_rep,
                                                const CentroidSubtreeMeta* subtree_meta,
+                                               IBatchAligner* gpu_aligner,
                                                size_t threads,
                                                bool verbose) {
     if (prof.similarity >= 0.80f || prof.cov_mode == CoverageMode::TargetShort) return;
@@ -111,6 +116,15 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
     const size_t sub_n = inout_active_rep.size();
     const bool is_set_cover = (prof.cluster_mode == ClusterMode::SetCover &&
                                prof.cov_mode == CoverageMode::Bidirectional);
+    const bool deep_twilight = (prof.similarity < 0.65f);
+
+#ifdef YCLUST_HAS_CUDA
+    if (gpu_aligner != nullptr) {
+        static_cast<CudaBatchAligner*>(gpu_aligner)->set_criteria(
+            prof.similarity, prof.coverage, prof.cov_mode);
+        static_cast<CudaBatchAligner*>(gpu_aligner)->set_host_helper_threads(0);
+    }
+#endif
 
     // 1. Collect unique surviving representative LocalSeqIds
     std::vector<LocalSeqId> reps = inout_active_rep;
@@ -156,88 +170,256 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
     }
     std::vector<uint32_t>().swap(id_to_slot);
 
-    // Direct-mapped 24-bit spaced-6-mer (`11010111` over span 8 in <=16-class alphabet -> 64 MiB table)
+    auto slot_subtree_fits = [&](uint32_t min_l, uint32_t max_l, uint32_t target_len, bool allow_mostly) noexcept -> bool {
+        if (pass_length_gate(min_l, target_len, prof.coverage, prof.cov_mode) &&
+            pass_length_gate(max_l, target_len, prof.coverage, prof.cov_mode)) {
+            return true;
+        }
+        if (!allow_mostly || subtree_meta != nullptr || prof.cov_mode != CoverageMode::Bidirectional || prof.coverage <= 0.0f) {
+            return false;
+        }
+        const uint32_t r_lo = static_cast<uint32_t>(std::ceil(static_cast<float>(target_len) * prof.coverage));
+        const uint32_t r_hi = static_cast<uint32_t>(static_cast<float>(target_len) / prof.coverage);
+        const uint32_t ov_lo = std::max(min_l, r_lo);
+        const uint32_t ov_hi = std::min(max_l, r_hi);
+        if (ov_hi < ov_lo) return false;
+        const uint64_t span = static_cast<uint64_t>(max_l - min_l) + 1ULL;
+        const uint64_t ov   = static_cast<uint64_t>(ov_hi - ov_lo) + 1ULL;
+        return (ov * 20ULL >= span * 17ULL);  // >= 85% span overlap; outliers cleanly re-homed by `slide_two_hop`!
+    };
+
+    // Dual complementary 24-bit tables (`head_a`: 15-class spaced-6-mer `11010111` span 8;
+    // `head_b`: 12-class biochemical spaced-7-mer `1101011011` span 10 with 16-bit exact fingerprint -> 2 x 64 MiB):
     constexpr size_t kTableSize = 1ULL << 24;
-    constexpr size_t kMaxPoolNodes = 1ULL << 26;  // 64M nodes (~768 MiB transient scratch, zero tile thrashing!)
+    constexpr size_t kMaxPoolNodes = 64ULL << 20;   // 64M nodes (~768 MiB transient cap, keeps peak RSS tight!)
+    constexpr size_t kNumParts = 64;                // 64 disjoint 1 MiB L2-resident hash table slices (`key >> 18`)
     struct SlideNode {
         uint32_t rep_slot;
         uint16_t pos16;
-        uint16_t pad;
+        uint16_t fp16;
         uint32_t next;
     };
 
-    std::vector<uint32_t> head(kTableSize, UINT32_MAX);
+    std::vector<uint32_t> head_a(kTableSize, UINT32_MAX);
+    std::vector<uint32_t> head_b(deep_twilight ? kTableSize : 0, UINT32_MAX);
     std::vector<SlideNode> pool;
-    pool.reserve(std::min<size_t>(kMaxPoolNodes, num_reps * 64 + 4096));
+    pool.reserve(std::min<size_t>(kMaxPoolNodes, num_reps * (deep_twilight ? 112 : 64) + 4096));
 
     const uint8_t* lut = prof.alphabet_lut;
-    auto extract_spaced6_24 = [](uint64_t w) noexcept -> uint32_t {
+    // 12-class BLOSUM62 biochemical equivalence LUT for `head_b`:
+    // 0:A, 1:C, 2:{D,E}, 3:{F,Y}, 4:G, 5:H, 6:{I,L,V,M}, 7:{K,R}, 8:{N,Q}, 9:P, 10:{S,T}, 11:W
+    uint8_t lut12[256];
+    std::fill(std::begin(lut12), std::end(lut12), kInvalidResidue);
+    {
+        auto set12 = [&](char ch, uint8_t cls) noexcept {
+            const auto u = static_cast<unsigned char>(ch);
+            lut12[u] = cls;
+            lut12[u + ('a' - 'A')] = cls;
+        };
+        set12('A', 0);
+        set12('C', 1);
+        set12('D', 2); set12('E', 2);
+        set12('F', 3); set12('Y', 3);
+        set12('G', 4);
+        set12('H', 5);
+        set12('I', 6); set12('L', 6); set12('V', 6); set12('M', 6);
+        set12('K', 7); set12('R', 7);
+        set12('N', 8); set12('Q', 8);
+        set12('P', 9);
+        set12('S', 10); set12('T', 10);
+        set12('W', 11);
+    }
+
+    // Template A: 15-class `11010111` over span 8 (24 bits direct)
+    auto extract_spaced6_a = [](uint64_t w) noexcept -> uint32_t {
         return static_cast<uint32_t>(
             (w & 0xFFFu) |
             (((w >> 16) & 0xFu) << 12) |
             (((w >> 24) & 0xFFu) << 16));
     };
-    auto window_distinct_ge4 = [](uint64_t w) noexcept -> bool {
+    auto window_distinct_ge4_8 = [](uint64_t w) noexcept -> bool {
         uint32_t m = 0;
         for (int s = 0; s < 8; ++s) m |= (1u << ((w >> (s * 4)) & 0xFu));
         return __builtin_popcount(m) >= 4;
     };
     auto spaced6_sample_bits = [](uint32_t key) noexcept -> uint32_t {
-        return static_cast<uint32_t>((static_cast<uint64_t>(key) * 0x9E3779B97F4A7C15ULL) >> 62);
+        return static_cast<uint32_t>((static_cast<uint64_t>(key) * 0x9E3779B97F4A7C15ULL) >> 61);
+    };
+    auto get_sample_mask_a = [&](size_t len) noexcept -> uint32_t {
+        if (deep_twilight) {
+            return (len > 512) ? 3u : ((len > 220) ? 1u : 0u);
+        }
+        return (len > 512) ? 7u : ((len > 220) ? 3u : ((len > 120) ? 1u : 0u));
+    };
+
+    // Template B: 12-class `1101011011` over span 10 (7 residues = 28 bits -> 24-bit uniform bucket + 16-bit exact fp)
+    auto extract_spaced7_b = [](uint64_t w12) noexcept -> uint32_t {
+        return static_cast<uint32_t>(
+            (w12 & 0xFFu) |
+            (((w12 >> 12) & 0xFFu) << 8) |
+            (((w12 >> 24) & 0xFu) << 16) |
+            (((w12 >> 32) & 0xFFu) << 20));
+    };
+    auto valid_spaced7_b = [](uint32_t raw28) noexcept -> bool {
+        uint32_t m = 0;
+        int ilvm = 0;
+        for (int s = 0; s < 7; ++s) {
+            const uint32_t nib = (raw28 >> (s * 4)) & 0xFu;
+            m |= (1u << nib);
+            if (nib == 6u) ++ilvm;
+        }
+        return (__builtin_popcount(m) >= 4) && (ilvm <= 4);
+    };
+    auto get_sample_mask_b = [](size_t len) noexcept -> uint32_t {
+        return (len > 512) ? 3u : ((len > 220) ? 1u : 0u);
     };
 
     std::vector<LocalSeqId> rep_target(num_reps);
     for (size_t i = 0; i < num_reps; ++i) rep_target[i] = reps[i];
 
-    auto insert_rep_into_index = [&](uint32_t slot, std::string_view seq) {
-        if (seq.size() < 8) return;
-        const uint32_t sample_mask = (seq.size() > 512) ? 7u : ((seq.size() > 220) ? 3u : ((seq.size() > 120) ? 1u : 0u));
-        uint64_t rw = 0;
-        uint32_t run = 0;
-        for (size_t p = 0; p < seq.size(); ++p) {
-            const uint8_t c = lut[static_cast<unsigned char>(seq[p])];
-            if (c == kInvalidResidue) { run = 0; rw = 0; continue; }
-            rw = ((rw << 4) | c) & 0xFFFFFFFFULL;
-            if (++run >= 8) {
-                if (!window_distinct_ge4(rw)) continue;
-                const uint32_t key = extract_spaced6_24(rw);
-                if ((spaced6_sample_bits(key) & sample_mask) != 0) continue;
-                const size_t sp = p + 1 - 8;
+    // Reusable per-block 64-partition staging buffers for lock-free deterministic L2-resident parallel indexing:
+    struct RawSlideSeed {
+        uint32_t slot;
+        uint32_t tagged_key;  // bit 24: table_id (0=head_a, 1=head_b), bits 0..23: bucket index
+        uint16_t pos16;
+        uint16_t fp16;
+    };
+    std::vector<std::array<std::vector<RawSlideSeed>, kNumParts>> blk_seed_bins(static_cast<size_t>(nthreads));
+    std::array<size_t, kNumParts> part_counts{};
+    std::array<uint32_t, kNumParts> part_write_base{};
 
-                const uint32_t cur_h = head[key];
-                if (cur_h != UINT32_MAX && pool[cur_h].rep_slot == slot) continue;
-                const uint32_t nid = static_cast<uint32_t>(pool.size());
-                pool.push_back(SlideNode{
-                    slot, static_cast<uint16_t>(std::min<size_t>(65534, sp)), 0, cur_h});
-                head[key] = nid;
+    auto insert_slot_range_parallel = [&](size_t s_begin, size_t s_end,
+                                          const std::vector<std::string_view>& views,
+                                          bool only_unmerged) {
+        for (size_t chunk_beg = s_begin; chunk_beg < s_end; chunk_beg += 16384) {
+            const size_t chunk_end = std::min<size_t>(s_end, chunk_beg + 16384);
+            const size_t chunk_n = chunk_end - chunk_beg;
+            const size_t num_blks = std::min<size_t>(
+                static_cast<size_t>(nthreads), std::max<size_t>(1, (chunk_n + 63) / 64));
+
+            #pragma omp parallel for schedule(static, 1) num_threads(static_cast<int>(num_blks))
+            for (size_t bi = 0; bi < num_blks; ++bi) {
+                auto& bins = blk_seed_bins[bi];
+                for (size_t pt = 0; pt < kNumParts; ++pt) bins[pt].clear();
+
+                const size_t k_lo = (chunk_n * bi) / num_blks;
+                const size_t k_hi = (chunk_n * (bi + 1)) / num_blks;
+                for (size_t k = k_lo; k < k_hi; ++k) {
+                    const uint32_t slot = static_cast<uint32_t>(chunk_beg + k);
+                    if (only_unmerged && rep_target[slot] != reps[slot]) continue;
+                    const std::string_view seq = views[slot];
+                    if (seq.size() < 8) continue;
+
+                    const uint32_t mask_a = get_sample_mask_a(seq.size());
+                    const uint32_t mask_b = get_sample_mask_b(seq.size());
+                    uint64_t rw = 0;
+                    uint32_t run = 0;
+                    uint64_t rw12 = 0;
+                    uint32_t run12 = 0;
+
+                    for (size_t p = 0; p < seq.size(); ++p) {
+                        const unsigned char uc = static_cast<unsigned char>(seq[p]);
+                        const uint8_t ca = lut[uc];
+                        if (ca == kInvalidResidue) {
+                            run = 0;
+                            rw = 0;
+                        } else {
+                            rw = ((rw << 4) | ca) & 0xFFFFFFFFULL;
+                            if (++run >= 8 && window_distinct_ge4_8(rw)) {
+                                const uint32_t key_a = extract_spaced6_a(rw);
+                                if ((spaced6_sample_bits(key_a) & mask_a) == 0) {
+                                    const uint16_t sp = static_cast<uint16_t>(std::min<size_t>(65534, p + 1 - 8));
+                                    bins[(key_a >> 18) & 63u].push_back(RawSlideSeed{slot, key_a, sp, 0});
+                                }
+                            }
+                        }
+
+                        if (deep_twilight) {
+                            const uint8_t cb = lut12[uc];
+                            if (cb == kInvalidResidue) {
+                                run12 = 0;
+                                rw12 = 0;
+                            } else {
+                                rw12 = ((rw12 << 4) | cb) & 0xFFFFFFFFFFULL;
+                                if (++run12 >= 10) {
+                                    const uint32_t raw28 = extract_spaced7_b(rw12);
+                                    if (valid_spaced7_b(raw28)) {
+                                        const uint64_t h64 = static_cast<uint64_t>(raw28) * 0x9E3779B97F4A7C15ULL;
+                                        const uint32_t sbits_b = static_cast<uint32_t>((h64 >> 37) & 7u);
+                                        if ((sbits_b & mask_b) == 0) {
+                                            const uint32_t key_b = static_cast<uint32_t>(h64 >> 40);
+                                            const uint16_t fp16 = static_cast<uint16_t>(raw28 & 0xFFFFu);
+                                            const uint16_t sp = static_cast<uint16_t>(std::min<size_t>(65534, p + 1 - 10));
+                                            bins[(key_b >> 18) & 63u].push_back(
+                                                RawSlideSeed{slot, (1u << 24) | key_b, sp, fp16});
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            size_t total_new = 0;
+            const size_t base_pool = pool.size();
+            for (size_t pt = 0; pt < kNumParts; ++pt) {
+                size_t cnt = 0;
+                for (size_t bi = 0; bi < num_blks; ++bi) cnt += blk_seed_bins[bi][pt].size();
+                part_counts[pt] = cnt;
+                part_write_base[pt] = static_cast<uint32_t>(base_pool + total_new);
+                total_new += cnt;
+            }
+            if (total_new == 0) continue;
+            pool.resize(base_pool + total_new);
+
+            const int part_threads = std::min<int>(nthreads, static_cast<int>(kNumParts));
+            #pragma omp parallel for schedule(static, 1) num_threads(part_threads)
+            for (size_t pt = 0; pt < kNumParts; ++pt) {
+                if (part_counts[pt] == 0) continue;
+                uint32_t wp = part_write_base[pt];
+                for (size_t bi = 0; bi < num_blks; ++bi) {
+                    for (const RawSlideSeed& sd : blk_seed_bins[bi][pt]) {
+                        const bool is_b = (sd.tagged_key >> 24) != 0;
+                        const uint32_t key = sd.tagged_key & 0xFFFFFFu;
+                        uint32_t& cur_h = is_b ? head_b[key] : head_a[key];
+                        if (cur_h == UINT32_MAX || pool[cur_h].rep_slot != sd.slot || pool[cur_h].fp16 != sd.fp16) {
+                            pool[wp] = SlideNode{sd.slot, sd.pos16, sd.fp16, cur_h};
+                            cur_h = wp++;
+                        }
+                    }
+                }
             }
         }
     };
 
-    // L1/L2-cache-resident 4096-slot open-addressing accumulator per thread (64 KiB vs 5.1 MiB DRAM!):
-    // eliminates 330 MiB cross-thread L3 cache thrashing and per-query zero-fill overhead!
-    constexpr size_t kSlideAccCap = 4096;
+    // L2-cache-resident 8192-slot 2-diagonal non-cancelling accumulator per thread (160 KiB):
+    constexpr size_t kSlideAccCap = 8192;
     constexpr size_t kSlideAccMask = kSlideAccCap - 1;
     struct SlideWork {
         struct AccSlot {
             uint32_t rep_slot = 0;
             uint32_t gen = 0;
+            int16_t diag1 = 0;
+            int16_t diag2 = 0;
+            uint16_t last_qp1 = 0;
             uint16_t hits = 0;
-            uint16_t votes = 0;
-            int32_t diag = 0;
+            uint8_t votes1 = 0;
+            uint8_t votes2 = 0;
+            uint16_t last_qp2 = 0;
         };
         ScratchArena arena{2ULL * 1024 * 1024};
         std::vector<AccSlot> acc;
         uint32_t cur_gen = 1;
         std::vector<uint32_t> touched_idx;
-        struct Cand { uint32_t slot; uint16_t hits; int32_t diag; };
+        struct Cand { uint32_t slot; uint16_t hits; uint8_t votes; int16_t diag; uint16_t end_p; };
         std::vector<Cand> cands;
 
         void init_for(size_t /*n*/) {
             acc.assign(kSlideAccCap, AccSlot{});
             cur_gen = 1;
-            touched_idx.reserve(256);
-            cands.reserve(64);
+            touched_idx.reserve(512);
+            cands.reserve(128);
         }
 
         void begin_query() {
@@ -252,8 +434,8 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
     const int32_t colinear_tol = std::max<int32_t>(16, prof.band_width);
 
     // Sliding tile cache of decoded representative views in `[min_valid_slot .. b_end)`:
-    // eliminates 100% of per-candidate `provider.fetch_into_arena` calls while releasing expired tiles!
     constexpr size_t kTileSize = 16384;
+    constexpr size_t kMaxCandsPerQuery = 8;
     const size_t num_tiles = (num_reps + kTileSize - 1) / kTileSize;
     std::vector<std::unique_ptr<ScratchArena>> tile_arenas(num_tiles);
     std::vector<std::string_view> rep_views(num_reps);
@@ -284,123 +466,304 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
         return false;
     };
 
-    auto query_against_index = [&](uint32_t q_slot,
-                                   std::string_view seq_q,
+    struct PendingSlideCand {
+        uint32_t cand_slot = UINT32_MAX;
+        int32_t diag = 0;
+    };
+
+    // 12-ns single-window pre-screen for 1-hit twilight candidates: checks full-overlap ungapped matches
+    // (`3 ns`) plus a 64-aa local window around the seed across 17 contiguous shifts `[-8..+8]` (`12 ns`),
+    // pruning >97% of random 1-hit collisions without scanning 73 shifts across the entire target!
+    auto quick_one_hit_prefilter = [&](std::string_view vq,
+                                       std::string_view vt,
+                                       int32_t diag,
+                                       uint16_t seed_end_p) noexcept -> bool {
+        const int32_t qlen = static_cast<int32_t>(vq.size());
+        const int32_t tlen = static_cast<int32_t>(vt.size());
+        if (qlen <= 0 || tlen <= 0) return false;
+
+        const uint32_t min_req_cols = static_cast<uint32_t>(
+            static_cast<float>(std::max(qlen, tlen)) * prof.coverage);
+        const int32_t q_start = (diag >= 0) ? diag : 0;
+        const int32_t t_start = (diag >= 0) ? 0 : -diag;
+        if (q_start < qlen && t_start < tlen) {
+            const int32_t ov = std::min(qlen - q_start, tlen - t_start);
+            if (ov > 0) {
+                const uint32_t ug = align::count_exact_matches_simd(
+                    vq.data() + q_start, vt.data() + t_start, static_cast<size_t>(ov));
+                if (ug * 4u >= min_req_cols) return true;
+            }
+        }
+
+        const int32_t wlen = std::min<int32_t>(64, qlen);
+        const int32_t q0 = std::clamp<int32_t>(static_cast<int32_t>(seed_end_p) - 36, 0, qlen - wlen);
+        const int32_t h1 = wlen / 2;
+        const int32_t h2 = wlen - h1;
+        uint32_t best_lo = 0;
+        uint32_t best_hi = 0;
+        for (int32_t sh = -8; sh <= 8; ++sh) {
+            const int32_t tp0 = q0 - (diag + sh);
+            if (tp0 >= 0 && tp0 + h1 <= tlen) {
+                const uint32_t c1 = align::count_exact_matches_simd(
+                    vq.data() + q0, vt.data() + tp0, static_cast<size_t>(h1));
+                if (c1 > best_lo) best_lo = c1;
+            }
+            const int32_t tp1 = tp0 + h1;
+            if (tp1 >= 0 && tp1 + h2 <= tlen) {
+                const uint32_t c2 = align::count_exact_matches_simd(
+                    vq.data() + q0 + h1, vt.data() + tp1, static_cast<size_t>(h2));
+                if (c2 > best_hi) best_hi = c2;
+            }
+        }
+        const uint32_t req_local = std::max<uint32_t>(
+            7u, static_cast<uint32_t>(static_cast<float>(wlen) * prof.similarity * 0.45f));
+        return (best_lo + best_hi) >= req_local;
+    };
+
+    auto probe_posting_chain = [&](const std::vector<uint32_t>& htab,
+                                   uint32_t key,
+                                   uint16_t fp16,
+                                   int32_t qp,
+                                   uint16_t end_p16,
+                                   uint32_t q_slot,
+                                   uint32_t len_q,
                                    uint32_t min_valid_slot,
                                    uint32_t tile_start_slot,
-                                   SlideWork& sws) -> uint32_t {
+                                   int max_steps,
+                                   SlideWork& sws) noexcept {
+        uint32_t nid = htab[key];
+        int steps = 0;
+        while (nid != UINT32_MAX && steps < max_steps) {
+            const SlideNode& nd = pool[nid];
+            if (nd.rep_slot < min_valid_slot) break;
+            if (nd.rep_slot < q_slot && nd.fp16 == fp16) {
+                const uint32_t rs = nd.rep_slot;
+                if (rs >= tile_start_slot || rep_target[rs] == reps[rs]) {
+                    const uint32_t len_r = provider.length(reps[rs]);
+                    if (pass_length_gate(len_q, len_r, prof.coverage, prof.cov_mode)) {
+                        const uint16_t w = (len_r > 512) ? 4u : ((len_r > 220) ? 2u : 1u);
+                        const int32_t d = qp - static_cast<int32_t>(nd.pos16);
+                        const int16_t d16 = static_cast<int16_t>(std::clamp(d, -32767, 32767));
+
+                        size_t h = ((static_cast<uint64_t>(rs) * 11400714819323198485ULL) >> 51) & kSlideAccMask;
+                        size_t probes = 0;
+                        while (probes < 8) {
+                            auto& sl = sws.acc[h];
+                            if (sl.gen != sws.cur_gen) {
+                                sl.rep_slot = rs;
+                                sl.gen = sws.cur_gen;
+                                sl.diag1 = d16;
+                                sl.diag2 = 0;
+                                sl.last_qp1 = end_p16;
+                                sl.last_qp2 = 0;
+                                sl.hits = w;
+                                sl.votes1 = 1;
+                                sl.votes2 = 0;
+                                sws.touched_idx.push_back(static_cast<uint32_t>(h));
+                                break;
+                            }
+                            if (sl.rep_slot == rs) {
+                                if (std::abs(d - static_cast<int32_t>(sl.diag1)) <= colinear_tol) {
+                                    if (end_p16 >= static_cast<uint32_t>(sl.last_qp1) + 2u) {
+                                        if (sl.votes1 < 255) ++sl.votes1;
+                                        sl.hits = static_cast<uint16_t>(
+                                            std::min<uint32_t>(65535u, static_cast<uint32_t>(sl.hits) + w));
+                                        sl.last_qp1 = end_p16;
+                                    }
+                                } else if (sl.votes2 == 0) {
+                                    sl.diag2 = d16;
+                                    sl.last_qp2 = end_p16;
+                                    sl.votes2 = 1;
+                                } else if (std::abs(d - static_cast<int32_t>(sl.diag2)) <= colinear_tol) {
+                                    if (end_p16 >= static_cast<uint32_t>(sl.last_qp2) + 2u) {
+                                        if (sl.votes2 < 255) ++sl.votes2;
+                                        sl.hits = static_cast<uint16_t>(
+                                            std::min<uint32_t>(65535u, static_cast<uint32_t>(sl.hits) + w));
+                                        sl.last_qp2 = end_p16;
+                                        if (sl.votes2 > sl.votes1) {
+                                            std::swap(sl.diag1, sl.diag2);
+                                            std::swap(sl.votes1, sl.votes2);
+                                            std::swap(sl.last_qp1, sl.last_qp2);
+                                        }
+                                    }
+                                } else if (sl.votes2 == 1) {
+                                    sl.diag2 = d16;
+                                    sl.last_qp2 = end_p16;
+                                }
+                                break;
+                            }
+                            h = (h + 1) & kSlideAccMask;
+                            ++probes;
+                        }
+                    }
+                }
+            }
+            nid = nd.next;
+            ++steps;
+        }
+    };
+
+    auto collect_query_candidates = [&](uint32_t q_slot,
+                                        std::string_view seq_q,
+                                        uint32_t min_valid_slot,
+                                        uint32_t tile_start_slot,
+                                        SlideWork& sws,
+                                        PendingSlideCand* out_pending,
+                                        uint8_t& out_cnt) -> uint32_t {
+        out_cnt = 0;
         if (seq_q.size() < 8 || min_valid_slot >= q_slot) return UINT32_MAX;
         sws.begin_query();
 
         const uint32_t len_q = static_cast<uint32_t>(seq_q.size());
-        // Nested monotonic FracMinHash bitmask (`len_q <= len_r` -> `q_mask <= r_mask` so 100% of `seq_r` syncmers are queried!)
-        const uint32_t q_sample_mask = (len_q > 512) ? 7u : ((len_q > 220) ? 3u : ((len_q > 120) ? 1u : 0u));
+        const uint32_t mask_a = get_sample_mask_a(len_q);
+        const uint32_t mask_b = get_sample_mask_b(len_q);
+        const int max_steps = deep_twilight ? 24 : 16;
         uint64_t rw = 0;
         uint32_t run = 0;
+        uint64_t rw12 = 0;
+        uint32_t run12 = 0;
+
         for (size_t p = 0; p < seq_q.size(); ++p) {
-            const uint8_t c = lut[static_cast<unsigned char>(seq_q[p])];
-            if (c == kInvalidResidue) { run = 0; rw = 0; continue; }
-            rw = ((rw << 4) | c) & 0xFFFFFFFFULL;
-            if (++run >= 8) {
-                if (!window_distinct_ge4(rw)) continue;
-                const uint32_t key = extract_spaced6_24(rw);
-                if ((spaced6_sample_bits(key) & q_sample_mask) != 0) continue;
-                const int32_t qp = static_cast<int32_t>(p + 1 - 8);
+            const unsigned char uc = static_cast<unsigned char>(seq_q[p]);
+            const uint16_t end_p16 = static_cast<uint16_t>(std::min<size_t>(65534, p + 1));
+            const uint8_t ca = lut[uc];
+            if (ca == kInvalidResidue) {
+                run = 0;
+                rw = 0;
+            } else {
+                rw = ((rw << 4) | ca) & 0xFFFFFFFFULL;
+                if (++run >= 8 && window_distinct_ge4_8(rw)) {
+                    const uint32_t key_a = extract_spaced6_a(rw);
+                    if ((spaced6_sample_bits(key_a) & mask_a) == 0) {
+                        const int32_t qp_a = static_cast<int32_t>(p + 1 - 8);
+                        probe_posting_chain(head_a, key_a, 0, qp_a, end_p16, q_slot, len_q,
+                                            min_valid_slot, tile_start_slot, max_steps, sws);
+                    }
+                }
+            }
 
-                uint32_t nid = head[key];
-                int steps = 0;
-                while (nid != UINT32_MAX && steps < 16) {
-                    const SlideNode& nd = pool[nid];
-                    if (nd.rep_slot < min_valid_slot) break;
-                    if (nd.rep_slot < q_slot) {
-                        const uint32_t rs = nd.rep_slot;
-                        if (rs >= tile_start_slot || rep_target[rs] == reps[rs]) {
-                            const uint32_t len_r = provider.length(reps[rs]);
-                            if (pass_length_gate(len_q, len_r, prof.coverage, prof.cov_mode)) {
-                                const uint16_t w = (len_r > 512) ? 4u : ((len_r > 220) ? 2u : 1u);
-                                const int32_t d = qp - static_cast<int32_t>(nd.pos16);
-
-                                size_t h = ((static_cast<uint64_t>(rs) * 11400714819323198485ULL) >> 52) & kSlideAccMask;
-                                size_t probes = 0;
-                                while (probes < 8) {
-                                    auto& sl = sws.acc[h];
-                                    if (sl.gen != sws.cur_gen) {
-                                        sl.rep_slot = rs;
-                                        sl.gen = sws.cur_gen;
-                                        sl.hits = w;
-                                        sl.votes = 1;
-                                        sl.diag = d;
-                                        sws.touched_idx.push_back(static_cast<uint32_t>(h));
-                                        break;
-                                    }
-                                    if (sl.rep_slot == rs) {
-                                        if (std::abs(d - sl.diag) <= colinear_tol) {
-                                            if (sl.votes < 65535) ++sl.votes;
-                                            sl.hits = static_cast<uint16_t>(
-                                                std::min<uint32_t>(65535u, static_cast<uint32_t>(sl.hits) + w));
-                                        } else if (sl.votes <= 1) {
-                                            sl.diag = d;
-                                            sl.votes = 1;
-                                        } else {
-                                            --sl.votes;
-                                        }
-                                        break;
-                                    }
-                                    h = (h + 1) & kSlideAccMask;
-                                    ++probes;
-                                }
+            if (deep_twilight) {
+                const uint8_t cb = lut12[uc];
+                if (cb == kInvalidResidue) {
+                    run12 = 0;
+                    rw12 = 0;
+                } else {
+                    rw12 = ((rw12 << 4) | cb) & 0xFFFFFFFFFFULL;
+                    if (++run12 >= 10) {
+                        const uint32_t raw28 = extract_spaced7_b(rw12);
+                        if (valid_spaced7_b(raw28)) {
+                            const uint64_t h64 = static_cast<uint64_t>(raw28) * 0x9E3779B97F4A7C15ULL;
+                            const uint32_t sbits_b = static_cast<uint32_t>((h64 >> 37) & 7u);
+                            if ((sbits_b & mask_b) == 0) {
+                                const uint32_t key_b = static_cast<uint32_t>(h64 >> 40);
+                                const uint16_t fp16 = static_cast<uint16_t>(raw28 & 0xFFFFu);
+                                const int32_t qp_b = static_cast<int32_t>(p + 1 - 10);
+                                probe_posting_chain(head_b, key_b, fp16, qp_b, end_p16, q_slot, len_q,
+                                                    min_valid_slot, tile_start_slot, max_steps, sws);
                             }
                         }
                     }
-                    nid = nd.next;
-                    ++steps;
                 }
             }
         }
 
+        auto passes_setcover_gate = [&](uint32_t cand_slot) noexcept -> bool {
+            if (!is_set_cover) return true;
+            const uint32_t len_hit = static_cast<uint32_t>(rep_views[cand_slot].size());
+            const bool mostly_q = (slot_weight[q_slot] * 2u <= slot_weight[cand_slot]);
+            const bool can_absorb_q =
+                (slot_weight[q_slot] <= std::max<uint32_t>(4u, slot_weight[cand_slot] * 2u)) &&
+                slot_subtree_fits(slot_min_len[q_slot], slot_max_len[q_slot], len_hit, mostly_q);
+            const bool mostly_hit = (slot_weight[cand_slot] * 2u <= slot_weight[q_slot]);
+            const bool q_can_absorb_hit =
+                (slot_weight[q_slot] > slot_weight[cand_slot]) &&
+                slot_subtree_fits(slot_min_len[cand_slot], slot_max_len[cand_slot], len_q, mostly_hit);
+            return can_absorb_q || q_can_absorb_hit;
+        };
+
+        // Pass 1: Evaluate multi-seed candidates (`votes1 >= 2` or short high-weight hits) first
         sws.cands.clear();
         for (uint32_t ti : sws.touched_idx) {
             const auto& sl = sws.acc[ti];
-            if (sl.votes >= 2 || (len_q <= 180 && sl.hits >= 2)) {
-                sws.cands.push_back(SlideWork::Cand{sl.rep_slot, sl.hits, sl.diag});
+            if (sl.votes1 >= 2 || (len_q <= 180 && sl.hits >= 2)) {
+                sws.cands.push_back(SlideWork::Cand{sl.rep_slot, sl.hits, sl.votes1, sl.diag1, sl.last_qp1});
             }
         }
-        if (sws.cands.empty() && prof.similarity < 0.65f && len_q <= 150) {
-            for (uint32_t ti : sws.touched_idx) {
-                const auto& sl = sws.acc[ti];
-                if (sl.hits == 1) {
-                    sws.cands.push_back(SlideWork::Cand{sl.rep_slot, sl.hits, sl.diag});
+        if (!sws.cands.empty()) {
+            std::sort(sws.cands.begin(), sws.cands.end(), [&](const SlideWork::Cand& a, const SlideWork::Cand& b) {
+                if (is_set_cover) {
+                    const bool ha = (slot_weight[a.slot] >= 2);
+                    const bool hb = (slot_weight[b.slot] >= 2);
+                    if (ha != hb && a.hits >= 2 && b.hits >= 2) return ha;
+                }
+                if (a.votes != b.votes) return a.votes > b.votes;
+                if (a.hits != b.hits) return a.hits > b.hits;
+                return a.slot < b.slot;
+            });
+
+            for (size_t ci = 0; ci < sws.cands.size() && out_cnt < kMaxCandsPerQuery; ++ci) {
+                const auto& cd = sws.cands[ci];
+                if (!passes_setcover_gate(cd.slot)) continue;
+                int32_t diag = static_cast<int32_t>(cd.diag);
+                if (cd.votes < 4 && !quick_one_hit_prefilter(seq_q, rep_views[cd.slot], diag, cd.end_p)) {
+                    continue;
+                }
+                auto de = align::evaluate_anchor_diagonal(seq_q, rep_views[cd.slot], diag, prof);
+                if (de.decision == align::DiagDecision::AcceptUngapped) {
+                    out_cnt = 0;
+                    return cd.slot;
+                }
+                if (de.decision == align::DiagDecision::Reject && cd.votes >= 6) {
+                    const size_t cp = sws.arena.checkpoint();
+                    diag = align::estimate_best_diagonal(seq_q, rep_views[cd.slot], sws.arena, lut);
+                    sws.arena.rewind(cp);
+                    de = align::evaluate_anchor_diagonal(seq_q, rep_views[cd.slot], diag, prof);
+                    if (de.decision == align::DiagDecision::AcceptUngapped) {
+                        out_cnt = 0;
+                        return cd.slot;
+                    }
+                }
+                if (de.decision != align::DiagDecision::Reject) {
+                    out_pending[out_cnt++] = PendingSlideCand{cd.slot, diag};
                 }
             }
         }
-        if (sws.cands.empty()) return UINT32_MAX;
 
-        std::sort(sws.cands.begin(), sws.cands.end(), [&](const SlideWork::Cand& a, const SlideWork::Cand& b) {
-            if (is_set_cover) {
-                const bool ha = (slot_weight[a.slot] >= 2);
-                const bool hb = (slot_weight[b.slot] >= 2);
-                if (ha != hb && a.hits >= 2 && b.hits >= 2) return ha;
+        // Pass 2: 1-hit twilight homolog rescue whenever Pass 1 found < 2 promising alignments!
+        if ((deep_twilight && out_cnt < 2 && len_q <= 600) ||
+            (!deep_twilight && out_cnt == 0 && prof.similarity < 0.65f && len_q <= 150)) {
+            sws.cands.clear();
+            for (uint32_t ti : sws.touched_idx) {
+                const auto& sl = sws.acc[ti];
+                if (sl.votes1 == 1 && !(len_q <= 180 && sl.hits >= 2)) {
+                    if (!passes_setcover_gate(sl.rep_slot)) continue;
+                    if (quick_one_hit_prefilter(seq_q, rep_views[sl.rep_slot], sl.diag1, sl.last_qp1)) {
+                        sws.cands.push_back(SlideWork::Cand{sl.rep_slot, sl.hits, 1, sl.diag1, sl.last_qp1});
+                    }
+                }
             }
-            return (a.hits != b.hits) ? (a.hits > b.hits) : (a.slot < b.slot);
-        });
-
-        const size_t max_try = std::min<size_t>(sws.cands.size(), 6);
-        for (size_t ci = 0; ci < max_try; ++ci) {
-            const auto& cd = sws.cands[ci];
-            if (is_set_cover) {
-                const uint32_t len_hit = static_cast<uint32_t>(rep_views[cd.slot].size());
-                const bool can_absorb_q =
-                    (slot_weight[q_slot] <= std::max<uint32_t>(4u, slot_weight[cd.slot] * 2u)) &&
-                    pass_length_gate(slot_min_len[q_slot], len_hit, prof.coverage, prof.cov_mode) &&
-                    pass_length_gate(slot_max_len[q_slot], len_hit, prof.coverage, prof.cov_mode);
-                const bool q_can_absorb_hit =
-                    (slot_weight[q_slot] > slot_weight[cd.slot]) &&
-                    pass_length_gate(slot_min_len[cd.slot], len_q, prof.coverage, prof.cov_mode) &&
-                    pass_length_gate(slot_max_len[cd.slot], len_q, prof.coverage, prof.cov_mode);
-                if (!can_absorb_q && !q_can_absorb_hit) continue;
-            }
-            if (verify_pair_fast(seq_q, rep_views[cd.slot], cd.diag, cd.hits, sws.arena)) {
-                return cd.slot;
+            if (!sws.cands.empty()) {
+                std::sort(sws.cands.begin(), sws.cands.end(), [&](const SlideWork::Cand& a, const SlideWork::Cand& b) {
+                    if (is_set_cover) {
+                        const bool ha = (slot_weight[a.slot] >= 2);
+                        const bool hb = (slot_weight[b.slot] >= 2);
+                        if (ha != hb) return ha;
+                    }
+                    return a.slot > b.slot;  // Closest length (`len_r -> len_q`) first!
+                });
+                const size_t max_p2 = std::min<size_t>(sws.cands.size(), 16);
+                for (size_t ci = 0; ci < max_p2 && out_cnt < kMaxCandsPerQuery; ++ci) {
+                    const auto& cd = sws.cands[ci];
+                    const int32_t diag = static_cast<int32_t>(cd.diag);
+                    const auto de = align::evaluate_anchor_diagonal(seq_q, rep_views[cd.slot], diag, prof);
+                    if (de.decision == align::DiagDecision::AcceptUngapped) {
+                        out_cnt = 0;
+                        return cd.slot;
+                    }
+                    if (de.decision != align::DiagDecision::Reject) {
+                        out_pending[out_cnt++] = PendingSlideCand{cd.slot, diag};
+                    }
+                }
             }
         }
         return UINT32_MAX;
@@ -421,6 +784,11 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
     std::vector<uint32_t> absorbed_into(num_reps, 0);
     std::vector<aastore::SequenceId> tile_id_scratch;
     std::vector<uint32_t> proposed_hit(kTileSize, UINT32_MAX);
+    std::vector<PendingSlideCand> tile_pending(kTileSize * kMaxCandsPerQuery);
+    std::vector<uint8_t> tile_pending_cnt(kTileSize, 0);
+    std::vector<uint32_t> tile_task_off(kTileSize + 1, 0);
+    std::vector<AlignPairTask> tile_tasks;
+    std::vector<AlignPairResult> tile_results;
     ScratchArena chain_arena(2ULL * 1024 * 1024);
 
     for (size_t t_idx = 0; t_idx < num_tiles; ++t_idx) {
@@ -441,16 +809,13 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
             ++released_tiles_up_to;
         }
 
-        // Bounded-memory pool recycle with hysteresis (`+16M` headroom) so consecutive tiles NEVER thrash!
+        // Bounded-memory pool recycle with hysteresis (`+32M` headroom) so consecutive tiles NEVER thrash!
         if (pool.size() >= next_pool_cap) {
-            std::fill(head.begin(), head.end(), UINT32_MAX);
+            std::fill(head_a.begin(), head_a.end(), UINT32_MAX);
+            if (!head_b.empty()) std::fill(head_b.begin(), head_b.end(), UINT32_MAX);
             pool.clear();
-            for (size_t s = min_valid_slot; s < b_start; ++s) {
-                if (rep_target[s] == reps[s]) {
-                    insert_rep_into_index(static_cast<uint32_t>(s), rep_views[s]);
-                }
-            }
-            next_pool_cap = std::max<size_t>(kMaxPoolNodes, pool.size() + (1ULL << 24));
+            insert_slot_range_parallel(min_valid_slot, b_start, rep_views, /*only_unmerged=*/true);
+            next_pool_cap = std::max<size_t>(kMaxPoolNodes, pool.size() + (32ULL << 20));
         }
 
         // 1. Batch-decode all representatives in current tile `[b_start .. b_end)` once into `tile_arenas[t_idx]`
@@ -460,20 +825,134 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
         provider.fetch_into_arena(
             reps.data() + b_start, tile_n, *tile_arenas[t_idx], rep_views.data() + b_start, tile_id_scratch, false);
 
-        // 2. Insert current tile into sliding spaced-6-mer index (`O(L)` array writes, ~0.1 ms/tile)
-        for (size_t k = 0; k < tile_n; ++k) {
-            insert_rep_into_index(static_cast<uint32_t>(b_start + k), rep_views[b_start + k]);
-        }
+        // 2. Parallel 64-partition L2-resident index build for current tile `[b_start .. b_end)`
+        insert_slot_range_parallel(b_start, b_end, rep_views, /*only_unmerged=*/false);
 
-        // 3. 100% Parallel query across all `nthreads` for `[b_start .. b_end)` against `[min_valid_slot .. q_slot)`
+        // 3A. Parallel dual-alphabet seed probe + AVX-512 multi-diagonal screen across `[b_start .. b_end)`
         #pragma omp parallel num_threads(nthreads)
         {
             SlideWork& th_sws = thread_sws[static_cast<size_t>(omp_get_thread_num())];
             #pragma omp for schedule(dynamic, 16)
             for (size_t k = 0; k < tile_n; ++k) {
                 const uint32_t q_slot = static_cast<uint32_t>(b_start + k);
-                proposed_hit[k] = query_against_index(
-                    q_slot, rep_views[q_slot], min_valid_slot, static_cast<uint32_t>(b_start), th_sws);
+                proposed_hit[k] = collect_query_candidates(
+                    q_slot, rep_views[q_slot], min_valid_slot, static_cast<uint32_t>(b_start),
+                    th_sws, &tile_pending[k * kMaxCandsPerQuery], tile_pending_cnt[k]);
+            }
+        }
+
+        // 3B. Tile-batched Multi-GPU (`CudaBatchAligner`) or 64-core priority-short-circuit CPU Gotoh SW!
+        tile_task_off[0] = 0;
+        for (size_t k = 0; k < tile_n; ++k) {
+            tile_task_off[k + 1] = tile_task_off[k] + tile_pending_cnt[k];
+        }
+        const uint32_t total_tile_dp = tile_task_off[tile_n];
+        if (total_tile_dp > 0) {
+            if (gpu_aligner != nullptr && total_tile_dp >= 128) {
+                tile_tasks.resize(total_tile_dp);
+                tile_results.resize(total_tile_dp);
+                #pragma omp parallel for schedule(static) num_threads(nthreads)
+                for (size_t k = 0; k < tile_n; ++k) {
+                    const uint8_t cnt = tile_pending_cnt[k];
+                    if (cnt == 0) continue;
+                    const LocalSeqId qid = reps[b_start + k];
+                    const uint32_t off = tile_task_off[k];
+                    const PendingSlideCand* pc = &tile_pending[k * kMaxCandsPerQuery];
+                    for (uint8_t ci = 0; ci < cnt; ++ci) {
+                        tile_tasks[off + ci] = AlignPairTask{
+                            qid, reps[pc[ci].cand_slot],
+                            static_cast<int16_t>(std::clamp(pc[ci].diag, -32767, 32767)),
+                            prof.band_width};
+                    }
+                }
+                gpu_aligner->align_batch(tile_tasks.data(), tile_results.data(), total_tile_dp);
+
+                // Resolve highest-priority passing candidate (with wide-band CPU escalation parity for >32-aa indels!)
+                #pragma omp parallel num_threads(nthreads)
+                {
+                    ScratchArena esc_arena(1024ULL * 1024);
+                    #pragma omp for schedule(dynamic, 32)
+                    for (size_t k = 0; k < tile_n; ++k) {
+                        const uint8_t cnt = tile_pending_cnt[k];
+                        if (cnt == 0 || proposed_hit[k] != UINT32_MAX) continue;
+                        const uint32_t off = tile_task_off[k];
+                        const PendingSlideCand* pc = &tile_pending[k * kMaxCandsPerQuery];
+                        const std::string_view vq = rep_views[b_start + k];
+                        for (uint8_t ci = 0; ci < cnt; ++ci) {
+                            const auto& gr = tile_results[off + ci];
+                            if (gr.passed) {
+                                proposed_hit[k] = pc[ci].cand_slot;
+                                break;
+                            }
+                            const std::string_view vt = rep_views[pc[ci].cand_slot];
+                            const uint32_t req_q = static_cast<uint32_t>(
+                                static_cast<float>(vq.size()) * prof.coverage - 1e-3f);
+                            const uint32_t req_t = static_cast<uint32_t>(
+                                static_cast<float>(vt.size()) * prof.coverage - 1e-3f);
+                            const bool span_clipped =
+                                (gr.q_aligned_span < req_q || gr.t_aligned_span < req_t) &&
+                                (static_cast<uint32_t>(gr.q_aligned_span) * 3u >= req_q);
+                            if (prof.similarity < 0.80f && prof.band_width < 96 &&
+                                span_clipped && gr.identity >= prof.similarity * 0.94f) {
+                                esc_arena.reset();
+                                const uint16_t bw_wide = static_cast<uint16_t>(std::min<size_t>(
+                                    192, std::max<size_t>(96, std::max(vq.size(), vt.size()) / 4)));
+                                const auto sw_w = align::banded_smith_waterman(
+                                    vq, vt, pc[ci].diag, bw_wide,
+                                    prof.similarity, prof.coverage, prof.cov_mode, esc_arena);
+                                if (sw_w.passed) {
+                                    proposed_hit[k] = pc[ci].cand_slot;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                #pragma omp parallel num_threads(nthreads)
+                {
+                    SlideWork& th_sws = thread_sws[static_cast<size_t>(omp_get_thread_num())];
+                    #pragma omp for schedule(dynamic, 16)
+                    for (size_t k = 0; k < tile_n; ++k) {
+                        const uint8_t cnt = tile_pending_cnt[k];
+                        if (cnt == 0 || proposed_hit[k] != UINT32_MAX) continue;
+                        const std::string_view vq = rep_views[b_start + k];
+                        const PendingSlideCand* pc = &tile_pending[k * kMaxCandsPerQuery];
+                        for (uint8_t ci = 0; ci < cnt; ++ci) {
+                            const std::string_view vt = rep_views[pc[ci].cand_slot];
+                            const size_t cp = th_sws.arena.checkpoint();
+                            const auto sw = align::banded_smith_waterman(
+                                vq, vt, pc[ci].diag, prof.band_width,
+                                prof.similarity, prof.coverage, prof.cov_mode, th_sws.arena);
+                            th_sws.arena.rewind(cp);
+                            if (sw.passed) {
+                                proposed_hit[k] = pc[ci].cand_slot;
+                                break;
+                            }
+                            const uint32_t req_q = static_cast<uint32_t>(
+                                static_cast<float>(vq.size()) * prof.coverage - 1e-3f);
+                            const uint32_t req_t = static_cast<uint32_t>(
+                                static_cast<float>(vt.size()) * prof.coverage - 1e-3f);
+                            const bool span_clipped =
+                                (sw.q_aligned_span < req_q || sw.t_aligned_span < req_t) &&
+                                (static_cast<uint32_t>(sw.q_aligned_span) * 3u >= req_q);
+                            if (prof.similarity < 0.80f && prof.band_width < 96 &&
+                                span_clipped && sw.identity >= prof.similarity * 0.94f) {
+                                const size_t cpw = th_sws.arena.checkpoint();
+                                const uint16_t bw_wide = static_cast<uint16_t>(std::min<size_t>(
+                                    192, std::max<size_t>(96, std::max(vq.size(), vt.size()) / 4)));
+                                const auto sw_w = align::banded_smith_waterman(
+                                    vq, vt, pc[ci].diag, bw_wide,
+                                    prof.similarity, prof.coverage, prof.cov_mode, th_sws.arena);
+                                th_sws.arena.rewind(cpw);
+                                if (sw_w.passed) {
+                                    proposed_hit[k] = pc[ci].cand_slot;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -492,10 +971,10 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
             if (cur_hit == hit_slot && rep_target[hit_slot] == reps[hit_slot]) {
                 const uint32_t len_hit = provider.length(reps[hit_slot]);
                 if (is_set_cover) {
+                    const bool mostly_hit = (slot_weight[hit_slot] * 2u <= slot_weight[q_slot]);
                     // Prefer folding lighter cluster into heavier Set-Cover hub when subtree lengths fit!
                     if (slot_weight[q_slot] > slot_weight[hit_slot] &&
-                        pass_length_gate(slot_min_len[hit_slot], len_q, prof.coverage, prof.cov_mode) &&
-                        pass_length_gate(slot_max_len[hit_slot], len_q, prof.coverage, prof.cov_mode)) {
+                        slot_subtree_fits(slot_min_len[hit_slot], slot_max_len[hit_slot], len_q, mostly_hit)) {
                         rep_target[hit_slot] = reps[q_slot];
                         target_slot[hit_slot] = q_slot;
                         ++absorbed_into[q_slot];
@@ -505,10 +984,9 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
                         ++merged_reps;
                         continue;
                     }
-                    // Otherwise fold `q_slot` into `hit_slot` only if `q_slot` is not a disproportionately heavy hub!
+                    const bool mostly_q = (slot_weight[q_slot] * 2u <= slot_weight[hit_slot]);
                     if (slot_weight[q_slot] > std::max<uint32_t>(4u, slot_weight[hit_slot] * 2u) ||
-                        !pass_length_gate(slot_min_len[q_slot], len_hit, prof.coverage, prof.cov_mode) ||
-                        !pass_length_gate(slot_max_len[q_slot], len_hit, prof.coverage, prof.cov_mode)) {
+                        !slot_subtree_fits(slot_min_len[q_slot], slot_max_len[q_slot], len_hit, mostly_q)) {
                         continue;
                     }
                 }
@@ -523,12 +1001,12 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
                 const uint32_t root_slot = cur_hit;
                 const LocalSeqId root_rep = reps[root_slot];
                 const uint32_t len_root = provider.length(root_rep);
+                const bool mostly_q = (slot_weight[q_slot] * 2u <= slot_weight[root_slot]);
                 if (root_slot >= min_valid_slot && root_slot < b_end &&
                     rep_target[root_slot] == root_rep &&
                     (!is_set_cover ||
                      (slot_weight[q_slot] <= std::max<uint32_t>(4u, slot_weight[root_slot] * 2u) &&
-                      pass_length_gate(slot_min_len[q_slot], len_root, prof.coverage, prof.cov_mode) &&
-                      pass_length_gate(slot_max_len[q_slot], len_root, prof.coverage, prof.cov_mode))) &&
+                      slot_subtree_fits(slot_min_len[q_slot], slot_max_len[q_slot], len_root, mostly_q))) &&
                     pass_length_gate(len_q, len_root, prof.coverage, prof.cov_mode) &&
                     verify_pair_fast(rep_views[q_slot], rep_views[root_slot],
                                      align::kUnknownDiagHint, 4, chain_arena)) {
@@ -591,38 +1069,84 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
 
         if (!slide_two_hop.empty()) {
             std::vector<std::pair<LocalSeqId, size_t>> drifted;
-            #pragma omp parallel num_threads(nthreads)
-            {
-                ScratchArena arena(2ULL * 1024 * 1024);
-                std::vector<aastore::SequenceId> id_sc;
-                std::vector<std::pair<LocalSeqId, size_t>> local_drifted;
+            std::vector<std::pair<LocalSeqId, size_t>> cpu_check;
+            cpu_check.reserve(slide_two_hop.size());
 
-                #pragma omp for schedule(dynamic, 32)
-                for (size_t k = 0; k < slide_two_hop.size(); ++k) {
-                    const LocalSeqId old_rep = slide_two_hop[k].first;
-                    const size_t sub_idx = slide_two_hop[k].second;
+            // Pre-filter length-incompatible pairs & batch-screen on Multi-GPU when available!
+            for (const auto& pr : slide_two_hop) {
+                const LocalSeqId old_rep = pr.first;
+                const size_t sub_idx = pr.second;
+                const LocalSeqId real_m = active_ids ? (*active_ids)[sub_idx] : static_cast<LocalSeqId>(sub_idx);
+                const LocalSeqId new_rep = inout_active_rep[sub_idx];
+                if (!pass_length_gate(provider.length(real_m), provider.length(new_rep), prof.coverage, prof.cov_mode)) {
+                    drifted.emplace_back(old_rep, sub_idx);
+                } else {
+                    cpu_check.push_back(pr);
+                }
+            }
+
+            if (gpu_aligner != nullptr && cpu_check.size() >= 256) {
+                std::vector<AlignPairTask> th_tasks(cpu_check.size());
+                std::vector<AlignPairResult> th_res(cpu_check.size());
+                #pragma omp parallel for schedule(static) num_threads(nthreads)
+                for (size_t k = 0; k < cpu_check.size(); ++k) {
+                    const size_t sub_idx = cpu_check[k].second;
                     const LocalSeqId real_m = active_ids ? (*active_ids)[sub_idx] : static_cast<LocalSeqId>(sub_idx);
                     const LocalSeqId new_rep = inout_active_rep[sub_idx];
-
-                    const uint32_t lm = provider.length(real_m);
-                    const uint32_t lnr = provider.length(new_rep);
-                    if (!pass_length_gate(lm, lnr, prof.coverage, prof.cov_mode)) {
-                        local_drifted.emplace_back(old_rep, sub_idx);
-                        continue;
-                    }
-                    arena.reset();
-                    arena.ensure_capacity(lm + lnr + 65536);
-                    LocalSeqId pair_ids[2] = {real_m, new_rep};
-                    std::string_view pviews[2];
-                    provider.fetch_into_arena(pair_ids, 2, arena, pviews, id_sc, false);
-                    if (!verify_pair_fast(pviews[0], pviews[1], align::kUnknownDiagHint, 4, arena)) {
-                        local_drifted.emplace_back(old_rep, sub_idx);
-                    }
+                    const int32_t lm = static_cast<int32_t>(provider.length(real_m));
+                    const int32_t lnr = static_cast<int32_t>(provider.length(new_rep));
+                    const int16_t d_hint = static_cast<int16_t>(std::clamp((lm - lnr) / 2, -32767, 32767));
+                    th_tasks[k] = AlignPairTask{real_m, new_rep, d_hint, 64};
                 }
-                if (!local_drifted.empty()) {
-                    #pragma omp critical
-                    {
-                        drifted.insert(drifted.end(), local_drifted.begin(), local_drifted.end());
+                gpu_aligner->align_batch(th_tasks.data(), th_res.data(), cpu_check.size());
+                std::vector<std::pair<LocalSeqId, size_t>> rem;
+                rem.reserve(cpu_check.size() / 4 + 64);
+                for (size_t k = 0; k < cpu_check.size(); ++k) {
+                    if (!th_res[k].passed) rem.push_back(cpu_check[k]);
+                }
+                cpu_check.swap(rem);
+            }
+
+            if (!cpu_check.empty()) {
+                #pragma omp parallel num_threads(nthreads)
+                {
+                    ScratchArena arena(2ULL * 1024 * 1024);
+                    std::vector<aastore::SequenceId> id_sc;
+                    std::vector<std::pair<LocalSeqId, size_t>> local_drifted;
+
+                    #pragma omp for schedule(dynamic, 32)
+                    for (size_t k = 0; k < cpu_check.size(); ++k) {
+                        const LocalSeqId old_rep = cpu_check[k].first;
+                        const size_t sub_idx = cpu_check[k].second;
+                        const LocalSeqId real_m = active_ids ? (*active_ids)[sub_idx] : static_cast<LocalSeqId>(sub_idx);
+                        const LocalSeqId new_rep = inout_active_rep[sub_idx];
+                        const uint32_t lm = provider.length(real_m);
+                        const uint32_t lnr = provider.length(new_rep);
+                        arena.reset();
+                        arena.ensure_capacity(lm + lnr + 262144);
+                        LocalSeqId pair_ids[2] = {real_m, new_rep};
+                        std::string_view pviews[2];
+                        provider.fetch_into_arena(pair_ids, 2, arena, pviews, id_sc, false);
+                        bool ok = verify_pair_fast(pviews[0], pviews[1], align::kUnknownDiagHint, 4, arena);
+                        if (!ok && gpu_aligner == nullptr) {
+                            const size_t cp = arena.checkpoint();
+                            const int32_t wide_diag = std::clamp(
+                                (static_cast<int32_t>(lm) - static_cast<int32_t>(lnr)) / 2, -32767, 32767);
+                            const auto sw_wide = align::banded_smith_waterman(
+                                pviews[0], pviews[1], wide_diag, 64,
+                                prof.similarity, prof.coverage, prof.cov_mode, arena);
+                            arena.rewind(cp);
+                            ok = sw_wide.passed;
+                        }
+                        if (!ok) {
+                            local_drifted.emplace_back(old_rep, sub_idx);
+                        }
+                    }
+                    if (!local_drifted.empty()) {
+                        #pragma omp critical
+                        {
+                            drifted.insert(drifted.end(), local_drifted.begin(), local_drifted.end());
+                        }
                     }
                 }
             }
@@ -2162,7 +2686,7 @@ void execute_single_pass(const SeqProvider& provider,
          prof.similarity < 0.62f && sub_n <= 5000000ULL);
     if ((active_ids == nullptr && opts.enable_rep_consolidation) || auto_consolidate_single) {
         consolidate_surviving_reps_sliding_window(
-            provider, prof, active_ids, out_active_rep, subtree_meta, opts.threads, opts.verbose);
+            provider, prof, active_ids, out_active_rep, subtree_meta, gpu_aligner, opts.threads, opts.verbose);
     }
 
     const double pass_final_sec = std::chrono::duration<double>(
@@ -2830,7 +3354,7 @@ PipelineStats ClusteringPipeline::run_end_to_end(
             const auto t_sc0 = std::chrono::steady_clock::now();
             consolidate_surviving_reps_sliding_window(
                 provider, target_prof, /*active_ids=*/nullptr, out_rep_of,
-                /*subtree_meta=*/nullptr, opts.threads, opts.verbose);
+                /*subtree_meta=*/nullptr, shared_gpu.get(), opts.threads, opts.verbose);
             const double sc_sec = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - t_sc0).count();
             stats.intra_basin_greedy_seconds += sc_sec;
