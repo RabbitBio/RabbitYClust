@@ -116,6 +116,7 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
     const size_t sub_n = inout_active_rep.size();
     const bool is_set_cover = (prof.cluster_mode == ClusterMode::SetCover &&
                                prof.cov_mode == CoverageMode::Bidirectional);
+    const bool is_cc_mode = (prof.cluster_mode == ClusterMode::ConnectedComponent);
     const bool deep_twilight = (prof.similarity < 0.65f);
 
 #ifdef YCLUST_HAS_CUDA
@@ -968,6 +969,20 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
             while (target_slot[cur_hit] != cur_hit) cur_hit = target_slot[cur_hit];
             if (cur_hit == q_slot) continue;
 
+            if (is_cc_mode) {
+                // Single-linkage connected component: `(q_slot, hit_slot)` already passed exact SW,
+                // and `cur_hit <= hit_slot < q_slot` guarantees `reps[cur_hit]` is strictly longer
+                // (or equal length with smaller SeqId) than `reps[q_slot]`.
+                rep_target[q_slot] = reps[cur_hit];
+                target_slot[q_slot] = cur_hit;
+                ++absorbed_into[cur_hit];
+                slot_weight[cur_hit] += slot_weight[q_slot];
+                slot_min_len[cur_hit] = std::min(slot_min_len[cur_hit], slot_min_len[q_slot]);
+                slot_max_len[cur_hit] = std::max(slot_max_len[cur_hit], slot_max_len[q_slot]);
+                ++merged_reps;
+                continue;
+            }
+
             if (cur_hit == hit_slot && rep_target[hit_slot] == reps[hit_slot]) {
                 const uint32_t len_hit = provider.length(reps[hit_slot]);
                 if (is_set_cover) {
@@ -1053,9 +1068,11 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
                 const LocalSeqId new_rep = remap[old_rep];
                 if (new_rep != kInvalidLocalId && new_rep != old_rep) {
                     inout_active_rep[idx] = new_rep;
-                    const LocalSeqId real_m = active_ids ? (*active_ids)[idx] : static_cast<LocalSeqId>(idx);
-                    if (real_m != old_rep || rep_was_chained[old_rep]) {
-                        local_th.emplace_back(old_rep, idx);
+                    if (!is_cc_mode) {
+                        const LocalSeqId real_m = active_ids ? (*active_ids)[idx] : static_cast<LocalSeqId>(idx);
+                        if (real_m != old_rep || rep_was_chained[old_rep]) {
+                            local_th.emplace_back(old_rep, idx);
+                        }
                     }
                 }
             }
@@ -2455,6 +2472,19 @@ void execute_single_pass(const SeqProvider& provider,
                       << "] Emitted " << cc_components << " components (" << cc_non_singleton
                       << " non-singleton) in " << std::fixed << std::setprecision(3) << cc_sec << " s\n";
         }
+
+        const bool auto_consolidate_cc =
+            (prof.cluster_mode == ClusterMode::ConnectedComponent &&
+             active_ids == nullptr && is_final_pass && opts.enable_final_clustering &&
+             prof.similarity < 0.62f && sub_n <= 5000000ULL);
+        if ((active_ids == nullptr && opts.enable_rep_consolidation && opts.enable_final_clustering) ||
+            auto_consolidate_cc) {
+            const auto t_sc0 = std::chrono::steady_clock::now();
+            consolidate_surviving_reps_sliding_window(
+                provider, prof, active_ids, out_active_rep, subtree_meta, gpu_aligner, opts.threads, opts.verbose);
+            stats_accum.final_cluster_seconds += std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - t_sc0).count();
+        }
         return;
     }
 
@@ -3605,12 +3635,10 @@ PipelineStats ClusteringPipeline::run_end_to_end(
             }
         }
 
-        // Post-BoundaryCheck Sliding-Window Consolidation: rescues both isolated twilight doublets
-        // and any boundary-evicted cascade members into compatible surviving representatives!
-        // (Skipped in `--cluster-mode 1` where single-linkage connected components are emitted directly.)
-        if (cluster_mode_runs_final(target_prof.cluster_mode) &&
-            (opts.enable_rep_consolidation ||
-             (opts.enable_final_clustering && target_prof.similarity < 0.62f && total_n <= 5000000ULL))) {
+        // Post-BoundaryCheck Sliding-Window Consolidation: rescues isolated twilight doublets
+        // (and in mode 1 merges surviving twilight connected components without 2-hop boundary eviction)!
+        if (opts.enable_rep_consolidation ||
+            (opts.enable_final_clustering && target_prof.similarity < 0.62f && total_n <= 5000000ULL)) {
             const auto t_sc0 = std::chrono::steady_clock::now();
             consolidate_surviving_reps_sliding_window(
                 provider, target_prof, /*active_ids=*/nullptr, out_rep_of,
