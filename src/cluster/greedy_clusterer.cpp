@@ -1335,6 +1335,12 @@ void LocalGreedyClusterer::prepare_basin_graph(
     constexpr int kMaxHubSteps    = 128;
     constexpr int kMaxRecentSteps = 64;
     constexpr size_t kMaxHubCands = 16;
+    const size_t num_pin_hubs = std::min<size_t>(4, hub_slots.size());
+    uint32_t pin_hubs[4] = {UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
+    for (size_t pk = 0; pk < num_pin_hubs; ++pk) pin_hubs[pk] = hub_slots[pk];
+    auto is_pinned_hub = [&](uint32_t s) noexcept -> bool {
+        return s == pin_hubs[0] || s == pin_hubs[1] || s == pin_hubs[2] || s == pin_hubs[3];
+    };
 
     auto scan_one_node = [&](size_t i,
                              GreedyClusterWorkspace::ParallelThreadScratch& tw,
@@ -1426,15 +1432,41 @@ void LocalGreedyClusterer::prepare_basin_graph(
                     r_slot, hits, static_cast<int16_t>(std::clamp(tw.anchor_diag[r_slot], -32767, 32767))});
             }
         }
-        if (tw.cands.empty()) return;
-
         if (tw.cands.size() > kMaxHubCands) {
             std::partial_sort(tw.cands.begin(), tw.cands.begin() + kMaxHubCands, tw.cands.end(),
-                              [](const auto& a, const auto& b) {
+                              [&](const auto& a, const auto& b) noexcept {
+                                  const bool pa = is_pinned_hub(a.rep_idx);
+                                  const bool pb = is_pinned_hub(b.rep_idx);
+                                  if (pa != pb) return pa;
                                   return (a.hits != b.hits) ? (a.hits > b.hits) : (a.rep_idx < b.rep_idx);
                               });
             tw.cands.resize(kMaxHubCands);
         }
+
+        // Guarantee Top-4 Consensus Mega-Hubs (`hub_slots[0..3]`) are never missed when sub-hubs crowd out
+        // k-mer lists (`hub_slots.size() > kMaxHubCands`) on medium/large superfamily basins!
+        if (profile_.similarity < 0.85f && hub_slots.size() > kMaxHubCands) {
+            for (size_t pk = 0; pk < num_pin_hubs; ++pk) {
+                const uint32_t hs = pin_hubs[pk];
+                if (hs == static_cast<uint32_t>(i) || seen_pairs.contains(static_cast<uint32_t>(i), hs)) continue;
+                bool already = false;
+                for (const auto& ch : tw.cands) {
+                    if (ch.rep_idx == hs) { already = true; break; }
+                }
+                if (already) continue;
+                const uint32_t len_h = static_cast<uint32_t>(state.views[hs].size());
+                if (!pass_length_gate(len_i, len_h, profile_.coverage, profile_.cov_mode) &&
+                    !pass_length_gate(len_h, len_i, profile_.coverage, profile_.cov_mode)) {
+                    continue;
+                }
+                const size_t cp = tw.arena.checkpoint();
+                const int32_t d_est = align::estimate_best_diagonal(seq_i, state.views[hs], tw.arena, lut);
+                tw.arena.rewind(cp);
+                tw.cands.push_back(GreedyClusterWorkspace::CandHit{
+                    hs, uint16_t{1}, static_cast<int16_t>(std::clamp(d_est, -32767, 32767))});
+            }
+        }
+        if (tw.cands.empty()) return;
 
         for (const auto& ch : tw.cands) {
             const uint32_t r_slot = ch.rep_idx;
