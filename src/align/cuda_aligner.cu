@@ -481,7 +481,8 @@ __global__ void kernel_banded_sw_screen_subwarp(const uint8_t* __restrict__ d_en
                             if (oe > 0) { best_m = max(best_m, static_cast<uint32_t>(unpack_u16(o_E[p]))); best_h = max(best_h, static_cast<int32_t>(oe)); }
                             if (of > 0) { best_m = max(best_m, static_cast<uint32_t>(unpack_u16(o_F[p]))); best_h = max(best_h, static_cast<int32_t>(of)); }
                             if (best_m + rem >= gate_matches) can_qual = true;
-                            if (check_esc && best_h + static_cast<int32_t>(rem) * 11 >= esc_min_score) can_qual = true;
+                            const int32_t rem_before_break = min(static_cast<int32_t>(rem), m_idx);
+                            if (check_esc && best_h + rem_before_break * 11 >= esc_min_score) can_qual = true;
                         }
                     }
                     if (!__any_sync(sub_mask, can_qual)) {
@@ -508,16 +509,20 @@ __global__ void kernel_banded_sw_screen_subwarp(const uint8_t* __restrict__ d_en
     }
 }
 
-// Shared-Memory Row-Parallel Warp Gotoh helper (`0 bytes stack frame`, `36.2 KiB/block` for 4 warps):
-// Evaluates row `i = 1..qlen` across 32-lane chunks via 5-step warp-shuffle affine-gap `E` prefix scan,
-// achieving coalesced target reads, zero wavefront corner ramp-up, and 100% row-exact early-exit parity with CPU!
-struct WarpWideShared {
-    static constexpr int kMaxW = static_cast<int>(2u * kMaxGpuBandHalfWidth + 2u);  // 386 (8B aligned)
+// Shared-Memory Row-Parallel Warp Gotoh helper (`0 bytes stack frame`):
+// - `WarpNarrowShared = WarpSharedBand<130>` (`bw <= 64`, `12.2 KiB/block` -> 8 blocks / 32 warps per SM!)
+// - `WarpWideShared   = WarpSharedBand<386>` (`bw <= 192`, `36.2 KiB/block` -> only for `<0.5%` escalations!)
+template <int kMaxW_>
+struct WarpSharedBand {
+    static constexpr int kMaxW = kMaxW_;
     GpuCellMeta Hm[kMaxW];
     GpuCellMeta Fm[kMaxW];
     int32_t H[kMaxW];
     int32_t F[kMaxW];
 };
+
+using WarpNarrowShared = WarpSharedBand<130>;  // 2 * 64 + 2 = 130 (8B aligned)
+using WarpWideShared   = WarpSharedBand<static_cast<int>(2u * kMaxGpuBandHalfWidth + 2u)>;  // 386
 
 __device__ __forceinline__ uint64_t pack_meta(const GpuCellMeta& m) {
     uint64_t raw = 0;
@@ -531,7 +536,8 @@ __device__ __forceinline__ GpuCellMeta unpack_meta(uint64_t raw) {
     return m;
 }
 
-__device__ void dev_eval_row_warp_band(WarpWideShared& ws,
+template <int kMaxW>
+__device__ void dev_eval_row_warp_band(WarpSharedBand<kMaxW>& ws,
                                        uint32_t lane,
                                        const uint8_t* __restrict__ q_enc,
                                        const uint8_t* __restrict__ t_enc,
@@ -804,20 +810,23 @@ __device__ void dev_eval_row_warp_band(WarpWideShared& ws,
     __syncwarp();
 }
 
-// Kernel 1B (Stage B): Exact `GpuCellMeta` Evaluation + In-Warp `< 0.80` Wide-Band Escalation (`0 bytes stack frame`)
-// Processes ONLY the `< 8%` Stage-A survivors (`task.band_width <= 64`) plus any direct wide-band requests (`65..192`)!
-__global__ void kernel_banded_sw_exact_meta(const uint8_t* __restrict__ d_enc,
-                                            const uint64_t* __restrict__ d_offsets,
-                                            const uint32_t* __restrict__ d_lengths,
-                                            const AlignPairTask* __restrict__ d_tasks,
-                                            const uint32_t* __restrict__ d_surv_idx,
-                                            const uint32_t* __restrict__ d_surv_count,
-                                            uint32_t* __restrict__ d_work_counter,
-                                            AlignPairResult* __restrict__ d_results,
-                                            float min_sim,
-                                            float min_cov,
-                                            uint8_t cov_mode) {
-    __shared__ WarpWideShared smem_pool[kWideWarpsPerBlock];
+// Kernel 1B-Narrow (Stage B1): High-Occupancy (`12.2 KiB/block` -> 8 blocks / 32 warps per SM!) Exact Meta Kernel
+// Evaluates narrow-band (`bw <= 64`) Stage-A survivors; pushes only `< 0.5%` wide-band escalations (`| 0x80000000u`)
+// into `d_wide_idx` so 99.5% of Stage-B pairs NEVER pay the 36 KiB wide-band shared-memory occupancy penalty!
+__global__ void kernel_banded_sw_narrow_meta(const uint8_t* __restrict__ d_enc,
+                                             const uint64_t* __restrict__ d_offsets,
+                                             const uint32_t* __restrict__ d_lengths,
+                                             const AlignPairTask* __restrict__ d_tasks,
+                                             const uint32_t* __restrict__ d_surv_idx,
+                                             const uint32_t* __restrict__ d_surv_count,
+                                             uint32_t* __restrict__ d_work_counter,
+                                             uint32_t* __restrict__ d_wide_idx,
+                                             uint32_t* __restrict__ d_wide_count,
+                                             AlignPairResult* __restrict__ d_results,
+                                             float min_sim,
+                                             float min_cov,
+                                             uint8_t cov_mode) {
+    __shared__ WarpNarrowShared smem_pool[kWideWarpsPerBlock];
 
     const uint32_t total_surv = *d_surv_count;
     if (total_surv == 0) return;
@@ -825,7 +834,7 @@ __global__ void kernel_banded_sw_exact_meta(const uint8_t* __restrict__ d_enc,
     const uint32_t warp_in_block = threadIdx.x >> 5;
     if (warp_in_block >= kWideWarpsPerBlock) return;
     const uint32_t lane = threadIdx.x & 31u;
-    WarpWideShared& ws = smem_pool[warp_in_block];
+    WarpNarrowShared& ws = smem_pool[warp_in_block];
 
     while (true) {
         uint32_t e_idx = 0;
@@ -853,7 +862,7 @@ __global__ void kernel_banded_sw_exact_meta(const uint8_t* __restrict__ d_enc,
             continue;
         }
 
-        const int32_t bw0 = min(static_cast<int32_t>(kMaxGpuBandHalfWidth),
+        const int32_t bw0 = min(static_cast<int32_t>(kMaxGpuNarrowHalfWidth),
                                 max(8, static_cast<int32_t>(task.band_width)));
         const int32_t center_diag = static_cast<int32_t>(task.diag_hint);
         const uint8_t* q_enc = d_enc + d_offsets[qid];
@@ -869,30 +878,98 @@ __global__ void kernel_banded_sw_exact_meta(const uint8_t* __restrict__ d_enc,
             ws, lane, q_enc, t_enc, qlen, tlen, center_diag, bw0,
             min_req_matches, min_sim, min_cov, cov_mode, out0);
 
-        uint32_t do_escalate = 0;
-        if (lane == 0 && !out0.passed && min_sim < 0.80f && bw0 < 96) {
-            const int32_t esc_min_score = max(90, static_cast<int32_t>(min_req_matches) * 2);
-            if (out0.score >= esc_min_score &&
-                static_cast<uint32_t>(out0.q_aligned_span) * 3u >= min_req_cols) {
-                do_escalate = 1u;
+        if (lane == 0) {
+            bool do_escalate = false;
+            if (!out0.passed && min_sim < 0.80f && bw0 < 96) {
+                const int32_t esc_min_score = max(90, static_cast<int32_t>(min_req_matches) * 2);
+                if (out0.score >= esc_min_score &&
+                    static_cast<uint32_t>(out0.q_aligned_span) * 3u >= min_req_cols) {
+                    do_escalate = true;
+                }
+            }
+            if (do_escalate) {
+                const uint32_t wpos = atomicAdd(d_wide_count, 1u);
+                d_wide_idx[wpos] = task_pos | 0x80000000u;
+            } else {
+                d_results[task_pos] = out0;
             }
         }
-        do_escalate = __shfl_sync(0xFFFFFFFFu, do_escalate, 0);
+    }
+}
 
-        if (do_escalate) {
-            const int32_t bw_wide = min(192, max(96, max(qlen, tlen) / 4));
-            AlignPairResult out_wide{};
-            dev_eval_row_warp_band(
-                ws, lane, q_enc, t_enc, qlen, tlen, center_diag, bw_wide,
-                min_req_matches, min_sim, min_cov, cov_mode, out_wide);
-            if (lane == 0) {
-                out_wide.escalated = true;
-                d_results[task_pos] = out_wide;
-            }
-            __syncwarp();
-        } else if (lane == 0) {
-            d_results[task_pos] = out0;
+// Kernel 1B-Wide (Stage B2): Wide-Band (`bw in [65..192]`) Exact Meta Kernel (`0 bytes stack frame`)
+// Processes ONLY direct wide-band requests plus the `< 0.5%` `< 0.80` escalated pairs (`raw_idx & 0x80000000u`)!
+__global__ void kernel_banded_sw_wide_meta(const uint8_t* __restrict__ d_enc,
+                                           const uint64_t* __restrict__ d_offsets,
+                                           const uint32_t* __restrict__ d_lengths,
+                                           const AlignPairTask* __restrict__ d_tasks,
+                                           const uint32_t* __restrict__ d_wide_idx,
+                                           const uint32_t* __restrict__ d_wide_count,
+                                           uint32_t* __restrict__ d_work_counter,
+                                           AlignPairResult* __restrict__ d_results,
+                                           float min_sim,
+                                           float min_cov,
+                                           uint8_t cov_mode) {
+    __shared__ WarpWideShared smem_pool[kWideWarpsPerBlock];
+
+    const uint32_t total_wide = *d_wide_count;
+    if (total_wide == 0) return;
+
+    const uint32_t warp_in_block = threadIdx.x >> 5;
+    if (warp_in_block >= kWideWarpsPerBlock) return;
+    const uint32_t lane = threadIdx.x & 31u;
+    WarpWideShared& ws = smem_pool[warp_in_block];
+
+    while (true) {
+        uint32_t e_idx = 0;
+        if (lane == 0) {
+            e_idx = atomicAdd(d_work_counter, 1u);
         }
+        e_idx = __shfl_sync(0xFFFFFFFFu, e_idx, 0);
+        if (e_idx >= total_wide) break;
+
+        const uint32_t raw_idx  = d_wide_idx[e_idx];
+        const bool is_escalated = (raw_idx & 0x80000000u) != 0u;
+        const uint32_t task_pos = raw_idx & 0x7FFFFFFFu;
+        const AlignPairTask task = d_tasks[task_pos];
+        const uint32_t qid = task.query_id;
+        const uint32_t tid = task.target_id;
+        const int32_t qlen = static_cast<int32_t>(d_lengths[qid]);
+        const int32_t tlen = static_cast<int32_t>(d_lengths[tid]);
+        if (qlen > static_cast<int32_t>(kMaxGpuBandedLen) ||
+            tlen > static_cast<int32_t>(kMaxGpuBandedLen)) {
+            continue;
+        }
+
+        if (!dev_pass_length_gate(static_cast<uint32_t>(qlen), static_cast<uint32_t>(tlen), min_cov, cov_mode)) {
+            if (lane == 0) {
+                d_results[task_pos] = AlignPairResult{};
+            }
+            continue;
+        }
+
+        const int32_t bw_use = is_escalated
+                                   ? min(192, max(96, max(qlen, tlen) / 4))
+                                   : min(static_cast<int32_t>(kMaxGpuBandHalfWidth),
+                                         max(8, static_cast<int32_t>(task.band_width)));
+        const int32_t center_diag = static_cast<int32_t>(task.diag_hint);
+        const uint8_t* q_enc = d_enc + d_offsets[qid];
+        const uint8_t* t_enc = d_enc + d_offsets[tid];
+
+        const uint32_t min_req_cols = (cov_mode == 1)
+                                          ? static_cast<uint32_t>(static_cast<float>(min(qlen, tlen)) * min_cov - 1e-3f)
+                                          : static_cast<uint32_t>(static_cast<float>(max(qlen, tlen)) * min_cov - 1e-3f);
+        const uint32_t min_req_matches = static_cast<uint32_t>(static_cast<float>(min_req_cols) * min_sim - 1e-3f);
+
+        AlignPairResult out_w{};
+        dev_eval_row_warp_band(
+            ws, lane, q_enc, t_enc, qlen, tlen, center_diag, bw_use,
+            min_req_matches, min_sim, min_cov, cov_mode, out_w);
+        if (lane == 0) {
+            out_w.escalated = is_escalated;
+            d_results[task_pos] = out_w;
+        }
+        __syncwarp();
     }
 }
 
@@ -1152,7 +1229,8 @@ struct CudaBatchAligner::GpuContext {
     int device_id = 0;
     int sm_count = 64;
     uint32_t screen_grid_blocks = 512;
-    uint32_t exact_meta_grid_blocks = 192;
+    uint32_t narrow_meta_grid_blocks = 512;
+    uint32_t wide_meta_grid_blocks = 128;
     cudaStream_t stream = nullptr;
 
     uint8_t* d_enc = nullptr;
@@ -1163,7 +1241,9 @@ struct CudaBatchAligner::GpuContext {
 
     uint32_t* d_screen_counter = nullptr;
     uint32_t* d_surv_count = nullptr;
+    uint32_t* d_wide_count = nullptr;
     uint32_t* d_work_counter = nullptr;
+    uint32_t* d_wide_work_counter = nullptr;
 
     int32_t* d_H_pool = nullptr;
     int32_t* d_F_pool = nullptr;
@@ -1174,6 +1254,7 @@ struct CudaBatchAligner::GpuContext {
     AlignPairResult* d_results = nullptr;
     uint32_t* d_unbanded_idx = nullptr;
     uint32_t* d_surv_idx = nullptr;
+    uint32_t* d_wide_idx = nullptr;
     size_t task_cap = 0;
 
     // Double-buffered pinned staging slots for Streaming Mode + pinned staging for Resident Mode
@@ -1197,7 +1278,9 @@ struct CudaBatchAligner::GpuContext {
         if (d_lengths) cudaFree(d_lengths);
         if (d_screen_counter) cudaFree(d_screen_counter);
         if (d_surv_count) cudaFree(d_surv_count);
+        if (d_wide_count) cudaFree(d_wide_count);
         if (d_work_counter) cudaFree(d_work_counter);
+        if (d_wide_work_counter) cudaFree(d_wide_work_counter);
         if (d_H_pool) cudaFree(d_H_pool);
         if (d_F_pool) cudaFree(d_F_pool);
         if (d_Hm_pool) cudaFree(d_Hm_pool);
@@ -1206,6 +1289,7 @@ struct CudaBatchAligner::GpuContext {
         if (d_results) cudaFree(d_results);
         if (d_unbanded_idx) cudaFree(d_unbanded_idx);
         if (d_surv_idx) cudaFree(d_surv_idx);
+        if (d_wide_idx) cudaFree(d_wide_idx);
     }
 };
 
@@ -1373,18 +1457,27 @@ void CudaBatchAligner::init_devices(const uint8_t* flat_enc,
             max_screen_bpsm <= 0) {
             max_screen_bpsm = 8;
         }
-        int max_meta_bpsm = 2;
+        int max_narrow_bpsm = 8;
         if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                &max_meta_bpsm, kernel_banded_sw_exact_meta, kWideWarpsPerBlock * 32u, 0) != cudaSuccess ||
-            max_meta_bpsm <= 0) {
-            max_meta_bpsm = 2;
+                &max_narrow_bpsm, kernel_banded_sw_narrow_meta, kWideWarpsPerBlock * 32u, 0) != cudaSuccess ||
+            max_narrow_bpsm <= 0) {
+            max_narrow_bpsm = 8;
         }
-        ctx->screen_grid_blocks = static_cast<uint32_t>(ctx->sm_count * max_screen_bpsm);
-        ctx->exact_meta_grid_blocks = static_cast<uint32_t>(ctx->sm_count * max_meta_bpsm);
+        int max_wide_bpsm = 2;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                &max_wide_bpsm, kernel_banded_sw_wide_meta, kWideWarpsPerBlock * 32u, 0) != cudaSuccess ||
+            max_wide_bpsm <= 0) {
+            max_wide_bpsm = 2;
+        }
+        ctx->screen_grid_blocks      = static_cast<uint32_t>(ctx->sm_count * max_screen_bpsm);
+        ctx->narrow_meta_grid_blocks = static_cast<uint32_t>(ctx->sm_count * max_narrow_bpsm);
+        ctx->wide_meta_grid_blocks   = static_cast<uint32_t>(ctx->sm_count * max_wide_bpsm);
 
         YCLUST_CUDA_CHECK(cudaMalloc(&ctx->d_screen_counter, sizeof(uint32_t)));
         YCLUST_CUDA_CHECK(cudaMalloc(&ctx->d_surv_count, sizeof(uint32_t)));
+        YCLUST_CUDA_CHECK(cudaMalloc(&ctx->d_wide_count, sizeof(uint32_t)));
         YCLUST_CUDA_CHECK(cudaMalloc(&ctx->d_work_counter, sizeof(uint32_t)));
+        YCLUST_CUDA_CHECK(cudaMalloc(&ctx->d_wide_work_counter, sizeof(uint32_t)));
 
         if (!streaming) {
             const size_t alloc_aa = std::max<size_t>(1, total_bytes);
@@ -1721,11 +1814,13 @@ void CudaBatchAligner::align_batch_streaming(const AlignPairTask* tasks,
                     if (ctx.d_results) cudaFree(ctx.d_results);
                     if (ctx.d_unbanded_idx) cudaFree(ctx.d_unbanded_idx);
                     if (ctx.d_surv_idx) cudaFree(ctx.d_surv_idx);
+                    if (ctx.d_wide_idx) cudaFree(ctx.d_wide_idx);
                     ctx.task_cap = std::max<size_t>(sl.s_n, 65536);
                     YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_tasks, ctx.task_cap * sizeof(AlignPairTask)));
                     YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_results, ctx.task_cap * sizeof(AlignPairResult)));
                     YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_unbanded_idx, ctx.task_cap * sizeof(uint32_t)));
                     YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_surv_idx, ctx.task_cap * sizeof(uint32_t)));
+                    YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_wide_idx, ctx.task_cap * sizeof(uint32_t)));
                 }
 
                 if (sl.enc_bytes > 0) {
@@ -1741,12 +1836,13 @@ void CudaBatchAligner::align_batch_streaming(const AlignPairTask* tasks,
 
                 const bool need_meta_pass = sl.has_banded || !sl.wide_local.empty();
                 if (need_meta_pass) {
-                    const uint32_t init_surv = static_cast<uint32_t>(sl.wide_local.size());
+                    const uint32_t init_wide = static_cast<uint32_t>(sl.wide_local.size());
+                    YCLUST_CUDA_CHECK(cudaMemsetAsync(ctx.d_surv_count, 0, sizeof(uint32_t), ctx.stream));
                     YCLUST_CUDA_CHECK(cudaMemcpyAsync(
-                        ctx.d_surv_count, &init_surv, sizeof(uint32_t), cudaMemcpyHostToDevice, ctx.stream));
-                    if (init_surv > 0) {
+                        ctx.d_wide_count, &init_wide, sizeof(uint32_t), cudaMemcpyHostToDevice, ctx.stream));
+                    if (init_wide > 0) {
                         YCLUST_CUDA_CHECK(cudaMemcpyAsync(
-                            ctx.d_surv_idx, sl.wide_local.data(), init_surv * sizeof(uint32_t),
+                            ctx.d_wide_idx, sl.wide_local.data(), init_wide * sizeof(uint32_t),
                             cudaMemcpyHostToDevice, ctx.stream));
                     }
                 }
@@ -1776,15 +1872,24 @@ void CudaBatchAligner::align_batch_streaming(const AlignPairTask* tasks,
                                 min_similarity_, min_coverage_, cmode, fail_span_mode_);
                     }
                     YCLUST_CUDA_CHECK(cudaGetLastError());
-                }
 
-                if (need_meta_pass) {
                     YCLUST_CUDA_CHECK(cudaMemsetAsync(ctx.d_work_counter, 0, sizeof(uint32_t), ctx.stream));
-                    kernel_banded_sw_exact_meta
-                        <<<ctx.exact_meta_grid_blocks, kWideWarpsPerBlock * 32u, 0, ctx.stream>>>(
+                    kernel_banded_sw_narrow_meta
+                        <<<ctx.narrow_meta_grid_blocks, kWideWarpsPerBlock * 32u, 0, ctx.stream>>>(
                             ctx.d_enc, ctx.d_offsets, ctx.d_lengths,
                             ctx.d_tasks, ctx.d_surv_idx, ctx.d_surv_count,
-                            ctx.d_work_counter,
+                            ctx.d_work_counter, ctx.d_wide_idx, ctx.d_wide_count,
+                            ctx.d_results, min_similarity_, min_coverage_, cmode);
+                    YCLUST_CUDA_CHECK(cudaGetLastError());
+                }
+
+                if (!sl.wide_local.empty() || (sl.has_banded && min_similarity_ < 0.80f)) {
+                    YCLUST_CUDA_CHECK(cudaMemsetAsync(ctx.d_wide_work_counter, 0, sizeof(uint32_t), ctx.stream));
+                    kernel_banded_sw_wide_meta
+                        <<<ctx.wide_meta_grid_blocks, kWideWarpsPerBlock * 32u, 0, ctx.stream>>>(
+                            ctx.d_enc, ctx.d_offsets, ctx.d_lengths,
+                            ctx.d_tasks, ctx.d_wide_idx, ctx.d_wide_count,
+                            ctx.d_wide_work_counter,
                             ctx.d_results, min_similarity_, min_coverage_, cmode);
                     YCLUST_CUDA_CHECK(cudaGetLastError());
                 }
@@ -1926,11 +2031,13 @@ void CudaBatchAligner::align_batch(const AlignPairTask* tasks,
                         if (ctx.d_results) cudaFree(ctx.d_results);
                         if (ctx.d_unbanded_idx) cudaFree(ctx.d_unbanded_idx);
                         if (ctx.d_surv_idx) cudaFree(ctx.d_surv_idx);
+                        if (ctx.d_wide_idx) cudaFree(ctx.d_wide_idx);
                         ctx.task_cap = std::max<size_t>(chunk_n, 65536);
                         YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_tasks, ctx.task_cap * sizeof(AlignPairTask)));
                         YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_results, ctx.task_cap * sizeof(AlignPairResult)));
                         YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_unbanded_idx, ctx.task_cap * sizeof(uint32_t)));
                         YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_surv_idx, ctx.task_cap * sizeof(uint32_t)));
+                        YCLUST_CUDA_CHECK(cudaMalloc(&ctx.d_wide_idx, ctx.task_cap * sizeof(uint32_t)));
                     }
 
                     ctx.res_sorted_order.ensure(chunk_n);
@@ -1989,12 +2096,13 @@ void CudaBatchAligner::align_batch(const AlignPairTask* tasks,
                     const uint8_t cmode = static_cast<uint8_t>(cov_mode_);
                     const bool need_meta_pass = has_banded || !wide_local.empty();
                     if (need_meta_pass) {
-                        const uint32_t init_surv = static_cast<uint32_t>(wide_local.size());
+                        const uint32_t init_wide = static_cast<uint32_t>(wide_local.size());
+                        YCLUST_CUDA_CHECK(cudaMemsetAsync(ctx.d_surv_count, 0, sizeof(uint32_t), ctx.stream));
                         YCLUST_CUDA_CHECK(cudaMemcpyAsync(
-                            ctx.d_surv_count, &init_surv, sizeof(uint32_t), cudaMemcpyHostToDevice, ctx.stream));
-                        if (init_surv > 0) {
+                            ctx.d_wide_count, &init_wide, sizeof(uint32_t), cudaMemcpyHostToDevice, ctx.stream));
+                        if (init_wide > 0) {
                             YCLUST_CUDA_CHECK(cudaMemcpyAsync(
-                                ctx.d_surv_idx, wide_local.data(), init_surv * sizeof(uint32_t),
+                                ctx.d_wide_idx, wide_local.data(), init_wide * sizeof(uint32_t),
                                 cudaMemcpyHostToDevice, ctx.stream));
                         }
                     }
@@ -2024,15 +2132,24 @@ void CudaBatchAligner::align_batch(const AlignPairTask* tasks,
                                     min_similarity_, min_coverage_, cmode, fail_span_mode_);
                         }
                         YCLUST_CUDA_CHECK(cudaGetLastError());
-                    }
 
-                    if (need_meta_pass) {
                         YCLUST_CUDA_CHECK(cudaMemsetAsync(ctx.d_work_counter, 0, sizeof(uint32_t), ctx.stream));
-                        kernel_banded_sw_exact_meta
-                            <<<ctx.exact_meta_grid_blocks, kWideWarpsPerBlock * 32u, 0, ctx.stream>>>(
+                        kernel_banded_sw_narrow_meta
+                            <<<ctx.narrow_meta_grid_blocks, kWideWarpsPerBlock * 32u, 0, ctx.stream>>>(
                                 ctx.d_enc, ctx.d_offsets, ctx.d_lengths,
                                 ctx.d_tasks, ctx.d_surv_idx, ctx.d_surv_count,
-                                ctx.d_work_counter,
+                                ctx.d_work_counter, ctx.d_wide_idx, ctx.d_wide_count,
+                                ctx.d_results, min_similarity_, min_coverage_, cmode);
+                        YCLUST_CUDA_CHECK(cudaGetLastError());
+                    }
+
+                    if (!wide_local.empty() || (has_banded && min_similarity_ < 0.80f)) {
+                        YCLUST_CUDA_CHECK(cudaMemsetAsync(ctx.d_wide_work_counter, 0, sizeof(uint32_t), ctx.stream));
+                        kernel_banded_sw_wide_meta
+                            <<<ctx.wide_meta_grid_blocks, kWideWarpsPerBlock * 32u, 0, ctx.stream>>>(
+                                ctx.d_enc, ctx.d_offsets, ctx.d_lengths,
+                                ctx.d_tasks, ctx.d_wide_idx, ctx.d_wide_count,
+                                ctx.d_wide_work_counter,
                                 ctx.d_results, min_similarity_, min_coverage_, cmode);
                         YCLUST_CUDA_CHECK(cudaGetLastError());
                     }

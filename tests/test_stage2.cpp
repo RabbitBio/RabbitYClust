@@ -359,10 +359,43 @@ void test_sparse_graph_dynamic_setcover_and_root_neg_cache() {
     fs::remove_all(tmp_db);
 }
 
+void test_chained_multi_diag_prefilter_snr() {
+    std::mt19937_64 rng(2026120199ULL);
+    const auto prof50 = yclust::SimilarityProfile::from_similarity(0.50f, 0.80f);
+    const auto prof70 = yclust::SimilarityProfile::from_similarity(0.70f, 0.80f);
+
+    // 1. 200 random unrelated 350-aa pairs sharing an exact 8-mer LSH seed at pos=40 -> >=99% MUST be rejected!
+    size_t false_passes = 0;
+    for (int t = 0; t < 200; ++t) {
+        std::string a = random_protein(350, rng);
+        std::string b = random_protein(350, rng);
+        b.replace(40, 8, a.substr(40, 8));
+        const auto de = yclust::align::evaluate_anchor_diagonal(a, b, 0, prof50);
+        if (de.decision != yclust::align::DiagDecision::Reject) ++false_passes;
+    }
+    std::cout << "[Stage2-DiagSNR] s=0.50 random+8mer false pass rate: " << false_passes << "/200\n";
+    YCLUST_REQUIRE(false_passes <= 2);
+
+    // 2. True s=0.50 homologs with multiple indels AND >36-aa wide internal insertion MUST pass (`NeedBandedDp`)!
+    const std::string base = random_protein(350, rng);
+    std::string hom_multi = mutate_protein(base, 0.44, 0, rng);  // ~56% identity
+    hom_multi.erase(90, 5);
+    hom_multi.insert(180, "GSGSGSG");
+    hom_multi.erase(260, 4);
+    const auto de_hom = yclust::align::evaluate_anchor_diagonal(hom_multi, base, 0, prof50);
+    YCLUST_REQUIRE(de_hom.decision == yclust::align::DiagDecision::NeedBandedDp);
+
+    std::string hom_wide70 = mutate_protein(base, 0.25, 0, rng);  // ~75% identity + 48-aa wide insertion
+    hom_wide70.insert(170, "GSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGS");
+    const auto de_wide = yclust::align::evaluate_anchor_diagonal(hom_wide70, base, 0, prof70);
+    YCLUST_REQUIRE(de_wide.decision == yclust::align::DiagDecision::NeedBandedDp);
+}
+
 }  // namespace
 
 int main() {
     test_wait_free_union_find();
+    test_chained_multi_diag_prefilter_snr();
     test_paralog_bucket_and_greedy_clusterer();
     test_high_entropy_macro_rehash();
     test_sparse_graph_dynamic_setcover_and_root_neg_cache();
