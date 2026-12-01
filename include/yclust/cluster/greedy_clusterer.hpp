@@ -111,6 +111,7 @@ struct BasinGraphPendingRef {
 
 struct BasinGraphState {
     bool resolved_fast = false;
+    bool needs_residual_pass = false;
     ScratchArena arena{2ULL * 1024 * 1024};
     std::vector<LocalSeqId> ids;
     std::string_view* views = nullptr;
@@ -189,6 +190,20 @@ public:
                              BasinGraphState& state,
                              std::vector<AlignPairTask>& out_tasks,
                              std::vector<BasinGraphPendingRef>& out_refs) const;
+
+    GreedyClusterStats begin_basin_set_cover_collect_residual(
+        uint32_t basin_wave_idx,
+        size_t threads,
+        GreedyClusterWorkspace& ws,
+        BasinGraphState& state,
+        std::vector<AlignPairTask>& out_extra_tasks,
+        std::vector<BasinGraphPendingRef>& out_extra_refs,
+        std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments) const;
+
+    GreedyClusterStats complete_basin_set_cover_after_residual(
+        size_t threads,
+        BasinGraphState& state,
+        std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments) const;
 
     GreedyClusterStats finalize_basin_graph_set_cover(
         size_t threads,

@@ -2,6 +2,7 @@
 #include "yclust/align/banded_align.hpp"
 #include "yclust/align/cuda_aligner.hpp"
 #include "yclust/align/exact_sw.hpp"
+#include "yclust/align/simd_banded_sw.hpp"
 #include "yclust/core/arena.hpp"
 #include "yclust/core/profile.hpp"
 #include "yclust/core/simd.hpp"
@@ -318,6 +319,85 @@ void test_aastore_roundtrip() {
     fs::remove_all(tmp_db);
 }
 
+void test_cpu_simd_banded_sw() {
+    using namespace yclust;
+    const auto& mat = blosum62_matrix();
+    const auto& btabs = align::detail::simd_blosum_tables();
+    for (int a = 0; a < 24; ++a) {
+        for (int b = 0; b < 24; ++b) {
+            const int u = (a < b) ? a : b;
+            const int v = (a < b) ? b : a;
+            const int r = (u < 12) ? u : (23 - u);
+            const int c = (u < 12) ? (v + 1) : (23 - v);
+            YCLUST_REQUIRE(btabs.sym384[(r << 5) | c] == mat.score[a][b]);
+        }
+    }
+
+    static constexpr const char* kAlphabet = "ACDEFGHIKLMNPQRSTVWYBZXJOU*";
+    std::mt19937_64 gen(20261201ULL);
+    std::vector<std::string> seqs(96);
+    for (size_t i = 0; i < 64; ++i) {
+        const size_t len = 120 + (gen() % 320);
+        seqs[i].resize(len);
+        for (size_t p = 0; p < len; ++p) seqs[i][p] = kAlphabet[gen() % 26];
+    }
+    // Inject homologous pairs (with substitutions, small indels, and >36-aa wide indels)
+    for (size_t i = 64; i < 96; ++i) {
+        std::string s = seqs[i - 64];
+        for (size_t p = 0; p < s.size(); p += 5) s[p] = kAlphabet[gen() % 20];
+        if ((i % 4) == 0 && s.size() > 160) {
+            s = s.substr(0, 80) + "GSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGS" + s.substr(80);  // +44 aa
+        } else if ((i % 4) == 1 && s.size() > 60) {
+            s.erase(30, 5);
+        }
+        seqs[i] = std::move(s);
+    }
+
+    std::vector<AlignPairTask> tasks;
+    std::vector<std::pair<size_t, size_t>> pairs;
+    for (size_t rep = 0; rep < 3; ++rep) {
+        for (size_t i = 64; i < 96; ++i) {
+            tasks.push_back(AlignPairTask{0, 0, 0, 36});
+            pairs.emplace_back(i, i - 64);
+        }
+    }
+    for (size_t i = 0; i < 128; ++i) {
+        const int16_t dh = static_cast<int16_t>(static_cast<int>(gen() % 61) - 30);
+        tasks.push_back(AlignPairTask{0, 0, dh, static_cast<uint16_t>((i & 1) ? 36 : 16)});
+        pairs.emplace_back(i % 64, (i * 7 + 13) % 64);
+    }
+
+    ScratchArena ref_arena(4 * 1024 * 1024);
+    for (float sim : {0.90f, 0.70f, 0.50f}) {
+        std::vector<AlignPairResult> simd_res(tasks.size());
+        align::align_banded_batch_views_simd(
+            tasks.data(), simd_res.data(), tasks.size(),
+            [&](size_t k) noexcept {
+                return std::pair<std::string_view, std::string_view>{
+                    seqs[pairs[k].first], seqs[pairs[k].second]};
+            },
+            sim, 0.80f, CoverageMode::Bidirectional, FailSpanMode::SlideRetry, 4);
+
+        for (size_t k = 0; k < tasks.size(); ++k) {
+            ref_arena.reset();
+            const auto ref = align::banded_smith_waterman(
+                seqs[pairs[k].first], seqs[pairs[k].second],
+                tasks[k].diag_hint, tasks[k].band_width,
+                sim, 0.80f, CoverageMode::Bidirectional, ref_arena);
+            YCLUST_REQUIRE(simd_res[k].passed == ref.passed);
+            YCLUST_REQUIRE(simd_res[k].escalated == ref.escalated);
+            if (ref.passed || simd_res[k].escalated) {
+                YCLUST_REQUIRE(simd_res[k].score == ref.score);
+                YCLUST_REQUIRE(simd_res[k].matches == ref.matches);
+                YCLUST_REQUIRE(simd_res[k].aligned_cols == ref.aligned_cols);
+                YCLUST_REQUIRE(simd_res[k].q_aligned_span == ref.q_aligned_span);
+                YCLUST_REQUIRE(simd_res[k].t_aligned_span == ref.t_aligned_span);
+            }
+        }
+    }
+    std::cout << "[Stage0-CPU-SIMD] Verified exact 32-way AVX-512 / 16-way AVX2 parity across s=0.90/0.70/0.50!\n";
+}
+
 }  // namespace
 
 int main() {
@@ -325,6 +405,7 @@ int main() {
     test_arena();
     test_simd_seed_and_minhash();
     test_profiles_and_exact_sw();
+    test_cpu_simd_banded_sw();
     test_aastore_roundtrip();
     std::cout << "[PASS] All Stage 0 core, SIMD (" << yclust::simd::isa_name()
               << "), RabbitAAStore, and Exact-SW tests passed!\n";

@@ -298,7 +298,7 @@ __global__ void kernel_banded_sw_screen_subwarp(const uint8_t* __restrict__ d_en
                                                 float min_sim,
                                                 float min_cov,
                                                 uint8_t cov_mode,
-                                                bool need_fail_span) {
+                                                uint8_t fail_span_mode) {
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t sub_id = lane / static_cast<uint32_t>(kSubWarp);
     const int32_t sub_lane = static_cast<int32_t>(lane % static_cast<uint32_t>(kSubWarp));
@@ -362,19 +362,18 @@ __global__ void kernel_banded_sw_screen_subwarp(const uint8_t* __restrict__ d_en
                                           : static_cast<uint32_t>(static_cast<float>(max_len) * min_cov - 1e-3f);
         const uint32_t min_req_matches = static_cast<uint32_t>(static_cast<float>(min_req_cols) * min_sim - 1e-3f);
 
-        // Exact lossless Stage-B gate preserving `passed`, `root_neg_cache`, and `SlideConsolidate` retry:
+        // Exact lossless Stage-B gate preserving `passed`, `root_neg_cache` (mode 1), or `SlideConsolidate` retry (mode 2):
         uint32_t gate_matches = min_req_matches;
-        if (need_fail_span) {
+        if (fail_span_mode == 1u) {
             const float rn_cov = fmaxf(0.0f, min_cov - 0.22f);
             const float rn_sim = fmaxf(0.0f, min_sim - 0.22f);
             const uint32_t rn_gate = static_cast<uint32_t>(rn_cov * rn_sim * static_cast<float>(max_len) - 1e-3f);
             gate_matches = min(gate_matches, rn_gate);
-            if (min_sim < 0.80f) {
-                const float req_q = static_cast<float>(qlen) * min_cov - 1e-3f;
-                const uint32_t slide_gate =
-                    static_cast<uint32_t>((fmaxf(0.0f, req_q) / 3.0f) * (min_sim * 0.94f) - 1e-3f);
-                gate_matches = min(gate_matches, slide_gate);
-            }
+        } else if (fail_span_mode == 2u && min_sim < 0.80f) {
+            const float req_q = static_cast<float>(qlen) * min_cov - 1e-3f;
+            const uint32_t slide_gate =
+                static_cast<uint32_t>((fmaxf(0.0f, req_q) / 3.0f) * (min_sim * 0.94f) - 1e-3f);
+            gate_matches = min(gate_matches, slide_gate);
         }
         if (gate_matches == 0) gate_matches = 1;
 
@@ -1760,21 +1759,21 @@ void CudaBatchAligner::align_batch_streaming(const AlignPairTask* tasks,
                                 ctx.d_enc, ctx.d_offsets, ctx.d_lengths,
                                 ctx.d_tasks, ctx.d_results, sl.s_n,
                                 ctx.d_screen_counter, ctx.d_surv_idx, ctx.d_surv_count,
-                                min_similarity_, min_coverage_, cmode, need_fail_span_);
+                                min_similarity_, min_coverage_, cmode, fail_span_mode_);
                     } else if (sl.max_bw <= 36) {
                         kernel_banded_sw_screen_subwarp<16, 3, 36>
                             <<<ctx.screen_grid_blocks, kScreenThreadsPerBlock, 0, ctx.stream>>>(
                                 ctx.d_enc, ctx.d_offsets, ctx.d_lengths,
                                 ctx.d_tasks, ctx.d_results, sl.s_n,
                                 ctx.d_screen_counter, ctx.d_surv_idx, ctx.d_surv_count,
-                                min_similarity_, min_coverage_, cmode, need_fail_span_);
+                                min_similarity_, min_coverage_, cmode, fail_span_mode_);
                     } else {
                         kernel_banded_sw_screen_subwarp<16, 5, 64>
                             <<<ctx.screen_grid_blocks, kScreenThreadsPerBlock, 0, ctx.stream>>>(
                                 ctx.d_enc, ctx.d_offsets, ctx.d_lengths,
                                 ctx.d_tasks, ctx.d_results, sl.s_n,
                                 ctx.d_screen_counter, ctx.d_surv_idx, ctx.d_surv_count,
-                                min_similarity_, min_coverage_, cmode, need_fail_span_);
+                                min_similarity_, min_coverage_, cmode, fail_span_mode_);
                     }
                     YCLUST_CUDA_CHECK(cudaGetLastError());
                 }
@@ -2008,21 +2007,21 @@ void CudaBatchAligner::align_batch(const AlignPairTask* tasks,
                                     ctx.d_enc, ctx.d_offsets, ctx.d_lengths,
                                     ctx.d_tasks, ctx.d_results, chunk_n,
                                     ctx.d_screen_counter, ctx.d_surv_idx, ctx.d_surv_count,
-                                    min_similarity_, min_coverage_, cmode, need_fail_span_);
+                                    min_similarity_, min_coverage_, cmode, fail_span_mode_);
                         } else if (max_bw <= 36) {
                             kernel_banded_sw_screen_subwarp<16, 3, 36>
                                 <<<ctx.screen_grid_blocks, kScreenThreadsPerBlock, 0, ctx.stream>>>(
                                     ctx.d_enc, ctx.d_offsets, ctx.d_lengths,
                                     ctx.d_tasks, ctx.d_results, chunk_n,
                                     ctx.d_screen_counter, ctx.d_surv_idx, ctx.d_surv_count,
-                                    min_similarity_, min_coverage_, cmode, need_fail_span_);
+                                    min_similarity_, min_coverage_, cmode, fail_span_mode_);
                         } else {
                             kernel_banded_sw_screen_subwarp<16, 5, 64>
                                 <<<ctx.screen_grid_blocks, kScreenThreadsPerBlock, 0, ctx.stream>>>(
                                     ctx.d_enc, ctx.d_offsets, ctx.d_lengths,
                                     ctx.d_tasks, ctx.d_results, chunk_n,
                                     ctx.d_screen_counter, ctx.d_surv_idx, ctx.d_surv_count,
-                                    min_similarity_, min_coverage_, cmode, need_fail_span_);
+                                    min_similarity_, min_coverage_, cmode, fail_span_mode_);
                         }
                         YCLUST_CUDA_CHECK(cudaGetLastError());
                     }

@@ -4,6 +4,7 @@
 #include "yclust/align/banded_align.hpp"
 #include "yclust/align/cuda_aligner.hpp"
 #include "yclust/align/diag_filter.hpp"
+#include "yclust/align/simd_banded_sw.hpp"
 #include "yclust/cluster/union_find.hpp"
 #include "yclust/core/progress.hpp"
 #include "yclust/sketch/khf_sketcher.hpp"
@@ -124,8 +125,8 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
         static_cast<CudaBatchAligner*>(gpu_aligner)->set_criteria(
             prof.similarity, prof.coverage, prof.cov_mode);
         static_cast<CudaBatchAligner*>(gpu_aligner)->set_host_helper_threads(0);
-        static_cast<CudaBatchAligner*>(gpu_aligner)->set_need_fail_span(
-            prof.similarity < 0.80f && prof.band_width < 96);
+        static_cast<CudaBatchAligner*>(gpu_aligner)->set_fail_span_mode(
+            (prof.similarity < 0.80f && prof.band_width < 96) ? 2u : 0u);
     }
 #endif
 
@@ -856,14 +857,18 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
         }
         const uint32_t total_tile_dp = tile_task_off[tile_n];
         if (total_tile_dp > 0) {
-            if (gpu_aligner != nullptr && total_tile_dp >= 128) {
+            if (!prof.fast_mode && total_tile_dp >= 128) {
                 tile_tasks.resize(total_tile_dp);
                 tile_results.resize(total_tile_dp);
+                std::vector<std::pair<uint32_t, uint32_t>> tile_view_slots;
+                if (gpu_aligner == nullptr) tile_view_slots.resize(total_tile_dp);
+
                 #pragma omp parallel for schedule(static) num_threads(nthreads)
                 for (size_t k = 0; k < tile_n; ++k) {
                     const uint8_t cnt = tile_pending_cnt[k];
                     if (cnt == 0) continue;
                     const LocalSeqId qid = reps[b_start + k];
+                    const uint32_t q_slot = static_cast<uint32_t>(b_start + k);
                     const uint32_t off = tile_task_off[k];
                     const PendingSlideCand* pc = &tile_pending[k * kMaxCandsPerQuery];
                     for (uint8_t ci = 0; ci < cnt; ++ci) {
@@ -871,9 +876,24 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
                             qid, reps[pc[ci].cand_slot],
                             static_cast<int16_t>(std::clamp(pc[ci].diag, -32767, 32767)),
                             prof.band_width};
+                        if (gpu_aligner == nullptr) {
+                            tile_view_slots[off + ci] = {q_slot, pc[ci].cand_slot};
+                        }
                     }
                 }
-                gpu_aligner->align_batch(tile_tasks.data(), tile_results.data(), total_tile_dp);
+                if (gpu_aligner != nullptr) {
+                    gpu_aligner->align_batch(tile_tasks.data(), tile_results.data(), total_tile_dp);
+                } else {
+                    const FailSpanMode fmode =
+                        (prof.similarity < 0.80f && prof.band_width < 96) ? FailSpanMode::SlideRetry : FailSpanMode::None;
+                    align::align_banded_batch_views_simd(
+                        tile_tasks.data(), tile_results.data(), total_tile_dp,
+                        [&](size_t ti) noexcept {
+                            return std::pair<std::string_view, std::string_view>{
+                                rep_views[tile_view_slots[ti].first], rep_views[tile_view_slots[ti].second]};
+                        },
+                        prof.similarity, prof.coverage, prof.cov_mode, fmode, nthreads);
+                }
 
                 // Resolve highest-priority passing candidate (with GPU/CPU wide-band parity for un-escalated >32-aa indels!)
                 struct SlideWideRetry {
@@ -922,23 +942,17 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
 
                 if (!wide_tasks.empty()) {
                     std::vector<AlignPairResult> wide_results(wide_tasks.size());
-                    if (wide_tasks.size() >= 64) {
+                    if (gpu_aligner != nullptr && wide_tasks.size() >= 64) {
                         gpu_aligner->align_batch(wide_tasks.data(), wide_results.data(), wide_tasks.size());
                     } else {
-                        #pragma omp parallel num_threads(nthreads)
-                        {
-                            ScratchArena esc_arena(1024ULL * 1024);
-                            #pragma omp for schedule(dynamic, 4)
-                            for (size_t wi = 0; wi < wide_tasks.size(); ++wi) {
-                                esc_arena.reset();
+                        align::align_banded_batch_views_simd(
+                            wide_tasks.data(), wide_results.data(), wide_tasks.size(),
+                            [&](size_t wi) noexcept {
                                 const auto& wr = wide_retries[wi];
-                                const auto& wt = wide_tasks[wi];
-                                wide_results[wi] = align::banded_smith_waterman(
-                                    rep_views[b_start + wr.k], rep_views[wr.cand_slot],
-                                    wt.diag_hint, wt.band_width,
-                                    prof.similarity, prof.coverage, prof.cov_mode, esc_arena);
-                            }
-                        }
+                                return std::pair<std::string_view, std::string_view>{
+                                    rep_views[b_start + wr.k], rep_views[wr.cand_slot]};
+                            },
+                            prof.similarity, prof.coverage, prof.cov_mode, FailSpanMode::None, nthreads);
                     }
                     // `wide_retries` is strictly ordered by `(k, ci)` ascending, and only contains `ci` before any
                     // narrow-band hit on `k`, so the first passing `wi` for each `k` strictly outranks `proposed_hit[k]`!
@@ -1157,7 +1171,7 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
             }
 
             bool gpu_checked = false;
-            if (gpu_aligner != nullptr && cpu_check.size() >= 256) {
+            if (!prof.fast_mode && cpu_check.size() >= 256) {
                 gpu_checked = true;
                 std::vector<AlignPairTask> th_tasks(cpu_check.size());
                 std::vector<AlignPairResult> th_res(cpu_check.size());
@@ -1171,7 +1185,20 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
                     const int16_t d_hint = static_cast<int16_t>(std::clamp((lm - lnr) / 2, -32767, 32767));
                     th_tasks[k] = AlignPairTask{real_m, new_rep, d_hint, 64};
                 }
-                gpu_aligner->align_batch(th_tasks.data(), th_res.data(), cpu_check.size());
+                if (gpu_aligner != nullptr) {
+#ifdef YCLUST_HAS_CUDA
+                    static_cast<CudaBatchAligner*>(gpu_aligner)->set_fail_span_mode(0u);
+#endif
+                    gpu_aligner->align_batch(th_tasks.data(), th_res.data(), cpu_check.size());
+#ifdef YCLUST_HAS_CUDA
+                    static_cast<CudaBatchAligner*>(gpu_aligner)->set_fail_span_mode(
+                        (prof.similarity < 0.80f && prof.band_width < 96) ? 2u : 0u);
+#endif
+                } else {
+                    align::align_banded_batch_provider_simd(
+                        provider, th_tasks.data(), th_res.data(), cpu_check.size(),
+                        prof.similarity, prof.coverage, prof.cov_mode, FailSpanMode::None, nthreads);
+                }
                 std::vector<std::pair<LocalSeqId, size_t>> rem;
                 rem.reserve(cpu_check.size() / 4 + 64);
                 for (size_t k = 0; k < cpu_check.size(); ++k) {
@@ -1820,8 +1847,8 @@ void execute_single_pass(const SeqProvider& provider,
                 if (gpu_aligner != nullptr) {
                     static_cast<CudaBatchAligner*>(gpu_aligner)->set_host_helper_threads(
                         async_gpu_double_buf ? 8 : 0);
-                    static_cast<CudaBatchAligner*>(gpu_aligner)->set_need_fail_span(
-                        neg_cache != nullptr && root_neg_cache != nullptr);
+                    static_cast<CudaBatchAligner*>(gpu_aligner)->set_fail_span_mode(
+                        (neg_cache != nullptr && root_neg_cache != nullptr) ? 1u : 0u);
                 }
 #endif
                 struct WaveBuf {
@@ -2057,79 +2084,13 @@ void execute_single_pass(const SeqProvider& provider,
                     const size_t cnt = wb.tasks.size();
                     if (cnt == 0) return;
                     wb.results.resize(cnt);
-
-                    // Build LPT scheduling permutation `(UINT32_MAX - lprod_tier, query_id, orig_idx)` so 64 CPU
-                    // threads schedule longest pairs first and reuse `cached_qid` in L1 cache while writing results
-                    // back into canonical `wb.results[orig_idx]`!
-                    struct LptOrder {
-                        uint64_t sort_key;
-                        uint32_t orig_idx;
-                        uint32_t pad;
-                    };
-                    std::vector<LptOrder> lpt(cnt);
-                    #pragma omp parallel for schedule(static) num_threads(nthreads)
-                    for (size_t k = 0; k < cnt; ++k) {
-                        const auto& t = wb.tasks[k];
-                        const uint64_t lprod = static_cast<uint64_t>(provider.length(t.query_id)) *
-                                               static_cast<uint64_t>(provider.length(t.target_id));
-                        const uint32_t tier = static_cast<uint32_t>(std::min<uint64_t>(UINT32_MAX, lprod >> 8));
-                        lpt[k] = LptOrder{
-                            (static_cast<uint64_t>(UINT32_MAX - tier) << 32) | t.query_id,
-                            static_cast<uint32_t>(k),
-                            0};
-                    }
-                    if (cnt >= 4096 && nthreads > 1) {
-                        ips2ra::parallel::sort(
-                            lpt.begin(), lpt.end(),
-                            [](const LptOrder& x) noexcept { return x.sort_key; }, nthreads);
-                    } else {
-                        std::sort(lpt.begin(), lpt.end(), [](const LptOrder& a, const LptOrder& b) {
-                            return (a.sort_key != b.sort_key) ? (a.sort_key < b.sort_key) : (a.orig_idx < b.orig_idx);
-                        });
-                    }
-
-                    #pragma omp parallel num_threads(nthreads)
-                    {
-                        ScratchArena arena(4ULL * 1024 * 1024);
-                        std::vector<aastore::SequenceId> id_sc;
-                        LocalSeqId cached_qid = kInvalidLocalId;
-                        std::string cached_qseq;
-
-                        #pragma omp for schedule(dynamic, 16)
-                        for (size_t k = 0; k < cnt; ++k) {
-                            const uint32_t idx = lpt[k].orig_idx;
-                            const auto& t = wb.tasks[idx];
-                            const LocalSeqId real_u = t.query_id;
-                            const LocalSeqId real_v = t.target_id;
-
-                            arena.reset();
-                            const uint32_t lu = provider.length(real_u);
-                            const uint32_t lv = provider.length(real_v);
-                            arena.ensure_capacity(lu + lv + 262144);
-
-                            std::string_view v_q;
-                            std::string_view v_t;
-                            if (real_u == cached_qid) {
-                                LocalSeqId one_id[1] = {real_v};
-                                std::string_view one_v[1];
-                                provider.fetch_into_arena(one_id, 1, arena, one_v, id_sc, false);
-                                v_q = cached_qseq;
-                                v_t = one_v[0];
-                            } else {
-                                LocalSeqId two_ids[2] = {real_u, real_v};
-                                std::string_view two_v[2];
-                                provider.fetch_into_arena(two_ids, 2, arena, two_v, id_sc, false);
-                                cached_qid = real_u;
-                                cached_qseq.assign(two_v[0].data(), two_v[0].size());
-                                v_q = cached_qseq;
-                                v_t = two_v[1];
-                            }
-
-                            wb.results[idx] = align::banded_smith_waterman(
-                                v_q, v_t, t.diag_hint, t.band_width,
-                                prof.similarity, prof.coverage, lsh_cov_mode, arena);
-                        }
-                    }
+                    const FailSpanMode fmode =
+                        (neg_cache != nullptr && root_neg_cache != nullptr && cnt <= (2ULL << neg_log2))
+                            ? FailSpanMode::RootNegOnly
+                            : FailSpanMode::None;
+                    align::align_banded_batch_provider_simd(
+                        provider, wb.tasks.data(), wb.results.data(), cnt,
+                        prof.similarity, prof.coverage, lsh_cov_mode, fmode, nthreads);
                 };
 
                 const auto t_pipe0 = std::chrono::steady_clock::now();
@@ -2640,7 +2601,7 @@ void execute_single_pass(const SeqProvider& provider,
         static_cast<CudaBatchAligner*>(gpu_aligner)->set_criteria(
             prof.similarity, prof.coverage, prof.cov_mode);
         static_cast<CudaBatchAligner*>(gpu_aligner)->set_host_helper_threads(0);
-        static_cast<CudaBatchAligner*>(gpu_aligner)->set_need_fail_span(false);
+        static_cast<CudaBatchAligner*>(gpu_aligner)->set_fail_span_mode(0u);
     }
 #endif
 
@@ -2696,7 +2657,7 @@ void execute_single_pass(const SeqProvider& provider,
         static_cast<CudaBatchAligner*>(gpu_aligner)->set_criteria(
             prof.similarity, prof.coverage, prof.cov_mode);
         static_cast<CudaBatchAligner*>(gpu_aligner)->set_host_helper_threads(0);
-        static_cast<CudaBatchAligner*>(gpu_aligner)->set_need_fail_span(false);
+        static_cast<CudaBatchAligner*>(gpu_aligner)->set_fail_span_mode(0u);
     }
 #endif
 
@@ -2800,7 +2761,7 @@ void execute_single_pass(const SeqProvider& provider,
                     }
                 }
 
-                // Step B: Unified Multi-GPU or 64-Core Flat Pair-Parallel DP across all `wn` basins!
+                // Step B: Unified Multi-GPU or 64-Core AVX-512/AVX2 SIMD DP across all `wn` basins!
                 size_t wave_dp = 0;
                 for (const auto& v : th_tasks) wave_dp += v.size();
                 if (wave_dp > 0) {
@@ -2814,46 +2775,35 @@ void execute_single_pass(const SeqProvider& provider,
                     }
                     total_dp += wave_dp;
 
-                    if (gpu_aligner != nullptr && wave_dp >= 256) {
-                        std::vector<AlignPairResult> wave_res(wave_dp);
+                    std::vector<AlignPairResult> wave_res(wave_dp);
+                    if (gpu_aligner != nullptr && wave_dp >= 128) {
                         gpu_aligner->align_batch(wave_tasks.data(), wave_res.data(), wave_dp);
-                        for (size_t k = 0; k < wave_dp; ++k) {
-                            if (wave_res[k].passed) {
-                                const auto& rf = wave_refs[k];
-                                states[rf.basin_wave_idx].slot_edges.push_back(VerifiedEdge{
-                                    rf.u_slot, rf.v_slot, pack_identity_q15(wave_res[k].identity), 0});
-                            }
-                        }
                     } else {
-                        std::vector<uint16_t> passed_q(wave_dp, 0);
-                        #pragma omp parallel num_threads(nthreads)
-                        {
-                            ScratchArena dp_arena(2ULL * 1024 * 1024);
-                            #pragma omp for schedule(dynamic, 16)
-                            for (size_t k = 0; k < wave_dp; ++k) {
+                        align::align_banded_batch_views_simd(
+                            wave_tasks.data(), wave_res.data(), wave_dp,
+                            [&](size_t k) noexcept {
                                 const auto& rf = wave_refs[k];
                                 const auto& st_b = states[rf.basin_wave_idx];
-                                const size_t cp = dp_arena.checkpoint();
-                                const auto sw = align::banded_smith_waterman(
-                                    st_b.views[rf.u_slot], st_b.views[rf.v_slot],
-                                    wave_tasks[k].diag_hint, wave_tasks[k].band_width,
-                                    prof.similarity, prof.coverage, prof.cov_mode, dp_arena);
-                                dp_arena.rewind(cp);
-                                if (sw.passed) passed_q[k] = pack_identity_q15(sw.identity);
-                            }
-                        }
-                        for (size_t k = 0; k < wave_dp; ++k) {
-                            if (passed_q[k] > 0) {
-                                const auto& rf = wave_refs[k];
-                                states[rf.basin_wave_idx].slot_edges.push_back(VerifiedEdge{
-                                    rf.u_slot, rf.v_slot, passed_q[k], 0});
-                            }
+                                return std::pair<std::string_view, std::string_view>{
+                                    st_b.views[rf.u_slot], st_b.views[rf.v_slot]};
+                            },
+                            prof.similarity, prof.coverage, prof.cov_mode, FailSpanMode::None, nthreads);
+                    }
+                    for (size_t k = 0; k < wave_dp; ++k) {
+                        if (wave_res[k].passed) {
+                            const auto& rf = wave_refs[k];
+                            states[rf.basin_wave_idx].slot_edges.push_back(VerifiedEdge{
+                                rf.u_slot, rf.v_slot, pack_identity_q15(wave_res[k].identity), 0});
                         }
                     }
                 }
 
-                // Step C: Parallel O(|V|+|E|) Dynamic Set-Cover + residual consolidation + Best-Identity re-homing
-                #pragma omp parallel num_threads(nthreads) reduction(+:total_dp) reduction(max:max_single_basin_ms)
+                // Step C1: Parallel initial O(|V|+|E|) Dynamic Set-Cover + collect cross-basin residual `extra_tasks`
+                for (auto& v : th_tasks) v.clear();
+                for (auto& v : th_refs) v.clear();
+                std::vector<double> basin_ms(wn, 0.0);
+
+                #pragma omp parallel num_threads(nthreads) reduction(+:total_dp)
                 {
                     const size_t tid = static_cast<size_t>(omp_get_thread_num());
                     std::vector<std::pair<LocalSeqId, LocalSeqId>> assignments;
@@ -2862,19 +2812,85 @@ void execute_single_pass(const SeqProvider& provider,
                     for (size_t wi = 0; wi < wn; ++wi) {
                         const auto tb0 = std::chrono::steady_clock::now();
                         assignments.clear();
-                        const auto gst = greedy.finalize_basin_graph_set_cover(
-                            1, nullptr, th_ws[tid], states[wi], assignments);
+                        const auto gst = greedy.begin_basin_set_cover_collect_residual(
+                            static_cast<uint32_t>(wi), 1, th_ws[tid], states[wi],
+                            th_tasks[tid], th_refs[tid], assignments);
                         total_dp += gst.banded_alignments;
-                        for (const auto& [real_member, real_rep] : assignments) {
-                            const size_t dst_sub = active_ids ? static_cast<size_t>(global_to_sub[real_member])
-                                                              : static_cast<size_t>(real_member);
-                            out_active_rep[dst_sub] = real_rep;
+                        if (!states[wi].needs_residual_pass) {
+                            for (const auto& [real_member, real_rep] : assignments) {
+                                const size_t dst_sub = active_ids ? static_cast<size_t>(global_to_sub[real_member])
+                                                                  : static_cast<size_t>(real_member);
+                                out_active_rep[dst_sub] = real_rep;
+                            }
+                            fc_bar.add(basins[w0 + wi].length);
                         }
-                        fc_bar.add(basins[w0 + wi].length);
-                        const double b_ms = std::chrono::duration<double, std::milli>(
+                        basin_ms[wi] = std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - tb0).count();
-                        if (b_ms > max_single_basin_ms) max_single_basin_ms = b_ms;
                     }
+                }
+
+                // Step C2: Unified Multi-GPU / 64-Core AVX-512 SIMD Residual Consolidation Batch across all 512 basins!
+                size_t res_dp = 0;
+                for (const auto& v : th_tasks) res_dp += v.size();
+                if (res_dp > 0) {
+                    std::vector<AlignPairTask> res_tasks;
+                    std::vector<BasinGraphPendingRef> res_refs;
+                    res_tasks.reserve(res_dp);
+                    res_refs.reserve(res_dp);
+                    for (size_t t = 0; t < static_cast<size_t>(nthreads); ++t) {
+                        res_tasks.insert(res_tasks.end(), th_tasks[t].begin(), th_tasks[t].end());
+                        res_refs.insert(res_refs.end(), th_refs[t].begin(), th_refs[t].end());
+                    }
+
+                    std::vector<AlignPairResult> res_out(res_dp);
+                    if (gpu_aligner != nullptr && res_dp >= 128) {
+                        gpu_aligner->align_batch(res_tasks.data(), res_out.data(), res_dp);
+                    } else {
+                        align::align_banded_batch_views_simd(
+                            res_tasks.data(), res_out.data(), res_dp,
+                            [&](size_t k) noexcept {
+                                const auto& rf = res_refs[k];
+                                const auto& st_b = states[rf.basin_wave_idx];
+                                return std::pair<std::string_view, std::string_view>{
+                                    st_b.views[rf.u_slot], st_b.views[rf.v_slot]};
+                            },
+                            prof.similarity, prof.coverage, prof.cov_mode, FailSpanMode::None, nthreads);
+                    }
+                    for (size_t k = 0; k < res_dp; ++k) {
+                        if (res_out[k].passed) {
+                            const auto& rf = res_refs[k];
+                            states[rf.basin_wave_idx].slot_edges.push_back(VerifiedEdge{
+                                rf.u_slot, rf.v_slot, pack_identity_q15(res_out[k].identity), 0});
+                        }
+                    }
+
+                    // Step C3: Parallel second-pass Set-Cover + Best-Identity Re-Homing on residual basins
+                    std::vector<uint32_t> pending_wi;
+                    for (size_t wi = 0; wi < wn; ++wi) {
+                        if (states[wi].needs_residual_pass) pending_wi.push_back(static_cast<uint32_t>(wi));
+                    }
+                    #pragma omp parallel num_threads(nthreads)
+                    {
+                        std::vector<std::pair<LocalSeqId, LocalSeqId>> assignments;
+                        #pragma omp for schedule(dynamic, 1)
+                        for (size_t pi = 0; pi < pending_wi.size(); ++pi) {
+                            const uint32_t wi = pending_wi[pi];
+                            const auto tb0 = std::chrono::steady_clock::now();
+                            assignments.clear();
+                            greedy.complete_basin_set_cover_after_residual(1, states[wi], assignments);
+                            for (const auto& [real_member, real_rep] : assignments) {
+                                const size_t dst_sub = active_ids ? static_cast<size_t>(global_to_sub[real_member])
+                                                                  : static_cast<size_t>(real_member);
+                                out_active_rep[dst_sub] = real_rep;
+                            }
+                            fc_bar.add(basins[w0 + wi].length);
+                            basin_ms[wi] += std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - tb0).count();
+                        }
+                    }
+                }
+                for (size_t wi = 0; wi < wn; ++wi) {
+                    if (basin_ms[wi] > max_single_basin_ms) max_single_basin_ms = basin_ms[wi];
                 }
             }
         } else {
@@ -3450,7 +3466,7 @@ PipelineStats ClusteringPipeline::run_end_to_end(
                 gpu_screened = true;
                 auto* bv_gpu = static_cast<CudaBatchAligner*>(shared_gpu.get());
                 bv_gpu->set_criteria(target_prof.similarity, target_prof.coverage, target_prof.cov_mode);
-                bv_gpu->set_need_fail_span(false);
+                bv_gpu->set_fail_span_mode(0u);
                 constexpr size_t kBvWave = 2097152;
                 std::vector<AlignPairTask> wave_tasks;
                 std::vector<AlignPairResult> wave_res;
@@ -3540,40 +3556,89 @@ PipelineStats ClusteringPipeline::run_end_to_end(
                             fetch_ids.data(), n_fetch, arena, views, id_sc, /*input_sorted=*/false);
 
                         const size_t sw_cp = arena.checkpoint();
-                        for (size_t k = 0; k < cnt; ++k) {
-                            arena.rewind(sw_cp);
-                            const std::string_view v_m = views[m_base + k];
-                            const std::string_view v_fr = views[pair_fr_slot[k]];
-                            const int32_t diag = align::estimate_best_diagonal(
-                                v_m, v_fr, arena, target_prof.alphabet_lut);
-                            const auto de = align::evaluate_anchor_diagonal(v_m, v_fr, diag, target_prof);
-                            if (de.decision == align::DiagDecision::AcceptUngapped) continue;
-
-                            bool passed = false;
-                            if (target_prof.fast_mode) {
+                        if (target_prof.fast_mode) {
+                            for (size_t k = 0; k < cnt; ++k) {
+                                arena.rewind(sw_cp);
+                                const std::string_view v_m = views[m_base + k];
+                                const std::string_view v_fr = views[pair_fr_slot[k]];
+                                const int32_t diag = align::estimate_best_diagonal(
+                                    v_m, v_fr, arena, target_prof.alphabet_lut);
+                                const auto de = align::evaluate_anchor_diagonal(v_m, v_fr, diag, target_prof);
+                                if (de.decision == align::DiagDecision::AcceptUngapped) continue;
                                 const auto fs = align::evaluate_fast_single_shift_splice(
                                     v_m, v_fr, diag, target_prof, arena);
-                                passed = fs.passed;
-                            } else {
-                                const auto sw = align::banded_smith_waterman(
-                                    v_m, v_fr, diag, target_prof.band_width,
-                                    target_prof.similarity, target_prof.coverage, target_prof.cov_mode, arena);
-                                passed = sw.passed;
-                                if (!passed && !gpu_screened) {
-                                    // Exact wide-band fallback matching GPU Step 2 (`d_hint = clamp((lm - lfr)/2)`, `bw = 64`):
-                                    // eliminates off-diagonal / indel false-negative rejections in Pure-CPU BoundaryCheck!
-                                    arena.rewind(sw_cp);
-                                    const int32_t lm = static_cast<int32_t>(v_m.size());
-                                    const int32_t lfr = static_cast<int32_t>(v_fr.size());
-                                    const int32_t wide_diag = std::clamp((lm - lfr) / 2, -32767, 32767);
-                                    const auto sw_wide = align::banded_smith_waterman(
-                                        v_m, v_fr, wide_diag, 64,
-                                        target_prof.similarity, target_prof.coverage, target_prof.cov_mode, arena);
-                                    passed = sw_wide.passed;
+                                if (!fs.passed) {
+                                    local_drifted.emplace_back(verify_pairs[c0 + k].fr, verify_pairs[c0 + k].m_id);
                                 }
                             }
-                            if (!passed) {
-                                local_drifted.emplace_back(verify_pairs[c0 + k].fr, verify_pairs[c0 + k].m_id);
+                        } else {
+                            AlignPairTask sub_tasks[kBvChunk];
+                            AlignPairResult sub_res[kBvChunk];
+                            uint16_t sub_orig[kBvChunk];
+                            size_t n_sub = 0;
+
+                            for (size_t k = 0; k < cnt; ++k) {
+                                arena.rewind(sw_cp);
+                                const std::string_view v_m = views[m_base + k];
+                                const std::string_view v_fr = views[pair_fr_slot[k]];
+                                const int32_t diag = align::estimate_best_diagonal(
+                                    v_m, v_fr, arena, target_prof.alphabet_lut);
+                                const auto de = align::evaluate_anchor_diagonal(v_m, v_fr, diag, target_prof);
+                                if (de.decision == align::DiagDecision::AcceptUngapped) continue;
+                                sub_orig[n_sub] = static_cast<uint16_t>(k);
+                                sub_tasks[n_sub] = AlignPairTask{
+                                    0, 0, static_cast<int16_t>(std::clamp(diag, -32767, 32767)), target_prof.band_width};
+                                ++n_sub;
+                            }
+
+                            if (n_sub > 0) {
+                                align::align_banded_batch_views_simd(
+                                    sub_tasks, sub_res, n_sub,
+                                    [&](size_t si) noexcept {
+                                        const uint16_t k = sub_orig[si];
+                                        return std::pair<std::string_view, std::string_view>{
+                                            views[m_base + k], views[pair_fr_slot[k]]};
+                                    },
+                                    target_prof.similarity, target_prof.coverage, target_prof.cov_mode,
+                                    FailSpanMode::None, 1);
+
+                                if (!gpu_screened) {
+                                    AlignPairTask wide_tasks[kBvChunk];
+                                    AlignPairResult wide_res[kBvChunk];
+                                    uint16_t wide_si[kBvChunk];
+                                    size_t n_wide = 0;
+                                    for (size_t si = 0; si < n_sub; ++si) {
+                                        if (sub_res[si].passed) continue;
+                                        const uint16_t k = sub_orig[si];
+                                        const int32_t lm = static_cast<int32_t>(views[m_base + k].size());
+                                        const int32_t lfr = static_cast<int32_t>(views[pair_fr_slot[k]].size());
+                                        wide_si[n_wide] = static_cast<uint16_t>(si);
+                                        wide_tasks[n_wide] = AlignPairTask{
+                                            0, 0, static_cast<int16_t>(std::clamp((lm - lfr) / 2, -32767, 32767)), 64};
+                                        ++n_wide;
+                                    }
+                                    if (n_wide > 0) {
+                                        align::align_banded_batch_views_simd(
+                                            wide_tasks, wide_res, n_wide,
+                                            [&](size_t wi) noexcept {
+                                                const uint16_t k = sub_orig[wide_si[wi]];
+                                                return std::pair<std::string_view, std::string_view>{
+                                                    views[m_base + k], views[pair_fr_slot[k]]};
+                                            },
+                                            target_prof.similarity, target_prof.coverage, target_prof.cov_mode,
+                                            FailSpanMode::None, 1);
+                                        for (size_t wi = 0; wi < n_wide; ++wi) {
+                                            if (wide_res[wi].passed) sub_res[wide_si[wi]].passed = true;
+                                        }
+                                    }
+                                }
+
+                                for (size_t si = 0; si < n_sub; ++si) {
+                                    if (!sub_res[si].passed) {
+                                        const uint16_t k = sub_orig[si];
+                                        local_drifted.emplace_back(verify_pairs[c0 + k].fr, verify_pairs[c0 + k].m_id);
+                                    }
+                                }
                             }
                         }
                         bv_bar.add(cnt);

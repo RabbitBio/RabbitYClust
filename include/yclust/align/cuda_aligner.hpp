@@ -57,10 +57,12 @@ public:
         host_helper_threads_ = threads;
     }
 
-    // Control whether Stage A must preserve exact aligned spans for non-passing pairs
-    // (required only when `root_neg_cache != nullptr` in LSH or `< 0.80` retry in `SlideConsolidate`).
-    void set_need_fail_span(bool need) noexcept {
-        need_fail_span_ = need;
+    // Control whether Stage A must preserve exact aligned spans for non-passing pairs:
+    // 0 = None (`FinalCluster`, `BoundaryCheck`, LSH w/o `root_neg_cache`),
+    // 1 = RootNegOnly (LSH w/ `root_neg_cache != nullptr`),
+    // 2 = SlideRetry (`SlideConsolidate` `< 0.80` wide-band retry).
+    void set_fail_span_mode(uint8_t mode) noexcept {
+        fail_span_mode_ = mode;
     }
 
     void align_batch(const AlignPairTask* tasks,
@@ -84,7 +86,7 @@ private:
 
     const SeqProvider* provider_ = nullptr;
     bool streaming_mode_ = false;
-    bool need_fail_span_ = true;
+    uint8_t fail_span_mode_ = 2;
     float min_similarity_ = 0.90f;
     float min_coverage_ = 0.80f;
     CoverageMode cov_mode_ = CoverageMode::Bidirectional;

@@ -2,6 +2,7 @@
 #include "ips2ra.hpp"
 #include "yclust/align/banded_align.hpp"
 #include "yclust/align/diag_filter.hpp"
+#include "yclust/align/simd_banded_sw.hpp"
 
 #include <omp.h>
 
@@ -1531,14 +1532,17 @@ void LocalGreedyClusterer::prepare_basin_graph(
     }
 }
 
-GreedyClusterStats LocalGreedyClusterer::finalize_basin_graph_set_cover(
+GreedyClusterStats LocalGreedyClusterer::begin_basin_set_cover_collect_residual(
+    uint32_t basin_wave_idx,
     size_t threads,
-    IBatchAligner* batch_aligner,
     GreedyClusterWorkspace& ws,
     BasinGraphState& state,
+    std::vector<AlignPairTask>& out_extra_tasks,
+    std::vector<BasinGraphPendingRef>& out_extra_refs,
     std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments) const {
     GreedyClusterStats st{};
     st.groups_clustered = 1;
+    state.needs_residual_pass = false;
     if (state.resolved_fast) {
         st.sequences_clustered = state.fast_assignments.size();
         st.output_clusters = state.fast_assignments.empty() ? 0 : 1;
@@ -1625,7 +1629,7 @@ GreedyClusterStats LocalGreedyClusterer::finalize_basin_graph_set_cover(
         int64_t gain;
         uint32_t r;
         bool operator<(const HeapItem& o) const noexcept {
-            return (gain != o.gain) ? (gain < o.gain) : (r > o.r);  // Prefer larger gain, then smaller centrality slot `r`!
+            return (gain != o.gain) ? (gain < o.gain) : (r > o.r);
         }
     };
 
@@ -1685,7 +1689,6 @@ GreedyClusterStats LocalGreedyClusterer::finalize_basin_graph_set_cover(
                 }
             }
 
-            // Exact O(|E|) total dynamic decrement across the entire Set-Cover solve!
             for (uint32_t c : newly_cov) {
                 for (uint64_t p = csr_off[c]; p < csr_off[c + 1]; ++p) {
                     const uint32_t x = csr_nbrs[p].v;
@@ -1700,9 +1703,6 @@ GreedyClusterStats LocalGreedyClusterer::finalize_basin_graph_set_cover(
     build_csr();
     run_lazy_dynamic_set_cover();
 
-    // Residual Representative Consolidation (`|R_1| >= 2`):
-    // If multiple representatives emerged (e.g., distinct subfamilies beyond the initial 8,192 hub cap,
-    // or outlier variants), consolidate `rep_slots` via 3-tier k-mer indexing so zero merges are missed!
     if (rep_slots.size() >= 2) {
         std::vector<LocalSeqId> r_ids(rep_slots.size());
         std::vector<std::string_view> r_views(rep_slots.size());
@@ -1723,8 +1723,6 @@ GreedyClusterStats LocalGreedyClusterer::finalize_basin_graph_set_cover(
             CompactIdMap slot_lookup;
             slot_lookup.build(state.ids.data(), count);
 
-            // Group basin members currently assigned to each demoted representative so we verify
-            // 1-hop edges `(member, target_rep)` before merging (preserving 100% 1-hop Exact-SW purity!)
             std::vector<uint32_t> member_head(count, UINT32_MAX);
             std::vector<uint32_t> member_next(count, UINT32_MAX);
             for (uint32_t u = 0; u < count; ++u) {
@@ -1733,15 +1731,14 @@ GreedyClusterStats LocalGreedyClusterer::finalize_basin_graph_set_cover(
                 member_head[r] = u;
             }
 
-            std::vector<AlignPairTask> extra_tasks;
-            std::vector<std::pair<uint32_t, uint32_t>> extra_refs;
+            size_t added_ungapped = 0;
+            size_t added_extra_dp = 0;
             for (const auto& [mem_id, tgt_rep_id] : r_assign) {
                 if (mem_id == tgt_rep_id) continue;
                 const uint32_t demoted_r = slot_lookup.find(mem_id);
                 const uint32_t keep_r = slot_lookup.find(tgt_rep_id);
                 if (demoted_r == UINT32_MAX || keep_r == UINT32_MAX) continue;
 
-                // Queue `demoted_r` and ALL its covered members against `keep_r` (no 64-cap truncation!)
                 for (uint32_t u = member_head[demoted_r]; u != UINT32_MAX; u = member_next[u]) {
                     const uint32_t lu = static_cast<uint32_t>(state.views[u].size());
                     const uint32_t lk = static_cast<uint32_t>(state.views[keep_r].size());
@@ -1756,6 +1753,7 @@ GreedyClusterStats LocalGreedyClusterer::finalize_basin_graph_set_cover(
                         state.arena.rewind(cp);
                         state.slot_edges.push_back(VerifiedEdge{
                             u, keep_r, pack_identity_q15(de.ungapped_identity), 0});
+                        ++added_ungapped;
                     } else if (profile_.fast_mode) {
                         const auto fs = align::evaluate_fast_single_shift_splice(
                             state.views[u], state.views[keep_r], diag, profile_, state.arena);
@@ -1763,78 +1761,34 @@ GreedyClusterStats LocalGreedyClusterer::finalize_basin_graph_set_cover(
                         if (fs.passed) {
                             state.slot_edges.push_back(VerifiedEdge{
                                 u, keep_r, pack_identity_q15(fs.identity), 0});
+                            ++added_ungapped;
                         }
                     } else {
                         state.arena.rewind(cp);
-                        extra_tasks.push_back(AlignPairTask{
+                        out_extra_tasks.push_back(AlignPairTask{
                             state.ids[u], state.ids[keep_r],
                             static_cast<int16_t>(std::clamp(diag, -32767, 32767)),
                             profile_.band_width});
-                        extra_refs.emplace_back(u, keep_r);
+                        out_extra_refs.push_back(BasinGraphPendingRef{basin_wave_idx, u, keep_r});
+                        ++added_extra_dp;
                     }
                 }
             }
 
-            if (!extra_tasks.empty()) {
-                st.banded_alignments += extra_tasks.size();
-                if (batch_aligner != nullptr && extra_tasks.size() >= 256) {
-                    std::vector<AlignPairResult> eres(extra_tasks.size());
-                    batch_aligner->align_batch(extra_tasks.data(), eres.data(), extra_tasks.size());
-                    for (size_t k = 0; k < extra_tasks.size(); ++k) {
-                        if (eres[k].passed) {
-                            state.slot_edges.push_back(VerifiedEdge{
-                                extra_refs[k].first, extra_refs[k].second,
-                                pack_identity_q15(eres[k].identity), 0});
-                        }
-                    }
-                } else if (nthreads > 1 && extra_tasks.size() >= 64) {
-                    std::vector<uint16_t> passed_q(extra_tasks.size(), 0);
-                    #pragma omp parallel num_threads(nthreads)
-                    {
-                        ScratchArena l_arena(2ULL * 1024 * 1024);
-                        #pragma omp for schedule(dynamic, 8)
-                        for (size_t k = 0; k < extra_tasks.size(); ++k) {
-                            const auto [u, kr] = extra_refs[k];
-                            const size_t cp = l_arena.checkpoint();
-                            const auto sw = align::banded_smith_waterman(
-                                state.views[u], state.views[kr], extra_tasks[k].diag_hint, extra_tasks[k].band_width,
-                                profile_.similarity, profile_.coverage, profile_.cov_mode, l_arena);
-                            l_arena.rewind(cp);
-                            if (sw.passed) passed_q[k] = pack_identity_q15(sw.identity);
-                        }
-                    }
-                    for (size_t k = 0; k < extra_tasks.size(); ++k) {
-                        if (passed_q[k] > 0) {
-                            state.slot_edges.push_back(VerifiedEdge{
-                                extra_refs[k].first, extra_refs[k].second, passed_q[k], 0});
-                        }
-                    }
-                } else {
-                    for (size_t k = 0; k < extra_tasks.size(); ++k) {
-                        const auto [u, kr] = extra_refs[k];
-                        const size_t cp = state.arena.checkpoint();
-                        const auto sw = align::banded_smith_waterman(
-                            state.views[u], state.views[kr], extra_tasks[k].diag_hint, extra_tasks[k].band_width,
-                            profile_.similarity, profile_.coverage, profile_.cov_mode, state.arena);
-                        state.arena.rewind(cp);
-                        if (sw.passed) {
-                            state.slot_edges.push_back(VerifiedEdge{
-                                u, kr, pack_identity_q15(sw.identity), 0});
-                        }
-                    }
-                }
+            if (added_extra_dp > 0) {
+                st.banded_alignments += added_extra_dp;
+                state.needs_residual_pass = true;
+                return st;
             }
-
-            build_csr();
-            run_lazy_dynamic_set_cover();
+            if (added_ungapped > 0) {
+                build_csr();
+                run_lazy_dynamic_set_cover();
+            }
         }
     }
 
     st.output_clusters = rep_slots.size();
 
-    // Mass-Preserving Best-Identity (`(safe, rep_weight, id_q15)`) Re-Homing across elected `rep_slots`:
-    // Never cannibalizes a large Set-Cover hub into a 1-outlier splinter rep; strictly increases
-    // `(sum C(|C_r|, 2), mean_id)`!
     if (rep_slots.size() >= 2) {
         std::vector<uint64_t> rep_weight(count, 0);
         for (uint32_t u = 0; u < count; ++u) {
@@ -1895,6 +1849,250 @@ GreedyClusterStats LocalGreedyClusterer::finalize_basin_graph_set_cover(
     return st;
 }
 
+GreedyClusterStats LocalGreedyClusterer::complete_basin_set_cover_after_residual(
+    size_t threads,
+    BasinGraphState& state,
+    std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments) const {
+    GreedyClusterStats st{};
+    const size_t count = state.ids.size();
+    const int nthreads = static_cast<int>(std::max<size_t>(1, threads));
+    state.needs_residual_pass = false;
+
+    auto subtree_mostly_fits = [&](const CentroidSubtreeMeta& mm, uint32_t len_m, uint32_t len_r,
+                                   uint64_t& out_ov, uint64_t& out_span) noexcept -> bool {
+        out_ov = 1;
+        out_span = 1;
+        if (mm.weight <= 1u || profile_.cov_mode != CoverageMode::Bidirectional || profile_.coverage <= 0.0f) {
+            return true;
+        }
+        if (pass_length_gate(mm.min_len, len_r, profile_.coverage, profile_.cov_mode) &&
+            pass_length_gate(mm.max_len, len_r, profile_.coverage, profile_.cov_mode)) {
+            return true;
+        }
+        const uint32_t r_lo = static_cast<uint32_t>(std::ceil(static_cast<float>(len_r) * profile_.coverage));
+        const uint32_t r_hi = static_cast<uint32_t>(static_cast<float>(len_r) / profile_.coverage);
+        const uint32_t sub_lo = std::min(mm.min_len, len_m);
+        const uint32_t sub_hi = std::max(mm.max_len, len_m);
+        const uint32_t ov_lo = std::max(sub_lo, r_lo);
+        const uint32_t ov_hi = std::min(sub_hi, r_hi);
+        if (ov_hi < ov_lo) return false;
+        out_span = static_cast<uint64_t>(sub_hi - sub_lo) + 1ULL;
+        out_ov   = static_cast<uint64_t>(ov_hi - ov_lo) + 1ULL;
+        return (out_ov * 4ULL >= out_span * 3ULL);
+    };
+
+    auto edge_cov_gain = [&](uint32_t r, uint32_t m) noexcept -> int64_t {
+        const uint32_t len_r = static_cast<uint32_t>(state.views[r].size());
+        const uint32_t len_m = static_cast<uint32_t>(state.views[m].size());
+        if (!pass_length_gate(len_m, len_r, profile_.coverage, profile_.cov_mode)) return 0;
+        if (subtree_meta_ == nullptr) return 1024LL;
+        const auto& mm = subtree_meta_[state.ids[m]];
+        const uint32_t wm = std::max<uint32_t>(1u, mm.weight);
+        uint64_t ov = 1;
+        uint64_t span = 1;
+        if (subtree_mostly_fits(mm, len_m, len_r, ov, span)) {
+            return std::max<int64_t>(
+                1024LL, static_cast<int64_t>((static_cast<uint64_t>(wm) * 1024ULL * ov) / span));
+        }
+        return 1024LL;
+    };
+
+    auto self_cov_gain = [&](uint32_t r) noexcept -> int64_t {
+        if (subtree_meta_ == nullptr) return 1024LL;
+        const uint32_t wr = std::max<uint32_t>(1u, subtree_meta_[state.ids[r]].weight);
+        return static_cast<int64_t>(wr) * 1024LL + static_cast<int64_t>(wr - 1u);
+    };
+
+    struct CsrAdj {
+        uint32_t v;
+        uint16_t id_q15;
+        uint16_t pad;
+    };
+    canonicalize_and_dedup_edges(state.slot_edges, nthreads);
+    std::vector<uint64_t> csr_off(count + 1, 0);
+    for (const auto& e : state.slot_edges) {
+        ++csr_off[e.u + 1];
+        ++csr_off[e.v + 1];
+    }
+    for (size_t i = 0; i < count; ++i) csr_off[i + 1] += csr_off[i];
+    std::vector<CsrAdj> csr_nbrs(csr_off[count]);
+    {
+        std::vector<uint64_t> cur = csr_off;
+        for (const auto& e : state.slot_edges) {
+            csr_nbrs[cur[e.u]++] = CsrAdj{e.v, e.id_q15, 0};
+            csr_nbrs[cur[e.v]++] = CsrAdj{e.u, e.id_q15, 0};
+        }
+    }
+
+    struct HeapItem {
+        int64_t gain;
+        uint32_t r;
+        bool operator<(const HeapItem& o) const noexcept {
+            return (gain != o.gain) ? (gain < o.gain) : (r > o.r);
+        }
+    };
+
+    std::vector<uint8_t> covered(count, 0);
+    std::vector<uint8_t> is_rep(count, 0);
+    std::vector<uint32_t> assigned(count, 0);
+    std::vector<int64_t> uncov_gain(count, 0);
+    std::vector<uint32_t> rep_slots;
+    std::vector<uint32_t> newly_cov;
+    std::vector<HeapItem> heap(count);
+
+    for (uint32_t r = 0; r < count; ++r) {
+        int64_t g = self_cov_gain(r);
+        for (uint64_t p = csr_off[r]; p < csr_off[r + 1]; ++p) {
+            g += edge_cov_gain(r, csr_nbrs[p].v);
+        }
+        uncov_gain[r] = g;
+        heap[r] = HeapItem{g, r};
+    }
+    std::make_heap(heap.begin(), heap.end());
+
+    while (!heap.empty()) {
+        std::pop_heap(heap.begin(), heap.end());
+        const HeapItem top = heap.back();
+        heap.pop_back();
+        if (covered[top.r]) continue;
+
+        const int64_t cur_g = uncov_gain[top.r];
+        const HeapItem fresh{cur_g, top.r};
+        if (!heap.empty() && fresh < heap.front()) {
+            heap.push_back(fresh);
+            std::push_heap(heap.begin(), heap.end());
+            continue;
+        }
+
+        const uint32_t r = top.r;
+        is_rep[r] = 1;
+        rep_slots.push_back(r);
+
+        newly_cov.clear();
+        newly_cov.push_back(r);
+        covered[r] = 1;
+        assigned[r] = r;
+
+        for (uint64_t p = csr_off[r]; p < csr_off[r + 1]; ++p) {
+            const uint32_t m = csr_nbrs[p].v;
+            if (!covered[m] && edge_cov_gain(r, m) > 0) {
+                covered[m] = 1;
+                assigned[m] = r;
+                newly_cov.push_back(m);
+            }
+        }
+
+        for (uint32_t c : newly_cov) {
+            for (uint64_t p = csr_off[c]; p < csr_off[c + 1]; ++p) {
+                const uint32_t x = csr_nbrs[p].v;
+                if (!covered[x]) {
+                    uncov_gain[x] -= edge_cov_gain(x, c);
+                }
+            }
+        }
+    }
+
+    st.output_clusters = rep_slots.size();
+
+    if (rep_slots.size() >= 2) {
+        std::vector<uint64_t> rep_weight(count, 0);
+        for (uint32_t u = 0; u < count; ++u) {
+            const uint32_t w = (subtree_meta_ != nullptr)
+                                   ? std::max<uint32_t>(1u, subtree_meta_[state.ids[u]].weight)
+                                   : 1u;
+            rep_weight[assigned[u]] += w;
+        }
+        for (uint32_t u = 0; u < count; ++u) {
+            if (is_rep[u]) continue;
+            const uint32_t cur_r = assigned[u];
+            const uint32_t wu = (subtree_meta_ != nullptr)
+                                    ? std::max<uint32_t>(1u, subtree_meta_[state.ids[u]].weight)
+                                    : 1u;
+            uint32_t best_r = cur_r;
+            int best_safe = -1;
+            uint16_t best_q = 0;
+            uint64_t best_rw = 0;
+            const uint32_t len_u = static_cast<uint32_t>(state.views[u].size());
+
+            for (uint64_t p = csr_off[u]; p < csr_off[u + 1]; ++p) {
+                const uint32_t r = csr_nbrs[p].v;
+                if (!is_rep[r]) continue;
+                const uint32_t len_r = static_cast<uint32_t>(state.views[r].size());
+                if (!pass_length_gate(len_u, len_r, profile_.coverage, profile_.cov_mode)) continue;
+                int safe = 1;
+                if (subtree_meta_ != nullptr) {
+                    const auto& mu = subtree_meta_[state.ids[u]];
+                    uint64_t ov = 1;
+                    uint64_t span = 1;
+                    if (!subtree_mostly_fits(mu, len_u, len_r, ov, span)) {
+                        safe = 0;
+                    }
+                }
+                const uint16_t q = csr_nbrs[p].id_q15;
+                const uint64_t eff_rw = (r == cur_r) ? rep_weight[r] : (rep_weight[r] + wu);
+                if (safe > best_safe ||
+                    (safe == best_safe && eff_rw > best_rw) ||
+                    (safe == best_safe && eff_rw == best_rw && q > best_q)) {
+                    best_safe = safe;
+                    best_rw = eff_rw;
+                    best_q = q;
+                    best_r = r;
+                }
+            }
+            if (best_r != cur_r) {
+                rep_weight[cur_r] -= wu;
+                rep_weight[best_r] += wu;
+                assigned[u] = best_r;
+            }
+        }
+    }
+
+    out_assignments.reserve(out_assignments.size() + count);
+    for (uint32_t u = 0; u < count; ++u) {
+        out_assignments.emplace_back(state.ids[u], state.ids[assigned[u]]);
+    }
+    return st;
+}
+
+GreedyClusterStats LocalGreedyClusterer::finalize_basin_graph_set_cover(
+    size_t threads,
+    IBatchAligner* batch_aligner,
+    GreedyClusterWorkspace& ws,
+    BasinGraphState& state,
+    std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments) const {
+    std::vector<AlignPairTask> extra_tasks;
+    std::vector<BasinGraphPendingRef> extra_refs;
+    GreedyClusterStats st = begin_basin_set_cover_collect_residual(
+        0, threads, ws, state, extra_tasks, extra_refs, out_assignments);
+    if (!state.needs_residual_pass) {
+        return st;
+    }
+
+    const int nthreads = static_cast<int>(std::max<size_t>(1, threads));
+    std::vector<AlignPairResult> eres(extra_tasks.size());
+    if (batch_aligner != nullptr && extra_tasks.size() >= 64) {
+        batch_aligner->align_batch(extra_tasks.data(), eres.data(), extra_tasks.size());
+    } else {
+        align::align_banded_batch_views_simd(
+            extra_tasks.data(), eres.data(), extra_tasks.size(),
+            [&](size_t k) noexcept {
+                return std::pair<std::string_view, std::string_view>{
+                    state.views[extra_refs[k].u_slot], state.views[extra_refs[k].v_slot]};
+            },
+            profile_.similarity, profile_.coverage, profile_.cov_mode, FailSpanMode::None, nthreads);
+    }
+    for (size_t k = 0; k < extra_tasks.size(); ++k) {
+        if (eres[k].passed) {
+            state.slot_edges.push_back(VerifiedEdge{
+                extra_refs[k].u_slot, extra_refs[k].v_slot, pack_identity_q15(eres[k].identity), 0});
+        }
+    }
+
+    const auto st2 = complete_basin_set_cover_after_residual(threads, state, out_assignments);
+    st.output_clusters = st2.output_clusters;
+    return st;
+}
+
 GreedyClusterStats LocalGreedyClusterer::cluster_basin_graph_set_cover(
     const LocalSeqId* member_ids,
     size_t count,
@@ -1915,51 +2113,22 @@ GreedyClusterStats LocalGreedyClusterer::cluster_basin_graph_set_cover(
     if (!state.resolved_fast && !tasks.empty()) {
         state.local_dp_calls += tasks.size();
         const int nthreads = static_cast<int>(std::max<size_t>(1, threads));
-        if (batch_aligner != nullptr && tasks.size() >= 256) {
-            std::vector<AlignPairResult> res(tasks.size());
+        std::vector<AlignPairResult> res(tasks.size());
+        if (batch_aligner != nullptr && tasks.size() >= 64) {
             batch_aligner->align_batch(tasks.data(), res.data(), tasks.size());
-            for (size_t k = 0; k < tasks.size(); ++k) {
-                if (res[k].passed) {
-                    state.slot_edges.push_back(VerifiedEdge{
-                        refs[k].u_slot, refs[k].v_slot, pack_identity_q15(res[k].identity), 0});
-                }
-            }
-        } else if (nthreads > 1 && tasks.size() >= 32) {
-            std::vector<uint16_t> passed_q(tasks.size(), 0);
-            #pragma omp parallel num_threads(nthreads)
-            {
-                ScratchArena l_arena(2ULL * 1024 * 1024);
-                #pragma omp for schedule(dynamic, 16)
-                for (size_t k = 0; k < tasks.size(); ++k) {
-                    const uint32_t u = refs[k].u_slot;
-                    const uint32_t v = refs[k].v_slot;
-                    const size_t cp = l_arena.checkpoint();
-                    const auto sw = align::banded_smith_waterman(
-                        state.views[u], state.views[v], tasks[k].diag_hint, tasks[k].band_width,
-                        profile_.similarity, profile_.coverage, profile_.cov_mode, l_arena);
-                    l_arena.rewind(cp);
-                    if (sw.passed) passed_q[k] = pack_identity_q15(sw.identity);
-                }
-            }
-            for (size_t k = 0; k < tasks.size(); ++k) {
-                if (passed_q[k] > 0) {
-                    state.slot_edges.push_back(VerifiedEdge{
-                        refs[k].u_slot, refs[k].v_slot, passed_q[k], 0});
-                }
-            }
         } else {
-            for (size_t k = 0; k < tasks.size(); ++k) {
-                const uint32_t u = refs[k].u_slot;
-                const uint32_t v = refs[k].v_slot;
-                const size_t cp = state.arena.checkpoint();
-                const auto sw = align::banded_smith_waterman(
-                    state.views[u], state.views[v], tasks[k].diag_hint, tasks[k].band_width,
-                    profile_.similarity, profile_.coverage, profile_.cov_mode, state.arena);
-                state.arena.rewind(cp);
-                if (sw.passed) {
-                    state.slot_edges.push_back(VerifiedEdge{
-                        u, v, pack_identity_q15(sw.identity), 0});
-                }
+            align::align_banded_batch_views_simd(
+                tasks.data(), res.data(), tasks.size(),
+                [&](size_t k) noexcept {
+                    return std::pair<std::string_view, std::string_view>{
+                        state.views[refs[k].u_slot], state.views[refs[k].v_slot]};
+                },
+                profile_.similarity, profile_.coverage, profile_.cov_mode, FailSpanMode::None, nthreads);
+        }
+        for (size_t k = 0; k < tasks.size(); ++k) {
+            if (res[k].passed) {
+                state.slot_edges.push_back(VerifiedEdge{
+                    refs[k].u_slot, refs[k].v_slot, pack_identity_q15(res[k].identity), 0});
             }
         }
     }
