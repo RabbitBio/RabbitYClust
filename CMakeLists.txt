@@ -137,8 +137,17 @@ target_link_libraries(yclust PRIVATE yclust_core)
 
 # ---- Exact SW Ground-Truth Auditor & Benchmarks ----
 if(YCLUST_BUILD_BENCHMARKS)
-    add_executable(yclust_audit benchmarks/sw_auditor.cpp)
+    set(YCLUST_AUDIT_SOURCES benchmarks/sw_auditor.cpp)
+    if(YCLUST_ENABLE_CUDA)
+        list(APPEND YCLUST_AUDIT_SOURCES benchmarks/cuda_allpairs_gt.cu)
+    endif()
+    add_executable(yclust_audit ${YCLUST_AUDIT_SOURCES})
     target_link_libraries(yclust_audit PRIVATE yclust_core)
+    if(YCLUST_ENABLE_CUDA)
+        target_compile_options(yclust_audit PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fopenmp -O3 --expt-relaxed-constexpr>
+        )
+    endif()
 endif()
 
 # ---- Unit Tests ----

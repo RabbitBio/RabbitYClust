@@ -1,6 +1,9 @@
 #include "CLI11.hpp"
 #include "ips2ra.hpp"
 #include "kseq.h"
+#ifdef YCLUST_HAS_CUDA
+#include "cuda_allpairs_gt.hpp"
+#endif
 #include "yclust/align/cuda_aligner.hpp"
 #include "yclust/align/exact_sw.hpp"
 #include "yclust/core/arena.hpp"
@@ -789,7 +792,28 @@ int main(int argc, char* argv[]) {
             return true;
         };
 
-        if (use_bayardo_prefix6) {
+        std::vector<AuditPair> cand_pairs;
+        bool used_gpu_cand_gen = false;
+#ifdef YCLUST_HAS_CUDA
+        if (!use_bayardo_prefix6 && gpu_aligner != nullptr &&
+            cov_mode == yclust::CoverageMode::Bidirectional && q_count >= 256u) {
+            std::vector<yclust::audit::GpuQueryTargetPair> gpu_cands;
+            if (yclust::audit::generate_lossless_bidirectional_candidates_cuda(
+                    db.seqs, queries, similarity, coverage, threads, gpu_cands)) {
+                cand_pairs.resize(gpu_cands.size());
+                #pragma omp parallel for schedule(static)
+                for (size_t k = 0; k < gpu_cands.size(); ++k) {
+                    cand_pairs[k] = AuditPair{gpu_cands[k].qi, gpu_cands[k].target_id};
+                }
+                std::vector<yclust::audit::GpuQueryTargetPair>().swap(gpu_cands);
+                used_gpu_cand_gen = true;
+            }
+        }
+#endif
+
+        if (used_gpu_cand_gen) {
+            // `cand_pairs` already populated losslessly on GPU via Stage-1 BitPal LCS23 + Stage-2 Linear-Gap DP
+        } else if (use_bayardo_prefix6) {
             // 100% mathematically lossless Two-Sided Bayardo Rarest-6mer Prefix Filter (WWW 2007):
             // Any Bidirectional alignment with identity >= s_safe = s - 1e-5 and cols >= C0 = floor(L * cov - 1e-4)
             // has E <= floor(C * (1 - s_safe)) non-matches and <= ambig_cnt non-standard residues, preserving at least
@@ -1178,25 +1202,30 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        size_t total_cands = 0;
-        for (const auto& v : thread_cands) total_cands += v.size();
-        std::vector<AuditPair> cand_pairs;
-        cand_pairs.reserve(total_cands);
-        for (auto& v : thread_cands) {
-            cand_pairs.insert(cand_pairs.end(), v.begin(), v.end());
-            std::vector<AuditPair>().swap(v);
+        if (!used_gpu_cand_gen) {
+            size_t total_cands = 0;
+            for (const auto& v : thread_cands) total_cands += v.size();
+            cand_pairs.reserve(total_cands);
+            for (auto& v : thread_cands) {
+                cand_pairs.insert(cand_pairs.end(), v.begin(), v.end());
+                std::vector<AuditPair>().swap(v);
+            }
         }
 
-        std::sort(cand_pairs.begin(), cand_pairs.end(), [&](const AuditPair& a, const AuditPair& b) {
-            const uint64_t wa = static_cast<uint64_t>(db.seqs[queries[a.qi]].size()) * db.seqs[a.target_id].size();
-            const uint64_t wb = static_cast<uint64_t>(db.seqs[queries[b.qi]].size()) * db.seqs[b.target_id].size();
-            return wa > wb;
-        });
+        if (cand_pairs.size() <= 16000000ULL) {
+            std::sort(cand_pairs.begin(), cand_pairs.end(), [&](const AuditPair& a, const AuditPair& b) {
+                const uint64_t wa = static_cast<uint64_t>(db.seqs[queries[a.qi]].size()) * db.seqs[a.target_id].size();
+                const uint64_t wb = static_cast<uint64_t>(db.seqs[queries[b.qi]].size()) * db.seqs[b.target_id].size();
+                return wa > wb;
+            });
+        }
 
         if (gpu_aligner && !cand_pairs.empty()) {
-            constexpr size_t kGpuBatch = 524288;
+            constexpr size_t kGpuBatch = 2097152;
             std::vector<yclust::AlignPairTask> gtasks;
             std::vector<yclust::AlignPairResult> gres;
+            size_t batch_no = 0;
+            const size_t total_batches = (cand_pairs.size() + kGpuBatch - 1) / kGpuBatch;
             for (size_t start = 0; start < cand_pairs.size(); start += kGpuBatch) {
                 const size_t cnt = std::min<size_t>(kGpuBatch, cand_pairs.size() - start);
                 gtasks.resize(cnt);
@@ -1212,6 +1241,11 @@ int main(int argc, char* argv[]) {
                         gt_homologs.push_back(GtHomolog{
                             cand_pairs[start + k].qi, cand_pairs[start + k].target_id, gres[k].identity});
                     }
+                }
+                ++batch_no;
+                if (total_batches >= 4 && (batch_no % 4 == 0 || batch_no == total_batches)) {
+                    std::cout << "  [ExactSW] Batch " << batch_no << "/" << total_batches
+                              << " done (gt_homologs=" << gt_homologs.size() << ")...\n" << std::flush;
                 }
             }
         } else if (!cand_pairs.empty()) {
