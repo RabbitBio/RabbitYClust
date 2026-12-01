@@ -124,6 +124,8 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
         static_cast<CudaBatchAligner*>(gpu_aligner)->set_criteria(
             prof.similarity, prof.coverage, prof.cov_mode);
         static_cast<CudaBatchAligner*>(gpu_aligner)->set_host_helper_threads(0);
+        static_cast<CudaBatchAligner*>(gpu_aligner)->set_need_fail_span(
+            prof.similarity < 0.80f && prof.band_width < 96);
     }
 #endif
 
@@ -1818,6 +1820,8 @@ void execute_single_pass(const SeqProvider& provider,
                 if (gpu_aligner != nullptr) {
                     static_cast<CudaBatchAligner*>(gpu_aligner)->set_host_helper_threads(
                         async_gpu_double_buf ? 8 : 0);
+                    static_cast<CudaBatchAligner*>(gpu_aligner)->set_need_fail_span(
+                        neg_cache != nullptr && root_neg_cache != nullptr);
                 }
 #endif
                 struct WaveBuf {
@@ -2636,6 +2640,7 @@ void execute_single_pass(const SeqProvider& provider,
         static_cast<CudaBatchAligner*>(gpu_aligner)->set_criteria(
             prof.similarity, prof.coverage, prof.cov_mode);
         static_cast<CudaBatchAligner*>(gpu_aligner)->set_host_helper_threads(0);
+        static_cast<CudaBatchAligner*>(gpu_aligner)->set_need_fail_span(false);
     }
 #endif
 
@@ -2691,6 +2696,7 @@ void execute_single_pass(const SeqProvider& provider,
         static_cast<CudaBatchAligner*>(gpu_aligner)->set_criteria(
             prof.similarity, prof.coverage, prof.cov_mode);
         static_cast<CudaBatchAligner*>(gpu_aligner)->set_host_helper_threads(0);
+        static_cast<CudaBatchAligner*>(gpu_aligner)->set_need_fail_span(false);
     }
 #endif
 
@@ -3444,6 +3450,7 @@ PipelineStats ClusteringPipeline::run_end_to_end(
                 gpu_screened = true;
                 auto* bv_gpu = static_cast<CudaBatchAligner*>(shared_gpu.get());
                 bv_gpu->set_criteria(target_prof.similarity, target_prof.coverage, target_prof.cov_mode);
+                bv_gpu->set_need_fail_span(false);
                 constexpr size_t kBvWave = 2097152;
                 std::vector<AlignPairTask> wave_tasks;
                 std::vector<AlignPairResult> wave_res;
