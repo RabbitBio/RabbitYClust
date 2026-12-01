@@ -716,12 +716,10 @@ int main(int argc, char* argv[]) {
         struct DimerHist {
             uint16_t d[400];
         };
-        std::vector<DimerHist> q_dimers(q_count);
-        for (uint32_t qi = 0; qi < q_count; ++qi) {
-            DimerHist dh{};
-            const std::string& sq = db.seqs[queries[qi]];
+        auto build_dimer_hist = [&](const std::string& seq, DimerHist& dh) noexcept {
+            dh = DimerHist{};
             uint8_t prev = 255;
-            for (unsigned char ch : sq) {
+            for (unsigned char ch : seq) {
                 const uint8_t cur = aa20_lut[ch];
                 if (cur < 20 && prev < 20) {
                     const uint32_t idx = static_cast<uint32_t>(prev) * 20u + cur;
@@ -729,39 +727,13 @@ int main(int argc, char* argv[]) {
                 }
                 prev = cur;
             }
-            q_dimers[qi] = dh;
-        }
-
-        // Precompute 400-bin dipeptide multisets ONLY for the `q_count` query sequences, PLUS
-        // a 100% mathematically lossless Jokinen-Ukkonen q-gram inverted index (`k=5` for s>=0.82, `k=3` for s>=0.68):
-        // Theorem: Any alignment of C >= C_min columns with M >= ceil(s*C) exact 20-AA matches has E = C - M <= floor((1-s)*C)
-        // non-match columns, and therefore preserves AT LEAST `(C_min - k + 1) - k * floor((1 - s) * C_min)` exact k-mers!
-        const int qgram_k = (similarity >= 0.82f) ? 5 : ((similarity >= 0.68f) ? 3 : 0);
-        const uint32_t qgram_buckets = (qgram_k == 5) ? 3200000u : ((qgram_k == 3) ? 8000u : 1u);
-        std::vector<uint32_t> qg_head;
-        struct QGramPost { uint32_t qi; uint32_t next; };
-        std::vector<QGramPost> qg_pool;
-        if (qgram_k > 0) {
-            qg_head.assign(qgram_buckets, UINT32_MAX);
-            qg_pool.reserve(static_cast<size_t>(q_count) * 400);
+        };
+        std::vector<DimerHist> q_dimers;
+        if (q_count <= 32768u) {
+            q_dimers.resize(q_count);
+            #pragma omp parallel for schedule(static)
             for (uint32_t qi = 0; qi < q_count; ++qi) {
-                const std::string& sq = db.seqs[queries[qi]];
-                if (static_cast<int>(sq.size()) < qgram_k) continue;
-                uint32_t code = 0;
-                int run = 0;
-                const uint32_t mod_top = (qgram_k == 5) ? 160000u : 400u;
-                for (unsigned char ch : sq) {
-                    const uint8_t a = aa20_lut[ch];
-                    if (a >= 20) { run = 0; code = 0; continue; }
-                    code = (code % mod_top) * 20u + a;
-                    if (++run >= qgram_k) {
-                        // Dedup identical k-mer within the same query so set-overlap <= multiset-overlap (100% lossless!)
-                        if (qg_head[code] != UINT32_MAX && qg_pool[qg_head[code]].qi == qi) continue;
-                        const uint32_t id = static_cast<uint32_t>(qg_pool.size());
-                        qg_pool.push_back(QGramPost{qi, qg_head[code]});
-                        qg_head[code] = id;
-                    }
-                }
+                build_dimer_hist(db.seqs[queries[qi]], q_dimers[qi]);
             }
         }
 
@@ -771,145 +743,435 @@ int main(int argc, char* argv[]) {
         };
         std::vector<std::vector<AuditPair>> thread_cands(static_cast<size_t>(std::max(1, threads)));
 
-        if (qgram_k > 0) {
-            // Inverted target scan: O(N * L) total across ALL `q_count` queries!
+        const bool use_bayardo_prefix6 =
+            (similarity >= 0.86f && cov_mode == yclust::CoverageMode::Bidirectional && q_count >= 1024u);
+
+        auto pass_hist_and_dimer = [&](uint32_t qi,
+                                       uint32_t q,
+                                       uint32_t t,
+                                       uint32_t qlen,
+                                       uint32_t tlen,
+                                       const Hist20& ht,
+                                       bool& has_t_di,
+                                       DimerHist& t_di) noexcept -> bool {
+            const uint32_t min_req_cols = (cov_mode == yclust::CoverageMode::Bidirectional)
+                ? static_cast<uint32_t>(std::floor(static_cast<double>(std::max(qlen, tlen)) * coverage - 1e-4))
+                : static_cast<uint32_t>(std::floor(static_cast<double>(std::min(qlen, tlen)) * coverage - 1e-4));
+            const uint32_t max_err = static_cast<uint32_t>(
+                std::ceil(static_cast<double>(min_req_cols) * (1.0 - similarity) + 1e-4));
+            const uint32_t req_matches = static_cast<uint32_t>(
+                std::floor(static_cast<double>(min_req_cols) * similarity - 1e-4));
+
+            const Hist20& hq = hists[q];
+            uint32_t max_possible_matches = 0;
+            for (int k = 0; k < 20; ++k) max_possible_matches += std::min(hq.c[k], ht.c[k]);
+            if (max_possible_matches < req_matches) return false;
+
+            const int64_t req_dimers =
+                static_cast<int64_t>(min_req_cols) - 1 - 2 * static_cast<int64_t>(max_err);
+            if (req_dimers > 0) {
+                if (!has_t_di) {
+                    build_dimer_hist(db.seqs[t], t_di);
+                    has_t_di = true;
+                }
+                DimerHist local_qd;
+                const DimerHist* qd_ptr = nullptr;
+                if (!q_dimers.empty()) {
+                    qd_ptr = &q_dimers[qi];
+                } else {
+                    build_dimer_hist(db.seqs[q], local_qd);
+                    qd_ptr = &local_qd;
+                }
+                uint32_t di_inter = 0;
+                for (int k = 0; k < 400; ++k) di_inter += std::min(qd_ptr->d[k], t_di.d[k]);
+                if (static_cast<int64_t>(di_inter) < req_dimers) return false;
+            }
+            return true;
+        };
+
+        if (use_bayardo_prefix6) {
+            // 100% mathematically lossless Two-Sided Bayardo Rarest-6mer Prefix Filter (WWW 2007):
+            // Any Bidirectional alignment with identity >= s_safe = s - 1e-5 and cols >= C0 = floor(L * cov - 1e-4)
+            // has E <= floor(C * (1 - s_safe)) non-matches and <= ambig_cnt non-standard residues, preserving at least
+            // W_pres >= floor(C0 * (1 - 6 * (1 - s_safe))) - 6 - 6 * ambig_cnt contiguous 20-AA 6-mer windows, and hence
+            // at least R = W_pres - D distinct 6-mers (where D = P - |U| is exact intra-sequence 6-mer repeats).
+            // Ordering U_q and U_t by global (df[km], km) ascending guarantees Pref(q) intersect Pref(t) != empty
+            // whenever R_q >= 1 and R_t >= 1; sequences with R <= 0 are routed through exact length+Hist20 fallback!
+            constexpr uint32_t kNumCodes6 = 64000000u;
+            constexpr uint32_t kModTop6   = 3200000u;
+            const double s_safe = static_cast<double>(similarity) - 1e-5;
+            const double slope6 = 1.0 - 6.0 * (1.0 - s_safe);
+
+            auto extract_u6_and_R = [&](const std::string& seq, std::vector<uint32_t>& u6) -> int64_t {
+                u6.clear();
+                int64_t ambig_cnt = 0;
+                uint32_t code = 0;
+                int run = 0;
+                for (unsigned char ch : seq) {
+                    const uint8_t a = aa20_lut[ch];
+                    if (a >= 20) {
+                        ++ambig_cnt;
+                        run = 0;
+                        code = 0;
+                        continue;
+                    }
+                    code = (code % kModTop6) * 20u + a;
+                    if (++run >= 6) u6.push_back(code);
+                }
+                const int64_t pos_cnt = static_cast<int64_t>(u6.size());
+                std::sort(u6.begin(), u6.end());
+                u6.erase(std::unique(u6.begin(), u6.end()), u6.end());
+                const int64_t dup_cnt = pos_cnt - static_cast<int64_t>(u6.size());
+                const int64_t c0 = static_cast<int64_t>(
+                    std::floor(static_cast<double>(seq.size()) * static_cast<double>(coverage) - 1e-4));
+                if (c0 < 6 || slope6 <= 0.0) return 0;
+                const int64_t w_pres = static_cast<int64_t>(std::floor(static_cast<double>(c0) * slope6)) -
+                                       6 - 6 * ambig_cnt;
+                return w_pres - dup_cnt;
+            };
+
+            std::vector<uint32_t> df6(kNumCodes6, 0u);
+            #pragma omp parallel
+            {
+                std::vector<uint32_t> u6;
+                u6.reserve(2048);
+                #pragma omp for schedule(dynamic, 256)
+                for (uint32_t i = 0; i < n; ++i) {
+                    extract_u6_and_R(db.seqs[i], u6);
+                    for (uint32_t km : u6) {
+                        __atomic_fetch_add(&df6[km], 1u, __ATOMIC_RELAXED);
+                    }
+                }
+            }
+
+            std::vector<uint8_t> is_fb_q(q_count, 0u);
+            std::vector<std::vector<uint32_t>> q_prefs(q_count);
+            std::vector<uint32_t> csr_off(kNumCodes6 + 1u, 0u);
+
+            #pragma omp parallel
+            {
+                std::vector<uint32_t> u6;
+                u6.reserve(2048);
+                #pragma omp for schedule(dynamic, 256)
+                for (uint32_t qi = 0; qi < q_count; ++qi) {
+                    const int64_t rq = extract_u6_and_R(db.seqs[queries[qi]], u6);
+                    if (rq <= 0 || u6.empty()) {
+                        is_fb_q[qi] = 1u;
+                        continue;
+                    }
+                    std::sort(u6.begin(), u6.end(), [&](uint32_t a, uint32_t b) {
+                        const uint32_t da = df6[a];
+                        const uint32_t db_v = df6[b];
+                        return da != db_v ? da < db_v : a < b;
+                    });
+                    const size_t pref_len = (static_cast<size_t>(rq) <= u6.size())
+                                                ? (u6.size() - static_cast<size_t>(rq) + 1u)
+                                                : 1u;
+                    u6.resize(pref_len);
+                    for (uint32_t km : u6) {
+                        __atomic_fetch_add(&csr_off[km + 1u], 1u, __ATOMIC_RELAXED);
+                    }
+                    q_prefs[qi].assign(u6.begin(), u6.end());
+                }
+            }
+
+            for (uint32_t k = 0; k < kNumCodes6; ++k) {
+                csr_off[k + 1u] += csr_off[k];
+            }
+            std::vector<uint32_t> csr_val(csr_off[kNumCodes6]);
+            {
+                std::vector<uint32_t> csr_wr = csr_off;
+                #pragma omp parallel for schedule(dynamic, 256)
+                for (uint32_t qi = 0; qi < q_count; ++qi) {
+                    for (uint32_t km : q_prefs[qi]) {
+                        const uint32_t pos = __atomic_fetch_add(&csr_wr[km], 1u, __ATOMIC_RELAXED);
+                        csr_val[pos] = qi;
+                    }
+                    std::vector<uint32_t>().swap(q_prefs[qi]);
+                }
+            }
+            std::vector<std::vector<uint32_t>>().swap(q_prefs);
+
+            std::vector<std::vector<uint32_t>> th_fb_t(static_cast<size_t>(std::max(1, threads)));
             #pragma omp parallel
             {
                 const int tid = omp_get_thread_num();
                 auto& local_out = thread_cands[static_cast<size_t>(tid)];
-                std::vector<uint16_t> q_hits(q_count, 0);
-                std::vector<uint32_t> touched_q;
-                touched_q.reserve(256);
-                std::vector<uint32_t> unique_t_kmers;
-                unique_t_kmers.reserve(2048);
-                const uint32_t mod_top = (qgram_k == 5) ? 160000u : 400u;
+                auto& local_fb_t = th_fb_t[static_cast<size_t>(tid)];
+                std::vector<uint32_t> seen_stamp(q_count, 0u);
+                std::vector<uint32_t> u6_t;
+                u6_t.reserve(2048);
 
                 #pragma omp for schedule(dynamic, 64)
                 for (uint32_t t = 0; t < n; ++t) {
                     const std::string& st = db.seqs[t];
                     const uint32_t tlen = static_cast<uint32_t>(st.size());
-                    if (static_cast<int>(tlen) < qgram_k) continue;
-
-                    unique_t_kmers.clear();
-                    uint32_t code = 0;
-                    int run = 0;
-                    for (unsigned char ch : st) {
-                        const uint8_t a = aa20_lut[ch];
-                        if (a >= 20) { run = 0; code = 0; continue; }
-                        code = (code % mod_top) * 20u + a;
-                        if (++run >= qgram_k) unique_t_kmers.push_back(code);
+                    const int64_t rt = extract_u6_and_R(st, u6_t);
+                    if (rt <= 0 || u6_t.empty()) {
+                        local_fb_t.push_back(t);
+                        continue;
                     }
-                    // Note: NOT deduplicating `unique_t_kmers` counts each target k-mer position at most once per query
-                    // that contains that k-mer, which is an UPPER BOUND on multiset intersection (100% lossless!).
-                    touched_q.clear();
-                    for (uint32_t km : unique_t_kmers) {
-                        for (uint32_t e = qg_head[km]; e != UINT32_MAX; e = qg_pool[e].next) {
-                            const uint32_t qi = qg_pool[e].qi;
-                            if (q_hits[qi] == 0) touched_q.push_back(qi);
-                            if (q_hits[qi] < 65535u) ++q_hits[qi];
-                        }
-                    }
+                    std::sort(u6_t.begin(), u6_t.end(), [&](uint32_t a, uint32_t b) {
+                        const uint32_t da = df6[a];
+                        const uint32_t db_v = df6[b];
+                        return da != db_v ? da < db_v : a < b;
+                    });
+                    const size_t pref_t = (static_cast<size_t>(rt) <= u6_t.size())
+                                              ? (u6_t.size() - static_cast<size_t>(rt) + 1u)
+                                              : 1u;
 
+                    const uint32_t stamp = t + 1u;
                     const Hist20& ht = hists[t];
                     bool has_t_di = false;
                     DimerHist t_di{};
-                    for (uint32_t qi : touched_q) {
-                        const uint16_t hits = q_hits[qi];
-                        q_hits[qi] = 0;
-                        const uint32_t q = queries[qi];
-                        if (q == t) continue;
-                        const uint32_t qlen = static_cast<uint32_t>(db.seqs[q].size());
-                        if (!yclust::pass_length_gate(qlen, tlen, coverage, cov_mode)) continue;
 
-                        const uint32_t min_req_cols = (cov_mode == yclust::CoverageMode::Bidirectional)
-                            ? static_cast<uint32_t>(std::floor(static_cast<double>(std::max(qlen, tlen)) * coverage - 1e-4))
-                            : static_cast<uint32_t>(std::floor(static_cast<double>(std::min(qlen, tlen)) * coverage - 1e-4));
-                        const uint32_t max_err = static_cast<uint32_t>(
-                            std::ceil(static_cast<double>(min_req_cols) * (1.0 - similarity) + 1e-4));
-                        const int64_t req_qgrams = static_cast<int64_t>(min_req_cols) - qgram_k + 1 -
-                                                   static_cast<int64_t>(qgram_k) * static_cast<int64_t>(max_err);
-                        if (req_qgrams > 0 && static_cast<int64_t>(hits) < req_qgrams) continue;
-
-                        const uint32_t req_matches = static_cast<uint32_t>(
-                            std::floor(static_cast<double>(min_req_cols) * similarity - 1e-4));
-                        const Hist20& hq = hists[q];
-                        uint32_t max_possible_matches = 0;
-                        for (int k = 0; k < 20; ++k) max_possible_matches += std::min(hq.c[k], ht.c[k]);
-                        if (max_possible_matches < req_matches) continue;
-
-                        // Exact 100% lossless 400-bin dipeptide multiset bound (`2*M - C - 1 >= min_req_cols - 1 - 2*max_err`):
-                        // Eliminates low-complexity target repeat inflation on 3-mer set hits at s = 0.70!
-                        const int64_t req_dimers =
-                            static_cast<int64_t>(min_req_cols) - 1 - 2 * static_cast<int64_t>(max_err);
-                        if (req_dimers > 0) {
-                            if (!has_t_di) {
-                                uint8_t prev = 255;
-                                for (unsigned char ch : st) {
-                                    const uint8_t cur = aa20_lut[ch];
-                                    if (cur < 20 && prev < 20) {
-                                        const uint32_t idx = static_cast<uint32_t>(prev) * 20u + cur;
-                                        if (t_di.d[idx] < 65535u) ++t_di.d[idx];
-                                    }
-                                    prev = cur;
-                                }
-                                has_t_di = true;
+                    for (size_t idx = 0; idx < pref_t; ++idx) {
+                        const uint32_t km = u6_t[idx];
+                        const uint32_t p_end = csr_off[km + 1u];
+                        for (uint32_t p = csr_off[km]; p < p_end; ++p) {
+                            const uint32_t qi = csr_val[p];
+                            if (seen_stamp[qi] == stamp) continue;
+                            seen_stamp[qi] = stamp;
+                            const uint32_t q = queries[qi];
+                            if (q == t) continue;
+                            const uint32_t qlen = static_cast<uint32_t>(db.seqs[q].size());
+                            if (!yclust::pass_length_gate(qlen, tlen, coverage, cov_mode)) continue;
+                            if (pass_hist_and_dimer(qi, q, t, qlen, tlen, ht, has_t_di, t_di)) {
+                                local_out.push_back(AuditPair{qi, t});
                             }
-                            const DimerHist& qd = q_dimers[qi];
-                            uint32_t di_inter = 0;
-                            for (int k = 0; k < 400; ++k) di_inter += std::min(qd.d[k], t_di.d[k]);
-                            if (static_cast<int64_t>(di_inter) < req_dimers) continue;
                         }
-
-                        local_out.push_back(AuditPair{qi, t});
                     }
                 }
             }
-        } else {
-            #pragma omp parallel
-            {
-                const int tid = omp_get_thread_num();
-                auto& local_out = thread_cands[static_cast<size_t>(tid)];
+            std::vector<uint32_t>().swap(df6);
+            std::vector<uint32_t>().swap(csr_off);
+            std::vector<uint32_t>().swap(csr_val);
 
-                #pragma omp for schedule(dynamic, 1)
-                for (uint32_t qi = 0; qi < q_count; ++qi) {
-                    const uint32_t q = queries[qi];
-                    const uint32_t qlen = static_cast<uint32_t>(db.seqs[q].size());
-                    const Hist20& hq = hists[q];
+            // Exact fallback for short / repeat / X-rich sequences (`R <= 0`) — disjoint 3-way partition!
+            std::vector<uint32_t> fb_qis;
+            for (uint32_t qi = 0; qi < q_count; ++qi) {
+                if (is_fb_q[qi]) fb_qis.push_back(qi);
+            }
+            std::vector<uint32_t> fb_targets;
+            for (const auto& v : th_fb_t) fb_targets.insert(fb_targets.end(), v.begin(), v.end());
 
-                    size_t lo_idx = 0;
-                    size_t hi_idx = n;
-                    if (cov_mode != yclust::CoverageMode::TargetShort && coverage > 0.0f) {
+            if (!fb_qis.empty()) {
+                #pragma omp parallel
+                {
+                    const int tid = omp_get_thread_num();
+                    auto& local_out = thread_cands[static_cast<size_t>(tid)];
+                    #pragma omp for schedule(dynamic, 4)
+                    for (size_t fi = 0; fi < fb_qis.size(); ++fi) {
+                        const uint32_t qi = fb_qis[fi];
+                        const uint32_t q = queries[qi];
+                        const uint32_t qlen = static_cast<uint32_t>(db.seqs[q].size());
                         const uint32_t min_tlen = static_cast<uint32_t>(
                             std::floor(static_cast<double>(qlen) * static_cast<double>(coverage) - 1e-4));
                         const uint32_t max_tlen = static_cast<uint32_t>(
                             std::ceil(static_cast<double>(qlen) / static_cast<double>(coverage) + 1e-4));
-                        lo_idx = static_cast<size_t>(std::lower_bound(
+                        const size_t lo_idx = static_cast<size_t>(std::lower_bound(
                             all_ids.begin(), all_ids.end(), min_tlen,
                             [&](uint32_t id, uint32_t val) { return db.seqs[id].size() < val; }) - all_ids.begin());
-                        hi_idx = static_cast<size_t>(std::upper_bound(
+                        const size_t hi_idx = static_cast<size_t>(std::upper_bound(
                             all_ids.begin(), all_ids.end(), max_tlen,
                             [&](uint32_t val, uint32_t id) { return val < db.seqs[id].size(); }) - all_ids.begin());
+                        for (size_t pos = lo_idx; pos < hi_idx; ++pos) {
+                            const uint32_t t = all_ids[pos];
+                            if (t == q) continue;
+                            const uint32_t tlen = static_cast<uint32_t>(db.seqs[t].size());
+                            if (!yclust::pass_length_gate(qlen, tlen, coverage, cov_mode)) continue;
+                            bool has_t_di = false;
+                            DimerHist t_di{};
+                            if (pass_hist_and_dimer(qi, q, t, qlen, tlen, hists[t], has_t_di, t_di)) {
+                                local_out.push_back(AuditPair{qi, t});
+                            }
+                        }
                     }
+                }
+            }
 
-                    for (size_t pos = lo_idx; pos < hi_idx; ++pos) {
-                        const uint32_t t = all_ids[pos];
-                        if (t == q) continue;
+            if (!fb_targets.empty()) {
+                std::vector<uint32_t> qis_by_len(q_count);
+                std::iota(qis_by_len.begin(), qis_by_len.end(), 0u);
+                std::sort(qis_by_len.begin(), qis_by_len.end(), [&](uint32_t a, uint32_t b) {
+                    const size_t la = db.seqs[queries[a]].size();
+                    const size_t lb = db.seqs[queries[b]].size();
+                    return la != lb ? la < lb : a < b;
+                });
+                #pragma omp parallel
+                {
+                    const int tid = omp_get_thread_num();
+                    auto& local_out = thread_cands[static_cast<size_t>(tid)];
+                    #pragma omp for schedule(dynamic, 4)
+                    for (size_t ti = 0; ti < fb_targets.size(); ++ti) {
+                        const uint32_t t = fb_targets[ti];
                         const uint32_t tlen = static_cast<uint32_t>(db.seqs[t].size());
-                        if (!yclust::pass_length_gate(qlen, tlen, coverage, cov_mode)) continue;
+                        const Hist20& ht = hists[t];
+                        bool has_t_di = false;
+                        DimerHist t_di{};
+                        const uint32_t min_qlen = static_cast<uint32_t>(
+                            std::floor(static_cast<double>(tlen) * static_cast<double>(coverage) - 1e-4));
+                        const uint32_t max_qlen = static_cast<uint32_t>(
+                            std::ceil(static_cast<double>(tlen) / static_cast<double>(coverage) + 1e-4));
+                        const size_t lo_idx = static_cast<size_t>(std::lower_bound(
+                            qis_by_len.begin(), qis_by_len.end(), min_qlen,
+                            [&](uint32_t qi_id, uint32_t val) { return db.seqs[queries[qi_id]].size() < val; }) - qis_by_len.begin());
+                        const size_t hi_idx = static_cast<size_t>(std::upper_bound(
+                            qis_by_len.begin(), qis_by_len.end(), max_qlen,
+                            [&](uint32_t val, uint32_t qi_id) { return val < db.seqs[queries[qi_id]].size(); }) - qis_by_len.begin());
+                        for (size_t pos = lo_idx; pos < hi_idx; ++pos) {
+                            const uint32_t qi = qis_by_len[pos];
+                            if (is_fb_q[qi]) continue;  // Already evaluated in `fb_qis` pass!
+                            const uint32_t q = queries[qi];
+                            if (q == t) continue;
+                            const uint32_t qlen = static_cast<uint32_t>(db.seqs[q].size());
+                            if (!yclust::pass_length_gate(qlen, tlen, coverage, cov_mode)) continue;
+                            if (pass_hist_and_dimer(qi, q, t, qlen, tlen, ht, has_t_di, t_di)) {
+                                local_out.push_back(AuditPair{qi, t});
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // Classic Jokinen-Ukkonen q-gram inverted index (`k=5` for s>=0.82, `k=3` for s>=0.68)
+            const int qgram_k = (similarity >= 0.82f) ? 5 : ((similarity >= 0.68f) ? 3 : 0);
+            const uint32_t qgram_buckets = (qgram_k == 5) ? 3200000u : ((qgram_k == 3) ? 8000u : 1u);
+            std::vector<uint32_t> qg_head;
+            struct QGramPost { uint32_t qi; uint32_t next; };
+            std::vector<QGramPost> qg_pool;
+            if (qgram_k > 0) {
+                qg_head.assign(qgram_buckets, UINT32_MAX);
+                qg_pool.reserve(static_cast<size_t>(q_count) * 400);
+                for (uint32_t qi = 0; qi < q_count; ++qi) {
+                    const std::string& sq = db.seqs[queries[qi]];
+                    if (static_cast<int>(sq.size()) < qgram_k) continue;
+                    uint32_t code = 0;
+                    int run = 0;
+                    const uint32_t mod_top = (qgram_k == 5) ? 160000u : 400u;
+                    for (unsigned char ch : sq) {
+                        const uint8_t a = aa20_lut[ch];
+                        if (a >= 20) { run = 0; code = 0; continue; }
+                        code = (code % mod_top) * 20u + a;
+                        if (++run >= qgram_k) {
+                            if (qg_head[code] != UINT32_MAX && qg_pool[qg_head[code]].qi == qi) continue;
+                            const uint32_t id = static_cast<uint32_t>(qg_pool.size());
+                            qg_pool.push_back(QGramPost{qi, qg_head[code]});
+                            qg_head[code] = id;
+                        }
+                    }
+                }
+            }
 
-                        const uint32_t min_req_cols = (cov_mode == yclust::CoverageMode::TargetShort)
-                            ? static_cast<uint32_t>(std::floor(static_cast<double>(std::min(qlen, tlen)) * coverage - 1e-4))
-                            : static_cast<uint32_t>(std::floor(static_cast<double>(std::max(qlen, tlen)) * coverage - 1e-4));
-                        const uint32_t req_matches = static_cast<uint32_t>(
-                            std::floor(static_cast<double>(min_req_cols) * similarity - 1e-4));
+            if (qgram_k > 0) {
+                #pragma omp parallel
+                {
+                    const int tid = omp_get_thread_num();
+                    auto& local_out = thread_cands[static_cast<size_t>(tid)];
+                    std::vector<uint16_t> q_hits(q_count, 0);
+                    std::vector<uint32_t> touched_q;
+                    touched_q.reserve(256);
+                    std::vector<uint32_t> unique_t_kmers;
+                    unique_t_kmers.reserve(2048);
+                    const uint32_t mod_top = (qgram_k == 5) ? 160000u : 400u;
+
+                    #pragma omp for schedule(dynamic, 64)
+                    for (uint32_t t = 0; t < n; ++t) {
+                        const std::string& st = db.seqs[t];
+                        const uint32_t tlen = static_cast<uint32_t>(st.size());
+                        if (static_cast<int>(tlen) < qgram_k) continue;
+
+                        unique_t_kmers.clear();
+                        uint32_t code = 0;
+                        int run = 0;
+                        for (unsigned char ch : st) {
+                            const uint8_t a = aa20_lut[ch];
+                            if (a >= 20) { run = 0; code = 0; continue; }
+                            code = (code % mod_top) * 20u + a;
+                            if (++run >= qgram_k) unique_t_kmers.push_back(code);
+                        }
+                        touched_q.clear();
+                        for (uint32_t km : unique_t_kmers) {
+                            for (uint32_t e = qg_head[km]; e != UINT32_MAX; e = qg_pool[e].next) {
+                                const uint32_t qi = qg_pool[e].qi;
+                                if (q_hits[qi] == 0) touched_q.push_back(qi);
+                                if (q_hits[qi] < 65535u) ++q_hits[qi];
+                            }
+                        }
 
                         const Hist20& ht = hists[t];
-                        uint32_t max_possible_matches = 0;
-                        for (int k = 0; k < 20; ++k) {
-                            max_possible_matches += std::min(hq.c[k], ht.c[k]);
+                        bool has_t_di = false;
+                        DimerHist t_di{};
+                        for (uint32_t qi : touched_q) {
+                            const uint16_t hits = q_hits[qi];
+                            q_hits[qi] = 0;
+                            const uint32_t q = queries[qi];
+                            if (q == t) continue;
+                            const uint32_t qlen = static_cast<uint32_t>(db.seqs[q].size());
+                            if (!yclust::pass_length_gate(qlen, tlen, coverage, cov_mode)) continue;
+
+                            const uint32_t min_req_cols = (cov_mode == yclust::CoverageMode::Bidirectional)
+                                ? static_cast<uint32_t>(std::floor(static_cast<double>(std::max(qlen, tlen)) * coverage - 1e-4))
+                                : static_cast<uint32_t>(std::floor(static_cast<double>(std::min(qlen, tlen)) * coverage - 1e-4));
+                            const uint32_t max_err = static_cast<uint32_t>(
+                                std::ceil(static_cast<double>(min_req_cols) * (1.0 - similarity) + 1e-4));
+                            const int64_t req_qgrams = static_cast<int64_t>(min_req_cols) - qgram_k + 1 -
+                                                       static_cast<int64_t>(qgram_k) * static_cast<int64_t>(max_err);
+                            if (req_qgrams > 0 && static_cast<int64_t>(hits) < req_qgrams) continue;
+
+                            if (pass_hist_and_dimer(qi, q, t, qlen, tlen, ht, has_t_di, t_di)) {
+                                local_out.push_back(AuditPair{qi, t});
+                            }
                         }
-                        if (max_possible_matches >= req_matches) {
-                            local_out.push_back(AuditPair{qi, t});
+                    }
+                }
+            } else {
+                #pragma omp parallel
+                {
+                    const int tid = omp_get_thread_num();
+                    auto& local_out = thread_cands[static_cast<size_t>(tid)];
+
+                    #pragma omp for schedule(dynamic, 1)
+                    for (uint32_t qi = 0; qi < q_count; ++qi) {
+                        const uint32_t q = queries[qi];
+                        const uint32_t qlen = static_cast<uint32_t>(db.seqs[q].size());
+                        const Hist20& hq = hists[q];
+
+                        size_t lo_idx = 0;
+                        size_t hi_idx = n;
+                        if (cov_mode != yclust::CoverageMode::TargetShort && coverage > 0.0f) {
+                            const uint32_t min_tlen = static_cast<uint32_t>(
+                                std::floor(static_cast<double>(qlen) * static_cast<double>(coverage) - 1e-4));
+                            const uint32_t max_tlen = static_cast<uint32_t>(
+                                std::ceil(static_cast<double>(qlen) / static_cast<double>(coverage) + 1e-4));
+                            lo_idx = static_cast<size_t>(std::lower_bound(
+                                all_ids.begin(), all_ids.end(), min_tlen,
+                                [&](uint32_t id, uint32_t val) { return db.seqs[id].size() < val; }) - all_ids.begin());
+                            hi_idx = static_cast<size_t>(std::upper_bound(
+                                all_ids.begin(), all_ids.end(), max_tlen,
+                                [&](uint32_t val, uint32_t id) { return val < db.seqs[id].size(); }) - all_ids.begin());
+                        }
+
+                        for (size_t pos = lo_idx; pos < hi_idx; ++pos) {
+                            const uint32_t t = all_ids[pos];
+                            if (t == q) continue;
+                            const uint32_t tlen = static_cast<uint32_t>(db.seqs[t].size());
+                            if (!yclust::pass_length_gate(qlen, tlen, coverage, cov_mode)) continue;
+
+                            const uint32_t min_req_cols = (cov_mode == yclust::CoverageMode::TargetShort)
+                                ? static_cast<uint32_t>(std::floor(static_cast<double>(std::min(qlen, tlen)) * coverage - 1e-4))
+                                : static_cast<uint32_t>(std::floor(static_cast<double>(std::max(qlen, tlen)) * coverage - 1e-4));
+                            const uint32_t req_matches = static_cast<uint32_t>(
+                                std::floor(static_cast<double>(min_req_cols) * similarity - 1e-4));
+
+                            const Hist20& ht = hists[t];
+                            uint32_t max_possible_matches = 0;
+                            for (int k = 0; k < 20; ++k) {
+                                max_possible_matches += std::min(hq.c[k], ht.c[k]);
+                            }
+                            if (max_possible_matches >= req_matches) {
+                                local_out.push_back(AuditPair{qi, t});
+                            }
                         }
                     }
                 }
@@ -1098,6 +1360,8 @@ int main(int argc, char* argv[]) {
             std::vector<uint8_t> q_has_any_homolog(q_count, 0);
             std::vector<uint8_t> q_has_other_rep(q_count, 0);
             std::vector<uint8_t> q_has_longer(q_count, 0);
+            std::vector<uint32_t> q_gt_cnt(q_count, 0u);
+            std::vector<uint32_t> q_rec_cnt(q_count, 0u);
             const float span = std::max(0.01f, 1.0f - similarity);
 
             for (const auto& gh : gt_homologs) {
@@ -1105,10 +1369,12 @@ int main(int argc, char* argv[]) {
                 const uint32_t q = queries[qi];
                 const uint32_t t = gh.target_id;
                 q_has_any_homolog[qi] = 1;
+                ++q_gt_cnt[qi];
                 const int bi = std::clamp(static_cast<int>(((gh.identity - similarity) / span) * 5.0f), 0, 4);
                 ++band_gt[bi];
                 if (rep_of[q] == rep_of[t]) {
                     ++recalled_same_cluster;
+                    ++q_rec_cnt[qi];
                     ++band_rec[bi];
                 }
                 if (db.seqs[t].size() > db.seqs[q].size() ||
@@ -1126,12 +1392,14 @@ int main(int argc, char* argv[]) {
             uint64_t queries_properly_absorbed = 0;
             uint64_t sampled_reps = 0;
             uint64_t redundant_reps = 0;
+            double sum_macro_recall = 0.0;
             for (uint32_t qi = 0; qi < q_count; ++qi) {
                 const uint32_t q = queries[qi];
                 const bool q_is_rep = (rep_of[q] == q);
                 if (q_has_any_homolog[qi]) {
                     ++queries_with_any_homolog;
                     if (clusters[rep_of[q]].size() > 1) ++queries_in_non_singleton;
+                    sum_macro_recall += static_cast<double>(q_rec_cnt[qi]) / static_cast<double>(q_gt_cnt[qi]);
                 }
                 if (q_has_longer[qi]) {
                     ++queries_with_longer_homolog;
@@ -1148,6 +1416,11 @@ int main(int argc, char* argv[]) {
                           << (100.0 * recalled_same_cluster / gt_homolog_pairs) << "% ("
                           << recalled_same_cluster << "/" << gt_homolog_pairs
                           << " across " << q_count << " stratified queries)\n";
+                if (queries_with_any_homolog > 0) {
+                    std::cout << "Macro Query SW Recall : " << std::fixed << std::setprecision(3)
+                              << (100.0 * sum_macro_recall / queries_with_any_homolog) << "% (across "
+                              << queries_with_any_homolog << " homolog-bearing queries)\n";
+                }
                 std::cout << "RecallByIdentityBand  :";
                 for (int b = 0; b < 5; ++b) {
                     const float lo = similarity + span * (static_cast<float>(b) / 5.0f);
