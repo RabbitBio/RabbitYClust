@@ -60,13 +60,14 @@ public:
 
             uint64_t win = 0;
             bool valid = true;
+            const uint8_t slot_bits = profile.seed_plan.bits_per_slot;
             for (uint8_t i = 0; i < profile.seed_span; ++i) {
                 const uint8_t c = profile.alphabet_lut[static_cast<unsigned char>(kmer[i])];
                 if (c == kInvalidResidue) {
                     valid = false;
                     break;
                 }
-                win = (win << 5) | c;
+                win = (win << slot_bits) | c;
             }
             if (valid) {
                 codes.push_back(simd::extract_seed_code(win, profile.seed_plan));

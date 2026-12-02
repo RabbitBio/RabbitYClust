@@ -432,6 +432,64 @@ void test_cpu_simd_banded_sw() {
     std::cout << "[Stage0-CPU-SIMD] Verified exact 64-way epu8 + 32-way AVX-512 parity across s=0.90/0.70/0.50 & all FailSpanModes!\n";
 }
 
+void test_milestone1_continuous_schedule_and_spaced_seeds() {
+    using namespace yclust;
+    // 1. Verify w=10 (span=14) and w=11 (span=15) 15-AA spaced seeds have 8 distinct non-contiguous patterns
+    //    and exact 4-bit rolling-window extraction parity!
+    for (uint8_t w : {uint8_t{10}, uint8_t{11}, uint8_t{12}}) {
+        auto prof = SimilarityProfile::from_similarity(0.70f, 0.80f);
+        prof.apply_seed_override(w, 15);
+        YCLUST_REQUIRE(prof.alphabet_size == 15);
+        YCLUST_REQUIRE(prof.seed_weight == w);
+        YCLUST_REQUIRE(prof.seed_span > w && prof.seed_span <= 16);
+        YCLUST_REQUIRE(prof.num_seed_patterns == 8);
+        YCLUST_REQUIRE(prof.seed_plan.bits_per_slot == 4);
+        YCLUST_REQUIRE(prof.seed_plan.active_slots == w);
+        for (int a = 0; a < 8; ++a) {
+            YCLUST_REQUIRE(prof.block_seed_plans[a].active_slots == w);
+            YCLUST_REQUIRE(prof.block_seed_plans[a].bits_per_slot == 4);
+            for (int b = a + 1; b < 8; ++b) {
+                YCLUST_REQUIRE(prof.block_seed_plans[a].pext_mask != prof.block_seed_plans[b].pext_mask);
+            }
+        }
+
+        std::mt19937_64 rng(9900u + w);
+        for (int iter = 0; iter < 500; ++iter) {
+            uint64_t win = 0;
+            for (uint8_t s = 0; s < prof.seed_span; ++s) {
+                win = (win << 4) | (rng() % 15ULL);
+            }
+            for (int b = 0; b < 8; ++b) {
+                const auto& pl = prof.block_seed_plans[b];
+                const uint64_t code = simd::extract_seed_code(win, pl);
+                uint64_t ref = 0;
+                for (uint8_t s = 0; s < pl.active_slots; ++s) {
+                    ref = (ref << 4) | ((win >> pl.slot_shifts[s]) & 0xFULL);
+                }
+                YCLUST_REQUIRE(code == ref);
+            }
+        }
+    }
+
+    // 2. Verify continuous adaptive schedule eliminates the 45M step cliff (e.g. 42.64M at s=0.70 selects w=9+8, NOT all w=8)
+    {
+        auto p_42m = SimilarityProfile::from_similarity(0.70f, 0.80f);
+        p_42m.configure_adaptive_schedule(42640000ULL, 3.501, true);
+        YCLUST_REQUIRE(p_42m.seed_weight >= 9);
+        // Even/odd block interleaving: b=0 is w=9, b=1 is w=8!
+        YCLUST_REQUIRE(p_42m.block_seed_plans[0].active_slots == 9);
+        YCLUST_REQUIRE(p_42m.block_seed_plans[1].active_slots == 8);
+    }
+
+    // 3. Verify 0.75 <= s < 0.85 unlocks above k=9 at large scale (e.g. 250M..707M reaches k=10..11)
+    {
+        auto p_80_big = SimilarityProfile::from_similarity(0.80f, 0.80f);
+        p_80_big.configure_adaptive_schedule(707000000ULL, 4.035, true);
+        YCLUST_REQUIRE(p_80_big.seed_weight >= 11);
+    }
+    std::cout << "[Stage0-M1] Verified w=10/11/12 8-seed spaced templates & continuous collision-entropy schedule!\n";
+}
+
 }  // namespace
 
 int main() {
@@ -440,6 +498,7 @@ int main() {
     test_simd_seed_and_minhash();
     test_profiles_and_exact_sw();
     test_cpu_simd_banded_sw();
+    test_milestone1_continuous_schedule_and_spaced_seeds();
     test_aastore_roundtrip();
     std::cout << "[PASS] All Stage 0 core, SIMD (" << yclust::simd::isa_name()
               << "), RabbitAAStore, and Exact-SW tests passed!\n";

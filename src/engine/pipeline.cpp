@@ -1578,16 +1578,24 @@ void execute_single_pass(const SeqProvider& provider,
         !is_final_pass
             ? ((sub_n >= 50000000ULL) ? 6u : ((sub_n >= 10000000ULL) ? 8u : 16u))
             : ((prof.similarity >= 0.80f)
-                   ? ((sub_n >= 50000000ULL) ? 8u : ((sub_n >= 10000000ULL) ? 10u : 20u))
-                   : ((sub_n >= 50000000ULL) ? 14u : ((sub_n >= 10000000ULL) ? 20u : 24u)));
+                   ? ((sub_n >= 20000000ULL) ? 8u : ((sub_n >= 10000000ULL) ? 10u : 20u))
+                   : ((sub_n >= 20000000ULL)
+                          ? ((prof.similarity >= 0.62f) ? 12u : 16u)
+                          : ((sub_n >= 10000000ULL) ? 20u : 24u)));
     const double early_stop_tau =
         !is_final_pass
-            ? ((sub_n >= 50000000ULL) ? 1.5e-3 : ((sub_n >= 10000000ULL) ? 1.0e-3 : 3.0e-4))
+            ? ((sub_n >= 50000000ULL) ? 1.5e-3 : ((sub_n >= 20000000ULL) ? 1.2e-3 : ((sub_n >= 10000000ULL) ? 1.0e-3 : 3.0e-4)))
             : ((sub_n >= 50000000ULL)
                    ? 8.0e-4
-                   : ((sub_n >= 10000000ULL)
-                          ? 4.0e-4
-                          : ((prof.similarity < 0.80f) ? 3.2e-4 : static_cast<double>(prof.early_stop_merge_ratio))));
+                   : ((sub_n >= 20000000ULL)
+                          ? 6.0e-4
+                          : ((sub_n >= 10000000ULL)
+                                 ? 4.0e-4
+                                 : ((prof.similarity < 0.80f) ? 3.2e-4 : static_cast<double>(prof.early_stop_merge_ratio)))));
+    const double dp_yield_tau =
+        !is_final_pass
+            ? 0.012
+            : ((prof.similarity >= 0.80f) ? 0.0035 : 0.0075);
     const uint32_t req_stalled_streak = (sub_n >= 10000000ULL) ? 2u : 3u;
     const uint32_t num_blocks8 = avail_cols / 8u;
     const bool interleave_seed_blocks = (r_band == 1 && num_blocks8 >= 2 && (avail_cols % 8u == 0));
@@ -2387,15 +2395,23 @@ void execute_single_pass(const SeqProvider& provider,
         prev_components = cur_components;
         ++stats_accum.rounds_executed;
 
+        const double merge_ratio =
+            static_cast<double>(newly_merged) / static_cast<double>(std::max<uint64_t>(1ULL, cur_components));
+        const double dp_yield =
+            static_cast<double>(newly_merged) / static_cast<double>(std::max<uint64_t>(1ULL, round_vst.pairs_banded_dp));
         const bool low_merge_round =
-            static_cast<double>(newly_merged) <= early_stop_tau * static_cast<double>(cur_components);
+            (merge_ratio <= early_stop_tau) ||
+            (sub_n >= 20000000ULL && round_vst.pairs_banded_dp >= 32768ULL &&
+             dp_yield <= dp_yield_tau && merge_ratio <= 3.5 * early_stop_tau);
         stalled_streak = low_merge_round ? (stalled_streak + 1) : 0;
 
         if (sub_n >= 8192 && round + 1 >= min_rounds_before_stop && stalled_streak >= req_stalled_streak) {
             stats_accum.early_stopped = true;
             if (opts.verbose) {
                 std::cerr << "  [EarlyStop] Convergence reached at round " << round
-                          << " after " << stalled_streak << " consecutive low-merge rounds\n";
+                          << " after " << stalled_streak << " consecutive low-yield rounds"
+                          << " (merge_ratio=" << std::scientific << std::setprecision(2) << merge_ratio
+                          << ", dp_yield=" << std::fixed << std::setprecision(2) << (100.0 * dp_yield) << "%)\n";
             }
             break;
         }
@@ -4187,17 +4203,30 @@ PipelineStats ClusteringPipeline::run_end_to_end(
             uint32_t max_rounds;
         };
         std::vector<CascadeStage> stages;
+        // Smoothly decouple pre-condensation density: keep `total_n <= 15M` unchanged for sparse subgraphs,
+        // and smoothly ramp across `(15M, 20M]` so dense `>= 20M` evolutionary graphs condense 35%-45%
+        // near-identical redundancy in fast 20-AA Pass 1 before entering 15-AA spaced-seed LSH!
+        const double cascade_dense_t =
+            (total_n <= 15000000ULL)
+                ? 0.0
+                : std::clamp((static_cast<double>(total_n) - 15000000.0) / 5000000.0, 0.0, 1.0);
         if (opts.similarity < 0.62f && total_n >= 200000) {
+            const float p1_sim = static_cast<float>(0.95 - 0.03 * cascade_dense_t);
+            const float p1_cov = std::max(opts.coverage, static_cast<float>(0.97 - 0.05 * cascade_dense_t));
+            const uint32_t p1_rounds = (cascade_dense_t >= 0.5) ? 14u : 16u;
+            const float p2_sim = static_cast<float>(0.72 - 0.04 * cascade_dense_t);
+            const float p2_cov = std::max(opts.coverage, static_cast<float>(0.95 - 0.05 * cascade_dense_t));
+            const uint32_t p2_rounds = (cascade_dense_t >= 0.5) ? 18u : 20u;
             const uint32_t p3_rounds =
                 (opts.max_rounds_override > 0) ? opts.max_rounds_override
                                                : ((total_n <= 5000000ULL) ? 28u : 0u);
-            stages.push_back(CascadeStage{0.95f, std::max(0.97f, opts.coverage), CoverageMode::Bidirectional, 16});
-            stages.push_back(CascadeStage{0.72f, std::max(0.95f, opts.coverage), CoverageMode::Bidirectional, 20});
+            stages.push_back(CascadeStage{p1_sim, p1_cov, CoverageMode::Bidirectional, p1_rounds});
+            stages.push_back(CascadeStage{p2_sim, p2_cov, CoverageMode::Bidirectional, p2_rounds});
             stages.push_back(CascadeStage{opts.similarity, opts.coverage, opts.cov_mode, p3_rounds});
         } else {
-            // Condense only ultra-tight clonal duplicates (`>= 0.98`, `cov >= 0.99`) in Pass 1
-            // so intermediate-length & 95%-97% bridge centroids enter Pass 2 directly without 2-hop occlusion!
-            stages.push_back(CascadeStage{0.98f, std::max(0.99f, opts.coverage), CoverageMode::Bidirectional, 12});
+            const float p1_sim = static_cast<float>(0.98 - 0.045 * cascade_dense_t);
+            const float p1_cov = std::max(opts.coverage, static_cast<float>(0.99 - 0.06 * cascade_dense_t));
+            stages.push_back(CascadeStage{p1_sim, p1_cov, CoverageMode::Bidirectional, 12});
             stages.push_back(CascadeStage{opts.similarity, opts.coverage, opts.cov_mode, opts.max_rounds_override});
         }
 

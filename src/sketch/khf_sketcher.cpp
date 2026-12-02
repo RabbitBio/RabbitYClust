@@ -12,13 +12,16 @@ namespace yclust {
 
 namespace {
 
-// Count distinct residue classes inside the lowest `span` 5-bit slots of `rolling_window`.
+// Count distinct residue classes inside the lowest `span` `slot_bits`-bit slots of `rolling_window`.
 // Rejects homopolymers (AAAA), dinucleotide/dipeptide repeats (NNNNKNNN, IIIIVVVV), and 3-class
 // collagen/mucin repeats (GPPGPP) in ~2 ns using pure register bitmask ops!
-inline int count_distinct_window_classes(uint64_t rolling_window, uint8_t span) noexcept {
+inline int count_distinct_window_classes(uint64_t rolling_window,
+                                         uint8_t span,
+                                         uint8_t slot_bits) noexcept {
+    const uint32_t slot_mask = (slot_bits == 4u) ? 0xFu : 0x1Fu;
     uint32_t mask = 0;
     for (uint8_t s = 0; s < span; ++s) {
-        mask |= (1u << ((rolling_window >> (s * 5u)) & 0x1Fu));
+        mask |= (1u << ((rolling_window >> (s * slot_bits)) & slot_mask));
     }
     return __builtin_popcount(mask);
 }
@@ -62,6 +65,7 @@ bool KHFSketcher::sketch_sequence(std::string_view seq, PackedSketch* out_packed
     const uint8_t* lut = profile_.alphabet_lut;
     const uint8_t span = profile_.seed_span;
     const auto& seed_plan = profile_.seed_plan;
+    const uint8_t slot_bits = seed_plan.bits_per_slot;
     const KmerBlacklist* bl = (opts_.blacklist && !opts_.blacklist->empty()) ? opts_.blacklist : nullptr;
 
     uint64_t rolling_window = 0;
@@ -89,10 +93,10 @@ bool KHFSketcher::sketch_sequence(std::string_view seq, PackedSketch* out_packed
                 rolling_window = 0;
                 continue;
             }
-            rolling_window = (rolling_window << 5) | code;
+            rolling_window = (rolling_window << slot_bits) | code;
             ++valid_run;
             if (valid_run >= span) {
-                const int distinct = count_distinct_window_classes(rolling_window, span);
+                const int distinct = count_distinct_window_classes(rolling_window, span, slot_bits);
                 const size_t start_pos = i + 1 - span;
                 const uint16_t pos16 = (start_pos >= PackedSketch::kPosOverflow)
                                            ? PackedSketch::kPosOverflow
@@ -122,14 +126,14 @@ bool KHFSketcher::sketch_sequence(std::string_view seq, PackedSketch* out_packed
                 rolling_window = 0;
                 continue;
             }
-            rolling_window = (rolling_window << 5) | code;
+            rolling_window = (rolling_window << slot_bits) | code;
             ++valid_run;
             if (valid_run >= span) {
                 if (bl) {
                     const uint64_t bl_code = simd::extract_seed_code(rolling_window, seed_plan);
                     if (bl->contains(bl_code)) continue;
                 }
-                const int distinct = count_distinct_window_classes(rolling_window, span);
+                const int distinct = count_distinct_window_classes(rolling_window, span, slot_bits);
                 const size_t start_pos = i + 1 - span;
                 const uint16_t pos16 = (start_pos >= PackedSketch::kPosOverflow)
                                            ? PackedSketch::kPosOverflow

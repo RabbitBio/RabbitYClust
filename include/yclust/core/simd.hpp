@@ -42,22 +42,28 @@ inline constexpr bool compiled_has_bmi2() noexcept {
 #endif
 }
 
-// Precomputed fallback plan for extracting spaced-seed 5-bit slots when BMI2 PEXT is unavailable.
+// Precomputed plan for extracting spaced-seed 4-bit (`span > 12`, `alpha <= 16`) or 5-bit (`span <= 12`) slots.
 struct SeedExtractPlan {
     uint64_t pext_mask = 0;
-    uint8_t slot_shifts[12] = {};  // Bit shift of each active 5-bit residue in the rolling window
+    uint8_t slot_shifts[16] = {};  // Bit shift of each active residue in the 64-bit rolling window
     uint8_t active_slots = 0;
+    uint8_t bits_per_slot = 5;
 };
 
-inline SeedExtractPlan make_seed_extract_plan(uint16_t seed_pattern_bits, uint8_t span) noexcept {
+inline SeedExtractPlan make_seed_extract_plan(uint16_t seed_pattern_bits,
+                                              uint8_t span,
+                                              uint8_t bits_per_slot = 0) noexcept {
     SeedExtractPlan plan{};
+    const uint8_t bps = (bits_per_slot > 0) ? bits_per_slot : ((span > 12) ? uint8_t{4} : uint8_t{5});
+    const uint64_t slot_mask = (bps == 4) ? 0xFULL : 0x1FULL;
+    plan.bits_per_slot = bps;
     uint8_t idx = 0;
     // Bit (span - 1) is the oldest residue in the window; bit 0 is the newest residue.
     for (int pos = static_cast<int>(span) - 1; pos >= 0; --pos) {
         if ((seed_pattern_bits >> pos) & 1u) {
-            const uint8_t shift = static_cast<uint8_t>(pos * 5);
-            plan.pext_mask |= (0x1FULL << shift);
-            if (idx < 12) {
+            const uint8_t shift = static_cast<uint8_t>(pos * static_cast<int>(bps));
+            plan.pext_mask |= (slot_mask << shift);
+            if (idx < 16) {
                 plan.slot_shifts[idx++] = shift;
             }
         }
@@ -66,14 +72,15 @@ inline SeedExtractPlan make_seed_extract_plan(uint16_t seed_pattern_bits, uint8_
     return plan;
 }
 
-// Extract compact 5-bit spaced/contiguous k-mer code from a 64-bit rolling window in 1 instruction (BMI2).
+// Extract compact 4-bit/5-bit spaced/contiguous k-mer code from a 64-bit rolling window in 1 instruction (BMI2).
 inline uint64_t extract_seed_code(uint64_t rolling_window, const SeedExtractPlan& plan) noexcept {
 #if defined(__BMI2__)
     return _pext_u64(rolling_window, plan.pext_mask);
 #else
+    const uint64_t slot_mask = (plan.bits_per_slot == 4) ? 0xFULL : 0x1FULL;
     uint64_t out = 0;
     for (uint8_t i = 0; i < plan.active_slots; ++i) {
-        out = (out << 5) | ((rolling_window >> plan.slot_shifts[i]) & 0x1FULL);
+        out = (out << plan.bits_per_slot) | ((rolling_window >> plan.slot_shifts[i]) & slot_mask);
     }
     return out;
 #endif
