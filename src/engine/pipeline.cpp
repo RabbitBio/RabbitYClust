@@ -1335,18 +1335,23 @@ void collect_runs_ge2(const std::vector<T>& sorted_vec,
     }
 }
 
-// Column accessor abstracting in-memory SketchMatrix vs on-disk SketchStoreIO streaming.
+// Column accessor abstracting in-memory SketchMatrix, on-demand 8-lane Block-Streaming, and on-disk SketchStoreIO.
 class ISketchSource {
 public:
     virtual ~ISketchSource() = default;
     virtual uint32_t num_hashes() const noexcept = 0;
+    virtual bool is_block_streamed() const noexcept { return false; }
+    virtual void release_buffers() const noexcept {}
     virtual void load_column(uint32_t col_idx, PackedSketch* dst, uint64_t n, size_t threads) const = 0;
 };
 
 class MemorySketchSource final : public ISketchSource {
 public:
-    explicit MemorySketchSource(const SketchMatrix& mat) : mat_(mat) {}
+    explicit MemorySketchSource(SketchMatrix& mat) : mat_(mat) {}
     uint32_t num_hashes() const noexcept override { return mat_.header.num_hashes; }
+    void release_buffers() const noexcept override {
+        mat_ = SketchMatrix{};
+    }
     void load_column(uint32_t col_idx, PackedSketch* dst, uint64_t n, size_t threads) const override {
         const PackedSketch* src = mat_.columns[col_idx].data();
         #pragma omp parallel for schedule(static) num_threads(std::max<int>(1, static_cast<int>(threads)))
@@ -1356,7 +1361,7 @@ public:
     }
 
 private:
-    const SketchMatrix& mat_;
+    SketchMatrix& mat_;
 };
 
 class DiskSketchSource final : public ISketchSource {
@@ -1371,6 +1376,131 @@ public:
 private:
     std::filesystem::path path_;
     SketchFileHeader hdr_;
+};
+
+// On-demand 8-lane AVX-512 Block-Streaming Sketch source (`64 B/seq` peak vs `256..384 B/seq`):
+// Computes 8 columns (`1` ZMM block covering all 8 complementary spaced seeds) only when LSH enters
+// `block_idx = col_idx / 8`, so columns beyond `EarlyStop` consume ZERO compute and ZERO RAM!
+class StreamingBlockSketchSource final : public ISketchSource {
+public:
+    StreamingBlockSketchSource(const SeqProvider& provider,
+                               const std::vector<LocalSeqId>* active_ids,
+                               const SimilarityProfile& prof,
+                               const SketchBuildOptions& sb_opts,
+                               double* sketch_sec_accum)
+        : provider_(provider),
+          active_ids_(active_ids),
+          sketcher_(prof, sb_opts),
+          show_progress_(sb_opts.show_progress),
+          progress_label_(sb_opts.progress_label),
+          sketch_sec_accum_(sketch_sec_accum) {}
+
+    uint32_t num_hashes() const noexcept override { return sketcher_.num_hashes(); }
+    bool is_block_streamed() const noexcept override { return true; }
+
+    void release_buffers() const noexcept override {
+        for (size_t l = 0; l < 8; ++l) {
+            std::vector<PackedSketch>().swap(block_cols_[l]);
+        }
+        cached_block_idx_ = UINT32_MAX;
+    }
+
+    void load_column(uint32_t col_idx, PackedSketch* dst, uint64_t n, size_t threads) const override {
+        const uint32_t b_idx = col_idx / 8u;
+        const uint32_t lane  = col_idx & 7u;
+        if (b_idx != cached_block_idx_) {
+            compute_block(b_idx, n, threads);
+        }
+        const PackedSketch* src = block_cols_[lane].data();
+        #pragma omp parallel for schedule(static) num_threads(std::max<int>(1, static_cast<int>(threads)))
+        for (uint64_t i = 0; i < n; ++i) {
+            dst[i] = src[i];
+        }
+    }
+
+private:
+    void compute_block(uint32_t b_idx, uint64_t n, size_t threads) const {
+        const auto t0 = std::chrono::steady_clock::now();
+        for (size_t l = 0; l < 8; ++l) {
+            if (block_cols_[l].size() < static_cast<size_t>(n)) {
+                block_cols_[l].resize(static_cast<size_t>(n));
+            }
+        }
+        const int nthreads = static_cast<int>(std::max<size_t>(1, threads));
+        const uint32_t num_blks = std::max<uint32_t>(1u, sketcher_.num_hashes() / 8u);
+        const std::string lbl = progress_label_ + " [B" + std::to_string(b_idx + 1) + "/" + std::to_string(num_blks) + "]";
+        ProgressBar pbar(lbl, n, show_progress_);
+
+        if (active_ids_ == nullptr) {
+            constexpr uint64_t kChunkSize = 8192;
+            const uint64_t num_chunks = (n + kChunkSize - 1) / kChunkSize;
+            #pragma omp parallel num_threads(nthreads)
+            {
+                alignas(64) PackedSketch sk8[8];
+                #pragma omp for schedule(dynamic, 1)
+                for (uint64_t ci = 0; ci < num_chunks; ++ci) {
+                    const LocalSeqId begin_id = static_cast<LocalSeqId>(ci * kChunkSize);
+                    const LocalSeqId end_id = static_cast<LocalSeqId>(std::min<uint64_t>(n, (ci + 1) * kChunkSize));
+                    const aastore::Batch batch = provider_.fetch_range(begin_id, end_id, 1);
+                    const size_t cnt = batch.size();
+                    for (size_t off = 0; off < cnt; ++off) {
+                        const size_t dst_idx = static_cast<size_t>(begin_id) + off;
+                        sketcher_.sketch_sequence_block8(batch.view(off), b_idx, sk8);
+                        for (size_t l = 0; l < 8; ++l) {
+                            block_cols_[l][dst_idx] = sk8[l];
+                        }
+                    }
+                    pbar.add(cnt);
+                }
+            }
+        } else {
+            constexpr size_t kBatchSize = 4096;
+            const size_t num_batches = (static_cast<size_t>(n) + kBatchSize - 1) / kBatchSize;
+            #pragma omp parallel num_threads(nthreads)
+            {
+                ScratchArena arena(4ULL * 1024 * 1024);
+                std::vector<aastore::SequenceId> id_scratch;
+                std::vector<std::string_view> views(kBatchSize);
+                alignas(64) PackedSketch sk8[8];
+
+                #pragma omp for schedule(dynamic, 1)
+                for (size_t b = 0; b < num_batches; ++b) {
+                    const size_t start = b * kBatchSize;
+                    const size_t cnt = std::min<size_t>(kBatchSize, static_cast<size_t>(n) - start);
+                    arena.reset();
+                    size_t chars = 0;
+                    for (size_t k = 0; k < cnt; ++k) {
+                        chars += provider_.length((*active_ids_)[start + k]);
+                    }
+                    arena.ensure_capacity(chars + cnt * sizeof(char*) + 65536);
+                    provider_.fetch_into_arena(
+                        active_ids_->data() + start, cnt, arena, views.data(), id_scratch, /*input_sorted=*/true);
+                    for (size_t k = 0; k < cnt; ++k) {
+                        const size_t dst_idx = start + k;
+                        sketcher_.sketch_sequence_block8(views[k], b_idx, sk8);
+                        for (size_t l = 0; l < 8; ++l) {
+                            block_cols_[l][dst_idx] = sk8[l];
+                        }
+                    }
+                    pbar.add(cnt);
+                }
+            }
+        }
+        pbar.finish();
+        cached_block_idx_ = b_idx;
+        if (sketch_sec_accum_ != nullptr) {
+            *sketch_sec_accum_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        }
+    }
+
+    const SeqProvider& provider_;
+    const std::vector<LocalSeqId>* active_ids_ = nullptr;
+    KHFSketcher sketcher_;
+    bool show_progress_ = false;
+    std::string progress_label_;
+    double* sketch_sec_accum_ = nullptr;
+    mutable uint32_t cached_block_idx_ = UINT32_MAX;
+    mutable std::array<std::vector<PackedSketch>, 8> block_cols_;
 };
 
 // Sketch only an active subset of LocalSeqIds (used in Pass 2 of micro-core cascade so already
@@ -1598,7 +1728,8 @@ void execute_single_pass(const SeqProvider& provider,
             : ((prof.similarity >= 0.80f) ? 0.0035 : 0.0075);
     const uint32_t req_stalled_streak = (sub_n >= 10000000ULL) ? 2u : 3u;
     const uint32_t num_blocks8 = avail_cols / 8u;
-    const bool interleave_seed_blocks = (r_band == 1 && num_blocks8 >= 2 && (avail_cols % 8u == 0));
+    const bool interleave_seed_blocks =
+        !sketch_src.is_block_streamed() && (r_band == 1 && num_blocks8 >= 2 && (avail_cols % 8u == 0));
 
     const auto t_group_start = std::chrono::steady_clock::now();
     const std::string lsh_label = pass_tag.empty() ? "LSH Grouping" : ("LSH " + pass_tag);
@@ -1624,12 +1755,13 @@ void execute_single_pass(const SeqProvider& provider,
         const bool use_rel_pos_key = (use_length_key && prof.coverage >= 0.75f && sub_n >= 250000 && r_band == 1);
         const double half_log_bin = use_length_key ? -std::log(static_cast<double>(prof.coverage)) : 1.0;
         const double full_log_bin = 2.0 * half_log_bin;
-        // Decouple the 4-phase `(log_phase, pos_phase)` cycle from `round % num_blocks8` when
-        // `num_blocks8` is a multiple of 4 (e.g. 32 or 64 lanes), so every seed block visits all 4 phases!
+        // Decouple the 4-phase `(log_phase, pos_phase)` cycle across blocks so every seed pattern visits all 4 phases!
         const uint32_t phase4 =
-            (interleave_seed_blocks && prof.num_seed_patterns > 1)
-                ? ((round + (round / num_blocks8)) & 3u)
-                : (round & 3u);
+            sketch_src.is_block_streamed()
+                ? ((round + (round / 8u)) & 3u)
+                : ((interleave_seed_blocks && prof.num_seed_patterns > 1)
+                       ? ((round + (round / num_blocks8)) & 3u)
+                       : (round & 3u));
         const double round_log_phase = (phase4 & 1u) ? half_log_bin : 0.0;
         const uint32_t round_pos_phase = ((phase4 >> 1u) & 1u);
 
@@ -2421,7 +2553,8 @@ void execute_single_pass(const SeqProvider& provider,
     }
     lsh_bar.finish();
 
-    // Immediately release LSH transient buffers (~17 GiB on 707M!) BEFORE allocating FinalCluster basins!
+    // Immediately release LSH transient buffers & Sketch columns (~100 GiB on 707M!) BEFORE allocating FinalCluster basins!
+    sketch_src.release_buffers();
     std::vector<PackedSketch>().swap(col_buf1);
     std::vector<PackedSketch>().swap(col_buf2);
     std::vector<RoundSortEntry>().swap(sort_entries);
@@ -3407,6 +3540,13 @@ void rehome_small_clusters_to_mega_hubs(const SeqProvider& provider,
     }
     const size_t total_n = inout_rep_of.size();
     if (total_n < 1024) return;
+    // Milestone-2 ultra-scale bound: never rescan out-of-core databases (`707M nr-2024`) from disk,
+    // and for `total_n > 20M` in-memory databases (`50M`), avoid copying/sorting `inout_rep_of` and
+    // scan ONLY surviving isolated singleton centroids in memory!
+    const bool centroids_only_mode = (total_n > 20000000ULL);
+    if (centroids_only_mode && provider.storage_mode() != aastore::StorageMode::FullMemory) {
+        return;
+    }
 
     const auto t0 = std::chrono::steady_clock::now();
     const int nthreads = static_cast<int>(std::max<size_t>(1, threads));
@@ -3432,45 +3572,93 @@ void rehome_small_clusters_to_mega_hubs(const SeqProvider& provider,
     };
 
     std::vector<MegaHubInfo> mega_hubs;
-    std::vector<SmallRepRun> non_singleton_runs;
-    {
-        std::vector<LocalSeqId> sorted_reps = inout_rep_of;
-        ips2ra::parallel::sort(
-            sorted_reps.begin(), sorted_reps.end(),
-            [](LocalSeqId x) noexcept { return x; }, nthreads);
+    std::vector<uint8_t> rep_sz;
+    std::vector<uint64_t> singleton_rep_bits;
 
-        mega_hubs.reserve(kMaxMegaHubs);
-        non_singleton_runs.reserve(total_n / 8 + 64);
+    if (centroids_only_mode) {
+        // Linear O(N) atomic count (`2 * N` bytes, freed immediately) — ZERO copy or sort of `inout_rep_of`!
+        std::vector<uint16_t> rep_cnt(total_n, 0u);
+        #pragma omp parallel for schedule(static) num_threads(nthreads)
+        for (size_t i = 0; i < total_n; ++i) {
+            const LocalSeqId r = inout_rep_of[i];
+            uint16_t cur = __atomic_load_n(&rep_cnt[r], __ATOMIC_RELAXED);
+            while (cur < 65535u &&
+                   !__atomic_compare_exchange_n(
+                       &rep_cnt[r], &cur, static_cast<uint16_t>(cur + 1u),
+                       true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+        }
 
-        size_t s = 0;
-        while (s < sorted_reps.size()) {
-            const LocalSeqId r = sorted_reps[s];
-            size_t e = s + 1;
-            while (e < sorted_reps.size() && sorted_reps[e] == r) ++e;
-            const uint64_t sz = e - s;
-            if (sz >= 2) {
-                non_singleton_runs.push_back(SmallRepRun{
-                    r, static_cast<uint8_t>(std::min<uint64_t>(255ULL, sz))});
-                if (sz >= min_hub_sz && r < total_n && inout_rep_of[r] == r) {
-                    mega_hubs.push_back(MegaHubInfo{
-                        r, static_cast<uint32_t>(std::min<uint64_t>(UINT32_MAX, sz)), 0u});
+        const size_t num_words = (total_n + 63) / 64;
+        singleton_rep_bits.assign(num_words, 0ULL);
+        #pragma omp parallel num_threads(nthreads)
+        {
+            std::vector<MegaHubInfo> local_hubs;
+            #pragma omp for schedule(static)
+            for (size_t w = 0; w < num_words; ++w) {
+                const size_t base = w * 64;
+                const size_t lim  = std::min<size_t>(64, total_n - base);
+                uint64_t mask = 0ULL;
+                for (size_t b = 0; b < lim; ++b) {
+                    const size_t u = base + b;
+                    if (inout_rep_of[u] != static_cast<LocalSeqId>(u)) continue;
+                    const uint16_t cnt = rep_cnt[u];
+                    if (cnt == 1u) {
+                        mask |= (1ULL << b);
+                    } else if (cnt >= min_hub_sz) {
+                        local_hubs.push_back(MegaHubInfo{
+                            static_cast<LocalSeqId>(u), static_cast<uint32_t>(cnt), 0u});
+                    }
+                }
+                singleton_rep_bits[w] = mask;
+            }
+            if (!local_hubs.empty()) {
+                #pragma omp critical
+                {
+                    mega_hubs.insert(mega_hubs.end(), local_hubs.begin(), local_hubs.end());
                 }
             }
-            s = e;
         }
-    }  // `sorted_reps` (4 * N bytes) freed BEFORE allocating `rep_sz` (1 * N bytes) -> 0 Peak RSS increase!
+    } else {
+        std::vector<SmallRepRun> non_singleton_runs;
+        {
+            std::vector<LocalSeqId> sorted_reps = inout_rep_of;
+            ips2ra::parallel::sort(
+                sorted_reps.begin(), sorted_reps.end(),
+                [](LocalSeqId x) noexcept { return x; }, nthreads);
 
-    if (mega_hubs.empty()) return;
+            mega_hubs.reserve(kMaxMegaHubs);
+            non_singleton_runs.reserve(total_n / 8 + 64);
 
-    std::vector<uint8_t> rep_sz(total_n, 1u);
-    #pragma omp parallel for schedule(static) num_threads(nthreads)
-    for (size_t i = 0; i < non_singleton_runs.size(); ++i) {
-        const auto& rr = non_singleton_runs[i];
-        if (rr.rep_id < total_n) {
-            rep_sz[rr.rep_id] = rr.sz_clamped;
+            size_t s = 0;
+            while (s < sorted_reps.size()) {
+                const LocalSeqId r = sorted_reps[s];
+                size_t e = s + 1;
+                while (e < sorted_reps.size() && sorted_reps[e] == r) ++e;
+                const uint64_t sz = e - s;
+                if (sz >= 2) {
+                    non_singleton_runs.push_back(SmallRepRun{
+                        r, static_cast<uint8_t>(std::min<uint64_t>(255ULL, sz))});
+                    if (sz >= min_hub_sz && r < total_n && inout_rep_of[r] == r) {
+                        mega_hubs.push_back(MegaHubInfo{
+                            r, static_cast<uint32_t>(std::min<uint64_t>(UINT32_MAX, sz)), 0u});
+                    }
+                }
+                s = e;
+            }
+        }
+        if (mega_hubs.empty()) return;
+
+        rep_sz.assign(total_n, 1u);
+        #pragma omp parallel for schedule(static) num_threads(nthreads)
+        for (size_t i = 0; i < non_singleton_runs.size(); ++i) {
+            const auto& rr = non_singleton_runs[i];
+            if (rr.rep_id < total_n) {
+                rep_sz[rr.rep_id] = rr.sz_clamped;
+            }
         }
     }
-    std::vector<SmallRepRun>().swap(non_singleton_runs);
+
+    if (mega_hubs.empty()) return;
 
     // Sort mega-hubs by descending cluster size (tie-broken by ascending rep_id) and cap at 16,384
     std::sort(mega_hubs.begin(), mega_hubs.end(),
@@ -3790,9 +3978,14 @@ void rehome_small_clusters_to_mega_hubs(const SeqProvider& provider,
 
             for (size_t u = c0; u < c1; ++u) {
                 const LocalSeqId uid = static_cast<LocalSeqId>(u);
-                const LocalSeqId orig_r = inout_rep_of[u];
-                const uint8_t csz = rep_sz[orig_r];
-                if (csz == 0 || csz > kMaxSourceClusterSize) continue;
+                uint8_t csz = 1u;
+                if (centroids_only_mode) {
+                    if (((singleton_rep_bits[u >> 6] >> (u & 63u)) & 1ULL) == 0ULL) continue;
+                } else {
+                    const LocalSeqId orig_r = inout_rep_of[u];
+                    csz = rep_sz[orig_r];
+                    if (csz == 0 || csz > kMaxSourceClusterSize) continue;
+                }
                 const uint16_t end_hi = end_hi_for_csz[csz];
                 if (end_hi == 0) continue;
 
@@ -4005,7 +4198,7 @@ void rehome_small_clusters_to_mega_hubs(const SeqProvider& provider,
             has_incoming[w.new_rep] = 1u;
             inout_rep_of[w.seq_id] = w.new_rep;
             ++committed;
-        } else if (rep_sz[w.seq_id] == 1u) {
+        } else if (centroids_only_mode || rep_sz[w.seq_id] == 1u) {
             has_incoming[w.new_rep] = 1u;
             inout_rep_of[w.seq_id] = w.new_rep;
             ++committed;
@@ -4183,14 +4376,23 @@ PipelineStats ClusteringPipeline::run_end_to_end(
         sb_opts.show_progress = opts.verbose && opts.show_progress;
         sb_opts.progress_label = "Sketch";
 
-        KHFSketcher sketcher(target_prof, sb_opts);
-        SketchMatrix mat;
-        const auto sk_stats = sketcher.build_all(provider, mat);
-        stats.sketch_seconds += sk_stats.elapsed_seconds;
+        const uint32_t eff_m0 = (opts.max_rounds_override > 0) ? opts.max_rounds_override : target_prof.num_hashes;
+        const bool stream_sk0 =
+            (total_n >= 20000000ULL && eff_m0 > 16u) || (total_n >= 100000000ULL && eff_m0 > 8u);
+        if (stream_sk0) {
+            StreamingBlockSketchSource stream_src(provider, nullptr, target_prof, sb_opts, &stats.sketch_seconds);
+            execute_single_pass(provider, stream_src, target_prof, opts, /*active_ids=*/nullptr, out_rep_of, stats,
+                                /*is_final_pass=*/true, "", shared_gpu.get());
+        } else {
+            KHFSketcher sketcher(target_prof, sb_opts);
+            SketchMatrix mat;
+            const auto sk_stats = sketcher.build_all(provider, mat);
+            stats.sketch_seconds += sk_stats.elapsed_seconds;
 
-        MemorySketchSource mem_src(mat);
-        execute_single_pass(provider, mem_src, target_prof, opts, /*active_ids=*/nullptr, out_rep_of, stats,
-                            /*is_final_pass=*/true, "", shared_gpu.get());
+            MemorySketchSource mem_src(mat);
+            execute_single_pass(provider, mem_src, target_prof, opts, /*active_ids=*/nullptr, out_rep_of, stats,
+                                /*is_final_pass=*/true, "", shared_gpu.get());
+        }
     } else {
         // ---- Multi-Stage Geometric Dimensionality-Reduction Cascade ----
         // For large datasets at twilight similarity (s < 0.62, N >= 200k), run a 3-stage geometric
@@ -4296,14 +4498,23 @@ PipelineStats ClusteringPipeline::run_end_to_end(
                 sb.threads = opts.threads;
                 sb.show_progress = opts.verbose && opts.show_progress;
                 sb.progress_label = "Sketch " + pass_tag;
-                KHFSketcher sketcher(stg_prof, sb);
-                SketchMatrix mat;
-                const auto sk = sketcher.build_all(provider, mat);
-                stats.sketch_seconds += sk.elapsed_seconds;
+                const uint32_t eff_m = (stg.max_rounds > 0) ? stg.max_rounds : stg_prof.num_hashes;
+                const bool stream_sk =
+                    (total_n >= 20000000ULL && eff_m > 16u) || (total_n >= 100000000ULL && eff_m > 8u);
+                if (stream_sk) {
+                    StreamingBlockSketchSource src(provider, nullptr, stg_prof, sb, &stats.sketch_seconds);
+                    execute_single_pass(provider, src, stg_prof, stg_opts, nullptr, stg_rep_sub, stats,
+                                        is_last, pass_tag, shared_gpu.get());
+                } else {
+                    KHFSketcher sketcher(stg_prof, sb);
+                    SketchMatrix mat;
+                    const auto sk = sketcher.build_all(provider, mat);
+                    stats.sketch_seconds += sk.elapsed_seconds;
 
-                MemorySketchSource src(mat);
-                execute_single_pass(provider, src, stg_prof, stg_opts, nullptr, stg_rep_sub, stats,
-                                    is_last, pass_tag, shared_gpu.get());
+                    MemorySketchSource src(mat);
+                    execute_single_pass(provider, src, stg_prof, stg_opts, nullptr, stg_rep_sub, stats,
+                                        is_last, pass_tag, shared_gpu.get());
+                }
                 direct_parent = std::move(stg_rep_sub);
             } else {
                 // Build exact subtree weight & [min_len, max_len] bounds for active centroids so Set-Cover
@@ -4333,18 +4544,35 @@ PipelineStats ClusteringPipeline::run_end_to_end(
                     }
                 }
 
-                double sk_sec = 0.0;
-                SketchMatrix mat = build_subset_sketch_matrix(
-                    provider, active_reps, stg_prof, opts.min_seq_len, stg.max_rounds,
-                    stg_bl.empty() ? nullptr : &stg_bl, opts.threads,
-                    opts.verbose && opts.show_progress, "Sketch " + pass_tag, sk_sec);
-                stats.sketch_seconds += sk_sec;
-
-                {
-                    MemorySketchSource src(mat);
+                const uint32_t eff_m = (stg.max_rounds > 0) ? stg.max_rounds : stg_prof.num_hashes;
+                const bool stream_sk =
+                    (cur_n >= 20000000ULL && eff_m > 16u) || (cur_n >= 100000000ULL && eff_m > 8u);
+                if (stream_sk) {
+                    SketchBuildOptions sb{};
+                    sb.min_seq_len = opts.min_seq_len;
+                    sb.num_hashes_override = stg.max_rounds;
+                    sb.threads = opts.threads;
+                    sb.blacklist = stg_bl.empty() ? nullptr : &stg_bl;
+                    sb.show_progress = opts.verbose && opts.show_progress;
+                    sb.progress_label = "Sketch " + pass_tag;
+                    StreamingBlockSketchSource src(provider, &active_reps, stg_prof, sb, &stats.sketch_seconds);
                     execute_single_pass(provider, src, stg_prof, stg_opts, &active_reps, stg_rep_sub, stats,
                                         is_last, pass_tag, shared_gpu.get(),
                                         cur_sub_meta.empty() ? nullptr : cur_sub_meta.data());
+                } else {
+                    double sk_sec = 0.0;
+                    SketchMatrix mat = build_subset_sketch_matrix(
+                        provider, active_reps, stg_prof, opts.min_seq_len, stg.max_rounds,
+                        stg_bl.empty() ? nullptr : &stg_bl, opts.threads,
+                        opts.verbose && opts.show_progress, "Sketch " + pass_tag, sk_sec);
+                    stats.sketch_seconds += sk_sec;
+
+                    {
+                        MemorySketchSource src(mat);
+                        execute_single_pass(provider, src, stg_prof, stg_opts, &active_reps, stg_rep_sub, stats,
+                                            is_last, pass_tag, shared_gpu.get(),
+                                            cur_sub_meta.empty() ? nullptr : cur_sub_meta.data());
+                    }
                 }
                 #pragma omp parallel for schedule(static) num_threads(nthreads)
                 for (size_t idx = 0; idx < active_reps.size(); ++idx) {
@@ -4503,10 +4731,149 @@ PipelineStats ClusteringPipeline::run_end_to_end(
             }
 #endif
 
-            // Step 3: Batched zero-malloc CPU verification (grouped by `fr`, 256 pairs per `fetch_into_arena`)
+            // Step 3: Batched zero-malloc CPU verification (sorted-ID bulk waves when out-of-core on 707M!)
             if (!verify_pairs.empty()) {
                 constexpr size_t kBvChunk = 256;
-                const size_t num_chunks = (verify_pairs.size() + kBvChunk - 1) / kBvChunk;
+                if (provider.storage_mode() != aastore::StorageMode::FullMemory && verify_pairs.size() >= 16384) {
+                    constexpr size_t kOutWave = 262144;
+                    ScratchArena wave_arena(128ULL * 1024 * 1024);
+                    std::vector<LocalSeqId> uniq_ids;
+                    std::vector<aastore::SequenceId> wave_id_sc;
+                    std::vector<uint32_t> pair_m_slot;
+                    std::vector<uint32_t> pair_fr_slot_w;
+
+                    for (size_t w0 = 0; w0 < verify_pairs.size(); w0 += kOutWave) {
+                        const size_t w1 = std::min<size_t>(verify_pairs.size(), w0 + kOutWave);
+                        const size_t wn = w1 - w0;
+                        uniq_ids.resize(wn * 2);
+                        #pragma omp parallel for schedule(static) num_threads(nthreads)
+                        for (size_t k = 0; k < wn; ++k) {
+                            uniq_ids[2 * k]     = verify_pairs[w0 + k].fr;
+                            uniq_ids[2 * k + 1] = verify_pairs[w0 + k].m_id;
+                        }
+                        ips2ra::parallel::sort(
+                            uniq_ids.begin(), uniq_ids.end(), [](LocalSeqId x) noexcept { return x; }, nthreads);
+                        uniq_ids.erase(std::unique(uniq_ids.begin(), uniq_ids.end()), uniq_ids.end());
+
+                        size_t wave_chars = 0;
+                        for (LocalSeqId id : uniq_ids) wave_chars += provider.length(id);
+                        wave_arena.reset();
+                        wave_arena.ensure_capacity(
+                            wave_chars + uniq_ids.size() * (sizeof(char*) + sizeof(std::string_view)) +
+                            (4ULL * 1024 * 1024));
+                        std::string_view* wave_views = wave_arena.allocate<std::string_view>(uniq_ids.size());
+                        provider.fetch_into_arena(
+                            uniq_ids.data(), uniq_ids.size(), wave_arena, wave_views, wave_id_sc,
+                            /*input_sorted=*/true, static_cast<size_t>(nthreads));
+
+                        pair_m_slot.resize(wn);
+                        pair_fr_slot_w.resize(wn);
+                        #pragma omp parallel for schedule(static) num_threads(nthreads)
+                        for (size_t k = 0; k < wn; ++k) {
+                            const auto it_fr = std::lower_bound(uniq_ids.begin(), uniq_ids.end(), verify_pairs[w0 + k].fr);
+                            const auto it_m  = std::lower_bound(uniq_ids.begin(), uniq_ids.end(), verify_pairs[w0 + k].m_id);
+                            pair_fr_slot_w[k] = static_cast<uint32_t>(it_fr - uniq_ids.begin());
+                            pair_m_slot[k]    = static_cast<uint32_t>(it_m - uniq_ids.begin());
+                        }
+
+                        const size_t num_w_chunks = (wn + kBvChunk - 1) / kBvChunk;
+                        #pragma omp parallel num_threads(nthreads)
+                        {
+                            ScratchArena th_arena(512ULL * 1024);
+                            std::vector<std::pair<LocalSeqId, LocalSeqId>> local_drifted;
+                            #pragma omp for schedule(dynamic, 1)
+                            for (size_t ci = 0; ci < num_w_chunks; ++ci) {
+                                const size_t c0 = ci * kBvChunk;
+                                const size_t cnt = std::min<size_t>(kBvChunk, wn - c0);
+                                AlignPairTask sub_tasks[kBvChunk];
+                                AlignPairResult sub_res[kBvChunk];
+                                uint16_t sub_orig[kBvChunk];
+                                size_t n_sub = 0;
+
+                                for (size_t k = 0; k < cnt; ++k) {
+                                    th_arena.reset();
+                                    const std::string_view v_m  = wave_views[pair_m_slot[c0 + k]];
+                                    const std::string_view v_fr = wave_views[pair_fr_slot_w[c0 + k]];
+                                    const int32_t diag = align::estimate_best_diagonal(
+                                        v_m, v_fr, th_arena, target_prof.alphabet_lut);
+                                    const auto de = align::evaluate_anchor_diagonal(v_m, v_fr, diag, target_prof);
+                                    if (de.decision == align::DiagDecision::AcceptUngapped) continue;
+                                    if (target_prof.fast_mode) {
+                                        const auto fs = align::evaluate_fast_single_shift_splice(
+                                            v_m, v_fr, diag, target_prof, th_arena);
+                                        if (!fs.passed) {
+                                            local_drifted.emplace_back(verify_pairs[w0 + c0 + k].fr, verify_pairs[w0 + c0 + k].m_id);
+                                        }
+                                        continue;
+                                    }
+                                    sub_orig[n_sub] = static_cast<uint16_t>(k);
+                                    sub_tasks[n_sub] = AlignPairTask{
+                                        0, 0, static_cast<int16_t>(std::clamp(diag, -32767, 32767)), target_prof.band_width};
+                                    ++n_sub;
+                                }
+
+                                if (n_sub > 0) {
+                                    align::align_banded_batch_views_simd(
+                                        sub_tasks, sub_res, n_sub,
+                                        [&](size_t si) noexcept {
+                                            const uint16_t k = sub_orig[si];
+                                            return std::pair<std::string_view, std::string_view>{
+                                                wave_views[pair_m_slot[c0 + k]], wave_views[pair_fr_slot_w[c0 + k]]};
+                                        },
+                                        target_prof.similarity, target_prof.coverage, target_prof.cov_mode,
+                                        FailSpanMode::None, 1);
+
+                                    if (!gpu_screened) {
+                                        AlignPairTask wide_tasks[kBvChunk];
+                                        AlignPairResult wide_res[kBvChunk];
+                                        uint16_t wide_si[kBvChunk];
+                                        size_t n_wide = 0;
+                                        for (size_t si = 0; si < n_sub; ++si) {
+                                            if (sub_res[si].passed) continue;
+                                            const uint16_t k = sub_orig[si];
+                                            const int32_t lm  = static_cast<int32_t>(wave_views[pair_m_slot[c0 + k]].size());
+                                            const int32_t lfr = static_cast<int32_t>(wave_views[pair_fr_slot_w[c0 + k]].size());
+                                            wide_si[n_wide] = static_cast<uint16_t>(si);
+                                            wide_tasks[n_wide] = AlignPairTask{
+                                                0, 0, static_cast<int16_t>(std::clamp((lm - lfr) / 2, -32767, 32767)), 64};
+                                            ++n_wide;
+                                        }
+                                        if (n_wide > 0) {
+                                            align::align_banded_batch_views_simd(
+                                                wide_tasks, wide_res, n_wide,
+                                                [&](size_t wi) noexcept {
+                                                    const uint16_t k = sub_orig[wide_si[wi]];
+                                                    return std::pair<std::string_view, std::string_view>{
+                                                        wave_views[pair_m_slot[c0 + k]], wave_views[pair_fr_slot_w[c0 + k]]};
+                                                },
+                                                target_prof.similarity, target_prof.coverage, target_prof.cov_mode,
+                                                FailSpanMode::None, 1);
+                                            for (size_t wi = 0; wi < n_wide; ++wi) {
+                                                if (wide_res[wi].passed) sub_res[wide_si[wi]].passed = true;
+                                            }
+                                        }
+                                    }
+
+                                    for (size_t si = 0; si < n_sub; ++si) {
+                                        if (!sub_res[si].passed) {
+                                            const uint16_t k = sub_orig[si];
+                                            local_drifted.emplace_back(
+                                                verify_pairs[w0 + c0 + k].fr, verify_pairs[w0 + c0 + k].m_id);
+                                        }
+                                    }
+                                }
+                                bv_bar.add(cnt);
+                            }
+                            if (!local_drifted.empty()) {
+                                #pragma omp critical
+                                {
+                                    drifted.insert(drifted.end(), local_drifted.begin(), local_drifted.end());
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    const size_t num_chunks = (verify_pairs.size() + kBvChunk - 1) / kBvChunk;
 
                 #pragma omp parallel num_threads(nthreads)
                 {
@@ -4649,6 +5016,7 @@ PipelineStats ClusteringPipeline::run_end_to_end(
                             drifted.insert(drifted.end(), local_drifted.begin(), local_drifted.end());
                         }
                     }
+                }
                 }
             }
             bv_bar.finish();

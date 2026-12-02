@@ -44,6 +44,13 @@ public:
     // Returns true if at least one valid seed was hashed.
     bool sketch_sequence(std::string_view seq, PackedSketch* out_packed) const noexcept;
 
+    // On-demand 8-lane block sketch (`out_packed8[0..7]` for `block_idx in [0..num_blocks8_-1]`):
+    // Lane `l in 0..7` extracts `profile_.block_seed_plans[l]` and hashes with `lane_seeds_[block_idx * 8 + l]`,
+    // so every 8-column streaming block covers all 8 complementary spaced seed patterns!
+    bool sketch_sequence_block8(std::string_view seq,
+                                uint32_t block_idx,
+                                PackedSketch* out_packed8) const noexcept;
+
     // Build full columnar SketchMatrix directly from a RabbitAAStore-backed SeqProvider in parallel.
     // Writes directly to final sequence slots `[begin_id, end_id)` with ZERO mutex contention and
     // ZERO post-pass reordering!

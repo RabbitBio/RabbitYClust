@@ -128,13 +128,30 @@ void test_provider_sketcher_and_columnar_io() {
         }
     }
 
-    // Also test 0.50 reduced-alphabet spaced-seed sketching
-    const auto prof50 = yclust::SimilarityProfile::from_similarity(0.50f, 0.80f);
+    // Also test 0.50 reduced-alphabet spaced-seed sketching + Milestone-2 8-lane block-streaming parity!
+    auto prof50 = yclust::SimilarityProfile::from_similarity(0.50f, 0.80f);
+    prof50.configure_adaptive_schedule(32000000ULL, 3.501, true);  // 4x w=9 + 4x w=8 interleaved!
     yclust::KHFSketcher sketcher50(prof50, yclust::SketchBuildOptions{11, 0, 2, 42, nullptr});
     yclust::SketchMatrix mat50;
     sketcher50.build_all(provider, mat50);
     YCLUST_REQUIRE(mat50.header.num_hashes == 48);
     YCLUST_REQUIRE(!mat50.columns[0][0].empty());
+
+    // Verify `sketch_sequence_block8` matches `sketch_sequence` on single-pattern 20-AA AND covers all 8 seed plans!
+    yclust::PackedSketch blk8[8];
+    for (uint32_t b = 0; b < sketcher1.num_hashes() / 8u; ++b) {
+        YCLUST_REQUIRE(sketcher1.sketch_sequence_block8(base_seq, b, blk8));
+        for (uint32_t l = 0; l < 8u; ++l) {
+            YCLUST_REQUIRE(blk8[l] == mat1.columns[b * 8u + l][0]);
+        }
+    }
+    for (uint32_t b = 0; b < sketcher50.num_hashes() / 8u; ++b) {
+        YCLUST_REQUIRE(sketcher50.sketch_sequence_block8(base_seq, b, blk8));
+        YCLUST_REQUIRE(sketcher50.sketch_sequence_block8(hom_seq, b, blk8));
+        for (uint32_t l = 0; l < 8u; ++l) {
+            YCLUST_REQUIRE(!blk8[l].empty());
+        }
+    }
 
     fs::remove(tmp_fa);
     fs::remove(tmp_bl);

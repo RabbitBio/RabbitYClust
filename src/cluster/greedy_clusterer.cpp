@@ -1319,7 +1319,18 @@ void LocalGreedyClusterer::prepare_basin_graph(
         return static_cast<uint32_t>((static_cast<uint64_t>(win) * 0x9E3779B97F4A7C15ULL) >> 62);
     };
 
-    const size_t max_hubs = std::min<size_t>(count, 1024);
+    // Smooth giant-basin (`count >= 16,384`) Canopy relaxation ramp `giant_t in [0, 1]`:
+    // Keeps `count <= 4,096` (and up to `12,288`) 100% bit-identical to preserve small/medium basin recall,
+    // while smoothly relaxing canopy proxy radius, length subsumption, and hub caps across `16k -> 131k+`!
+    const float giant_t =
+        (count <= 12288)
+            ? 0.0f
+            : static_cast<float>(std::clamp(
+                  (std::log2(static_cast<double>(count)) - std::log2(12288.0)) /
+                      (std::log2(131072.0) - std::log2(12288.0)),
+                  0.0, 1.0));
+    const size_t max_hubs_cap = static_cast<size_t>(std::llround(1024.0 - 512.0 * static_cast<double>(giant_t)));
+    const size_t max_hubs = std::min<size_t>(count, max_hubs_cap);
     size_t avg_len = std::max<size_t>(64, total_chars / std::max<size_t>(1, count));
     const size_t init_target = std::min<size_t>(
         1ULL << 22, std::max<size_t>(4096, std::min<size_t>(count, 256) * avg_len * 2));
@@ -1334,7 +1345,7 @@ void LocalGreedyClusterer::prepare_basin_graph(
     }
     ws.dirty_slots.clear();
     ws.posting_nodes.clear();
-    ws.rep_tier.assign(count, 0);
+    ws.rep_tier.assign(std::max<size_t>(1, max_hubs), 0);
 
     auto rehash_double = [&]() {
         std::vector<GreedyClusterWorkspace::HashBucket> saved;
@@ -1357,9 +1368,9 @@ void LocalGreedyClusterer::prepare_basin_graph(
         }
     };
 
-    auto insert_hub_into_index = [&](uint32_t hs, uint8_t tier) {
+    auto insert_hub_into_index = [&](uint32_t h_idx, uint32_t hs, uint8_t tier) {
         const uint8_t eff_tier = enable_hub_tiers_ ? tier : 0;
-        ws.rep_tier[hs] = eff_tier;
+        ws.rep_tier[h_idx] = eff_tier;
         const std::string_view seq = state.views[hs];
         const uint16_t rep_stride = (seq.size() > 4096) ? 4u : ((seq.size() > 1024) ? 2u : 1u);
         const uint32_t sample_mask = rep_stride - 1u;
@@ -1391,10 +1402,10 @@ void LocalGreedyClusterer::prepare_basin_graph(
                 auto& bkt = ws.index_table[h];
                 uint32_t& head_ref = (eff_tier == 2) ? bkt.mega_head
                                                      : ((eff_tier == 1) ? bkt.hub_head : bkt.recent_head);
-                if (head_ref != UINT32_MAX && ws.posting_nodes[head_ref].rep_idx == hs) continue;
+                if (head_ref != UINT32_MAX && ws.posting_nodes[head_ref].rep_idx == h_idx) continue;
                 const uint32_t node_id = static_cast<uint32_t>(ws.posting_nodes.size());
                 ws.posting_nodes.push_back(GreedyClusterWorkspace::PostingNode{
-                    hs, static_cast<uint16_t>(std::min<size_t>(65534, start_pos)), rep_stride, head_ref});
+                    h_idx, static_cast<uint16_t>(std::min<size_t>(65534, start_pos)), rep_stride, head_ref});
                 head_ref = node_id;
             }
         }
@@ -1402,13 +1413,17 @@ void LocalGreedyClusterer::prepare_basin_graph(
 
     // Build light CSR over inherited `state.slot_edges` so nodes already strongly connected (`>= canopy_sim`)
     // to a chosen canopy hub are skipped in O(1) (`1 ns`) during canopy hub selection!
-    // By the metric triangle inequality, a canopy hub H can only safely proxy candidate centers within
-    // strictly less than half the target divergence radius `D = 1 - s` (`canopy_sim = 1 - 0.45 * (1 - s)`
-    // for `s < 0.85`, e.g. `0.865` at `s=0.70` instead of `0.74`, preventing 14-26% divergent hubs from
-    // shadowing true bridge centers in Set-Cover!).
-    const float canopy_sim = (profile_.similarity >= 0.85f)
-                                 ? std::min(0.97f, profile_.similarity + 0.04f)
-                                 : std::min(0.97f, 1.0f - 0.45f * (1.0f - profile_.similarity));
+    // Keeps strict half-radius `canopy_sim` & `cov >= 0.97` for `count <= 4096` (`giant_t == 0`), while
+    // smoothly relaxing proxy similarity & length tolerance across `count >= 16,384` giant superfamily basins!
+    const float base_canopy_sim = (profile_.similarity >= 0.85f)
+                                      ? std::min(0.97f, profile_.similarity + 0.04f)
+                                      : std::min(0.97f, 1.0f - 0.45f * (1.0f - profile_.similarity));
+    const float relax_canopy_sim = (profile_.similarity >= 0.85f)
+                                       ? std::min(0.96f, profile_.similarity + 0.015f)
+                                       : std::min(0.95f, 1.0f - 0.72f * (1.0f - profile_.similarity));
+    const float canopy_sim = base_canopy_sim + (relax_canopy_sim - base_canopy_sim) * giant_t;
+    const float canopy_bidir_cov = std::max(profile_.coverage, 0.97f - 0.07f * giant_t);
+    const double canopy_deg_slack = 1.0 + 0.15 * static_cast<double>(giant_t);
     const uint16_t canopy_q15 = pack_identity_q15(canopy_sim);
 
     std::vector<uint32_t> seed_off(count + 1, 0);
@@ -1438,20 +1453,25 @@ void LocalGreedyClusterer::prepare_basin_graph(
                 static_cast<uint32_t>(state.views[hub_slot].size()),
                 profile_.coverage, profile_.cov_mode);
         }
-        if (cand_slot < ws.basin_len_deg.size() && hub_slot < ws.basin_len_deg.size() &&
-            ws.basin_len_deg[cand_slot] > ws.basin_len_deg[hub_slot]) {
-            return false;
+        if (cand_slot < ws.basin_len_deg.size() && hub_slot < ws.basin_len_deg.size()) {
+            const uint64_t hub_allow = (giant_t > 0.0f)
+                                           ? static_cast<uint64_t>(static_cast<double>(ws.basin_len_deg[hub_slot]) * canopy_deg_slack)
+                                           : ws.basin_len_deg[hub_slot];
+            if (ws.basin_len_deg[cand_slot] > hub_allow) {
+                return false;
+            }
         }
         return pass_length_gate(
             static_cast<uint32_t>(state.views[cand_slot].size()),
             static_cast<uint32_t>(state.views[hub_slot].size()),
-            std::max(0.97f, profile_.coverage), CoverageMode::Bidirectional);
+            canopy_bidir_cov, CoverageMode::Bidirectional);
     };
 
     auto add_canopy_hub = [&](uint32_t hs) {
-        const uint8_t tier = (hub_slots.size() < 32) ? 2 : ((hub_slots.size() < 256) ? 1 : 0);
+        const uint32_t h_idx = static_cast<uint32_t>(hub_slots.size());
+        const uint8_t tier = (h_idx < 32u) ? 2 : ((h_idx < 256u) ? 1 : 0);
         hub_slots.push_back(hs);
-        insert_hub_into_index(hs, tier);
+        insert_hub_into_index(h_idx, hs, tier);
         canopy_covered[hs] = 1;
         for (uint32_t p = seed_off[hs]; p < seed_off[hs + 1]; ++p) {
             const uint32_t v = seed_nb[p].v;
@@ -1462,7 +1482,7 @@ void LocalGreedyClusterer::prepare_basin_graph(
     };
 
     if (ws.par_threads.empty()) ws.par_threads.resize(1);
-    ws.par_threads[0].ensure_size(count);
+    ws.par_threads[0].ensure_size(std::max<size_t>(1, max_hubs));
     ws.arena.reset();
     auto& ctw = ws.par_threads[0];
     const size_t canopy_scan_limit = (count <= 4096) ? count : 4096;
@@ -1495,26 +1515,27 @@ void LocalGreedyClusterer::prepare_basin_graph(
                 int steps = 0;
                 while (node_idx != UINT32_MAX && steps < max_steps) {
                     const auto& nd = ws.posting_nodes[node_idx];
-                    const uint32_t r_slot = nd.rep_idx;
-                    if (ws.rep_tier[r_slot] == expected_tier) {
+                    const uint32_t h_idx = nd.rep_idx;
+                    if (ws.rep_tier[h_idx] == expected_tier) {
+                        const uint32_t r_slot = hub_slots[h_idx];
                         const uint32_t len_r = static_cast<uint32_t>(state.views[r_slot].size());
                         if (pass_length_gate(len_i, len_r, profile_.coverage, profile_.cov_mode)) {
                             const uint16_t eff_w = std::max<uint16_t>(nd.weight, q_stride);
                             const int32_t d = q_pos - static_cast<int32_t>(nd.pos16);
-                            if (ctw.hit_counts[r_slot] == 0) {
-                                ctw.touched.push_back(r_slot);
-                                ctw.anchor_diag[r_slot] = d;
-                                ctw.diag_votes[r_slot] = 1;
-                                ctw.hit_counts[r_slot] = eff_w;
-                            } else if (std::abs(d - ctw.anchor_diag[r_slot]) <= colinear_tol) {
-                                if (ctw.diag_votes[r_slot] < 65535) ++ctw.diag_votes[r_slot];
-                                ctw.hit_counts[r_slot] = static_cast<uint16_t>(
-                                    std::min<uint32_t>(65535u, static_cast<uint32_t>(ctw.hit_counts[r_slot]) + eff_w));
-                            } else if (ctw.diag_votes[r_slot] <= 1) {
-                                ctw.anchor_diag[r_slot] = d;
-                                ctw.diag_votes[r_slot] = 1;
+                            if (ctw.hit_counts[h_idx] == 0) {
+                                ctw.touched.push_back(h_idx);
+                                ctw.anchor_diag[h_idx] = d;
+                                ctw.diag_votes[h_idx] = 1;
+                                ctw.hit_counts[h_idx] = eff_w;
+                            } else if (std::abs(d - ctw.anchor_diag[h_idx]) <= colinear_tol) {
+                                if (ctw.diag_votes[h_idx] < 65535) ++ctw.diag_votes[h_idx];
+                                ctw.hit_counts[h_idx] = static_cast<uint16_t>(
+                                    std::min<uint32_t>(65535u, static_cast<uint32_t>(ctw.hit_counts[h_idx]) + eff_w));
+                            } else if (ctw.diag_votes[h_idx] <= 1) {
+                                ctw.anchor_diag[h_idx] = d;
+                                ctw.diag_votes[h_idx] = 1;
                             } else {
-                                --ctw.diag_votes[r_slot];
+                                --ctw.diag_votes[h_idx];
                             }
                         }
                     }
@@ -1549,13 +1570,14 @@ void LocalGreedyClusterer::prepare_basin_graph(
             }
 
             ctw.cands.clear();
-            for (uint32_t r_slot : ctw.touched) {
-                const uint16_t hits = ctw.hit_counts[r_slot];
-                ctw.hit_counts[r_slot] = 0;
-                ctw.diag_votes[r_slot] = 0;
+            for (uint32_t h_idx : ctw.touched) {
+                const uint16_t hits = ctw.hit_counts[h_idx];
+                ctw.hit_counts[h_idx] = 0;
+                ctw.diag_votes[h_idx] = 0;
                 if (hits >= 2) {
                     ctw.cands.push_back(GreedyClusterWorkspace::CandHit{
-                        r_slot, hits, static_cast<int16_t>(std::clamp(ctw.anchor_diag[r_slot], -32767, 32767))});
+                        hub_slots[h_idx], hits,
+                        static_cast<int16_t>(std::clamp(ctw.anchor_diag[h_idx], -32767, 32767))});
                 }
             }
             if (!ctw.cands.empty()) {
@@ -1616,9 +1638,10 @@ void LocalGreedyClusterer::prepare_basin_graph(
     ws.dirty_slots.clear();
     ws.posting_nodes.clear();
     for (size_t rev = hub_slots.size(); rev > 0; --rev) {
-        const uint32_t hs = hub_slots[rev - 1];
-        const uint8_t tier = (rev - 1 < 32) ? 2 : ((rev - 1 < 256) ? 1 : 0);
-        insert_hub_into_index(hs, tier);
+        const uint32_t h_idx = static_cast<uint32_t>(rev - 1);
+        const uint32_t hs = hub_slots[h_idx];
+        const uint8_t tier = (h_idx < 32u) ? 2 : ((h_idx < 256u) ? 1 : 0);
+        insert_hub_into_index(h_idx, hs, tier);
     }
     canonicalize_and_dedup_edges(state.slot_edges, nthreads);
     seen_pairs.build(state.slot_edges, count * 2);
@@ -1634,7 +1657,8 @@ void LocalGreedyClusterer::prepare_basin_graph(
     constexpr int kMaxMegaSteps   = 256;
     constexpr int kMaxHubSteps    = 128;
     constexpr int kMaxRecentSteps = 64;
-    constexpr size_t kMaxHubCands = 16;
+    const size_t eff_max_hub_cands =
+        static_cast<size_t>(std::llround(16.0 - 8.0 * static_cast<double>(giant_t)));
     uint32_t pin_hubs[6] = {UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
     size_t num_pin_hubs = 0;
     for (size_t pk = 0; pk < std::min<size_t>(4, hub_slots.size()); ++pk) {
@@ -1686,8 +1710,9 @@ void LocalGreedyClusterer::prepare_basin_graph(
             int steps = 0;
             while (node_idx != UINT32_MAX && steps < max_steps) {
                 const auto& nd = ws.posting_nodes[node_idx];
-                const uint32_t r_slot = nd.rep_idx;
-                if (r_slot == i || ws.rep_tier[r_slot] != expected_tier) {
+                const uint32_t h_idx = nd.rep_idx;
+                const uint32_t r_slot = hub_slots[h_idx];
+                if (r_slot == i || ws.rep_tier[h_idx] != expected_tier) {
                     node_idx = nd.next;
                     continue;
                 }
@@ -1699,20 +1724,20 @@ void LocalGreedyClusterer::prepare_basin_graph(
                 }
                 const uint16_t eff_w = std::max<uint16_t>(nd.weight, q_stride);
                 const int32_t d = q_pos - static_cast<int32_t>(nd.pos16);
-                if (tw.hit_counts[r_slot] == 0) {
-                    tw.touched.push_back(r_slot);
-                    tw.anchor_diag[r_slot] = d;
-                    tw.diag_votes[r_slot] = 1;
-                    tw.hit_counts[r_slot] = eff_w;
-                } else if (std::abs(d - tw.anchor_diag[r_slot]) <= colinear_tol) {
-                    if (tw.diag_votes[r_slot] < 65535) ++tw.diag_votes[r_slot];
-                    tw.hit_counts[r_slot] = static_cast<uint16_t>(
-                        std::min<uint32_t>(65535u, static_cast<uint32_t>(tw.hit_counts[r_slot]) + eff_w));
-                } else if (tw.diag_votes[r_slot] <= 1) {
-                    tw.anchor_diag[r_slot] = d;
-                    tw.diag_votes[r_slot] = 1;
+                if (tw.hit_counts[h_idx] == 0) {
+                    tw.touched.push_back(h_idx);
+                    tw.anchor_diag[h_idx] = d;
+                    tw.diag_votes[h_idx] = 1;
+                    tw.hit_counts[h_idx] = eff_w;
+                } else if (std::abs(d - tw.anchor_diag[h_idx]) <= colinear_tol) {
+                    if (tw.diag_votes[h_idx] < 65535) ++tw.diag_votes[h_idx];
+                    tw.hit_counts[h_idx] = static_cast<uint16_t>(
+                        std::min<uint32_t>(65535u, static_cast<uint32_t>(tw.hit_counts[h_idx]) + eff_w));
+                } else if (tw.diag_votes[h_idx] <= 1) {
+                    tw.anchor_diag[h_idx] = d;
+                    tw.diag_votes[h_idx] = 1;
                 } else {
-                    --tw.diag_votes[r_slot];
+                    --tw.diag_votes[h_idx];
                 }
                 node_idx = nd.next;
                 ++steps;
@@ -1746,31 +1771,33 @@ void LocalGreedyClusterer::prepare_basin_graph(
 
         const uint16_t min_hits = (profile_.similarity >= 0.85f)
                                       ? static_cast<uint16_t>(std::clamp<int>(static_cast<int>(len_i) / 50, 1, 10))
-                                      : uint16_t{1};
+                                      : ((count >= 32768) ? uint16_t{2} : uint16_t{1});
         tw.cands.clear();
-        for (uint32_t r_slot : tw.touched) {
-            const uint16_t hits = tw.hit_counts[r_slot];
-            tw.hit_counts[r_slot] = 0;
-            tw.diag_votes[r_slot] = 0;
+        for (uint32_t h_idx : tw.touched) {
+            const uint16_t hits = tw.hit_counts[h_idx];
+            tw.hit_counts[h_idx] = 0;
+            tw.diag_votes[h_idx] = 0;
+            const uint32_t r_slot = hub_slots[h_idx];
             if (hits >= min_hits && !seen_pairs.contains(static_cast<uint32_t>(i), r_slot)) {
                 tw.cands.push_back(GreedyClusterWorkspace::CandHit{
-                    r_slot, hits, static_cast<int16_t>(std::clamp(tw.anchor_diag[r_slot], -32767, 32767))});
+                    r_slot, hits, static_cast<int16_t>(std::clamp(tw.anchor_diag[h_idx], -32767, 32767))});
             }
         }
-        if (tw.cands.size() > kMaxHubCands) {
-            std::partial_sort(tw.cands.begin(), tw.cands.begin() + kMaxHubCands, tw.cands.end(),
+        if (tw.cands.size() > eff_max_hub_cands) {
+            std::partial_sort(tw.cands.begin(), tw.cands.begin() + eff_max_hub_cands, tw.cands.end(),
                               [&](const auto& a, const auto& b) noexcept {
                                   const bool pa = is_pinned_hub(a.rep_idx);
                                   const bool pb = is_pinned_hub(b.rep_idx);
                                   if (pa != pb) return pa;
                                   return (a.hits != b.hits) ? (a.hits > b.hits) : (a.rep_idx < b.rep_idx);
                               });
-            tw.cands.resize(kMaxHubCands);
+            tw.cands.resize(eff_max_hub_cands);
         }
 
-        // Guarantee Top-4 Consensus Mega-Hubs (`hub_slots[0..3]`) are never missed when sub-hubs crowd out
-        // k-mer lists (`hub_slots.size() > kMaxHubCands`) on medium/large superfamily basins!
-        if (profile_.similarity < 0.85f && hub_slots.size() > kMaxHubCands) {
+        // Guarantee Top-4 Consensus Mega-Hubs (`hub_slots[0..3]`) are never missed on medium basins,
+        // while on giant superfamily basins (`count >= 16,384`) only probe `pin_hubs` if k-mer index found 0 hits!
+        if (profile_.similarity < 0.85f && hub_slots.size() > eff_max_hub_cands &&
+            (count < 16384 || tw.cands.empty())) {
             for (size_t pk = 0; pk < num_pin_hubs; ++pk) {
                 const uint32_t hs = pin_hubs[pk];
                 if (hs == static_cast<uint32_t>(i) || seen_pairs.contains(static_cast<uint32_t>(i), hs)) continue;
@@ -1825,6 +1852,7 @@ void LocalGreedyClusterer::prepare_basin_graph(
         }
     };
 
+    const size_t hub_scratch_sz = std::max<size_t>(1, hub_slots.size());
     std::vector<PendingLocalTask> all_pending;
     if (nthreads > 1 && (count >= 1024 || (profile_.fast_mode && count >= 128))) {
         if (ws.par_threads.size() < static_cast<size_t>(nthreads)) {
@@ -1835,7 +1863,7 @@ void LocalGreedyClusterer::prepare_basin_graph(
         #pragma omp parallel num_threads(nthreads)
         {
             const size_t tid = static_cast<size_t>(omp_get_thread_num());
-            ws.par_threads[tid].ensure_size(count);
+            ws.par_threads[tid].ensure_size(hub_scratch_sz);
             #pragma omp for schedule(dynamic, 16)
             for (size_t i = 0; i < count; ++i) {
                 scan_one_node(i, ws.par_threads[tid], th_ungapped[tid], th_dp[tid]);
@@ -1847,7 +1875,7 @@ void LocalGreedyClusterer::prepare_basin_graph(
         }
     } else {
         if (ws.par_threads.empty()) ws.par_threads.resize(1);
-        ws.par_threads[0].ensure_size(count);
+        ws.par_threads[0].ensure_size(hub_scratch_sz);
         std::vector<VerifiedEdge> local_u;
         scan_one_node(0, ws.par_threads[0], local_u, all_pending);
         for (size_t i = 1; i < count; ++i) {
@@ -2069,7 +2097,25 @@ GreedyClusterStats LocalGreedyClusterer::begin_basin_set_cover_collect_residual(
         }
         std::vector<std::pair<LocalSeqId, LocalSeqId>> r_assign;
         GreedyClusterStats rst{};
-        if (count >= 16384 && rep_slots.size() >= 512 && nthreads > 1) {
+        if (count >= 16384 && rep_slots.size() >= 512 && nthreads > 1 && !profile_.fast_mode) {
+            // Sort already-decoded `(r_ids, r_views)` in memory by descending length (zero disk I/O on 707M!)
+            // and run 32-lane AVX-512 `cluster_predecoded_simd_tiled`!
+            std::vector<uint32_t> ord(rep_slots.size());
+            std::iota(ord.begin(), ord.end(), 0u);
+            std::sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) noexcept {
+                const size_t la = r_views[a].size();
+                const size_t lb = r_views[b].size();
+                return (la != lb) ? (la > lb) : (r_ids[a] < r_ids[b]);
+            });
+            std::vector<LocalSeqId> ord_ids(rep_slots.size());
+            std::vector<std::string_view> ord_views(rep_slots.size());
+            for (size_t k = 0; k < rep_slots.size(); ++k) {
+                ord_ids[k]   = r_ids[ord[k]];
+                ord_views[k] = r_views[ord[k]];
+            }
+            cluster_predecoded_simd_tiled(
+                ord_ids.data(), ord_views.data(), ord_ids.size(), threads, ws, rst, r_assign);
+        } else if (count >= 16384 && rep_slots.size() >= 512 && nthreads > 1) {
             rst = cluster_group_parallel(r_ids.data(), r_ids.size(), threads, ws, r_assign);
         } else if (rep_slots.size() >= 64 && !profile_.fast_mode) {
             cluster_macro_group_exact_simd(
