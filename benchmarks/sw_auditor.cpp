@@ -618,6 +618,7 @@ int main(int argc, char* argv[]) {
     uint32_t recall_queries = 500;
     int threads = omp_get_max_threads();
     uint64_t seed = 42;
+    std::string gt_cache_path;
     bool no_gpu = false;
     bool no_progress = false;
 
@@ -634,6 +635,7 @@ int main(int argc, char* argv[]) {
     app.add_option("--recall-queries", recall_queries, "Stratified queries for exhaustive all-vs-all SW recall");
     app.add_option("-t,--threads", threads, "OpenMP thread count");
     app.add_option("--seed", seed, "Random seed for stratified sampling");
+    app.add_option("--gt-cache", gt_cache_path, "Optional binary cache file for Exact-SW recall ground truth");
     app.add_flag("--no-gpu", no_gpu, "Force CPU OpenMP execution even when CUDA GPUs are available");
     app.add_flag("--no-progress", no_progress, "Disable runtime progress bars");
 
@@ -676,7 +678,34 @@ int main(int argc, char* argv[]) {
     std::vector<uint32_t> queries;
     std::vector<GtHomolog> gt_homologs;
 
-    if (recall_queries > 0) {
+    bool loaded_gt_cache = false;
+    constexpr uint64_t kGtCacheMagic = 0x5943475456310001ULL;
+    if (recall_queries > 0 && !gt_cache_path.empty() && std::filesystem::exists(gt_cache_path)) {
+        std::ifstream cfs(gt_cache_path, std::ios::binary);
+        uint64_t magic = 0, q_cnt = 0, gt_cnt = 0;
+        uint32_t cn = 0, crq = 0;
+        float csim = 0.0f, ccov = 0.0f;
+        int32_t ccm = 0;
+        if (cfs.read(reinterpret_cast<char*>(&magic), sizeof(magic)) && magic == kGtCacheMagic &&
+            cfs.read(reinterpret_cast<char*>(&cn), sizeof(cn)) && cn == n &&
+            cfs.read(reinterpret_cast<char*>(&csim), sizeof(csim)) && std::abs(csim - similarity) < 1e-6f &&
+            cfs.read(reinterpret_cast<char*>(&ccov), sizeof(ccov)) && std::abs(ccov - coverage) < 1e-6f &&
+            cfs.read(reinterpret_cast<char*>(&ccm), sizeof(ccm)) && ccm == cov_mode_int &&
+            cfs.read(reinterpret_cast<char*>(&crq), sizeof(crq)) && crq == recall_queries &&
+            cfs.read(reinterpret_cast<char*>(&q_cnt), sizeof(q_cnt)) &&
+            cfs.read(reinterpret_cast<char*>(&gt_cnt), sizeof(gt_cnt))) {
+            queries.resize(static_cast<size_t>(q_cnt));
+            gt_homologs.resize(static_cast<size_t>(gt_cnt));
+            if ((q_cnt == 0 || cfs.read(reinterpret_cast<char*>(queries.data()), q_cnt * sizeof(uint32_t))) &&
+                (gt_cnt == 0 || cfs.read(reinterpret_cast<char*>(gt_homologs.data()), gt_cnt * sizeof(GtHomolog)))) {
+                loaded_gt_cache = true;
+                std::cout << "[GroundTruth] Loaded " << gt_cnt << " cached Exact-SW homolog pairs across "
+                          << q_cnt << " queries from " << gt_cache_path << "\n";
+            }
+        }
+    }
+
+    if (recall_queries > 0 && !loaded_gt_cache) {
         std::vector<uint32_t> all_ids(n);
         std::iota(all_ids.begin(), all_ids.end(), 0u);
         std::sort(all_ids.begin(), all_ids.end(), [&](uint32_t a, uint32_t b) {
@@ -1275,6 +1304,28 @@ int main(int argc, char* argv[]) {
         std::cout << "[GroundTruth] Evaluated " << cand_pairs.size()
                   << " lossless-filtered candidate pairs across " << q_count
                   << " queries -> " << gt_homologs.size() << " true Exact-SW homolog pairs\n";
+        if (!gt_cache_path.empty()) {
+            const std::string tmp_path = gt_cache_path + ".tmp";
+            std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+            const uint64_t q_cnt  = queries.size();
+            const uint64_t gt_cnt = gt_homologs.size();
+            const int32_t ccm     = cov_mode_int;
+            ofs.write(reinterpret_cast<const char*>(&kGtCacheMagic), sizeof(kGtCacheMagic));
+            ofs.write(reinterpret_cast<const char*>(&n), sizeof(n));
+            ofs.write(reinterpret_cast<const char*>(&similarity), sizeof(similarity));
+            ofs.write(reinterpret_cast<const char*>(&coverage), sizeof(coverage));
+            ofs.write(reinterpret_cast<const char*>(&ccm), sizeof(ccm));
+            ofs.write(reinterpret_cast<const char*>(&recall_queries), sizeof(recall_queries));
+            ofs.write(reinterpret_cast<const char*>(&q_cnt), sizeof(q_cnt));
+            ofs.write(reinterpret_cast<const char*>(&gt_cnt), sizeof(gt_cnt));
+            if (q_cnt > 0) ofs.write(reinterpret_cast<const char*>(queries.data()), q_cnt * sizeof(uint32_t));
+            if (gt_cnt > 0) ofs.write(reinterpret_cast<const char*>(gt_homologs.data()), gt_cnt * sizeof(GtHomolog));
+            ofs.close();
+            if (ofs) {
+                std::error_code ec;
+                std::filesystem::rename(tmp_path, gt_cache_path, ec);
+            }
+        }
     }
 
     std::vector<uint32_t> ref_rep;

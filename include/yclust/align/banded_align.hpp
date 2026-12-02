@@ -6,11 +6,185 @@
 #include "yclust/core/types.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <string_view>
 
 namespace yclust::align {
+
+namespace detail {
+
+// Maps the 23 exact-matchable residue letters (20 canonical AAs + J/U/O, case-insensitive) to `0..22`,
+// and all other bytes (`B, Z, X, *`, etc.) to `23` so `code < 23 && q_code == t_code` is 100% equivalent
+// to `(qc_upper == tc_upper) && (q_enc < 20)` in `exact_smith_waterman` and `banded_smith_waterman`.
+inline const std::array<uint8_t, 256>& exact23_table() noexcept {
+    static const std::array<uint8_t, 256> tab = []() {
+        std::array<uint8_t, 256> t{};
+        t.fill(23u);
+        constexpr const char* kAA20 = "ARNDCQEGHILKMFPSTWYV";
+        for (uint8_t idx = 0; idx < 20; ++idx) {
+            const unsigned char up = static_cast<unsigned char>(kAA20[idx]);
+            t[up] = idx;
+            t[static_cast<unsigned char>(up + ('a' - 'A'))] = idx;
+        }
+        t[static_cast<unsigned char>('J')] = t[static_cast<unsigned char>('j')] = 20u;
+        t[static_cast<unsigned char>('U')] = t[static_cast<unsigned char>('u')] = 21u;
+        t[static_cast<unsigned char>('O')] = t[static_cast<unsigned char>('o')] = 22u;
+        return t;
+    }();
+    return tab;
+}
+
+// Selects integer unit-score weights `(a <= 4, b >= 1)` with strictly negative random/paralog drift below
+// `eff_sim` while guaranteeing `250 + a <= 254 < 255` (zero `uint8_t` saturation in SIMD `epu8` screens!).
+inline bool choose_unit_score_weights(float eff_sim, uint8_t& out_a, uint8_t& out_b) noexcept {
+    if (eff_sim >= 0.86f) {
+        out_a = 1u; out_b = 5u;  // zero-drift identity = 83.3%
+        return true;
+    }
+    if (eff_sim >= 0.78f) {
+        out_a = 1u; out_b = 3u;  // zero-drift identity = 75.0%
+        return true;
+    }
+    if (eff_sim >= 0.65f) {
+        out_a = 2u; out_b = 3u;  // zero-drift identity = 60.0%
+        return true;
+    }
+    if (eff_sim >= 0.56f) {
+        out_a = 1u; out_b = 1u;  // zero-drift identity = 50.0%
+        return true;
+    }
+    if (eff_sim >= 0.47f) {
+        out_a = 4u; out_b = 3u;  // zero-drift identity = 42.9%
+        return true;
+    }
+    if (eff_sim >= 0.38f) {
+        out_a = 2u; out_b = 1u;  // zero-drift identity = 33.3%
+        return true;
+    }
+    return false;
+}
+
+// 100% mathematically lossless lower bound on `a * M - b * (X + G)` for any alignment satisfying
+// `(identity >= eff_sim, coverage >= eff_cov)` under `cov_mode`.
+inline uint32_t compute_unit_score_gate_u32(int32_t qlen,
+                                            int32_t tlen,
+                                            float eff_sim,
+                                            float eff_cov,
+                                            CoverageMode cov_mode,
+                                            uint8_t a,
+                                            uint8_t b) noexcept {
+    const double ref_len = (cov_mode == CoverageMode::TargetShort)
+                               ? static_cast<double>(std::min(qlen, tlen))
+                               : static_cast<double>(std::max(qlen, tlen));
+    const double c_min = std::floor(ref_len * static_cast<double>(eff_cov) - 1e-3);
+    if (c_min < 1.0) return 1u;
+    const double m_min = std::floor(c_min * static_cast<double>(eff_sim) - 1e-3);
+    if (m_min < 1.0) return 1u;
+    const double s_safe = std::max(1e-4, static_cast<double>(eff_sim) * (1.0 - 1e-5));
+    const double slope  = static_cast<double>(a) - static_cast<double>(b) * (1.0 / s_safe - 1.0);
+    if (slope <= 0.0) return 1u;
+    const double raw = std::floor(m_min * slope - 1e-3);
+    return (raw <= 1.0) ? 1u : static_cast<uint32_t>(raw);
+}
+
+// Fast L1-resident single-pair banded unit-score upper-bound pre-screen (`100%` mathematically lossless!).
+inline bool banded_unit_score_screen(std::string_view query,
+                                     std::string_view target,
+                                     int32_t center_diag,
+                                     int32_t bw,
+                                     float min_sim,
+                                     float min_cov,
+                                     CoverageMode cov_mode,
+                                     ScratchArena& arena) {
+    uint8_t wt_a = 0, wt_b = 0;
+    if (!choose_unit_score_weights(min_sim, wt_a, wt_b)) return true;
+
+    const int32_t qlen = static_cast<int32_t>(query.size());
+    const int32_t tlen = static_cast<int32_t>(target.size());
+    const int32_t eff_qlen = std::min<int32_t>(qlen, std::max<int32_t>(0, tlen + center_diag + bw));
+    const int32_t t_reach_min = std::max<int32_t>(1, 1 - center_diag - bw);
+    const int32_t t_reach_max = std::min<int32_t>(tlen, eff_qlen - center_diag + bw);
+    if (eff_qlen <= 0 || t_reach_min > t_reach_max) return false;
+
+    const int32_t gate = static_cast<int32_t>(std::min<uint32_t>(
+        60000u, compute_unit_score_gate_u32(qlen, tlen, min_sim, min_cov, cov_mode, wt_a, wt_b)));
+    const int32_t a = static_cast<int32_t>(wt_a);
+    const int32_t b = static_cast<int32_t>(wt_b);
+    const auto& ex_lut = exact23_table();
+
+    const size_t cp = arena.checkpoint();
+    if (cp == 0) {
+        arena.ensure_capacity(static_cast<size_t>(eff_qlen + tlen) +
+                              static_cast<size_t>(tlen + 2) * sizeof(uint16_t) + 256);
+    }
+    uint8_t* q_ex = arena.allocate<uint8_t>(static_cast<size_t>(eff_qlen));
+    uint8_t* t_ex = arena.allocate<uint8_t>(static_cast<size_t>(tlen));
+    uint16_t* U   = arena.allocate<uint16_t>(static_cast<size_t>(tlen + 1));
+
+    for (int32_t i = 0; i < eff_qlen; ++i) {
+        q_ex[i] = ex_lut[static_cast<unsigned char>(query[static_cast<size_t>(i)])];
+    }
+    for (int32_t j = t_reach_min - 1; j < t_reach_max; ++j) {
+        t_ex[j] = ex_lut[static_cast<unsigned char>(target[static_cast<size_t>(j)])];
+    }
+
+    const int32_t init_j_max = std::min<int32_t>(tlen, std::max<int32_t>(0, -center_diag + bw + 1));
+    std::fill(U, U + init_j_max + 1, uint16_t{0});
+
+    int32_t prev_j_min = 0;
+    int32_t prev_j_max = init_j_max;
+
+    for (int32_t i = 1; i <= eff_qlen; ++i) {
+        const int32_t j_min = std::max<int32_t>(1, i - center_diag - bw);
+        const int32_t j_max = std::min<int32_t>(tlen, i - center_diag + bw);
+        if (j_min > j_max) {
+            prev_j_min = j_min;
+            prev_j_max = j_max;
+            continue;
+        }
+        for (int32_t j = std::max<int32_t>(j_min - 1, prev_j_max + 1); j <= j_max; ++j) {
+            U[j] = 0;
+        }
+        int32_t prev_diag = (j_min - 1 >= prev_j_min && j_min - 1 <= prev_j_max) ? U[j_min - 1] : 0;
+        const uint8_t qc = q_ex[i - 1];
+        const bool q_can_match = (qc < 23u);
+        int32_t left_u = 0;
+        int32_t row_max = 0;
+
+        for (int32_t j = j_min; j <= j_max; ++j) {
+            const int32_t up_raw = (j >= prev_j_min && j <= prev_j_max) ? static_cast<int32_t>(U[j]) : 0;
+            const bool is_match  = q_can_match && (qc == t_ex[j - 1]);
+            const int32_t diag_u = is_match ? (prev_diag + a) : std::max<int32_t>(0, prev_diag - b);
+            prev_diag = up_raw;
+
+            const int32_t gap_u = std::max<int32_t>(0, std::max<int32_t>(left_u, up_raw) - b);
+            const int32_t cur_u = std::max<int32_t>(diag_u, gap_u);
+            U[j] = static_cast<uint16_t>(std::min<int32_t>(65535, cur_u));
+            left_u = cur_u;
+            if (cur_u > row_max) row_max = cur_u;
+        }
+
+        prev_j_min = j_min;
+        prev_j_max = j_max;
+
+        if (row_max >= gate) {
+            arena.rewind(cp);
+            return true;
+        }
+        if (row_max + a * (eff_qlen - i) < gate) {
+            arena.rewind(cp);
+            return false;
+        }
+    }
+
+    arena.rewind(cp);
+    return false;
+}
+
+}  // namespace detail
 
 inline constexpr int32_t kUnknownDiagHint = std::numeric_limits<int32_t>::min();
 
@@ -133,7 +307,8 @@ inline AlignPairResult banded_smith_waterman(std::string_view query,
                                              float min_similarity,
                                              float min_coverage,
                                              CoverageMode cov_mode,
-                                             ScratchArena& arena) {
+                                             ScratchArena& arena,
+                                             bool preserve_fail_meta = false) {
     AlignPairResult res{};
     if (query.empty() || target.empty()) return res;
 
@@ -383,8 +558,14 @@ inline AlignPairResult banded_smith_waterman(std::string_view query,
         static_cast<uint32_t>(res.q_aligned_span) * 3u >= min_req_cols) {
         const uint16_t bw_wide = static_cast<uint16_t>(
             std::min<int32_t>(192, std::max<int32_t>(96, std::max(qlen, tlen) / 4)));
+        if (!preserve_fail_meta &&
+            !detail::banded_unit_score_screen(
+                query, target, center_diag, bw_wide, min_similarity, min_coverage, cov_mode, arena)) {
+            res.escalated = true;
+            return res;
+        }
         auto esc_res = banded_smith_waterman(
-            query, target, center_diag, bw_wide, min_similarity, min_coverage, cov_mode, arena);
+            query, target, center_diag, bw_wide, min_similarity, min_coverage, cov_mode, arena, preserve_fail_meta);
         esc_res.escalated = true;
         return esc_res;
     }

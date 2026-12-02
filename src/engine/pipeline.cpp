@@ -2080,6 +2080,8 @@ void execute_single_pass(const SeqProvider& provider,
                     const uint64_t wave_accepted = acc_edges.size();
                     apply_deterministic_unions(acc_edges);
 
+                    const bool used_rn_mode =
+                        (!is_final_pass || prof.similarity >= 0.80f || prof.similarity < 0.62f);
                     // 2. Parallel lock-free negative cache updates (bypassed when disabled or cnt > 2 * cache capacity!)
                     if (neg_cache != nullptr && cnt <= (2ULL << neg_log2)) {
                         #pragma omp parallel for schedule(static) num_threads(nthreads)
@@ -2088,7 +2090,8 @@ void execute_single_pass(const SeqProvider& provider,
                             const LocalSeqId real_u = wb.tasks[k].query_id;
                             const LocalSeqId real_v = wb.tasks[k].target_id;
                             neg_cache->insert(real_u, real_v, wb.tasks[k].diag_hint);
-                            if (root_neg_cache != nullptr) {
+                            if (root_neg_cache != nullptr &&
+                                (used_rn_mode || wb.results[k].aligned_cols > 0)) {
                                 const uint32_t lu = std::max<uint32_t>(1u, provider.length(real_u));
                                 const uint32_t lv = std::max<uint32_t>(1u, provider.length(real_v));
                                 const float min_c = std::min(
@@ -2115,7 +2118,9 @@ void execute_single_pass(const SeqProvider& provider,
                     if (cnt == 0) return;
                     wb.results.resize(cnt);
                     const FailSpanMode fmode =
-                        (neg_cache != nullptr && root_neg_cache != nullptr && cnt <= (2ULL << neg_log2))
+                        (neg_cache != nullptr && root_neg_cache != nullptr &&
+                         (!is_final_pass || prof.similarity >= 0.80f || prof.similarity < 0.62f) &&
+                         cnt <= (2ULL << neg_log2))
                             ? FailSpanMode::RootNegOnly
                             : FailSpanMode::None;
                     align::align_banded_batch_provider_simd(
@@ -2700,7 +2705,7 @@ void execute_single_pass(const SeqProvider& provider,
     const uint32_t micro_cutoff = static_cast<uint32_t>(LocalGreedyClusterer::kMicroGroupThreshold);
     const uint32_t giant_cutoff =
         use_graph_set_cover
-            ? (prof.fast_mode ? 256u : 2048u)
+            ? (prof.fast_mode ? 256u : static_cast<uint32_t>(LocalGreedyClusterer::kParallelBasinThreshold))
             : static_cast<uint32_t>(LocalGreedyClusterer::kParallelBasinThreshold);
     size_t giant_end = 0;
     while (giant_end < basins.size() && basins[giant_end].length >= giant_cutoff) {
@@ -2711,59 +2716,200 @@ void execute_single_pass(const SeqProvider& provider,
         ++micro_begin;
     }
 
-    // Tier 1 (`>= 16384`): Multi-GPU + 64-Core Sparse-Graph Set-Cover (or parallel greedy in mode 2)
+    // Tier 1 (`>= 16384`): Multi-GPU + Multi-Basin Concurrent Sparse-Graph Set-Cover (or parallel greedy in mode 2)
     if (giant_end > 0) {
-        GreedyClusterWorkspace giant_ws;
-        std::vector<LocalSeqId> giant_ids;
-        std::vector<std::pair<LocalSeqId, LocalSeqId>> giant_assign;
+        if (giant_end >= 2 && gpu_aligner == nullptr && nthreads >= 4) {
+            const size_t max_conc = std::min<size_t>(4, static_cast<size_t>(nthreads) / 4);
+            std::vector<GreedyClusterWorkspace> slot_ws(max_conc);
+            std::vector<std::vector<LocalSeqId>> slot_ids(max_conc);
+            std::vector<std::vector<std::pair<LocalSeqId, LocalSeqId>>> slot_assign(max_conc);
+            std::vector<uint64_t> slot_dp(max_conc, 0);
+            std::vector<double> slot_ms(max_conc, 0.0);
+            std::vector<size_t> slot_threads(max_conc, 1);
 
-        for (size_t bi = 0; bi < giant_end; ++bi) {
-            const auto tb0 = std::chrono::steady_clock::now();
-            const auto& span = basins[bi];
-            giant_ids.resize(span.length);
-            #pragma omp parallel for schedule(static) num_threads(nthreads)
-            for (uint32_t k = 0; k < span.length; ++k) {
-                giant_ids[k] = map_to_seq_id(root_pairs[span.offset + k].seq_id);
+            for (size_t g0 = 0; g0 < giant_end;) {
+                size_t g1 = g0 + 1;
+                uint64_t grp_seqs = basins[g0].length;
+                while (g1 < giant_end && (g1 - g0) < max_conc &&
+                       (grp_seqs + basins[g1].length) <= 262144ULL) {
+                    grp_seqs += basins[g1].length;
+                    ++g1;
+                }
+                const size_t gn = g1 - g0;
+
+                if (gn == 1) {
+                    const auto tb0 = std::chrono::steady_clock::now();
+                    const auto& span = basins[g0];
+                    slot_ids[0].resize(span.length);
+                    #pragma omp parallel for schedule(static) num_threads(nthreads)
+                    for (uint32_t k = 0; k < span.length; ++k) {
+                        slot_ids[0][k] = map_to_seq_id(root_pairs[span.offset + k].seq_id);
+                    }
+                    const VerifiedEdge* seed_ptr =
+                        basin_edges.empty() ? nullptr : (basin_edges.data() + basin_edge_off[g0]);
+                    const size_t seed_cnt =
+                        basin_edges.empty() ? 0 : (basin_edge_off[g0 + 1] - basin_edge_off[g0]);
+
+                    slot_assign[0].clear();
+                    const auto gst = use_graph_set_cover
+                                         ? greedy.cluster_basin_graph_set_cover(
+                                               slot_ids[0].data(), slot_ids[0].size(), seed_ptr, seed_cnt,
+                                               opts.threads, nullptr, neg_cache.get(),
+                                               slot_ws[0], slot_assign[0], &fc_bar)
+                                         : greedy.cluster_group_parallel(
+                                               slot_ids[0].data(), slot_ids[0].size(),
+                                               opts.threads, slot_ws[0], slot_assign[0], &fc_bar);
+                    total_dp += gst.banded_alignments;
+
+                    #pragma omp parallel for schedule(static) num_threads(nthreads)
+                    for (size_t a = 0; a < slot_assign[0].size(); ++a) {
+                        const auto [real_member, real_rep] = slot_assign[0][a];
+                        const size_t dst_sub = active_ids ? static_cast<size_t>(global_to_sub[real_member])
+                                                          : static_cast<size_t>(real_member);
+                        out_active_rep[dst_sub] = real_rep;
+                    }
+                    const double b_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - tb0).count();
+                    if (b_ms > max_single_basin_ms) max_single_basin_ms = b_ms;
+                } else {
+                    size_t rem_threads = static_cast<size_t>(nthreads);
+                    uint64_t rem_seqs = grp_seqs;
+                    for (size_t s = 0; s < gn; ++s) {
+                        if (s + 1 == gn) {
+                            slot_threads[s] = std::max<size_t>(2, rem_threads);
+                        } else {
+                            const size_t min_reserve = 2 * (gn - 1 - s);
+                            const size_t prop = static_cast<size_t>(
+                                (static_cast<uint64_t>(rem_threads) * basins[g0 + s].length + rem_seqs / 2) /
+                                std::max<uint64_t>(1ULL, rem_seqs));
+                            const size_t alloc_t = std::clamp<size_t>(
+                                prop, 2, (rem_threads > min_reserve) ? (rem_threads - min_reserve) : 2);
+                            slot_threads[s] = alloc_t;
+                            rem_threads = (rem_threads > alloc_t) ? (rem_threads - alloc_t) : 0;
+                            rem_seqs -= basins[g0 + s].length;
+                        }
+                    }
+
+                    std::vector<std::thread> workers;
+                    workers.reserve(gn - 1);
+                    auto run_slot = [&](size_t s) {
+                        const size_t bi = g0 + s;
+                        const auto tb0 = std::chrono::steady_clock::now();
+                        const auto& span = basins[bi];
+                        auto& ids_vec = slot_ids[s];
+                        ids_vec.resize(span.length);
+                        for (uint32_t k = 0; k < span.length; ++k) {
+                            ids_vec[k] = map_to_seq_id(root_pairs[span.offset + k].seq_id);
+                        }
+                        const VerifiedEdge* seed_ptr =
+                            basin_edges.empty() ? nullptr : (basin_edges.data() + basin_edge_off[bi]);
+                        const size_t seed_cnt =
+                            basin_edges.empty() ? 0 : (basin_edge_off[bi + 1] - basin_edge_off[bi]);
+
+                        slot_assign[s].clear();
+                        const auto gst = use_graph_set_cover
+                                             ? greedy.cluster_basin_graph_set_cover(
+                                                   ids_vec.data(), ids_vec.size(), seed_ptr, seed_cnt,
+                                                   slot_threads[s], nullptr, neg_cache.get(),
+                                                   slot_ws[s], slot_assign[s], &fc_bar)
+                                             : greedy.cluster_group_parallel(
+                                                   ids_vec.data(), ids_vec.size(),
+                                                   slot_threads[s], slot_ws[s], slot_assign[s], &fc_bar);
+                        slot_dp[s] = gst.banded_alignments;
+                        slot_ms[s] = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - tb0).count();
+                    };
+
+                    for (size_t s = 1; s < gn; ++s) {
+                        workers.emplace_back(run_slot, s);
+                    }
+                    run_slot(0);
+                    for (auto& th : workers) th.join();
+
+                    for (size_t s = 0; s < gn; ++s) {
+                        total_dp += slot_dp[s];
+                        if (slot_ms[s] > max_single_basin_ms) max_single_basin_ms = slot_ms[s];
+                        const auto& asg = slot_assign[s];
+                        #pragma omp parallel for schedule(static) num_threads(nthreads)
+                        for (size_t a = 0; a < asg.size(); ++a) {
+                            const auto [real_member, real_rep] = asg[a];
+                            const size_t dst_sub = active_ids ? static_cast<size_t>(global_to_sub[real_member])
+                                                              : static_cast<size_t>(real_member);
+                            out_active_rep[dst_sub] = real_rep;
+                        }
+                    }
+                }
+                g0 = g1;
             }
+        } else {
+            GreedyClusterWorkspace giant_ws;
+            std::vector<LocalSeqId> giant_ids;
+            std::vector<std::pair<LocalSeqId, LocalSeqId>> giant_assign;
 
-            const VerifiedEdge* seed_ptr = basin_edges.empty() ? nullptr : (basin_edges.data() + basin_edge_off[bi]);
-            const size_t seed_cnt = basin_edges.empty() ? 0 : (basin_edge_off[bi + 1] - basin_edge_off[bi]);
+            for (size_t bi = 0; bi < giant_end; ++bi) {
+                const auto tb0 = std::chrono::steady_clock::now();
+                const auto& span = basins[bi];
+                giant_ids.resize(span.length);
+                #pragma omp parallel for schedule(static) num_threads(nthreads)
+                for (uint32_t k = 0; k < span.length; ++k) {
+                    giant_ids[k] = map_to_seq_id(root_pairs[span.offset + k].seq_id);
+                }
 
-            giant_assign.clear();
-            const auto gst = use_graph_set_cover
-                                 ? greedy.cluster_basin_graph_set_cover(
-                                       giant_ids.data(), giant_ids.size(), seed_ptr, seed_cnt,
-                                       opts.threads, gpu_aligner, neg_cache.get(), giant_ws, giant_assign, &fc_bar)
-                                 : greedy.cluster_group_parallel(
-                                       giant_ids.data(), giant_ids.size(), opts.threads, giant_ws, giant_assign, &fc_bar);
-            total_dp += gst.banded_alignments;
+                const VerifiedEdge* seed_ptr = basin_edges.empty() ? nullptr : (basin_edges.data() + basin_edge_off[bi]);
+                const size_t seed_cnt = basin_edges.empty() ? 0 : (basin_edge_off[bi + 1] - basin_edge_off[bi]);
 
-            #pragma omp parallel for schedule(static) num_threads(nthreads)
-            for (size_t a = 0; a < giant_assign.size(); ++a) {
-                const auto [real_member, real_rep] = giant_assign[a];
-                const size_t dst_sub = active_ids ? static_cast<size_t>(global_to_sub[real_member])
-                                                  : static_cast<size_t>(real_member);
-                out_active_rep[dst_sub] = real_rep;
+                giant_assign.clear();
+                const auto gst = use_graph_set_cover
+                                     ? greedy.cluster_basin_graph_set_cover(
+                                           giant_ids.data(), giant_ids.size(), seed_ptr, seed_cnt,
+                                           opts.threads, gpu_aligner, neg_cache.get(), giant_ws, giant_assign, &fc_bar)
+                                     : greedy.cluster_group_parallel(
+                                           giant_ids.data(), giant_ids.size(), opts.threads, giant_ws, giant_assign, &fc_bar);
+                total_dp += gst.banded_alignments;
+
+                #pragma omp parallel for schedule(static) num_threads(nthreads)
+                for (size_t a = 0; a < giant_assign.size(); ++a) {
+                    const auto [real_member, real_rep] = giant_assign[a];
+                    const size_t dst_sub = active_ids ? static_cast<size_t>(global_to_sub[real_member])
+                                                      : static_cast<size_t>(real_member);
+                    out_active_rep[dst_sub] = real_rep;
+                }
+                const double b_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tb0).count();
+                if (b_ms > max_single_basin_ms) max_single_basin_ms = b_ms;
             }
-            const double b_ms = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - tb0).count();
-            if (b_ms > max_single_basin_ms) max_single_basin_ms = b_ms;
         }
     }
 
-    // Tier 2 (`65..16383` in Set-Cover, `17..16383` in Longest-First):
-    // In Set-Cover mode, process 512 basins per wave so all `NeedBandedDp` edges across 512 basins
-    // execute in ONE unified Multi-GPU / 64-core flat batch before O(|V|+|E|) Dynamic Set-Cover!
+    // Tier 2 (`17..16383` in Set-Cover & Longest-First):
+    // Dynamic sequence-budgeted multi-basin waves (`>= 2*nthreads` basins up to `2048` basins / `320k` seqs)
+    // so large medium basins (`2048..16383`) run concurrently across all cores without single-basin queuing,
+    // while smaller medium basins batch up to `2048` per wave to amortize barriers & pack 32-lane AVX-512 bins!
     if (micro_begin > giant_end) {
         if (use_graph_set_cover) {
-            constexpr size_t kMedWave = 512;
+            constexpr size_t kMaxMedWave = 2048;
+            constexpr uint64_t kTargetWaveSeqs = 327680ULL;
+            constexpr uint64_t kHardMaxWaveSeqs = 524288ULL;
+            const size_t min_wave_basins = std::max<size_t>(64, static_cast<size_t>(nthreads) * 2);
+            const size_t min_hard_basins = std::max<size_t>(16, static_cast<size_t>(nthreads));
+
             std::vector<GreedyClusterWorkspace> th_ws(static_cast<size_t>(nthreads));
-            std::vector<BasinGraphState> states(std::min<size_t>(kMedWave, micro_begin - giant_end));
+            std::vector<BasinGraphState> states(std::min<size_t>(512, micro_begin - giant_end));
             std::vector<std::vector<AlignPairTask>> th_tasks(static_cast<size_t>(nthreads));
             std::vector<std::vector<BasinGraphPendingRef>> th_refs(static_cast<size_t>(nthreads));
-            for (size_t w0 = giant_end; w0 < micro_begin; w0 += kMedWave) {
-                const size_t w1 = std::min<size_t>(micro_begin, w0 + kMedWave);
+            for (size_t w0 = giant_end; w0 < micro_begin;) {
+                size_t w1 = w0;
+                uint64_t wave_seqs = 0;
+                while (w1 < micro_begin && (w1 - w0) < kMaxMedWave) {
+                    const uint64_t next_s = wave_seqs + basins[w1].length;
+                    const size_t cur_n = w1 - w0;
+                    if (cur_n >= min_wave_basins && next_s > kTargetWaveSeqs) break;
+                    if (cur_n >= min_hard_basins && next_s > kHardMaxWaveSeqs) break;
+                    wave_seqs = next_s;
+                    ++w1;
+                }
                 const size_t wn = w1 - w0;
+                if (states.size() < wn) states.resize(wn);
                 for (auto& v : th_tasks) v.clear();
                 for (auto& v : th_refs) v.clear();
 
@@ -2924,6 +3070,7 @@ void execute_single_pass(const SeqProvider& provider,
                 for (size_t wi = 0; wi < wn; ++wi) {
                     if (basin_ms[wi] > max_single_basin_ms) max_single_basin_ms = basin_ms[wi];
                 }
+                w0 = w1;
             }
         } else {
             #pragma omp parallel num_threads(nthreads) reduction(+:total_dp) reduction(max:max_single_basin_ms)

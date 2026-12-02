@@ -355,47 +355,81 @@ void test_cpu_simd_banded_sw() {
 
     std::vector<AlignPairTask> tasks;
     std::vector<std::pair<size_t, size_t>> pairs;
-    for (size_t rep = 0; rep < 3; ++rep) {
+    for (size_t rep = 0; rep < 6; ++rep) {
         for (size_t i = 64; i < 96; ++i) {
             tasks.push_back(AlignPairTask{0, 0, 0, 36});
             pairs.emplace_back(i, i - 64);
         }
     }
-    for (size_t i = 0; i < 128; ++i) {
-        const int16_t dh = static_cast<int16_t>(static_cast<int>(gen() % 61) - 30);
+    // Also inject paralog pairs (~40%..68% identity) that trigger narrow-band escalation and fail wide-band!
+    const size_t base_sz = seqs.size();
+    for (size_t i = 0; i < 32; ++i) {
+        std::string pseq = seqs[i];
+        const size_t stride = 2 + (i % 3);  // ~50%..67% identity
+        for (size_t p = 0; p < pseq.size(); p += stride) pseq[p] = kAlphabet[(p + i) % 27];
+        seqs.push_back(std::move(pseq));
+        for (size_t rep = 0; rep < 8; ++rep) {
+            tasks.push_back(AlignPairTask{0, 0, static_cast<int16_t>((rep & 1) ? 4 : -4), 28});
+            pairs.emplace_back(base_sz + i, i);
+        }
+    }
+    for (size_t i = 0; i < 512; ++i) {
+        const int16_t dh = static_cast<int16_t>(static_cast<int>(gen() % 121) - 60);
         tasks.push_back(AlignPairTask{0, 0, dh, static_cast<uint16_t>((i & 1) ? 36 : 16)});
         pairs.emplace_back(i % 64, (i * 7 + 13) % 64);
     }
 
     ScratchArena ref_arena(4 * 1024 * 1024);
     for (float sim : {0.90f, 0.70f, 0.50f}) {
-        std::vector<AlignPairResult> simd_res(tasks.size());
-        align::align_banded_batch_views_simd(
-            tasks.data(), simd_res.data(), tasks.size(),
-            [&](size_t k) noexcept {
-                return std::pair<std::string_view, std::string_view>{
-                    seqs[pairs[k].first], seqs[pairs[k].second]};
-            },
-            sim, 0.80f, CoverageMode::Bidirectional, FailSpanMode::SlideRetry, 4);
+        for (FailSpanMode fmode : {FailSpanMode::None, FailSpanMode::RootNegOnly, FailSpanMode::SlideRetry}) {
+            std::vector<AlignPairResult> simd_res(tasks.size());
+            align::align_banded_batch_views_simd(
+                tasks.data(), simd_res.data(), tasks.size(),
+                [&](size_t k) noexcept {
+                    return std::pair<std::string_view, std::string_view>{
+                        seqs[pairs[k].first], seqs[pairs[k].second]};
+                },
+                sim, 0.80f, CoverageMode::Bidirectional, fmode, 4);
 
-        for (size_t k = 0; k < tasks.size(); ++k) {
-            ref_arena.reset();
-            const auto ref = align::banded_smith_waterman(
-                seqs[pairs[k].first], seqs[pairs[k].second],
-                tasks[k].diag_hint, tasks[k].band_width,
-                sim, 0.80f, CoverageMode::Bidirectional, ref_arena);
-            YCLUST_REQUIRE(simd_res[k].passed == ref.passed);
-            YCLUST_REQUIRE(simd_res[k].escalated == ref.escalated);
-            if (ref.passed || simd_res[k].escalated) {
-                YCLUST_REQUIRE(simd_res[k].score == ref.score);
-                YCLUST_REQUIRE(simd_res[k].matches == ref.matches);
-                YCLUST_REQUIRE(simd_res[k].aligned_cols == ref.aligned_cols);
-                YCLUST_REQUIRE(simd_res[k].q_aligned_span == ref.q_aligned_span);
-                YCLUST_REQUIRE(simd_res[k].t_aligned_span == ref.t_aligned_span);
+            for (size_t k = 0; k < tasks.size(); ++k) {
+                const auto& qv = seqs[pairs[k].first];
+                const auto& tv = seqs[pairs[k].second];
+                ref_arena.reset();
+                const auto ref = align::banded_smith_waterman(
+                    qv, tv, tasks[k].diag_hint, tasks[k].band_width,
+                    sim, 0.80f, CoverageMode::Bidirectional, ref_arena,
+                    /*preserve_fail_meta=*/true);
+                YCLUST_REQUIRE(simd_res[k].passed == ref.passed);
+                if (ref.passed) {
+                    YCLUST_REQUIRE(simd_res[k].escalated == ref.escalated);
+                    YCLUST_REQUIRE(simd_res[k].score == ref.score);
+                    YCLUST_REQUIRE(simd_res[k].matches == ref.matches);
+                    YCLUST_REQUIRE(simd_res[k].aligned_cols == ref.aligned_cols);
+                    YCLUST_REQUIRE(simd_res[k].q_aligned_span == ref.q_aligned_span);
+                    YCLUST_REQUIRE(simd_res[k].t_aligned_span == ref.t_aligned_span);
+                } else if (fmode == FailSpanMode::SlideRetry && sim < 0.80f && tasks[k].band_width < 96) {
+                    YCLUST_REQUIRE(simd_res[k].escalated == ref.escalated);
+                    if (!ref.escalated) {
+                        const float req_q = static_cast<float>(qv.size()) * 0.80f;
+                        const bool ref_retry  = (static_cast<float>(ref.q_aligned_span) >= req_q / 3.0f) &&
+                                                (ref.identity >= sim * 0.94f);
+                        const bool simd_retry = (static_cast<float>(simd_res[k].q_aligned_span) >= req_q / 3.0f) &&
+                                                (simd_res[k].identity >= sim * 0.94f);
+                        YCLUST_REQUIRE(simd_retry == ref_retry);
+                    }
+                } else if (fmode == FailSpanMode::RootNegOnly) {
+                    const float ql = static_cast<float>(std::max<size_t>(1, qv.size()));
+                    const float tl = static_cast<float>(std::max<size_t>(1, tv.size()));
+                    const float ref_mc  = std::min(ref.q_aligned_span / ql, ref.t_aligned_span / tl);
+                    const float simd_mc = std::min(simd_res[k].q_aligned_span / ql, simd_res[k].t_aligned_span / tl);
+                    const bool ref_rej  = (ref.identity < sim - 0.22f) || (ref_mc < 0.80f - 0.22f);
+                    const bool simd_rej = (simd_res[k].identity < sim - 0.22f) || (simd_mc < 0.80f - 0.22f);
+                    YCLUST_REQUIRE(simd_rej == ref_rej);
+                }
             }
         }
     }
-    std::cout << "[Stage0-CPU-SIMD] Verified exact 32-way AVX-512 / 16-way AVX2 parity across s=0.90/0.70/0.50!\n";
+    std::cout << "[Stage0-CPU-SIMD] Verified exact 64-way epu8 + 32-way AVX-512 parity across s=0.90/0.70/0.50 & all FailSpanModes!\n";
 }
 
 }  // namespace

@@ -7,6 +7,7 @@
 #include <omp.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 
@@ -1056,7 +1057,7 @@ void LocalGreedyClusterer::reorder_by_centrality(
             (w & 0xFFFu) | (((w >> 16) & 0xFu) << 12) | (((w >> 24) & 0xFFu) << 16));
     };
 
-    if (nthreads > 1 && count >= 4096) {
+    if (nthreads > 1 && count >= 1024) {
         #pragma omp parallel for schedule(static) num_threads(nthreads)
         for (size_t i = 0; i < count; ++i) {
             const std::string_view seq = views[i];
@@ -1167,7 +1168,7 @@ void LocalGreedyClusterer::reorder_by_centrality(
         return CentralityItem{key, static_cast<uint32_t>(i), 0};
     };
 
-    if (nthreads > 1 && count >= 4096) {
+    if (nthreads > 1 && count >= 1024) {
         #pragma omp parallel for schedule(static) num_threads(nthreads)
         for (size_t i = 0; i < count; ++i) ranked[i] = compute_item(i);
         ips2ra::parallel::sort(
@@ -1230,7 +1231,7 @@ void LocalGreedyClusterer::prepare_basin_graph(
 
     // 1. Sort strictly by descending sequence length (tie-broken by ascending SeqId)
     state.ids.resize(count);
-    if (nthreads > 1 && count >= 4096) {
+    if (nthreads > 1 && count >= 1024) {
         struct LenIdKey {
             uint64_t sort_key;
             LocalSeqId id;
@@ -1266,7 +1267,7 @@ void LocalGreedyClusterer::prepare_basin_graph(
     state.views = state.arena.allocate<std::string_view>(count);
     provider_.fetch_into_arena(
         state.ids.data(), count, state.arena, state.views, ws.aastore_id_scratch,
-        /*input_sorted=*/false, (nthreads > 1 && count >= 4096) ? static_cast<size_t>(nthreads) : size_t{1});
+        /*input_sorted=*/false, (nthreads > 1 && count >= 1024) ? static_cast<size_t>(nthreads) : size_t{1});
 
     reorder_by_centrality(state.ids.data(), state.views, count, nthreads, ws);
 
@@ -2070,6 +2071,9 @@ GreedyClusterStats LocalGreedyClusterer::begin_basin_set_cover_collect_residual(
         GreedyClusterStats rst{};
         if (count >= 16384 && rep_slots.size() >= 512 && nthreads > 1) {
             rst = cluster_group_parallel(r_ids.data(), r_ids.size(), threads, ws, r_assign);
+        } else if (rep_slots.size() >= 64 && !profile_.fast_mode) {
+            cluster_macro_group_exact_simd(
+                r_ids.data(), r_views.data(), r_ids.size(), threads, ws, rst, r_assign);
         } else {
             cluster_macro_group(r_ids.data(), r_views.data(), r_ids.size(), ws, rst, r_assign);
         }
@@ -2087,9 +2091,11 @@ GreedyClusterStats LocalGreedyClusterer::begin_basin_set_cover_collect_residual(
                 member_head[r] = u;
             }
 
-            size_t added_ungapped = 0;
-            size_t added_extra_dp = 0;
-            ws.arena.reset();
+            struct DemotedPair {
+                uint32_t u;
+                uint32_t keep_r;
+            };
+            std::vector<DemotedPair> demoted_pairs;
             for (const auto& [mem_id, tgt_rep_id] : r_assign) {
                 if (mem_id == tgt_rep_id) continue;
                 const uint32_t demoted_r = slot_lookup.find(mem_id);
@@ -2100,34 +2106,94 @@ GreedyClusterStats LocalGreedyClusterer::begin_basin_set_cover_collect_residual(
                     const uint32_t lu = static_cast<uint32_t>(state.views[u].size());
                     const uint32_t lk = static_cast<uint32_t>(state.views[keep_r].size());
                     if (!pass_length_gate(lu, lk, profile_.coverage, profile_.cov_mode)) continue;
+                    demoted_pairs.push_back(DemotedPair{u, keep_r});
+                }
+            }
 
-                    const size_t cp = ws.arena.checkpoint();
-                    const int32_t diag = align::estimate_best_diagonal(
-                        state.views[u], state.views[keep_r], ws.arena, profile_.alphabet_lut);
-                    const auto de = align::evaluate_anchor_diagonal(
-                        state.views[u], state.views[keep_r], diag, profile_);
-                    if (de.decision == align::DiagDecision::AcceptUngapped) {
-                        ws.arena.rewind(cp);
-                        state.slot_edges.push_back(VerifiedEdge{
-                            u, keep_r, pack_identity_q15(de.ungapped_identity), 0});
-                        ++added_ungapped;
-                    } else if (profile_.fast_mode) {
-                        const auto fs = align::evaluate_fast_single_shift_splice(
-                            state.views[u], state.views[keep_r], diag, profile_, ws.arena);
-                        ws.arena.rewind(cp);
-                        if (fs.passed) {
-                            state.slot_edges.push_back(VerifiedEdge{
-                                u, keep_r, pack_identity_q15(fs.identity), 0});
-                            ++added_ungapped;
+            size_t added_ungapped = 0;
+            size_t added_extra_dp = 0;
+            if (!demoted_pairs.empty()) {
+                if (nthreads > 1 && !omp_in_parallel() && demoted_pairs.size() >= 128) {
+                    struct DemotedEval {
+                        uint8_t kind = 0;  // 0 = none, 1 = ungapped_edge, 2 = need_dp
+                        uint16_t id_q15 = 0;
+                        int16_t diag16 = 0;
+                    };
+                    std::vector<DemotedEval> evals(demoted_pairs.size());
+                    #pragma omp parallel num_threads(nthreads)
+                    {
+                        ScratchArena local_arena(128ULL * 1024);
+                        #pragma omp for schedule(dynamic, 16)
+                        for (size_t idx = 0; idx < demoted_pairs.size(); ++idx) {
+                            const uint32_t u = demoted_pairs[idx].u;
+                            const uint32_t keep_r = demoted_pairs[idx].keep_r;
+                            local_arena.reset();
+                            const int32_t diag = align::estimate_best_diagonal(
+                                state.views[u], state.views[keep_r], local_arena, profile_.alphabet_lut);
+                            const auto de = align::evaluate_anchor_diagonal(
+                                state.views[u], state.views[keep_r], diag, profile_);
+                            if (de.decision == align::DiagDecision::AcceptUngapped) {
+                                evals[idx] = DemotedEval{1, pack_identity_q15(de.ungapped_identity), 0};
+                            } else if (profile_.fast_mode) {
+                                const auto fs = align::evaluate_fast_single_shift_splice(
+                                    state.views[u], state.views[keep_r], diag, profile_, local_arena);
+                                if (fs.passed) {
+                                    evals[idx] = DemotedEval{1, pack_identity_q15(fs.identity), 0};
+                                }
+                            } else {
+                                evals[idx] = DemotedEval{
+                                    2, 0, static_cast<int16_t>(std::clamp(diag, -32767, 32767))};
+                            }
                         }
-                    } else {
-                        ws.arena.rewind(cp);
-                        out_extra_tasks.push_back(AlignPairTask{
-                            state.ids[u], state.ids[keep_r],
-                            static_cast<int16_t>(std::clamp(diag, -32767, 32767)),
-                            profile_.band_width});
-                        out_extra_refs.push_back(BasinGraphPendingRef{basin_wave_idx, u, keep_r});
-                        ++added_extra_dp;
+                    }
+                    for (size_t idx = 0; idx < demoted_pairs.size(); ++idx) {
+                        const auto& ev = evals[idx];
+                        if (ev.kind == 1) {
+                            state.slot_edges.push_back(VerifiedEdge{
+                                demoted_pairs[idx].u, demoted_pairs[idx].keep_r, ev.id_q15, 0});
+                            ++added_ungapped;
+                        } else if (ev.kind == 2) {
+                            const uint32_t u = demoted_pairs[idx].u;
+                            const uint32_t keep_r = demoted_pairs[idx].keep_r;
+                            out_extra_tasks.push_back(AlignPairTask{
+                                state.ids[u], state.ids[keep_r], ev.diag16, profile_.band_width});
+                            out_extra_refs.push_back(BasinGraphPendingRef{basin_wave_idx, u, keep_r});
+                            ++added_extra_dp;
+                        }
+                    }
+                } else {
+                    ws.arena.reset();
+                    for (const auto& dp : demoted_pairs) {
+                        const uint32_t u = dp.u;
+                        const uint32_t keep_r = dp.keep_r;
+                        const size_t cp = ws.arena.checkpoint();
+                        const int32_t diag = align::estimate_best_diagonal(
+                            state.views[u], state.views[keep_r], ws.arena, profile_.alphabet_lut);
+                        const auto de = align::evaluate_anchor_diagonal(
+                            state.views[u], state.views[keep_r], diag, profile_);
+                        if (de.decision == align::DiagDecision::AcceptUngapped) {
+                            ws.arena.rewind(cp);
+                            state.slot_edges.push_back(VerifiedEdge{
+                                u, keep_r, pack_identity_q15(de.ungapped_identity), 0});
+                            ++added_ungapped;
+                        } else if (profile_.fast_mode) {
+                            const auto fs = align::evaluate_fast_single_shift_splice(
+                                state.views[u], state.views[keep_r], diag, profile_, ws.arena);
+                            ws.arena.rewind(cp);
+                            if (fs.passed) {
+                                state.slot_edges.push_back(VerifiedEdge{
+                                    u, keep_r, pack_identity_q15(fs.identity), 0});
+                                ++added_ungapped;
+                            }
+                        } else {
+                            ws.arena.rewind(cp);
+                            out_extra_tasks.push_back(AlignPairTask{
+                                state.ids[u], state.ids[keep_r],
+                                static_cast<int16_t>(std::clamp(diag, -32767, 32767)),
+                                profile_.band_width});
+                            out_extra_refs.push_back(BasinGraphPendingRef{basin_wave_idx, u, keep_r});
+                            ++added_extra_dp;
+                        }
                     }
                 }
             }
@@ -2893,6 +2959,12 @@ GreedyClusterStats LocalGreedyClusterer::cluster_group_parallel(
         reorder_by_centrality(ws.sorted_ids.data(), views, count, nthreads, ws);
     }
 
+    if (!profile_.fast_mode) {
+        cluster_predecoded_simd_tiled(
+            ws.sorted_ids.data(), views, count, threads, ws, st, out_assignments, progress);
+        return st;
+    }
+
     ws.sig_lo.resize(count);
     ws.sig_hi.resize(count);
     #pragma omp parallel for schedule(static) num_threads(nthreads)
@@ -3515,6 +3587,1325 @@ GreedyClusterStats LocalGreedyClusterer::cluster_group_parallel(
         out_assignments.emplace_back(ws.sorted_ids[i], ws.sorted_ids[assigned_slot[i]]);
     }
     return st;
+}
+
+void LocalGreedyClusterer::cluster_predecoded_simd_tiled(
+    const LocalSeqId* ordered_ids,
+    const std::string_view* views,
+    size_t count,
+    size_t threads,
+    GreedyClusterWorkspace& ws,
+    GreedyClusterStats& st,
+    std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments,
+    ProgressBar* progress) const {
+    st.groups_clustered = 1;
+    st.sequences_clustered = count;
+    st.output_clusters = 0;
+    st.banded_alignments = 0;
+    if (count == 0) return;
+
+    const int nthreads = (!omp_in_parallel() && threads > 1) ? static_cast<int>(threads) : 1;
+
+    ws.sig_lo.resize(count);
+    ws.sig_hi.resize(count);
+    if (nthreads > 1 && count >= 512) {
+        #pragma omp parallel for schedule(static) num_threads(nthreads)
+        for (size_t i = 0; i < count; ++i) {
+            compute_sig128(views[i], profile_.alphabet_lut, ws.sig_lo[i], ws.sig_hi[i]);
+        }
+    } else {
+        for (size_t i = 0; i < count; ++i) {
+            compute_sig128(views[i], profile_.alphabet_lut, ws.sig_lo[i], ws.sig_hi[i]);
+        }
+    }
+
+    size_t total_est_kmers = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const size_t L = views[i].size();
+        if (L > 4096) total_est_kmers += L / 4;
+        else if (L > 1024) total_est_kmers += L / 2;
+        else total_est_kmers += L;
+    }
+    const size_t init_target = std::min<size_t>(
+        1ULL << 24,
+        std::max<size_t>(4096, (profile_.similarity < 0.75f) ? (total_est_kmers * 2) : (total_est_kmers / 2)));
+    size_t tab_cap = 4096;
+    while (tab_cap < init_target) tab_cap <<= 1;
+    size_t tab_mask = tab_cap - 1;
+
+    if (ws.index_table.size() < tab_cap) {
+        ws.index_table.assign(tab_cap, GreedyClusterWorkspace::HashBucket{});
+    } else if (nthreads > 1 && ws.dirty_slots.size() >= 16384) {
+        #pragma omp parallel for schedule(static) num_threads(nthreads)
+        for (size_t k = 0; k < ws.dirty_slots.size(); ++k) {
+            ws.index_table[ws.dirty_slots[k]] = GreedyClusterWorkspace::HashBucket{};
+        }
+    } else {
+        for (uint32_t slot : ws.dirty_slots) {
+            ws.index_table[slot] = GreedyClusterWorkspace::HashBucket{};
+        }
+    }
+    ws.dirty_slots.clear();
+    ws.posting_nodes.clear();
+    ws.rep_indices.clear();
+    ws.rep_member_counts.assign(count, 0);
+    ws.rep_tier.assign(count, 0);
+
+    constexpr uint32_t kHubPromoteMembers  = 4;
+    constexpr uint32_t kMegaPromoteMembers = 64;
+    constexpr int kMaxMegaSteps   = 512;
+    constexpr int kMaxHubSteps    = 128;
+    constexpr int kMaxRecentSteps = 64;
+
+    const bool use_spaced6 = (profile_.alphabet_size <= 16);
+    const uint8_t index_span = use_spaced6 ? 8 : 5;
+    const uint8_t bits_per_aa = use_spaced6 ? 4 : 5;
+    const uint64_t win_mask = (1ULL << (index_span * bits_per_aa)) - 1ULL;
+    const int32_t colinear_tol = std::max<int32_t>(16, profile_.band_width);
+    const uint8_t* lut = profile_.alphabet_lut;
+    const float min_sig_ratio = (profile_.similarity >= 0.85f) ? 0.45f : 0.20f;
+    const bool is_set_cover = (profile_.cluster_mode == ClusterMode::SetCover &&
+                               profile_.cov_mode != CoverageMode::TargetShort);
+
+    auto extract_index_key = [&](uint64_t w) noexcept -> uint32_t {
+        if (!use_spaced6) return static_cast<uint32_t>(w);
+        return static_cast<uint32_t>(
+            (w & 0xFFFu) | (((w >> 16) & 0xFu) << 12) | (((w >> 24) & 0xFFu) << 16));
+    };
+    auto pass_window_complexity = [&](uint64_t w) noexcept -> bool {
+        if (!use_spaced6) return true;
+        uint32_t m = 0;
+        for (int s = 0; s < 8; ++s) m |= (1u << ((w >> (s * 4)) & 0xFu));
+        return __builtin_popcount(m) >= 4;
+    };
+    auto kmer_sample_bits = [](uint32_t win) noexcept -> uint32_t {
+        return static_cast<uint32_t>((static_cast<uint64_t>(win) * 0x9E3779B97F4A7C15ULL) >> 62);
+    };
+
+    auto rehash_double = [&]() {
+        std::vector<GreedyClusterWorkspace::HashBucket> saved;
+        saved.reserve(ws.dirty_slots.size());
+        for (uint32_t slot : ws.dirty_slots) {
+            saved.push_back(ws.index_table[slot]);
+            ws.index_table[slot] = GreedyClusterWorkspace::HashBucket{};
+        }
+        ws.dirty_slots.clear();
+        tab_cap <<= 1;
+        tab_mask = tab_cap - 1;
+        if (ws.index_table.size() < tab_cap) {
+            ws.index_table.resize(tab_cap, GreedyClusterWorkspace::HashBucket{});
+        }
+        for (const auto& entry : saved) {
+            size_t rh = ((static_cast<uint64_t>(entry.kmer_key) * 11400714819323198485ULL) >> 32) & tab_mask;
+            while (ws.index_table[rh].kmer_key != UINT32_MAX) rh = (rh + 1) & tab_mask;
+            ws.index_table[rh] = entry;
+            ws.dirty_slots.push_back(static_cast<uint32_t>(rh));
+        }
+    };
+
+    auto insert_into_tier = [&](uint32_t rep_slot_idx, std::string_view seq, uint8_t tier) {
+        const uint8_t eff_tier = enable_hub_tiers_ ? tier : 0;
+        ws.rep_tier[rep_slot_idx] = eff_tier;
+        const uint16_t rep_stride = (seq.size() > 4096) ? 4u : ((seq.size() > 1024) ? 2u : 1u);
+        const uint32_t sample_mask = rep_stride - 1u;
+        uint64_t raw_win = 0;
+        uint32_t run = 0;
+        for (size_t p = 0; p < seq.size(); ++p) {
+            const uint8_t c = lut[static_cast<unsigned char>(seq[p])];
+            if (c == kInvalidResidue) { run = 0; raw_win = 0; continue; }
+            raw_win = ((raw_win << bits_per_aa) | c) & win_mask;
+            if (++run >= index_span) {
+                if (!pass_window_complexity(raw_win)) continue;
+                const uint32_t win = extract_index_key(raw_win);
+                if ((kmer_sample_bits(win) & sample_mask) != 0) continue;
+                const size_t start_pos = p + 1 - index_span;
+
+                size_t h = ((static_cast<uint64_t>(win) * 11400714819323198485ULL) >> 32) & tab_mask;
+                while (ws.index_table[h].kmer_key != UINT32_MAX && ws.index_table[h].kmer_key != win) {
+                    h = (h + 1) & tab_mask;
+                }
+                if (ws.index_table[h].kmer_key == UINT32_MAX) {
+                    if ((ws.dirty_slots.size() + 1) * 2 >= tab_cap) {
+                        rehash_double();
+                        h = ((static_cast<uint64_t>(win) * 11400714819323198485ULL) >> 32) & tab_mask;
+                        while (ws.index_table[h].kmer_key != UINT32_MAX) h = (h + 1) & tab_mask;
+                    }
+                    ws.index_table[h].kmer_key = win;
+                    ws.dirty_slots.push_back(static_cast<uint32_t>(h));
+                }
+                auto& bkt = ws.index_table[h];
+                uint32_t& head_ref = (eff_tier == 2) ? bkt.mega_head
+                                                     : ((eff_tier == 1) ? bkt.hub_head : bkt.recent_head);
+                if (head_ref != UINT32_MAX && ws.posting_nodes[head_ref].rep_idx == rep_slot_idx) continue;
+                const uint32_t node_id = static_cast<uint32_t>(ws.posting_nodes.size());
+                ws.posting_nodes.push_back(GreedyClusterWorkspace::PostingNode{
+                    rep_slot_idx,
+                    static_cast<uint16_t>(std::min<size_t>(65534, start_pos)),
+                    rep_stride,
+                    head_ref});
+                head_ref = node_id;
+            }
+        }
+    };
+
+    auto match_pair_direct = [&](uint32_t qi, uint32_t r_slot, ScratchArena& arena, uint64_t& dp_cnt) -> bool {
+        const std::string_view seq_i = views[qi];
+        const std::string_view seq_r = views[r_slot];
+        if (!pass_length_gate(static_cast<uint32_t>(seq_i.size()),
+                              static_cast<uint32_t>(seq_r.size()),
+                              profile_.coverage, profile_.cov_mode)) {
+            return false;
+        }
+        const int bits_i = __builtin_popcountll(ws.sig_lo[qi]) + __builtin_popcountll(ws.sig_hi[qi]);
+        const int bits_r = __builtin_popcountll(ws.sig_lo[r_slot]) + __builtin_popcountll(ws.sig_hi[r_slot]);
+        const int min_bits = std::min(bits_i, bits_r);
+        if (min_bits >= 8) {
+            const int inter = __builtin_popcountll(ws.sig_lo[qi] & ws.sig_lo[r_slot]) +
+                              __builtin_popcountll(ws.sig_hi[qi] & ws.sig_hi[r_slot]);
+            if (static_cast<float>(inter) < min_sig_ratio * static_cast<float>(min_bits)) return false;
+        }
+        const size_t cp = arena.checkpoint();
+        const int32_t diag = align::estimate_best_diagonal(seq_i, seq_r, arena, lut);
+        const auto de = align::evaluate_anchor_diagonal(seq_i, seq_r, diag, profile_);
+        if (de.decision == align::DiagDecision::AcceptUngapped) {
+            arena.rewind(cp);
+            return true;
+        }
+        if (de.decision == align::DiagDecision::NeedBandedDp) {
+            const auto sw = eval_gapped_or_fast(seq_i, seq_r, diag, profile_, arena, dp_cnt);
+            arena.rewind(cp);
+            return sw.passed;
+        }
+        arena.rewind(cp);
+        return false;
+    };
+
+    if (ws.par_threads.size() < static_cast<size_t>(nthreads)) {
+        ws.par_threads.resize(static_cast<size_t>(nthreads));
+    }
+    if (nthreads > 1) {
+        #pragma omp parallel num_threads(nthreads)
+        {
+            ws.par_threads[static_cast<size_t>(omp_get_thread_num())].ensure_size(count);
+        }
+    } else {
+        ws.par_threads[0].ensure_size(count);
+    }
+
+    struct TileDpRef {
+        uint32_t local_k;
+        uint32_t cand_id;
+    };
+
+    std::vector<uint32_t> assigned_slot(count, UINT32_MAX);
+    std::vector<uint32_t> survivors;
+    survivors.reserve(512);
+    std::vector<uint32_t> first_intra_hit;
+    std::vector<uint8_t> intra_is_rep;
+    ScratchArena fallback_arena(256ULL * 1024);
+    ScratchArena simd_arena((nthreads == 1) ? (256ULL * 1024) : 0);
+
+    constexpr size_t kSurvTabSize = 8192;
+    struct SurvNode {
+        uint16_t sj;
+        uint16_t pos16;
+        uint32_t kmer_key;
+        uint32_t next;
+    };
+    std::vector<uint32_t> surv_head(kSurvTabSize, UINT32_MAX);
+    std::vector<uint32_t> surv_dirty;
+    surv_dirty.reserve(kSurvTabSize);
+    std::vector<SurvNode> surv_nodes;
+    surv_nodes.reserve(32768);
+
+    const size_t tile_size = (nthreads == 1) ? 128 : ((count >= 16384) ? 512 : 256);
+    std::vector<uint32_t> tile_ungapped_fb(tile_size, UINT32_MAX);
+    std::vector<uint8_t> tile_dp_settled(tile_size, 0);
+    std::vector<std::vector<AlignPairTask>> th_tasks(static_cast<size_t>(nthreads));
+    std::vector<std::vector<TileDpRef>> th_refs(static_cast<size_t>(nthreads));
+    std::vector<AlignPairTask> flat_tasks;
+    std::vector<TileDpRef> flat_refs;
+    std::vector<AlignPairResult> flat_res;
+
+    uint64_t total_dp = 0;
+
+    for (size_t b_start = 0; b_start < count; b_start += tile_size) {
+        const size_t b_end = std::min<size_t>(count, b_start + tile_size);
+        const size_t tile_n = b_end - b_start;
+
+        // Phase 1: Query `b_start..b_end-1` against existing 3-tier index + 32-lane AVX-512 batch DP
+        if (!ws.rep_indices.empty()) {
+            std::fill(tile_ungapped_fb.begin(), tile_ungapped_fb.begin() + static_cast<ptrdiff_t>(tile_n), UINT32_MAX);
+            for (int t = 0; t < nthreads; ++t) {
+                th_tasks[static_cast<size_t>(t)].clear();
+                th_refs[static_cast<size_t>(t)].clear();
+            }
+
+            auto scan_tile_item = [&](size_t k, int tid) {
+                auto& tw = ws.par_threads[static_cast<size_t>(tid)];
+                auto& out_t = th_tasks[static_cast<size_t>(tid)];
+                auto& out_r = th_refs[static_cast<size_t>(tid)];
+                const size_t i = b_start + k;
+                const std::string_view seq_i = views[i];
+                const uint32_t len_i = static_cast<uint32_t>(seq_i.size());
+                if (len_i < index_span) return;
+
+                tw.touched.clear();
+                const uint16_t q_stride = (len_i > 4096) ? 4u : ((len_i > 2048) ? 2u : 1u);
+                const uint32_t q_sample_mask = q_stride - 1u;
+                uint64_t raw_win = 0;
+                uint32_t run = 0;
+
+                auto accumulate_tier_list = [&](uint32_t head_idx,
+                                                uint8_t expected_tier,
+                                                int max_steps,
+                                                int32_t q_pos) {
+                    uint32_t node_idx = head_idx;
+                    int steps = 0;
+                    while (node_idx != UINT32_MAX && steps < max_steps) {
+                        const auto& nd = ws.posting_nodes[node_idx];
+                        const uint32_t r_slot = nd.rep_idx;
+                        if (ws.rep_tier[r_slot] != expected_tier) {
+                            node_idx = nd.next;
+                            continue;
+                        }
+                        const uint32_t len_r = static_cast<uint32_t>(views[r_slot].size());
+                        if (!pass_length_gate(len_i, len_r, profile_.coverage, profile_.cov_mode)) {
+                            if (!is_set_cover && profile_.cov_mode != CoverageMode::TargetShort) {
+                                if (expected_tier == 0 ||
+                                    !pass_length_gate(
+                                        len_i,
+                                        static_cast<uint32_t>(static_cast<float>(len_r) * profile_.coverage),
+                                        profile_.coverage, profile_.cov_mode)) {
+                                    break;
+                                }
+                            }
+                            node_idx = nd.next;
+                            continue;
+                        }
+                        const uint16_t eff_w = std::max<uint16_t>(nd.weight, q_stride);
+                        const int32_t d = q_pos - static_cast<int32_t>(nd.pos16);
+                        if (tw.hit_counts[r_slot] == 0) {
+                            tw.touched.push_back(r_slot);
+                            tw.anchor_diag[r_slot] = d;
+                            tw.diag_votes[r_slot] = 1;
+                            tw.hit_counts[r_slot] = eff_w;
+                        } else if (std::abs(d - tw.anchor_diag[r_slot]) <= colinear_tol) {
+                            if (tw.diag_votes[r_slot] < 65535) ++tw.diag_votes[r_slot];
+                            tw.hit_counts[r_slot] = static_cast<uint16_t>(
+                                std::min<uint32_t>(65535u, static_cast<uint32_t>(tw.hit_counts[r_slot]) + eff_w));
+                        } else if (tw.diag_votes[r_slot] <= 1) {
+                            tw.anchor_diag[r_slot] = d;
+                            tw.diag_votes[r_slot] = 1;
+                        } else {
+                            --tw.diag_votes[r_slot];
+                        }
+                        node_idx = nd.next;
+                        ++steps;
+                    }
+                };
+
+                for (size_t p = 0; p < seq_i.size(); ++p) {
+                    const uint8_t c = lut[static_cast<unsigned char>(seq_i[p])];
+                    if (c == kInvalidResidue) { run = 0; raw_win = 0; continue; }
+                    raw_win = ((raw_win << bits_per_aa) | c) & win_mask;
+                    if (++run >= index_span) {
+                        if (!pass_window_complexity(raw_win)) continue;
+                        const uint32_t win = extract_index_key(raw_win);
+                        if ((kmer_sample_bits(win) & q_sample_mask) != 0) continue;
+                        const int32_t q_pos = static_cast<int32_t>(p + 1 - index_span);
+
+                        size_t h = ((static_cast<uint64_t>(win) * 11400714819323198485ULL) >> 32) & tab_mask;
+                        while (ws.index_table[h].kmer_key != UINT32_MAX) {
+                            if (ws.index_table[h].kmer_key == win) {
+                                const auto& bkt = ws.index_table[h];
+                                if (enable_hub_tiers_) {
+                                    accumulate_tier_list(bkt.mega_head, 2, kMaxMegaSteps, q_pos);
+                                    accumulate_tier_list(bkt.hub_head, 1, kMaxHubSteps, q_pos);
+                                }
+                                accumulate_tier_list(
+                                    bkt.recent_head, 0, enable_hub_tiers_ ? kMaxRecentSteps : 96, q_pos);
+                                break;
+                            }
+                            h = (h + 1) & tab_mask;
+                        }
+                    }
+                }
+
+                const uint16_t min_hits = (profile_.similarity >= 0.85f)
+                                              ? static_cast<uint16_t>(std::clamp<int>(static_cast<int>(len_i) / 35, 1, 16))
+                                              : uint16_t{2};
+                tw.cands.clear();
+                for (uint32_t r_slot : tw.touched) {
+                    const uint16_t hits = tw.hit_counts[r_slot];
+                    tw.hit_counts[r_slot] = 0;
+                    tw.diag_votes[r_slot] = 0;
+                    if (hits >= min_hits) {
+                        tw.cands.push_back(GreedyClusterWorkspace::CandHit{
+                            r_slot, hits, static_cast<int16_t>(std::clamp(tw.anchor_diag[r_slot], -32767, 32767))});
+                    }
+                }
+                if (tw.cands.empty()) return;
+
+                constexpr size_t kMaxCands = 8;
+                if (tw.cands.size() > kMaxCands) {
+                    std::partial_sort(tw.cands.begin(), tw.cands.begin() + kMaxCands, tw.cands.end(),
+                                      [](const GreedyClusterWorkspace::CandHit& a,
+                                         const GreedyClusterWorkspace::CandHit& b) {
+                                          return (a.hits != b.hits) ? (a.hits > b.hits) : (a.rep_idx < b.rep_idx);
+                                      });
+                    tw.cands.resize(kMaxCands);
+                } else {
+                    std::sort(tw.cands.begin(), tw.cands.end(),
+                              [](const GreedyClusterWorkspace::CandHit& a,
+                                 const GreedyClusterWorkspace::CandHit& b) {
+                                  return (a.hits != b.hits) ? (a.hits > b.hits) : (a.rep_idx < b.rep_idx);
+                              });
+                }
+                const uint32_t best_hits = tw.cands[0].hits;
+                auto is_strong_cand = [&](const GreedyClusterWorkspace::CandHit& c) noexcept -> bool {
+                    return (static_cast<uint32_t>(c.hits) * 4u >= best_hits * 3u) ||
+                           (ws.rep_tier[c.rep_idx] == 2 && static_cast<uint32_t>(c.hits) * 2u >= best_hits);
+                };
+                std::sort(tw.cands.begin(), tw.cands.end(),
+                          [&](const GreedyClusterWorkspace::CandHit& a,
+                             const GreedyClusterWorkspace::CandHit& b) {
+                              const bool sa = is_strong_cand(a);
+                              const bool sb = is_strong_cand(b);
+                              if (sa != sb) return sa;
+                              if (sa) return a.rep_idx < b.rep_idx;
+                              return (a.hits != b.hits) ? (a.hits > b.hits) : (a.rep_idx < b.rep_idx);
+                          });
+
+                for (const auto& ch : tw.cands) {
+                    const uint32_t r_slot = ch.rep_idx;
+                    const std::string_view seq_r = views[r_slot];
+                    const int32_t diag = ch.diag_sum_last;
+                    const auto de = align::evaluate_anchor_diagonal(seq_i, seq_r, diag, profile_);
+                    if (de.decision == align::DiagDecision::AcceptUngapped) {
+                        tile_ungapped_fb[k] = r_slot;
+                        break;
+                    }
+                    if (de.decision == align::DiagDecision::Reject &&
+                        ch.hits < std::max<uint32_t>(5u, len_i / 100u)) {
+                        continue;
+                    }
+                    out_t.push_back(AlignPairTask{
+                        static_cast<LocalSeqId>(i), r_slot, ch.diag_sum_last, profile_.band_width});
+                    out_r.push_back(TileDpRef{static_cast<uint32_t>(k), r_slot});
+                }
+            };
+
+            if (nthreads > 1) {
+                #pragma omp parallel num_threads(nthreads)
+                {
+                    const int tid = omp_get_thread_num();
+                    #pragma omp for schedule(dynamic, 4)
+                    for (size_t k = 0; k < tile_n; ++k) {
+                        scan_tile_item(k, tid);
+                    }
+                }
+            } else {
+                for (size_t k = 0; k < tile_n; ++k) {
+                    scan_tile_item(k, 0);
+                }
+            }
+
+            for (size_t k = 0; k < tile_n; ++k) {
+                assigned_slot[b_start + k] = tile_ungapped_fb[k];
+            }
+
+            size_t phase1_dp = 0;
+            for (int t = 0; t < nthreads; ++t) phase1_dp += th_tasks[static_cast<size_t>(t)].size();
+            if (phase1_dp > 0) {
+                flat_tasks.clear();
+                flat_refs.clear();
+                flat_tasks.reserve(phase1_dp);
+                flat_refs.reserve(phase1_dp);
+                for (int t = 0; t < nthreads; ++t) {
+                    flat_tasks.insert(flat_tasks.end(), th_tasks[static_cast<size_t>(t)].begin(), th_tasks[static_cast<size_t>(t)].end());
+                    flat_refs.insert(flat_refs.end(), th_refs[static_cast<size_t>(t)].begin(), th_refs[static_cast<size_t>(t)].end());
+                }
+                total_dp += phase1_dp;
+                flat_res.resize(phase1_dp);
+                if (nthreads == 1) simd_arena.reset();
+                align::align_banded_batch_views_simd(
+                    flat_tasks.data(), flat_res.data(), phase1_dp,
+                    [&](size_t m) noexcept {
+                        return std::pair<std::string_view, std::string_view>{
+                            views[flat_tasks[m].query_id], views[flat_tasks[m].target_id]};
+                    },
+                    profile_.similarity, profile_.coverage, profile_.cov_mode, FailSpanMode::None,
+                    nthreads, (nthreads == 1) ? &simd_arena : nullptr);
+
+                std::fill(tile_dp_settled.begin(), tile_dp_settled.begin() + static_cast<ptrdiff_t>(tile_n), 0);
+                for (size_t m = 0; m < phase1_dp; ++m) {
+                    if (flat_res[m].passed) {
+                        const uint32_t lk = flat_refs[m].local_k;
+                        if (!tile_dp_settled[lk]) {
+                            tile_dp_settled[lk] = 1;
+                            assigned_slot[b_start + lk] = flat_refs[m].cand_id;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase 2: Collect intra-tile survivors and resolve pairwise coverage with 32-lane AVX-512
+        survivors.clear();
+        for (size_t i = b_start; i < b_end; ++i) {
+            const uint32_t r_slot = assigned_slot[i];
+            if (r_slot == UINT32_MAX) {
+                survivors.push_back(static_cast<uint32_t>(i));
+            } else {
+                const uint32_t mc = ++ws.rep_member_counts[r_slot];
+                if (enable_hub_tiers_) {
+                    if (mc >= kMegaPromoteMembers && ws.rep_tier[r_slot] < 2) {
+                        insert_into_tier(r_slot, views[r_slot], 2);
+                    } else if (mc >= kHubPromoteMembers && ws.rep_tier[r_slot] < 1) {
+                        insert_into_tier(r_slot, views[r_slot], 1);
+                    }
+                }
+            }
+        }
+        const size_t num_surv = survivors.size();
+        if (num_surv == 0) {
+            if (progress != nullptr) progress->add(tile_n);
+            continue;
+        }
+
+        first_intra_hit.assign(num_surv, UINT32_MAX);
+        intra_is_rep.assign(num_surv, 0);
+        if (tile_ungapped_fb.size() < num_surv) tile_ungapped_fb.resize(num_surv);
+        if (tile_dp_settled.size() < num_surv) tile_dp_settled.resize(num_surv);
+        std::fill(tile_ungapped_fb.begin(), tile_ungapped_fb.begin() + static_cast<ptrdiff_t>(num_surv), UINT32_MAX);
+
+        if (num_surv > 1 && num_surv <= 16) {
+            for (int t = 0; t < nthreads; ++t) {
+                th_tasks[static_cast<size_t>(t)].clear();
+                th_refs[static_cast<size_t>(t)].clear();
+            }
+            auto scan_small_surv = [&](size_t si, int tid) {
+                auto& tw = ws.par_threads[static_cast<size_t>(tid)];
+                auto& out_t = th_tasks[static_cast<size_t>(tid)];
+                auto& out_r = th_refs[static_cast<size_t>(tid)];
+                const uint32_t qi = survivors[si];
+                const std::string_view seq_i = views[qi];
+                const int bits_i = __builtin_popcountll(ws.sig_lo[qi]) + __builtin_popcountll(ws.sig_hi[qi]);
+
+                for (size_t sj = 0; sj < si; ++sj) {
+                    const uint32_t r_slot = survivors[sj];
+                    const std::string_view seq_r = views[r_slot];
+                    if (!pass_length_gate(static_cast<uint32_t>(seq_i.size()),
+                                          static_cast<uint32_t>(seq_r.size()),
+                                          profile_.coverage, profile_.cov_mode)) {
+                        continue;
+                    }
+                    const int bits_r = __builtin_popcountll(ws.sig_lo[r_slot]) + __builtin_popcountll(ws.sig_hi[r_slot]);
+                    const int min_bits = std::min(bits_i, bits_r);
+                    if (min_bits >= 8) {
+                        const int inter = __builtin_popcountll(ws.sig_lo[qi] & ws.sig_lo[r_slot]) +
+                                          __builtin_popcountll(ws.sig_hi[qi] & ws.sig_hi[r_slot]);
+                        if (static_cast<float>(inter) < min_sig_ratio * static_cast<float>(min_bits)) continue;
+                    }
+                    const size_t cp = tw.arena.checkpoint();
+                    const int32_t diag = align::estimate_best_diagonal(seq_i, seq_r, tw.arena, lut);
+                    tw.arena.rewind(cp);
+                    const auto de = align::evaluate_anchor_diagonal(seq_i, seq_r, diag, profile_);
+                    if (de.decision == align::DiagDecision::AcceptUngapped) {
+                        tile_ungapped_fb[si] = static_cast<uint32_t>(sj);
+                        break;
+                    }
+                    if (de.decision == align::DiagDecision::NeedBandedDp) {
+                        out_t.push_back(AlignPairTask{
+                            qi, r_slot, static_cast<int16_t>(std::clamp(diag, -32767, 32767)), profile_.band_width});
+                        out_r.push_back(TileDpRef{static_cast<uint32_t>(si), static_cast<uint32_t>(sj)});
+                    }
+                }
+            };
+            if (nthreads > 1) {
+                #pragma omp parallel num_threads(nthreads)
+                {
+                    const int tid = omp_get_thread_num();
+                    #pragma omp for schedule(dynamic, 1)
+                    for (size_t si = 1; si < num_surv; ++si) {
+                        scan_small_surv(si, tid);
+                    }
+                }
+            } else {
+                for (size_t si = 1; si < num_surv; ++si) {
+                    scan_small_surv(si, 0);
+                }
+            }
+        } else if (num_surv > 16) {
+            for (uint32_t sl : surv_dirty) surv_head[sl] = UINT32_MAX;
+            surv_dirty.clear();
+            surv_nodes.clear();
+
+            for (size_t rev = num_surv - 1; rev > 0; --rev) {
+                const uint16_t sj = static_cast<uint16_t>(rev - 1);
+                const std::string_view seq_s = views[survivors[sj]];
+                const uint32_t s_sample_mask = (seq_s.size() > 4096) ? 3u : ((seq_s.size() > 1024) ? 1u : 0u);
+                uint64_t raw_win = 0;
+                uint32_t run = 0;
+                for (size_t p = 0; p < seq_s.size(); ++p) {
+                    const uint8_t c = lut[static_cast<unsigned char>(seq_s[p])];
+                    if (c == kInvalidResidue) { run = 0; raw_win = 0; continue; }
+                    raw_win = ((raw_win << bits_per_aa) | c) & win_mask;
+                    if (++run >= index_span) {
+                        if (!pass_window_complexity(raw_win)) continue;
+                        const uint32_t win = extract_index_key(raw_win);
+                        if ((kmer_sample_bits(win) & s_sample_mask) != 0) continue;
+                        const size_t sp = p + 1 - index_span;
+                        const size_t h = ((static_cast<uint64_t>(win) * 11400714819323198485ULL) >> 32) &
+                                         (kSurvTabSize - 1);
+                        const uint32_t cur_h = surv_head[h];
+                        if (cur_h == UINT32_MAX) surv_dirty.push_back(static_cast<uint32_t>(h));
+                        if (cur_h != UINT32_MAX &&
+                            surv_nodes[cur_h].sj == sj &&
+                            surv_nodes[cur_h].kmer_key == win) {
+                            continue;
+                        }
+                        const uint32_t nid = static_cast<uint32_t>(surv_nodes.size());
+                        surv_nodes.push_back(SurvNode{
+                            sj, static_cast<uint16_t>(std::min<size_t>(65534, sp)), win, cur_h});
+                        surv_head[h] = nid;
+                    }
+                }
+            }
+
+            for (int t = 0; t < nthreads; ++t) {
+                th_tasks[static_cast<size_t>(t)].clear();
+                th_refs[static_cast<size_t>(t)].clear();
+            }
+
+            auto scan_large_surv = [&](size_t si, int tid, uint64_t& short_dp) {
+                auto& tw = ws.par_threads[static_cast<size_t>(tid)];
+                auto& out_t = th_tasks[static_cast<size_t>(tid)];
+                auto& out_r = th_refs[static_cast<size_t>(tid)];
+                const uint32_t qi = survivors[si];
+                const std::string_view seq_i = views[qi];
+                const uint32_t len_i = static_cast<uint32_t>(seq_i.size());
+                if (len_i < index_span) {
+                    for (size_t sj = 0; sj < si; ++sj) {
+                        if (match_pair_direct(qi, survivors[sj], tw.arena, short_dp)) {
+                            tile_ungapped_fb[si] = static_cast<uint32_t>(sj);
+                            break;
+                        }
+                    }
+                    return;
+                }
+
+                tw.touched.clear();
+                const uint32_t q_sample_mask = (len_i > 4096) ? 3u : ((len_i > 2048) ? 1u : 0u);
+                uint64_t raw_win = 0;
+                uint32_t run = 0;
+                for (size_t p = 0; p < seq_i.size(); ++p) {
+                    const uint8_t c = lut[static_cast<unsigned char>(seq_i[p])];
+                    if (c == kInvalidResidue) { run = 0; raw_win = 0; continue; }
+                    raw_win = ((raw_win << bits_per_aa) | c) & win_mask;
+                    if (++run >= index_span) {
+                        if (!pass_window_complexity(raw_win)) continue;
+                        const uint32_t win = extract_index_key(raw_win);
+                        if ((kmer_sample_bits(win) & q_sample_mask) != 0) continue;
+                        const int32_t q_pos = static_cast<int32_t>(p + 1 - index_span);
+                        const size_t h = ((static_cast<uint64_t>(win) * 11400714819323198485ULL) >> 32) &
+                                         (kSurvTabSize - 1);
+
+                        uint32_t nid = surv_head[h];
+                        int steps = 0;
+                        while (nid != UINT32_MAX && steps < 128) {
+                            const SurvNode& nd = surv_nodes[nid];
+                            if (nd.sj >= si) break;
+                            if (nd.kmer_key == win) {
+                                const uint32_t r_slot = survivors[nd.sj];
+                                const uint32_t len_r = static_cast<uint32_t>(views[r_slot].size());
+                                if (pass_length_gate(len_i, len_r, profile_.coverage, profile_.cov_mode)) {
+                                    const uint16_t w = (len_r > 4096) ? 4u : ((len_r > 1024) ? 2u : 1u);
+                                    const int32_t d = q_pos - static_cast<int32_t>(nd.pos16);
+                                    if (tw.hit_counts[nd.sj] == 0) {
+                                        tw.touched.push_back(nd.sj);
+                                        tw.anchor_diag[nd.sj] = d;
+                                        tw.diag_votes[nd.sj] = 1;
+                                        tw.hit_counts[nd.sj] = w;
+                                    } else if (std::abs(d - tw.anchor_diag[nd.sj]) <= colinear_tol) {
+                                        if (tw.diag_votes[nd.sj] < 65535) ++tw.diag_votes[nd.sj];
+                                        tw.hit_counts[nd.sj] = static_cast<uint16_t>(
+                                            std::min<uint32_t>(65535u, static_cast<uint32_t>(tw.hit_counts[nd.sj]) + w));
+                                    } else if (tw.diag_votes[nd.sj] <= 1) {
+                                        tw.anchor_diag[nd.sj] = d;
+                                        tw.diag_votes[nd.sj] = 1;
+                                    } else {
+                                        --tw.diag_votes[nd.sj];
+                                    }
+                                }
+                            }
+                            nid = nd.next;
+                            ++steps;
+                        }
+                    }
+                }
+
+                const uint16_t min_hits = (profile_.similarity >= 0.85f)
+                                              ? static_cast<uint16_t>(std::clamp<int>(static_cast<int>(len_i) / 35, 1, 16))
+                                              : uint16_t{2};
+                tw.cands.clear();
+                for (uint32_t sj : tw.touched) {
+                    const uint16_t hits = tw.hit_counts[sj];
+                    tw.hit_counts[sj] = 0;
+                    tw.diag_votes[sj] = 0;
+                    if (hits >= min_hits) {
+                        tw.cands.push_back(GreedyClusterWorkspace::CandHit{
+                            sj, hits, static_cast<int16_t>(std::clamp(tw.anchor_diag[sj], -32767, 32767))});
+                    }
+                }
+                if (tw.cands.empty()) return;
+
+                if (tw.cands.size() > 8) {
+                    std::partial_sort(tw.cands.begin(), tw.cands.begin() + 8, tw.cands.end(),
+                                      [](const GreedyClusterWorkspace::CandHit& a,
+                                         const GreedyClusterWorkspace::CandHit& b) {
+                                          return (a.hits != b.hits) ? (a.hits > b.hits) : (a.rep_idx < b.rep_idx);
+                                      });
+                    tw.cands.resize(8);
+                }
+                std::sort(tw.cands.begin(), tw.cands.end(),
+                          [](const GreedyClusterWorkspace::CandHit& a,
+                             const GreedyClusterWorkspace::CandHit& b) {
+                              return a.rep_idx < b.rep_idx;
+                          });
+
+                for (const auto& ch : tw.cands) {
+                    const uint32_t sj = ch.rep_idx;
+                    const uint32_t r_slot = survivors[sj];
+                    const std::string_view seq_r = views[r_slot];
+                    const int32_t diag = ch.diag_sum_last;
+                    const auto de = align::evaluate_anchor_diagonal(seq_i, seq_r, diag, profile_);
+                    if (de.decision == align::DiagDecision::AcceptUngapped) {
+                        tile_ungapped_fb[si] = sj;
+                        break;
+                    }
+                    if (de.decision == align::DiagDecision::Reject && ch.hits < 5) continue;
+                    out_t.push_back(AlignPairTask{
+                        qi, r_slot, ch.diag_sum_last, profile_.band_width});
+                    out_r.push_back(TileDpRef{static_cast<uint32_t>(si), sj});
+                }
+            };
+
+            if (nthreads > 1) {
+                #pragma omp parallel num_threads(nthreads) reduction(+:total_dp)
+                {
+                    const int tid = omp_get_thread_num();
+                    uint64_t short_dp = 0;
+                    #pragma omp for schedule(dynamic, 2)
+                    for (size_t si = 1; si < num_surv; ++si) {
+                        scan_large_surv(si, tid, short_dp);
+                    }
+                    total_dp += short_dp;
+                }
+            } else {
+                uint64_t short_dp = 0;
+                for (size_t si = 1; si < num_surv; ++si) {
+                    scan_large_surv(si, 0, short_dp);
+                }
+                total_dp += short_dp;
+            }
+        }
+
+        if (num_surv > 1) {
+            for (size_t si = 0; si < num_surv; ++si) {
+                first_intra_hit[si] = tile_ungapped_fb[si];
+            }
+            size_t phase2_dp = 0;
+            for (int t = 0; t < nthreads; ++t) phase2_dp += th_tasks[static_cast<size_t>(t)].size();
+            if (phase2_dp > 0) {
+                flat_tasks.clear();
+                flat_refs.clear();
+                flat_tasks.reserve(phase2_dp);
+                flat_refs.reserve(phase2_dp);
+                for (int t = 0; t < nthreads; ++t) {
+                    flat_tasks.insert(flat_tasks.end(), th_tasks[static_cast<size_t>(t)].begin(), th_tasks[static_cast<size_t>(t)].end());
+                    flat_refs.insert(flat_refs.end(), th_refs[static_cast<size_t>(t)].begin(), th_refs[static_cast<size_t>(t)].end());
+                }
+                total_dp += phase2_dp;
+                flat_res.resize(phase2_dp);
+                if (nthreads == 1) simd_arena.reset();
+                align::align_banded_batch_views_simd(
+                    flat_tasks.data(), flat_res.data(), phase2_dp,
+                    [&](size_t m) noexcept {
+                        return std::pair<std::string_view, std::string_view>{
+                            views[flat_tasks[m].query_id], views[flat_tasks[m].target_id]};
+                    },
+                    profile_.similarity, profile_.coverage, profile_.cov_mode, FailSpanMode::None,
+                    nthreads, (nthreads == 1) ? &simd_arena : nullptr);
+
+                std::fill(tile_dp_settled.begin(), tile_dp_settled.begin() + static_cast<ptrdiff_t>(num_surv), 0);
+                for (size_t m = 0; m < phase2_dp; ++m) {
+                    if (flat_res[m].passed) {
+                        const uint32_t si = flat_refs[m].local_k;
+                        if (!tile_dp_settled[si]) {
+                            tile_dp_settled[si] = 1;
+                            first_intra_hit[si] = flat_refs[m].cand_id;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (size_t si = 0; si < num_surv; ++si) {
+            const uint32_t qi = survivors[si];
+            const uint32_t hit_sj = first_intra_hit[si];
+            uint32_t chosen_slot = UINT32_MAX;
+
+            if (hit_sj != UINT32_MAX) {
+                if (intra_is_rep[hit_sj]) {
+                    chosen_slot = survivors[hit_sj];
+                } else {
+                    for (size_t rk = 0; rk < si; ++rk) {
+                        if (intra_is_rep[rk] &&
+                            match_pair_direct(qi, survivors[rk], fallback_arena, total_dp)) {
+                            chosen_slot = survivors[rk];
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (chosen_slot == UINT32_MAX) {
+                intra_is_rep[si] = 1;
+                chosen_slot = qi;
+                ws.rep_member_counts[qi] = 1;
+                ++st.output_clusters;
+            } else {
+                ++ws.rep_member_counts[chosen_slot];
+            }
+            assigned_slot[qi] = chosen_slot;
+        }
+
+        for (size_t si = 0; si < num_surv; ++si) {
+            if (intra_is_rep[si]) {
+                const uint32_t qi = survivors[si];
+                const uint32_t mc = ws.rep_member_counts[qi];
+                const uint8_t init_tier = enable_hub_tiers_
+                                              ? ((mc >= kMegaPromoteMembers) ? 2 : ((mc >= kHubPromoteMembers) ? 1 : 0))
+                                              : 0;
+                ws.rep_indices.push_back(qi);
+                insert_into_tier(qi, views[qi], init_tier);
+            }
+        }
+
+        if (progress != nullptr) progress->add(tile_n);
+    }
+
+    st.banded_alignments = total_dp;
+    out_assignments.reserve(out_assignments.size() + count);
+    for (size_t i = 0; i < count; ++i) {
+        out_assignments.emplace_back(ordered_ids[i], ordered_ids[assigned_slot[i]]);
+    }
+}
+
+void LocalGreedyClusterer::cluster_macro_group_exact_simd(
+    const LocalSeqId* sorted_ids,
+    const std::string_view* views,
+    size_t count,
+    size_t threads,
+    GreedyClusterWorkspace& ws,
+    GreedyClusterStats& st,
+    std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments) const {
+    if (count < 64 || profile_.fast_mode) {
+        cluster_macro_group(sorted_ids, views, count, ws, st, out_assignments);
+        return;
+    }
+
+    const int nthreads = (!omp_in_parallel() && threads > 1) ? static_cast<int>(threads) : 1;
+
+    size_t total_est_kmers = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const size_t L = views[i].size();
+        if (L > 4096) total_est_kmers += L / 4;
+        else if (L > 1024) total_est_kmers += L / 2;
+        else total_est_kmers += L;
+    }
+    const size_t init_target = std::min<size_t>(
+        1ULL << 21,
+        std::max<size_t>(4096, (profile_.similarity < 0.75f) ? (total_est_kmers * 2) : (total_est_kmers / 2)));
+    size_t tab_cap = 4096;
+    while (tab_cap < init_target) tab_cap <<= 1;
+    size_t tab_mask = tab_cap - 1;
+
+    if (ws.index_table.size() < tab_cap) {
+        ws.index_table.assign(tab_cap, GreedyClusterWorkspace::HashBucket{});
+    } else {
+        for (uint32_t slot : ws.dirty_slots) {
+            ws.index_table[slot] = GreedyClusterWorkspace::HashBucket{};
+        }
+    }
+    ws.dirty_slots.clear();
+    ws.posting_nodes.clear();
+    ws.rep_indices.clear();
+    ws.rep_member_counts.assign(count, 0);
+    ws.rep_tier.assign(count, 0);
+    ws.rep_hit_counts.assign(count, 0);
+    ws.rep_diag_votes.assign(count, 0);
+    ws.rep_anchor_diag.assign(count, 0);
+
+    if (ws.par_threads.size() < static_cast<size_t>(nthreads)) {
+        ws.par_threads.resize(static_cast<size_t>(nthreads));
+    }
+    if (nthreads > 1) {
+        #pragma omp parallel num_threads(nthreads)
+        {
+            ws.par_threads[static_cast<size_t>(omp_get_thread_num())].ensure_size(count);
+        }
+    } else {
+        ws.par_threads[0].ensure_size(count);
+    }
+
+    constexpr uint32_t kHubPromoteMembers  = 4;
+    constexpr uint32_t kMegaPromoteMembers = 64;
+    constexpr int kMaxMegaSteps   = 512;
+    constexpr int kMaxHubSteps    = 128;
+    constexpr int kMaxRecentSteps = 64;
+    constexpr size_t kMaxCands    = 8;
+
+    const bool use_spaced6 = (profile_.alphabet_size <= 16);
+    const uint8_t index_span = use_spaced6 ? 8 : 5;
+    const uint8_t bits_per_aa = use_spaced6 ? 4 : 5;
+    const uint64_t win_mask = (1ULL << (index_span * bits_per_aa)) - 1ULL;
+    const int32_t colinear_tol = std::max<int32_t>(16, profile_.band_width);
+    const uint8_t* lut = profile_.alphabet_lut;
+    const bool is_set_cover = (profile_.cluster_mode == ClusterMode::SetCover &&
+                               profile_.cov_mode != CoverageMode::TargetShort);
+
+    auto extract_index_key = [&](uint64_t w) noexcept -> uint32_t {
+        if (!use_spaced6) return static_cast<uint32_t>(w);
+        return static_cast<uint32_t>(
+            (w & 0xFFFu) | (((w >> 16) & 0xFu) << 12) | (((w >> 24) & 0xFFu) << 16));
+    };
+    auto pass_window_complexity = [&](uint64_t w) noexcept -> bool {
+        if (!use_spaced6) return true;
+        uint32_t m = 0;
+        for (int s = 0; s < 8; ++s) m |= (1u << ((w >> (s * 4)) & 0xFu));
+        return __builtin_popcount(m) >= 4;
+    };
+    auto kmer_sample_bits = [](uint32_t win) noexcept -> uint32_t {
+        return static_cast<uint32_t>((static_cast<uint64_t>(win) * 0x9E3779B97F4A7C15ULL) >> 62);
+    };
+
+    auto rehash_double = [&]() {
+        std::vector<GreedyClusterWorkspace::HashBucket> saved;
+        saved.reserve(ws.dirty_slots.size());
+        for (uint32_t slot : ws.dirty_slots) {
+            saved.push_back(ws.index_table[slot]);
+            ws.index_table[slot] = GreedyClusterWorkspace::HashBucket{};
+        }
+        ws.dirty_slots.clear();
+        tab_cap <<= 1;
+        tab_mask = tab_cap - 1;
+        if (ws.index_table.size() < tab_cap) {
+            ws.index_table.resize(tab_cap, GreedyClusterWorkspace::HashBucket{});
+        }
+        for (const auto& entry : saved) {
+            size_t rh = ((static_cast<uint64_t>(entry.kmer_key) * 11400714819323198485ULL) >> 32) & tab_mask;
+            while (ws.index_table[rh].kmer_key != UINT32_MAX) rh = (rh + 1) & tab_mask;
+            ws.index_table[rh] = entry;
+            ws.dirty_slots.push_back(static_cast<uint32_t>(rh));
+        }
+    };
+
+    auto insert_into_tier = [&](uint32_t rep_slot_idx, std::string_view seq, uint8_t tier) {
+        const uint8_t eff_tier = enable_hub_tiers_ ? tier : 0;
+        ws.rep_tier[rep_slot_idx] = eff_tier;
+        const uint16_t rep_stride = (seq.size() > 4096) ? 4u : ((seq.size() > 1024) ? 2u : 1u);
+        const uint32_t sample_mask = rep_stride - 1u;
+        uint64_t raw_win = 0;
+        uint32_t run = 0;
+        for (size_t p = 0; p < seq.size(); ++p) {
+            const uint8_t c = lut[static_cast<unsigned char>(seq[p])];
+            if (c == kInvalidResidue) { run = 0; raw_win = 0; continue; }
+            raw_win = ((raw_win << bits_per_aa) | c) & win_mask;
+            if (++run >= index_span) {
+                if (!pass_window_complexity(raw_win)) continue;
+                const uint32_t win = extract_index_key(raw_win);
+                if ((kmer_sample_bits(win) & sample_mask) != 0) continue;
+                const size_t start_pos = p + 1 - index_span;
+
+                size_t h = ((static_cast<uint64_t>(win) * 11400714819323198485ULL) >> 32) & tab_mask;
+                while (ws.index_table[h].kmer_key != UINT32_MAX && ws.index_table[h].kmer_key != win) {
+                    h = (h + 1) & tab_mask;
+                }
+                if (ws.index_table[h].kmer_key == UINT32_MAX) {
+                    if ((ws.dirty_slots.size() + 1) * 2 >= tab_cap) {
+                        rehash_double();
+                        h = ((static_cast<uint64_t>(win) * 11400714819323198485ULL) >> 32) & tab_mask;
+                        while (ws.index_table[h].kmer_key != UINT32_MAX) h = (h + 1) & tab_mask;
+                    }
+                    ws.index_table[h].kmer_key = win;
+                    ws.dirty_slots.push_back(static_cast<uint32_t>(h));
+                }
+                auto& bkt = ws.index_table[h];
+                uint32_t& head_ref = (eff_tier == 2) ? bkt.mega_head
+                                                     : ((eff_tier == 1) ? bkt.hub_head : bkt.recent_head);
+                if (head_ref != UINT32_MAX && ws.posting_nodes[head_ref].rep_idx == rep_slot_idx) continue;
+                const uint32_t node_id = static_cast<uint32_t>(ws.posting_nodes.size());
+                ws.posting_nodes.push_back(GreedyClusterWorkspace::PostingNode{
+                    rep_slot_idx,
+                    static_cast<uint16_t>(std::min<size_t>(65534, start_pos)),
+                    rep_stride,
+                    head_ref});
+                head_ref = node_id;
+            }
+        }
+    };
+
+    // Exact k-mer probe & top-8 candidate ranking identical to `cluster_macro_group`
+    auto probe_candidates = [&](std::string_view seq_i,
+                                uint16_t* hit_counts,
+                                uint16_t* diag_votes,
+                                int32_t* anchor_diag,
+                                std::vector<uint32_t>& touched,
+                                std::vector<GreedyClusterWorkspace::CandHit>& out_cands) {
+        out_cands.clear();
+        const uint32_t len_i = static_cast<uint32_t>(seq_i.size());
+        if (ws.rep_indices.empty() || len_i < index_span) return;
+
+        touched.clear();
+        const uint16_t q_stride = (len_i > 4096) ? 4u : ((len_i > 2048) ? 2u : 1u);
+        const uint32_t q_sample_mask = q_stride - 1u;
+        uint64_t raw_win = 0;
+        uint32_t run = 0;
+
+        auto accumulate_tier_list = [&](uint32_t head_idx,
+                                        uint8_t expected_tier,
+                                        int max_steps,
+                                        int32_t q_pos) {
+            uint32_t node_idx = head_idx;
+            int steps = 0;
+            while (node_idx != UINT32_MAX && steps < max_steps) {
+                const auto& nd = ws.posting_nodes[node_idx];
+                const uint32_t r_slot = nd.rep_idx;
+                if (ws.rep_tier[r_slot] != expected_tier) {
+                    node_idx = nd.next;
+                    continue;
+                }
+                const uint32_t len_r = static_cast<uint32_t>(views[r_slot].size());
+                if (!pass_length_gate(len_i, len_r, profile_.coverage, profile_.cov_mode)) {
+                    if (!is_set_cover && profile_.cov_mode != CoverageMode::TargetShort) {
+                        if (expected_tier == 0 ||
+                            !pass_length_gate(
+                                len_i,
+                                static_cast<uint32_t>(static_cast<float>(len_r) * profile_.coverage),
+                                profile_.coverage, profile_.cov_mode)) {
+                            break;
+                        }
+                    }
+                    node_idx = nd.next;
+                    continue;
+                }
+                const uint16_t eff_w = std::max<uint16_t>(nd.weight, q_stride);
+                const int32_t d = q_pos - static_cast<int32_t>(nd.pos16);
+                if (hit_counts[r_slot] == 0) {
+                    touched.push_back(r_slot);
+                    anchor_diag[r_slot] = d;
+                    diag_votes[r_slot] = 1;
+                    hit_counts[r_slot] = eff_w;
+                } else if (std::abs(d - anchor_diag[r_slot]) <= colinear_tol) {
+                    if (diag_votes[r_slot] < 65535) ++diag_votes[r_slot];
+                    hit_counts[r_slot] = static_cast<uint16_t>(
+                        std::min<uint32_t>(65535u, static_cast<uint32_t>(hit_counts[r_slot]) + eff_w));
+                } else if (diag_votes[r_slot] <= 1) {
+                    anchor_diag[r_slot] = d;
+                    diag_votes[r_slot] = 1;
+                } else {
+                    --diag_votes[r_slot];
+                }
+                node_idx = nd.next;
+                ++steps;
+            }
+        };
+
+        for (size_t p = 0; p < seq_i.size(); ++p) {
+            const uint8_t c = lut[static_cast<unsigned char>(seq_i[p])];
+            if (c == kInvalidResidue) { run = 0; raw_win = 0; continue; }
+            raw_win = ((raw_win << bits_per_aa) | c) & win_mask;
+            if (++run >= index_span) {
+                if (!pass_window_complexity(raw_win)) continue;
+                const uint32_t win = extract_index_key(raw_win);
+                if ((kmer_sample_bits(win) & q_sample_mask) != 0) continue;
+                const int32_t q_pos = static_cast<int32_t>(p + 1 - index_span);
+
+                size_t h = ((static_cast<uint64_t>(win) * 11400714819323198485ULL) >> 32) & tab_mask;
+                while (ws.index_table[h].kmer_key != UINT32_MAX) {
+                    if (ws.index_table[h].kmer_key == win) {
+                        const auto& bkt = ws.index_table[h];
+                        if (enable_hub_tiers_) {
+                            accumulate_tier_list(bkt.mega_head, 2, kMaxMegaSteps, q_pos);
+                            accumulate_tier_list(bkt.hub_head, 1, kMaxHubSteps, q_pos);
+                        }
+                        accumulate_tier_list(
+                            bkt.recent_head, 0, enable_hub_tiers_ ? kMaxRecentSteps : 96, q_pos);
+                        break;
+                    }
+                    h = (h + 1) & tab_mask;
+                }
+            }
+        }
+
+        const uint16_t min_hits = (profile_.similarity >= 0.85f)
+                                      ? static_cast<uint16_t>(std::clamp<int>(static_cast<int>(len_i) / 60, 1, 8))
+                                      : uint16_t{1};
+        for (uint32_t r_slot : touched) {
+            const uint16_t hits = hit_counts[r_slot];
+            hit_counts[r_slot] = 0;
+            diag_votes[r_slot] = 0;
+            if (hits >= min_hits) {
+                out_cands.push_back(GreedyClusterWorkspace::CandHit{
+                    r_slot, hits, static_cast<int16_t>(std::clamp(anchor_diag[r_slot], -32767, 32767))});
+            }
+        }
+        if (out_cands.empty()) return;
+
+        if (out_cands.size() > kMaxCands) {
+            std::partial_sort(out_cands.begin(), out_cands.begin() + kMaxCands, out_cands.end(),
+                              [](const GreedyClusterWorkspace::CandHit& a,
+                                 const GreedyClusterWorkspace::CandHit& b) {
+                                  return (a.hits != b.hits) ? (a.hits > b.hits) : (a.rep_idx < b.rep_idx);
+                              });
+            out_cands.resize(kMaxCands);
+        } else {
+            std::sort(out_cands.begin(), out_cands.end(),
+                      [](const GreedyClusterWorkspace::CandHit& a,
+                         const GreedyClusterWorkspace::CandHit& b) {
+                          return (a.hits != b.hits) ? (a.hits > b.hits) : (a.rep_idx < b.rep_idx);
+                      });
+        }
+        const uint32_t best_hits = out_cands[0].hits;
+        auto is_strong_cand = [&](const GreedyClusterWorkspace::CandHit& c) noexcept -> bool {
+            return (static_cast<uint32_t>(c.hits) * 4u >= best_hits * 3u) ||
+                   (ws.rep_tier[c.rep_idx] == 2 && static_cast<uint32_t>(c.hits) * 2u >= best_hits);
+        };
+        std::sort(out_cands.begin(), out_cands.end(),
+                  [&](const GreedyClusterWorkspace::CandHit& a,
+                     const GreedyClusterWorkspace::CandHit& b) {
+                      const bool sa = is_strong_cand(a);
+                      const bool sb = is_strong_cand(b);
+                      if (sa != sb) return sa;
+                      if (sa) return a.rep_idx < b.rep_idx;
+                      return (a.hits != b.hits) ? (a.hits > b.hits) : (a.rep_idx < b.rep_idx);
+                  });
+    };
+
+    struct CachedDpEntry {
+        uint32_t r_slot = UINT32_MAX;
+        int32_t diag = 0;
+        uint8_t passed = 0;
+    };
+    struct PreEvalRef {
+        uint32_t local_k;
+        uint8_t slot_c;
+    };
+
+    const size_t max_tile = (nthreads > 1) ? 256 : 96;
+    std::vector<std::array<CachedDpEntry, kMaxCands>> dp_cache(max_tile);
+    std::vector<uint8_t> dp_cache_cnt(max_tile, 0);
+    std::vector<uint32_t> snap_ungapped(max_tile, UINT32_MAX);
+    std::vector<uint8_t> snap_exact(max_tile, 1);
+    std::vector<std::vector<AlignPairTask>> th_tasks(static_cast<size_t>(nthreads));
+    std::vector<std::vector<PreEvalRef>> th_refs(static_cast<size_t>(nthreads));
+    std::vector<AlignPairTask> flat_tasks;
+    std::vector<PreEvalRef> flat_refs;
+    std::vector<AlignPairResult> flat_res;
+    ScratchArena simd_arena(256ULL * 1024);
+    ScratchArena scalar_arena(256ULL * 1024);
+
+    out_assignments.reserve(out_assignments.size() + count);
+
+    for (size_t b_start = 0; b_start < count;) {
+        // Seed the first 16 Set-Cover top-gain centers sequentially (< 50 us) so the index is populated
+        // before the first 96/256-item 32-lane AVX-512 snapshot pre-evaluation tile!
+        const size_t tile_n = (b_start == 0)
+                                  ? std::min<size_t>(count, 16)
+                                  : std::min<size_t>(count - b_start, max_tile);
+        const bool run_pre_simd = (b_start > 0 && !ws.rep_indices.empty());
+
+        if (run_pre_simd) {
+            std::fill(dp_cache_cnt.begin(), dp_cache_cnt.begin() + static_cast<ptrdiff_t>(tile_n), 0);
+            std::fill(snap_ungapped.begin(), snap_ungapped.begin() + static_cast<ptrdiff_t>(tile_n), UINT32_MAX);
+            std::fill(snap_exact.begin(), snap_exact.begin() + static_cast<ptrdiff_t>(tile_n), 1);
+            for (int t = 0; t < nthreads; ++t) {
+                th_tasks[static_cast<size_t>(t)].clear();
+                th_refs[static_cast<size_t>(t)].clear();
+            }
+
+            auto pre_scan_k = [&](size_t k, int tid) {
+                auto& tw = ws.par_threads[static_cast<size_t>(tid)];
+                auto& out_t = th_tasks[static_cast<size_t>(tid)];
+                auto& out_r = th_refs[static_cast<size_t>(tid)];
+                const size_t i = b_start + k;
+                const std::string_view seq_i = views[i];
+                const uint32_t len_i = static_cast<uint32_t>(seq_i.size());
+
+                probe_candidates(seq_i, tw.hit_counts.data(), tw.diag_votes.data(),
+                                 tw.anchor_diag.data(), tw.touched, tw.cands);
+                uint8_t c_cnt = 0;
+                for (const auto& ch : tw.cands) {
+                    const uint32_t r_slot = ch.rep_idx;
+                    const std::string_view seq_r = views[r_slot];
+                    const int32_t diag = tw.anchor_diag[r_slot];
+                    const auto de = align::evaluate_anchor_diagonal(seq_i, seq_r, diag, profile_);
+                    if (de.decision == align::DiagDecision::AcceptUngapped) {
+                        snap_ungapped[k] = r_slot;
+                        break;
+                    }
+                    if (de.decision == align::DiagDecision::Reject &&
+                        ch.hits < std::max<uint32_t>(5u, len_i / 100u)) {
+                        continue;
+                    }
+                    if (diag < -32767 || diag > 32767) {
+                        snap_exact[k] = 0;
+                        break;
+                    }
+                    dp_cache[k][c_cnt] = CachedDpEntry{r_slot, diag, 0};
+                    out_t.push_back(AlignPairTask{
+                        static_cast<LocalSeqId>(i), r_slot, static_cast<int16_t>(diag), profile_.band_width});
+                    out_r.push_back(PreEvalRef{static_cast<uint32_t>(k), c_cnt});
+                    ++c_cnt;
+                }
+                dp_cache_cnt[k] = c_cnt;
+            };
+
+            if (nthreads > 1) {
+                #pragma omp parallel num_threads(nthreads)
+                {
+                    const int tid = omp_get_thread_num();
+                    #pragma omp for schedule(dynamic, 4)
+                    for (size_t k = 0; k < tile_n; ++k) pre_scan_k(k, tid);
+                }
+            } else {
+                for (size_t k = 0; k < tile_n; ++k) pre_scan_k(k, 0);
+            }
+
+            size_t total_pre_dp = 0;
+            for (int t = 0; t < nthreads; ++t) total_pre_dp += th_tasks[static_cast<size_t>(t)].size();
+            if (total_pre_dp > 0) {
+                flat_tasks.clear();
+                flat_refs.clear();
+                flat_tasks.reserve(total_pre_dp);
+                flat_refs.reserve(total_pre_dp);
+                for (int t = 0; t < nthreads; ++t) {
+                    flat_tasks.insert(flat_tasks.end(), th_tasks[static_cast<size_t>(t)].begin(), th_tasks[static_cast<size_t>(t)].end());
+                    flat_refs.insert(flat_refs.end(), th_refs[static_cast<size_t>(t)].begin(), th_refs[static_cast<size_t>(t)].end());
+                }
+                flat_res.resize(total_pre_dp);
+                if (nthreads == 1) simd_arena.reset();
+                align::align_banded_batch_views_simd(
+                    flat_tasks.data(), flat_res.data(), total_pre_dp,
+                    [&](size_t m) noexcept {
+                        return std::pair<std::string_view, std::string_view>{
+                            views[flat_tasks[m].query_id], views[flat_tasks[m].target_id]};
+                    },
+                    profile_.similarity, profile_.coverage, profile_.cov_mode, FailSpanMode::None,
+                    nthreads, (nthreads == 1) ? &simd_arena : nullptr);
+
+                for (size_t m = 0; m < total_pre_dp; ++m) {
+                    const auto& rf = flat_refs[m];
+                    dp_cache[rf.local_k][rf.slot_c].passed = flat_res[m].passed ? 1 : 0;
+                }
+            }
+        }
+
+        // Exact sequential commit (`100%` bit-for-bit identical to `cluster_macro_group`!)
+        bool index_mutated = !run_pre_simd;
+        for (size_t k = 0; k < tile_n; ++k) {
+            const size_t i = b_start + k;
+            const std::string_view seq_i = views[i];
+            const uint32_t len_i = static_cast<uint32_t>(seq_i.size());
+            uint32_t assigned_r_slot = UINT32_MAX;
+
+            if (!index_mutated && snap_exact[k]) {
+                const uint8_t c_cnt = dp_cache_cnt[k];
+                for (uint8_t c = 0; c < c_cnt; ++c) {
+                    ++st.banded_alignments;
+                    if (dp_cache[k][c].passed) {
+                        assigned_r_slot = dp_cache[k][c].r_slot;
+                        break;
+                    }
+                }
+                if (assigned_r_slot == UINT32_MAX) {
+                    assigned_r_slot = snap_ungapped[k];
+                }
+            } else if (!ws.rep_indices.empty() && len_i >= index_span) {
+                probe_candidates(seq_i, ws.rep_hit_counts.data(), ws.rep_diag_votes.data(),
+                                 ws.rep_anchor_diag.data(), ws.touched_reps, ws.candidates);
+                const uint8_t c_cnt = run_pre_simd ? dp_cache_cnt[k] : uint8_t{0};
+
+                for (const auto& ch : ws.candidates) {
+                    const uint32_t r_slot = ch.rep_idx;
+                    const std::string_view seq_r = views[r_slot];
+                    const int32_t diag = ws.rep_anchor_diag[r_slot];
+
+                    const auto diag_eval = align::evaluate_anchor_diagonal(seq_i, seq_r, diag, profile_);
+                    if (diag_eval.decision == align::DiagDecision::AcceptUngapped) {
+                        assigned_r_slot = r_slot;
+                        break;
+                    }
+                    if (diag_eval.decision == align::DiagDecision::Reject &&
+                        ch.hits < std::max<uint32_t>(5u, len_i / 100u)) {
+                        continue;
+                    }
+
+                    bool found_cached = false;
+                    bool cached_pass = false;
+                    for (uint8_t c = 0; c < c_cnt; ++c) {
+                        if (dp_cache[k][c].r_slot == r_slot && dp_cache[k][c].diag == diag) {
+                            found_cached = true;
+                            cached_pass = (dp_cache[k][c].passed != 0);
+                            break;
+                        }
+                    }
+                    if (found_cached) {
+                        ++st.banded_alignments;
+                        if (cached_pass) {
+                            assigned_r_slot = r_slot;
+                            break;
+                        }
+                    } else {
+                        scalar_arena.reset();
+                        const auto sw = eval_gapped_or_fast(
+                            seq_i, seq_r, diag, profile_, scalar_arena, st.banded_alignments);
+                        if (sw.passed) {
+                            assigned_r_slot = r_slot;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (assigned_r_slot == UINT32_MAX) {
+                const uint32_t my_slot = static_cast<uint32_t>(i);
+                ws.rep_indices.push_back(my_slot);
+                ws.rep_member_counts[my_slot] = 1;
+                insert_into_tier(my_slot, seq_i, 0);
+                assigned_r_slot = my_slot;
+                ++st.output_clusters;
+                index_mutated = true;
+            } else {
+                const uint32_t mc = ++ws.rep_member_counts[assigned_r_slot];
+                if (enable_hub_tiers_) {
+                    if (mc >= kMegaPromoteMembers && ws.rep_tier[assigned_r_slot] < 2) {
+                        insert_into_tier(assigned_r_slot, views[assigned_r_slot], 2);
+                        index_mutated = true;
+                    } else if (mc >= kHubPromoteMembers && ws.rep_tier[assigned_r_slot] < 1) {
+                        insert_into_tier(assigned_r_slot, views[assigned_r_slot], 1);
+                        index_mutated = true;
+                    }
+                }
+            }
+            out_assignments.emplace_back(sorted_ids[i], sorted_ids[assigned_r_slot]);
+        }
+
+        b_start += tile_n;
+    }
 }
 
 }  // namespace yclust

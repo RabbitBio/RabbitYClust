@@ -292,6 +292,23 @@ private:
                              GreedyClusterStats& st,
                              std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments) const;
 
+    void cluster_macro_group_exact_simd(const LocalSeqId* sorted_ids,
+                                        const std::string_view* views,
+                                        size_t count,
+                                        size_t threads,
+                                        GreedyClusterWorkspace& ws,
+                                        GreedyClusterStats& st,
+                                        std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments) const;
+
+    void cluster_predecoded_simd_tiled(const LocalSeqId* ordered_ids,
+                                       const std::string_view* views,
+                                       size_t count,
+                                       size_t threads,
+                                       GreedyClusterWorkspace& ws,
+                                       GreedyClusterStats& st,
+                                       std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments,
+                                       ProgressBar* progress = nullptr) const;
+
     SimilarityProfile profile_;
     const SeqProvider& provider_;
     const CentroidSubtreeMeta* subtree_meta_ = nullptr;

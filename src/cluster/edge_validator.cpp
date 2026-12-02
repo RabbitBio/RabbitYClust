@@ -263,7 +263,8 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
                     const auto t_dp0 = std::chrono::steady_clock::now();
                     const auto sw = align::banded_smith_waterman(
                         seq_views[i], seq_views[j], diag, basin_prof.band_width,
-                        basin_prof.similarity, basin_prof.coverage, basin_cov_mode, ws.arena);
+                        basin_prof.similarity, basin_prof.coverage, basin_cov_mode, ws.arena,
+                        root_neg_cache_ != nullptr);
                     st.banded_dp_ns += static_cast<uint64_t>(
                         std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now() - t_dp0).count());
