@@ -138,12 +138,32 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
     const size_t num_reps = reps.size();
     if (num_reps <= 1) return;
 
-    // Sort strictly by descending sequence length (tie-broken by ascending LocalSeqId)
-    std::sort(reps.begin(), reps.end(), [&](LocalSeqId a, LocalSeqId b) {
-        const uint32_t la = provider.length(a);
-        const uint32_t lb = provider.length(b);
-        return (la != lb) ? (la > lb) : (a < b);
-    });
+    // Sort strictly by descending sequence length (tie-broken by ascending LocalSeqId) in parallel
+    {
+        struct RepSortItem {
+            uint64_t key;
+            LocalSeqId id;
+            uint32_t len;
+        };
+        std::vector<RepSortItem> ritems(num_reps);
+        #pragma omp parallel for schedule(static) num_threads(nthreads)
+        for (size_t i = 0; i < num_reps; ++i) {
+            const LocalSeqId id = reps[i];
+            const uint32_t l = provider.length(id);
+            ritems[i] = RepSortItem{(static_cast<uint64_t>(UINT32_MAX - l) << 32) | id, id, l};
+        }
+        ips2ra::parallel::sort(
+            ritems.begin(), ritems.end(), [](const RepSortItem& x) noexcept { return x.key; }, nthreads);
+        #pragma omp parallel for schedule(static) num_threads(nthreads)
+        for (size_t i = 0; i < num_reps; ++i) {
+            reps[i] = ritems[i].id;
+        }
+    }
+    std::vector<uint32_t> slot_len(num_reps);
+    #pragma omp parallel for schedule(static) num_threads(nthreads)
+    for (size_t i = 0; i < num_reps; ++i) {
+        slot_len[i] = provider.length(reps[i]);
+    }
 
     // Compute exact subtree weight & [min_len, max_len] for each surviving representative slot
     std::vector<uint32_t> id_to_slot(static_cast<size_t>(provider.num_sequences()), UINT32_MAX);
@@ -253,7 +273,7 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
         if (deep_twilight) {
             return (len > 512) ? 3u : ((len > 220) ? 1u : 0u);
         }
-        return (len > 512) ? 7u : ((len > 220) ? 3u : ((len > 120) ? 1u : 0u));
+        return (len > 400) ? 7u : ((len > 160) ? 3u : 1u);
     };
 
     // Template B: 12-class `1101011011` over span 10 (7 residues = 28 bits -> 24-bit uniform bucket + 16-bit exact fp)
@@ -548,9 +568,11 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
             if (nd.rep_slot < q_slot && nd.fp16 == fp16) {
                 const uint32_t rs = nd.rep_slot;
                 if (rs >= tile_start_slot || rep_target[rs] == reps[rs]) {
-                    const uint32_t len_r = provider.length(reps[rs]);
+                    const uint32_t len_r = slot_len[rs];
                     if (pass_length_gate(len_q, len_r, prof.coverage, prof.cov_mode)) {
-                        const uint16_t w = (len_r > 512) ? 4u : ((len_r > 220) ? 2u : 1u);
+                        const uint16_t w = deep_twilight
+                                               ? ((len_r > 512) ? 4u : ((len_r > 220) ? 2u : 1u))
+                                               : ((len_r > 400) ? 4u : ((len_r > 160) ? 2u : 1u));
                         const int32_t d = qp - static_cast<int32_t>(nd.pos16);
                         const int16_t d16 = static_cast<int16_t>(std::clamp(d, -32767, 32767));
 
@@ -806,9 +828,9 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
         const size_t tile_n = b_end - b_start;
 
         // Advance sliding length window left boundary `min_valid_slot` and free expired tile arenas
-        const uint32_t longest_in_tile = provider.length(reps[b_start]);
+        const uint32_t longest_in_tile = slot_len[b_start];
         while (min_valid_slot < b_start &&
-               !pass_length_gate(longest_in_tile, provider.length(reps[min_valid_slot]),
+               !pass_length_gate(longest_in_tile, slot_len[min_valid_slot],
                                  prof.coverage, prof.cov_mode)) {
             ++min_valid_slot;
         }
@@ -829,10 +851,11 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
 
         // 1. Batch-decode all representatives in current tile `[b_start .. b_end)` once into `tile_arenas[t_idx]`
         size_t tile_bytes = 0;
-        for (size_t k = 0; k < tile_n; ++k) tile_bytes += provider.length(reps[b_start + k]);
+        for (size_t k = 0; k < tile_n; ++k) tile_bytes += slot_len[b_start + k];
         tile_arenas[t_idx] = std::make_unique<ScratchArena>(tile_bytes + tile_n * sizeof(char*) + 65536);
         provider.fetch_into_arena(
-            reps.data() + b_start, tile_n, *tile_arenas[t_idx], rep_views.data() + b_start, tile_id_scratch, false);
+            reps.data() + b_start, tile_n, *tile_arenas[t_idx], rep_views.data() + b_start,
+            tile_id_scratch, false, static_cast<size_t>(nthreads));
 
         // 2. Parallel 64-partition L2-resident index build for current tile `[b_start .. b_end)`
         insert_slot_range_parallel(b_start, b_end, rep_views, /*only_unmerged=*/false);
@@ -1032,7 +1055,7 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
             const uint32_t q_slot = static_cast<uint32_t>(b_start + k);
             if (rep_target[q_slot] != reps[q_slot]) continue;
 
-            const uint32_t len_q = provider.length(reps[q_slot]);
+            const uint32_t len_q = slot_len[q_slot];
             uint32_t cur_hit = hit_slot;
             while (target_slot[cur_hit] != cur_hit) cur_hit = target_slot[cur_hit];
             if (cur_hit == q_slot) continue;
@@ -1052,7 +1075,7 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
             }
 
             if (cur_hit == hit_slot && rep_target[hit_slot] == reps[hit_slot]) {
-                const uint32_t len_hit = provider.length(reps[hit_slot]);
+                const uint32_t len_hit = slot_len[hit_slot];
                 if (is_set_cover) {
                     const bool mostly_hit = (slot_weight[hit_slot] * 2u <= slot_weight[q_slot]);
                     // Prefer folding lighter cluster into heavier Set-Cover hub when subtree lengths fit!

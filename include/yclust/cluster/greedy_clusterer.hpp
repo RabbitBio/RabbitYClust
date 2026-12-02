@@ -59,6 +59,7 @@ struct GreedyClusterWorkspace {
     std::vector<uint32_t> rep_member_counts;
     std::vector<uint8_t> rep_tier;
     std::vector<uint32_t> centrality_freq;
+    std::vector<uint64_t> basin_len_deg;
     std::vector<uint16_t> rep_hit_counts;
     std::vector<uint16_t> rep_diag_votes;
     std::vector<int32_t> rep_anchor_diag;
