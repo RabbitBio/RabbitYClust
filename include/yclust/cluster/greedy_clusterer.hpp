@@ -19,7 +19,7 @@ namespace yclust {
 
 // Reusable per-thread workspace for stateless LocalGreedyClusterer.
 struct GreedyClusterWorkspace {
-    ScratchArena arena{16ULL * 1024 * 1024};
+    ScratchArena arena{8ULL * 1024 * 1024};
     std::vector<LocalSeqId> sorted_ids;
     std::vector<std::string_view> reordered_views;
     std::vector<aastore::SequenceId> aastore_id_scratch;
@@ -113,12 +113,25 @@ struct BasinGraphPendingRef {
 struct BasinGraphState {
     bool resolved_fast = false;
     bool needs_residual_pass = false;
-    ScratchArena arena{2ULL * 1024 * 1024};
+    ScratchArena arena{0};
     std::vector<LocalSeqId> ids;
     std::string_view* views = nullptr;
     std::vector<VerifiedEdge> slot_edges;  // u, v store 0-based slot indices in `ids`
     std::vector<std::pair<LocalSeqId, LocalSeqId>> fast_assignments;
     uint64_t local_dp_calls = 0;
+};
+
+struct MicroBasinPendingRef {
+    uint16_t local_idx = 0;
+    uint8_t i_slot = 0;
+    uint8_t j_slot = 0;
+};
+
+struct MicroBasinSetCoverState {
+    uint32_t ids_off = 0;
+    uint16_t count = 0;
+    uint16_t adj[16] = {};
+    uint16_t id_mat[16][16] = {};
 };
 
 // Stateless, deterministic, zero-global-state intra-basin clusterer supporting both:
@@ -225,6 +238,28 @@ public:
         GreedyClusterWorkspace& ws,
         std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments,
         ProgressBar* progress = nullptr) const;
+
+    // Two-phase cross-basin SIMD batch helpers for Tier-3 Set-Cover micro-basins (`2 <= count <= 16`):
+    void prepare_micro_set_cover(
+        const LocalSeqId* sorted_ids,
+        const std::string_view* views,
+        size_t count,
+        uint32_t ids_off,
+        uint16_t local_idx,
+        GreedyClusterWorkspace& ws,
+        MicroBasinSetCoverState& state,
+        std::vector<AlignPairTask>& out_tasks,
+        std::vector<MicroBasinPendingRef>& out_refs,
+        uint64_t& inline_dp_calls,
+        const VerifiedEdge* seed_edges = nullptr,
+        size_t num_seed_edges = 0,
+        const NegativePairCache* neg_cache = nullptr) const;
+
+    GreedyClusterStats finalize_micro_set_cover(
+        const LocalSeqId* sorted_ids,
+        const std::string_view* views,
+        const MicroBasinSetCoverState& state,
+        std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments) const;
 
 private:
     void cluster_micro_group(const LocalSeqId* sorted_ids,

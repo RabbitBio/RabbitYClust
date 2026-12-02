@@ -186,9 +186,20 @@ SimilarityProfile SimilarityProfile::from_similarity(float similarity,
             0b00101101011u   // w=6, span=9
         };
         p.seed_pattern_bits = kCoarse7[0];
-        for (int b = 0; b < 4; ++b) {
-            p.block_seed_plans[b]     = simd::make_seed_extract_plan(kCoarse7[b], 11);
-            p.block_seed_plans[b + 4] = simd::make_seed_extract_plan(kFine6[b], 11);
+        if (p.similarity >= 0.62f) {
+            // 32 rounds = 4 AVX-512 8-lane blocks (b = 0..3): 3 complementary w=7 blocks + 1 w=6 block!
+            for (int b = 0; b < 3; ++b) {
+                p.block_seed_plans[b] = simd::make_seed_extract_plan(kCoarse7[b], 11);
+            }
+            p.block_seed_plans[3] = simd::make_seed_extract_plan(kFine6[0], 11);
+            for (int b = 4; b < 8; ++b) {
+                p.block_seed_plans[b] = simd::make_seed_extract_plan(kFine6[b - 4], 11);
+            }
+        } else {
+            for (int b = 0; b < 4; ++b) {
+                p.block_seed_plans[b]     = simd::make_seed_extract_plan(kCoarse7[b], 11);
+                p.block_seed_plans[b + 4] = simd::make_seed_extract_plan(kFine6[b], 11);
+            }
         }
         p.num_hashes = (p.similarity >= 0.62f) ? 32 : 48;
         p.hashes_per_band = 1;

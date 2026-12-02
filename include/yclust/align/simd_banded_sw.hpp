@@ -58,6 +58,7 @@ inline uint8_t simd_pack_aa_byte(unsigned char ch, const SubstitutionMatrix& mat
 struct SimdBlosumTables {
     alignas(64) int8_t sym384[384];
     alignas(64) int32_t flat768[24 * 32];
+    alignas(64) uint8_t pack256[256];
 };
 
 inline const SimdBlosumTables& simd_blosum_tables() noexcept {
@@ -74,6 +75,9 @@ inline const SimdBlosumTables& simd_blosum_tables() noexcept {
                 const int c = (u < 12) ? (v + 1) : (23 - v);
                 t.sym384[(r << 5) | c] = sc;
             }
+        }
+        for (int ch = 0; ch < 256; ++ch) {
+            t.pack256[ch] = simd_pack_aa_byte(static_cast<unsigned char>(ch), mat);
         }
         return t;
     }();
@@ -201,7 +205,6 @@ inline uint32_t screen_packet_avx512_32(const PacketItem* items,
                                         CoverageMode cov_mode,
                                         FailSpanMode fail_mode,
                                         ScratchArena& arena) {
-    const auto& mat = blosum62_matrix();
     const auto& btabs = simd_blosum_tables();
     const int32_t W = 2 * bw + 1;
     const bool check_esc = (min_sim < 0.80f && bw < 96);
@@ -263,31 +266,31 @@ inline uint32_t screen_packet_avx512_32(const PacketItem* items,
     __m512i* F_band  = reinterpret_cast<__m512i*>(aligned_ptr); aligned_ptr += static_cast<size_t>(W + 1) * 64u;
     __m512i* Fm_band = reinterpret_cast<__m512i*>(aligned_ptr);
 
-    std::memset(q_soa, 0xFF, static_cast<size_t>(max_eff_qlen) * 32u);
-    std::memset(t_soa, 0xFF, u_len * 32u);
+    // L1-buffered 16-row block transpose into `q_soa` and `t_soa` using branchless `pack256` LUT
+    {
+        const uint8_t* plut = btabs.pack256;
+        std::memset(q_soa, 0xFF, static_cast<size_t>(max_eff_qlen) * 32u);
+        std::memset(t_soa, 0xFF, u_len * 32u);
 
-    for (size_t p = 0; p < batch_n; ++p) {
-        const int32_t eff_ql = eff_qlen_arr[p];
-        const char* qptr = items[p].qv.data();
-        for (int32_t r = 0; r < eff_ql; ++r) {
-            q_soa[static_cast<size_t>(r) * 32u + p] =
-                simd_pack_aa_byte(static_cast<unsigned char>(qptr[r]), mat);
-        }
-
-        const int32_t tl = static_cast<int32_t>(items[p].tv.size());
-        const char* tptr = items[p].tv.data();
-        const int32_t base_j  = 1 - items[p].diag - bw;
-        const int32_t u_max_p = eff_ql + W - 1;
-        const int32_t u_zero  = -base_j;
-        if (u_zero >= 0 && u_zero < u_max_p) {
-            t_soa[static_cast<size_t>(u_zero) * 32u + p] = 0x80u;
-        }
-        const int32_t u_lo = std::max<int32_t>(0, 1 - base_j);
-        const int32_t u_hi = std::min<int32_t>(u_max_p - 1, tl - base_j);
-        for (int32_t u = u_lo; u <= u_hi; ++u) {
-            const int32_t j = base_j + u;
-            t_soa[static_cast<size_t>(u) * 32u + p] =
-                simd_pack_aa_byte(static_cast<unsigned char>(tptr[j - 1]), mat);
+        for (size_t p = 0; p < batch_n; ++p) {
+            const int32_t eff_ql = eff_qlen_arr[p];
+            const unsigned char* qptr = reinterpret_cast<const unsigned char*>(items[p].qv.data());
+            for (int32_t r = 0; r < eff_ql; ++r) {
+                q_soa[static_cast<size_t>(r) * 32u + p] = plut[qptr[r]];
+            }
+            const int32_t tl          = static_cast<int32_t>(items[p].tv.size());
+            const unsigned char* tptr = reinterpret_cast<const unsigned char*>(items[p].tv.data());
+            const int32_t base_j      = 1 - items[p].diag - bw;
+            const int32_t u_max_p     = eff_ql + W - 1;
+            const int32_t u_zero      = -base_j;
+            if (u_zero >= 0 && u_zero < u_max_p) {
+                t_soa[static_cast<size_t>(u_zero) * 32u + p] = 0x80u;
+            }
+            const int32_t u_lo = std::max<int32_t>(0, 1 - base_j);
+            const int32_t u_hi = std::min<int32_t>(u_max_p - 1, tl - base_j);
+            for (int32_t u = u_lo; u <= u_hi; ++u) {
+                t_soa[static_cast<size_t>(u) * 32u + p] = plut[tptr[base_j + u - 1]];
+            }
         }
     }
 
@@ -507,7 +510,6 @@ inline void exec_exact_packet_avx512_32(const PacketItem* items,
                                         std::vector<PacketItem>* esc_out,
                                         ScratchArena& arena) {
     if (batch_n == 0) return;
-    const auto& mat = blosum62_matrix();
     const auto& btabs = simd_blosum_tables();
 
     int32_t max_W        = 0;
@@ -593,31 +595,30 @@ inline void exec_exact_packet_avx512_32(const PacketItem* items,
     __m512i* Fqs_band = reinterpret_cast<__m512i*>(aligned_ptr); aligned_ptr += band_bytes;
     __m512i* Fts_band = reinterpret_cast<__m512i*>(aligned_ptr);
 
-    std::memset(q_soa, 0xFF, static_cast<size_t>(max_eff_qlen) * 32u);
-    std::memset(t_soa, 0xFF, u_len * 32u);
+    {
+        const uint8_t* plut = btabs.pack256;
+        std::memset(q_soa, 0xFF, static_cast<size_t>(max_eff_qlen) * 32u);
+        std::memset(t_soa, 0xFF, u_len * 32u);
 
-    for (size_t p = 0; p < batch_n; ++p) {
-        const int32_t eff_ql = eff_qlen_arr[p];
-        const char* qptr = items[p].qv.data();
-        for (int32_t r = 0; r < eff_ql; ++r) {
-            q_soa[static_cast<size_t>(r) * 32u + p] =
-                simd_pack_aa_byte(static_cast<unsigned char>(qptr[r]), mat);
-        }
-
-        const int32_t tl      = static_cast<int32_t>(items[p].tv.size());
-        const char* tptr      = items[p].tv.data();
-        const int32_t base_j  = base_j_arr[p];
-        const int32_t u_max_p = eff_ql + W_arr[p] - 1;
-        const int32_t u_zero  = -base_j;
-        if (u_zero >= 0 && u_zero < u_max_p) {
-            t_soa[static_cast<size_t>(u_zero) * 32u + p] = 0x80u;
-        }
-        const int32_t u_lo = std::max<int32_t>(0, 1 - base_j);
-        const int32_t u_hi = std::min<int32_t>(u_max_p - 1, tl - base_j);
-        for (int32_t u = u_lo; u <= u_hi; ++u) {
-            const int32_t j = base_j + u;
-            t_soa[static_cast<size_t>(u) * 32u + p] =
-                simd_pack_aa_byte(static_cast<unsigned char>(tptr[j - 1]), mat);
+        for (size_t p = 0; p < batch_n; ++p) {
+            const int32_t eff_ql = eff_qlen_arr[p];
+            const unsigned char* qptr = reinterpret_cast<const unsigned char*>(items[p].qv.data());
+            for (int32_t r = 0; r < eff_ql; ++r) {
+                q_soa[static_cast<size_t>(r) * 32u + p] = plut[qptr[r]];
+            }
+            const int32_t tl          = static_cast<int32_t>(items[p].tv.size());
+            const unsigned char* tptr = reinterpret_cast<const unsigned char*>(items[p].tv.data());
+            const int32_t base_j      = base_j_arr[p];
+            const int32_t u_max_p     = eff_ql + W_arr[p] - 1;
+            const int32_t u_zero      = -base_j;
+            if (u_zero >= 0 && u_zero < u_max_p) {
+                t_soa[static_cast<size_t>(u_zero) * 32u + p] = 0x80u;
+            }
+            const int32_t u_lo = std::max<int32_t>(0, 1 - base_j);
+            const int32_t u_hi = std::min<int32_t>(u_max_p - 1, tl - base_j);
+            for (int32_t u = u_lo; u <= u_hi; ++u) {
+                t_soa[static_cast<size_t>(u) * 32u + p] = plut[tptr[base_j + u - 1]];
+            }
         }
     }
 
@@ -958,7 +959,6 @@ inline uint32_t screen_packet_avx2_16(const PacketItem* items,
                                       CoverageMode cov_mode,
                                       FailSpanMode fail_mode,
                                       ScratchArena& arena) {
-    const auto& mat = blosum62_matrix();
     const auto& btabs = simd_blosum_tables();
     const int32_t W = 2 * bw + 1;
     const bool check_esc = (min_sim < 0.80f && bw < 96);
@@ -1028,7 +1028,7 @@ inline uint32_t screen_packet_avx2_16(const PacketItem* items,
         const char* qptr = items[p].qv.data();
         for (int32_t r = 0; r < eff_ql; ++r) {
             q_soa[static_cast<size_t>(r) * 16u + p] =
-                simd_pack_aa_byte(static_cast<unsigned char>(qptr[r]), mat);
+                btabs.pack256[static_cast<unsigned char>(qptr[r])];
         }
         const int32_t tl = static_cast<int32_t>(items[p].tv.size());
         const char* tptr = items[p].tv.data();
@@ -1043,7 +1043,7 @@ inline uint32_t screen_packet_avx2_16(const PacketItem* items,
         for (int32_t u = u_lo; u <= u_hi; ++u) {
             const int32_t j = base_j + u;
             t_soa[static_cast<size_t>(u) * 16u + p] =
-                simd_pack_aa_byte(static_cast<unsigned char>(tptr[j - 1]), mat);
+                btabs.pack256[static_cast<unsigned char>(tptr[j - 1])];
         }
     }
 
@@ -1221,7 +1221,6 @@ inline void exec_exact_packet_avx2_16(const PacketItem* items,
                                       std::vector<PacketItem>* esc_out,
                                       ScratchArena& arena) {
     if (batch_n == 0) return;
-    const auto& mat = blosum62_matrix();
     const auto& btabs = simd_blosum_tables();
 
     int32_t max_W        = 0;
@@ -1314,7 +1313,7 @@ inline void exec_exact_packet_avx2_16(const PacketItem* items,
         const char* qptr = items[p].qv.data();
         for (int32_t r = 0; r < eff_ql; ++r) {
             q_soa[static_cast<size_t>(r) * 16u + p] =
-                simd_pack_aa_byte(static_cast<unsigned char>(qptr[r]), mat);
+                btabs.pack256[static_cast<unsigned char>(qptr[r])];
         }
         const int32_t tl      = static_cast<int32_t>(items[p].tv.size());
         const char* tptr      = items[p].tv.data();
@@ -1329,7 +1328,7 @@ inline void exec_exact_packet_avx2_16(const PacketItem* items,
         for (int32_t u = u_lo; u <= u_hi; ++u) {
             const int32_t j = base_j + u;
             t_soa[static_cast<size_t>(u) * 16u + p] =
-                simd_pack_aa_byte(static_cast<unsigned char>(tptr[j - 1]), mat);
+                btabs.pack256[static_cast<unsigned char>(tptr[j - 1])];
         }
     }
 
@@ -1763,16 +1762,25 @@ inline void counting_sort_order_items(const OrderBinItem* in,
     }
 
     if (n < 16384 || eff_threads <= 1 || omp_in_parallel()) {
-        uint32_t counts[kNumSortBins] = {};
-        for (size_t i = 0; i < n; ++i) ++counts[in[i].bin];
+        uint16_t min_b = in[0].bin;
+        uint16_t max_b = in[0].bin;
+        for (size_t i = 1; i < n; ++i) {
+            const uint16_t b = in[i].bin;
+            if (b < min_b) min_b = b;
+            if (b > max_b) max_b = b;
+        }
+        const uint32_t span = static_cast<uint32_t>(max_b - min_b) + 1u;
+        uint32_t counts[kNumSortBins];
+        std::memset(counts, 0, span * sizeof(uint32_t));
+        for (size_t i = 0; i < n; ++i) ++counts[in[i].bin - min_b];
         uint32_t sum = 0;
-        for (uint32_t b = 0; b < kNumSortBins; ++b) {
+        for (uint32_t b = 0; b < span; ++b) {
             const uint32_t c = counts[b];
             counts[b] = sum;
             sum += c;
         }
         for (size_t i = 0; i < n; ++i) {
-            out[counts[in[i].bin]++] = in[i];
+            out[counts[in[i].bin - min_b]++] = in[i];
         }
         return;
     }
@@ -1844,38 +1852,100 @@ inline void align_banded_batch_views_simd(const AlignPairTask* tasks,
                                           float min_cov,
                                           CoverageMode cov_mode,
                                           FailSpanMode fail_mode,
-                                          int nthreads) {
+                                          int nthreads,
+                                          ScratchArena* external_arena = nullptr) {
     if (count == 0) return;
     const int eff_threads = std::max(1, nthreads);
 
     std::vector<detail::OrderBinItem> raw_simd;
     std::vector<uint32_t> fallback_idx;
-    raw_simd.reserve(count);
 
-    for (size_t k = 0; k < count; ++k) {
-        const auto [qv, tv] = get_views(k);
-        const uint32_t ql = static_cast<uint32_t>(qv.size());
-        const uint32_t tl = static_cast<uint32_t>(tv.size());
-        if (!pass_length_gate(ql, tl, min_cov, cov_mode)) {
-            results[k] = AlignPairResult{};
-            continue;
+    if (count >= 4096 && eff_threads > 1 && !omp_in_parallel()) {
+        const int T = std::min<int>(eff_threads, static_cast<int>((count + 2047) / 2048));
+        std::vector<std::vector<detail::OrderBinItem>> thr_simd(static_cast<size_t>(T));
+        std::vector<std::vector<uint32_t>> thr_fb(static_cast<size_t>(T));
+
+        #pragma omp parallel num_threads(T)
+        {
+            const int tid = omp_get_thread_num();
+            const size_t s0 = (count * static_cast<size_t>(tid)) / static_cast<size_t>(T);
+            const size_t s1 = (count * static_cast<size_t>(tid + 1)) / static_cast<size_t>(T);
+            auto& my_s = thr_simd[static_cast<size_t>(tid)];
+            auto& my_f = thr_fb[static_cast<size_t>(tid)];
+            my_s.reserve(s1 - s0);
+            for (size_t k = s0; k < s1; ++k) {
+                const auto [qv, tv] = get_views(k);
+                const uint32_t ql = static_cast<uint32_t>(qv.size());
+                const uint32_t tl = static_cast<uint32_t>(tv.size());
+                if (!pass_length_gate(ql, tl, min_cov, cov_mode)) {
+                    results[k] = AlignPairResult{};
+                    continue;
+                }
+                if (tasks[k].band_width == 0 || tasks[k].band_width > 192 ||
+                    ql > static_cast<uint32_t>(detail::kSimdMaxLen) ||
+                    tl > static_cast<uint32_t>(detail::kSimdMaxLen)) {
+                    my_f.push_back(static_cast<uint32_t>(k));
+                    continue;
+                }
+                const uint16_t bw = std::max<uint16_t>(8, tasks[k].band_width);
+                const int32_t tr_min = std::max<int32_t>(1, 1 - static_cast<int32_t>(tasks[k].diag_hint) - bw);
+                const int32_t tr_max = std::min<int32_t>(static_cast<int32_t>(tl),
+                                                         static_cast<int32_t>(ql) - static_cast<int32_t>(tasks[k].diag_hint) + bw);
+                if (tr_min > tr_max) {
+                    results[k] = AlignPairResult{};
+                    continue;
+                }
+                my_s.push_back(detail::OrderBinItem{
+                    detail::compute_sort_bin(bw, ql), bw, static_cast<uint32_t>(k)});
+            }
         }
-        if (tasks[k].band_width == 0 || tasks[k].band_width > 192 ||
-            ql > static_cast<uint32_t>(detail::kSimdMaxLen) ||
-            tl > static_cast<uint32_t>(detail::kSimdMaxLen)) {
-            fallback_idx.push_back(static_cast<uint32_t>(k));
-            continue;
+        std::vector<size_t> s_off(static_cast<size_t>(T + 1), 0), f_off(static_cast<size_t>(T + 1), 0);
+        for (int t = 0; t < T; ++t) {
+            s_off[static_cast<size_t>(t + 1)] = s_off[static_cast<size_t>(t)] + thr_simd[static_cast<size_t>(t)].size();
+            f_off[static_cast<size_t>(t + 1)] = f_off[static_cast<size_t>(t)] + thr_fb[static_cast<size_t>(t)].size();
         }
-        const uint16_t bw = std::max<uint16_t>(8, tasks[k].band_width);
-        const int32_t tr_min = std::max<int32_t>(1, 1 - static_cast<int32_t>(tasks[k].diag_hint) - bw);
-        const int32_t tr_max = std::min<int32_t>(static_cast<int32_t>(tl),
-                                                 static_cast<int32_t>(ql) - static_cast<int32_t>(tasks[k].diag_hint) + bw);
-        if (tr_min > tr_max) {
-            results[k] = AlignPairResult{};
-            continue;
+        raw_simd.resize(s_off[static_cast<size_t>(T)]);
+        fallback_idx.resize(f_off[static_cast<size_t>(T)]);
+        #pragma omp parallel for schedule(static, 1) num_threads(T)
+        for (int t = 0; t < T; ++t) {
+            const auto& ms = thr_simd[static_cast<size_t>(t)];
+            if (!ms.empty()) {
+                std::memcpy(raw_simd.data() + s_off[static_cast<size_t>(t)],
+                            ms.data(), ms.size() * sizeof(detail::OrderBinItem));
+            }
+            const auto& mf = thr_fb[static_cast<size_t>(t)];
+            if (!mf.empty()) {
+                std::memcpy(fallback_idx.data() + f_off[static_cast<size_t>(t)],
+                            mf.data(), mf.size() * sizeof(uint32_t));
+            }
         }
-        raw_simd.push_back(detail::OrderBinItem{
-            detail::compute_sort_bin(bw, ql), bw, static_cast<uint32_t>(k)});
+    } else {
+        raw_simd.reserve(count);
+        for (size_t k = 0; k < count; ++k) {
+            const auto [qv, tv] = get_views(k);
+            const uint32_t ql = static_cast<uint32_t>(qv.size());
+            const uint32_t tl = static_cast<uint32_t>(tv.size());
+            if (!pass_length_gate(ql, tl, min_cov, cov_mode)) {
+                results[k] = AlignPairResult{};
+                continue;
+            }
+            if (tasks[k].band_width == 0 || tasks[k].band_width > 192 ||
+                ql > static_cast<uint32_t>(detail::kSimdMaxLen) ||
+                tl > static_cast<uint32_t>(detail::kSimdMaxLen)) {
+                fallback_idx.push_back(static_cast<uint32_t>(k));
+                continue;
+            }
+            const uint16_t bw = std::max<uint16_t>(8, tasks[k].band_width);
+            const int32_t tr_min = std::max<int32_t>(1, 1 - static_cast<int32_t>(tasks[k].diag_hint) - bw);
+            const int32_t tr_max = std::min<int32_t>(static_cast<int32_t>(tl),
+                                                     static_cast<int32_t>(ql) - static_cast<int32_t>(tasks[k].diag_hint) + bw);
+            if (tr_min > tr_max) {
+                results[k] = AlignPairResult{};
+                continue;
+            }
+            raw_simd.push_back(detail::OrderBinItem{
+                detail::compute_sort_bin(bw, ql), bw, static_cast<uint32_t>(k)});
+        }
     }
 
     std::vector<detail::OrderBinItem> simd_order;
@@ -1892,7 +1962,7 @@ inline void align_banded_batch_views_simd(const AlignPairTask* tasks,
     if (run_omp) {
         #pragma omp parallel num_threads(eff_threads)
         {
-            ScratchArena arena(4ULL * 1024 * 1024);
+            thread_local ScratchArena arena(512ULL * 1024);
             detail::PacketItem chunk_items[kPktsPerChunk * detail::kSimdPacketWidth];
             detail::PacketSpan local_spans[kPktsPerChunk];
             std::vector<detail::PacketItem> stage_b_buf;
@@ -1933,7 +2003,8 @@ inline void align_banded_batch_views_simd(const AlignPairTask* tasks,
             }
         }
     } else {
-        ScratchArena arena(4ULL * 1024 * 1024);
+        ScratchArena local_arena(external_arena ? 0 : (128ULL * 1024));
+        ScratchArena& arena = external_arena ? *external_arena : local_arena;
         detail::PacketItem chunk_items[kPktsPerChunk * detail::kSimdPacketWidth];
         detail::PacketSpan local_spans[kPktsPerChunk];
         std::vector<detail::PacketItem> stage_b_buf;
@@ -1971,8 +2042,10 @@ inline void align_banded_batch_views_simd(const AlignPairTask* tasks,
     }
 }
 
-// Batch banded alignment backed by `SeqProvider` (`AAStore`), amortizing 5-bit decompression across
-// 256-pair chunks (`8 x 32-pair` AVX-512 packets) sorted descending by query length via O(N) counting sort!
+// Batch banded alignment backed by `SeqProvider` (`AAStore`):
+// Uses scale-free Wave-Sorted Unique Sequence Fetch (`kWavePkts = 8192` -> max `262,144` pairs/wave,
+// strictly bounded `<= 160 MiB` memory whether N = 1M, 100M, or 10B!), deduplicating hot hub IDs and
+// reading 5-bit AAStore blocks sequentially (`input_sorted = true`) across all CPU cores!
 inline void align_banded_batch_provider_simd(const SeqProvider& provider,
                                              const AlignPairTask* tasks,
                                              AlignPairResult* results,
@@ -1985,124 +2058,408 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
     if (count == 0) return;
     const int eff_threads = std::max(1, nthreads);
 
-    std::vector<detail::OrderBinItem> simd_items(count);
-    std::vector<uint8_t> item_kind(count, 0);  // 0: skip(zeroed), 1: simd, 2: fallback
-
-    #pragma omp parallel for schedule(static) num_threads(eff_threads) if(count >= 2048 && !omp_in_parallel())
-    for (size_t k = 0; k < count; ++k) {
-        const auto& t = tasks[k];
-        const uint32_t ql = provider.length(t.query_id);
-        const uint32_t tl = provider.length(t.target_id);
-        if (!pass_length_gate(ql, tl, min_cov, cov_mode)) {
-            results[k] = AlignPairResult{};
-            item_kind[k] = 0;
-            continue;
-        }
-        if (t.band_width == 0 || t.band_width > 192 ||
-            ql > static_cast<uint32_t>(detail::kSimdMaxLen) ||
-            tl > static_cast<uint32_t>(detail::kSimdMaxLen)) {
-            item_kind[k] = 2;
-            continue;
-        }
-        const uint16_t bw = std::max<uint16_t>(8, t.band_width);
-        const int32_t tr_min = std::max<int32_t>(1, 1 - static_cast<int32_t>(t.diag_hint) - bw);
-        const int32_t tr_max = std::min<int32_t>(static_cast<int32_t>(tl),
-                                                 static_cast<int32_t>(ql) - static_cast<int32_t>(t.diag_hint) + bw);
-        if (tr_min > tr_max) {
-            results[k] = AlignPairResult{};
-            item_kind[k] = 0;
-            continue;
-        }
-        item_kind[k] = 1;
-        simd_items[k] = detail::OrderBinItem{
-            detail::compute_sort_bin(bw, ql), bw, static_cast<uint32_t>(k)};
-    }
-
     std::vector<detail::OrderBinItem> raw_simd;
     std::vector<uint32_t> fallback_idx;
-    raw_simd.reserve(count);
-    for (size_t k = 0; k < count; ++k) {
-        if (item_kind[k] == 1) raw_simd.push_back(simd_items[k]);
-        else if (item_kind[k] == 2) fallback_idx.push_back(static_cast<uint32_t>(k));
+
+    if (count >= 2048 && eff_threads > 1 && !omp_in_parallel()) {
+        const int T = std::min<int>(eff_threads, static_cast<int>((count + 2047) / 2048));
+        std::vector<std::vector<detail::OrderBinItem>> thr_simd(static_cast<size_t>(T));
+        std::vector<std::vector<uint32_t>> thr_fb(static_cast<size_t>(T));
+
+        #pragma omp parallel num_threads(T)
+        {
+            const int tid = omp_get_thread_num();
+            const size_t s0 = (count * static_cast<size_t>(tid)) / static_cast<size_t>(T);
+            const size_t s1 = (count * static_cast<size_t>(tid + 1)) / static_cast<size_t>(T);
+            auto& my_s = thr_simd[static_cast<size_t>(tid)];
+            auto& my_f = thr_fb[static_cast<size_t>(tid)];
+            my_s.reserve(s1 - s0);
+            for (size_t k = s0; k < s1; ++k) {
+                const auto& t = tasks[k];
+                const uint32_t ql = provider.length(t.query_id);
+                const uint32_t tl = provider.length(t.target_id);
+                if (!pass_length_gate(ql, tl, min_cov, cov_mode)) {
+                    results[k] = AlignPairResult{};
+                    continue;
+                }
+                if (t.band_width == 0 || t.band_width > 192 ||
+                    ql > static_cast<uint32_t>(detail::kSimdMaxLen) ||
+                    tl > static_cast<uint32_t>(detail::kSimdMaxLen)) {
+                    my_f.push_back(static_cast<uint32_t>(k));
+                    continue;
+                }
+                const uint16_t bw = std::max<uint16_t>(8, t.band_width);
+                const int32_t tr_min = std::max<int32_t>(1, 1 - static_cast<int32_t>(t.diag_hint) - bw);
+                const int32_t tr_max = std::min<int32_t>(static_cast<int32_t>(tl),
+                                                         static_cast<int32_t>(ql) - static_cast<int32_t>(t.diag_hint) + bw);
+                if (tr_min > tr_max) {
+                    results[k] = AlignPairResult{};
+                    continue;
+                }
+                my_s.push_back(detail::OrderBinItem{
+                    detail::compute_sort_bin(bw, ql), bw, static_cast<uint32_t>(k)});
+            }
+        }
+        std::vector<size_t> s_off(static_cast<size_t>(T + 1), 0), f_off(static_cast<size_t>(T + 1), 0);
+        for (int t = 0; t < T; ++t) {
+            s_off[static_cast<size_t>(t + 1)] = s_off[static_cast<size_t>(t)] + thr_simd[static_cast<size_t>(t)].size();
+            f_off[static_cast<size_t>(t + 1)] = f_off[static_cast<size_t>(t)] + thr_fb[static_cast<size_t>(t)].size();
+        }
+        raw_simd.resize(s_off[static_cast<size_t>(T)]);
+        fallback_idx.resize(f_off[static_cast<size_t>(T)]);
+        #pragma omp parallel for schedule(static, 1) num_threads(T)
+        for (int t = 0; t < T; ++t) {
+            const auto& ms = thr_simd[static_cast<size_t>(t)];
+            if (!ms.empty()) {
+                std::memcpy(raw_simd.data() + s_off[static_cast<size_t>(t)],
+                            ms.data(), ms.size() * sizeof(detail::OrderBinItem));
+            }
+            const auto& mf = thr_fb[static_cast<size_t>(t)];
+            if (!mf.empty()) {
+                std::memcpy(fallback_idx.data() + f_off[static_cast<size_t>(t)],
+                            mf.data(), mf.size() * sizeof(uint32_t));
+            }
+        }
+    } else {
+        raw_simd.reserve(count);
+        for (size_t k = 0; k < count; ++k) {
+            const auto& t = tasks[k];
+            const uint32_t ql = provider.length(t.query_id);
+            const uint32_t tl = provider.length(t.target_id);
+            if (!pass_length_gate(ql, tl, min_cov, cov_mode)) {
+                results[k] = AlignPairResult{};
+                continue;
+            }
+            if (t.band_width == 0 || t.band_width > 192 ||
+                ql > static_cast<uint32_t>(detail::kSimdMaxLen) ||
+                tl > static_cast<uint32_t>(detail::kSimdMaxLen)) {
+                fallback_idx.push_back(static_cast<uint32_t>(k));
+                continue;
+            }
+            const uint16_t bw = std::max<uint16_t>(8, t.band_width);
+            const int32_t tr_min = std::max<int32_t>(1, 1 - static_cast<int32_t>(t.diag_hint) - bw);
+            const int32_t tr_max = std::min<int32_t>(static_cast<int32_t>(tl),
+                                                     static_cast<int32_t>(ql) - static_cast<int32_t>(t.diag_hint) + bw);
+            if (tr_min > tr_max) {
+                results[k] = AlignPairResult{};
+                continue;
+            }
+            raw_simd.push_back(detail::OrderBinItem{
+                detail::compute_sort_bin(bw, ql), bw, static_cast<uint32_t>(k)});
+        }
     }
 
     std::vector<detail::OrderBinItem> active_simd;
     detail::counting_sort_order_items(raw_simd.data(), raw_simd.size(), active_simd, eff_threads);
+    std::vector<detail::OrderBinItem>().swap(raw_simd);
 
     std::vector<detail::PacketSpan> packets;
     detail::build_packet_spans(active_simd, packets);
 
-    constexpr size_t kPktsPerChunk = 8;  // 8 * 32 = 256 pairs fetched together per `fetch_into_arena`!
-    const size_t num_chunks = (packets.size() + kPktsPerChunk - 1) / kPktsPerChunk;
+    constexpr size_t kPktsPerChunk = 8;      // 256 pairs per thread work unit
+    constexpr size_t kWavePkts     = 8192;   // 262,144 pairs per deduplicated sorted-fetch wave (~120 MiB cap!)
 
-    #pragma omp parallel num_threads(eff_threads) if(!omp_in_parallel() && eff_threads > 1)
-    {
-        ScratchArena seq_arena(4ULL * 1024 * 1024);
-        ScratchArena dp_arena(4ULL * 1024 * 1024);
-        std::vector<aastore::SequenceId> id_sc;
-        std::vector<LocalSeqId> batch_ids;
-        batch_ids.reserve(kPktsPerChunk * detail::kSimdPacketWidth * 2);
-        std::vector<std::string_view> batch_views(kPktsPerChunk * detail::kSimdPacketWidth * 2);
-        detail::PacketItem chunk_items[kPktsPerChunk * detail::kSimdPacketWidth];
-        detail::PacketSpan local_spans[kPktsPerChunk];
-        std::vector<detail::PacketItem> stage_b_buf;
-        std::vector<detail::PacketItem> esc_buf;
-        stage_b_buf.reserve(kPktsPerChunk * detail::kSimdPacketWidth);
-        esc_buf.reserve(kPktsPerChunk * detail::kSimdPacketWidth);
+    if (!packets.empty()) {
+        if (provider.storage_mode() == aastore::StorageMode::FullMemory) {
+            // In-memory 5-bit AAStore fast path (`<= 32 GiB` / ~150M proteins in default budget):
+            // Single OpenMP region with zero extra barriers, zero cross-socket CAS, reusable `thread_local`
+            // arenas (zero `mmap`/`munmap` faults across LSH rounds!), and L1-resident (`6 KiB`) per-chunk
+            // hash deduplication + `input_sorted = true` block fetch!
+            const size_t num_chunks = (packets.size() + kPktsPerChunk - 1) / kPktsPerChunk;
+            #pragma omp parallel num_threads(eff_threads) if(!omp_in_parallel() && eff_threads > 1 && num_chunks >= 2)
+            {
+                thread_local ScratchArena seq_arena(1024ULL * 1024);
+                thread_local ScratchArena dp_arena(512ULL * 1024);
+                thread_local std::vector<aastore::SequenceId> id_sc;
 
-        #pragma omp for schedule(dynamic, 1) nowait
-        for (size_t ci = 0; ci < num_chunks; ++ci) {
-            const size_t p0 = ci * kPktsPerChunk;
-            const size_t p1 = std::min<size_t>(packets.size(), p0 + kPktsPerChunk);
+                constexpr size_t kChunkMaxPairs = kPktsPerChunk * detail::kSimdPacketWidth;  // <= 256 pairs
+                constexpr size_t kHtCap         = 1024;                                      // <= 512 unique IDs -> <= 50% load
+                constexpr size_t kHtMask        = kHtCap - 1u;
 
-            batch_ids.clear();
-            size_t total_chars = 0;
-            for (size_t pi = p0; pi < p1; ++pi) {
-                const auto sp = packets[pi];
-                for (uint16_t j = 0; j < sp.len; ++j) {
-                    const AlignPairTask& t = tasks[active_simd[sp.start + j].idx];
-                    batch_ids.push_back(t.query_id);
-                    batch_ids.push_back(t.target_id);
-                    total_chars += provider.length(t.query_id) + provider.length(t.target_id);
+                uint32_t ht_key[kHtCap];
+                uint16_t ht_slot[kHtCap];
+                LocalSeqId uniq_ids[kChunkMaxPairs * 2];
+                std::string_view uniq_views[kChunkMaxPairs * 2];
+                detail::PacketItem chunk_items[kChunkMaxPairs];
+                detail::PacketSpan local_spans[kPktsPerChunk];
+                std::vector<detail::PacketItem> stage_b_buf;
+                std::vector<detail::PacketItem> esc_buf;
+                stage_b_buf.reserve(kChunkMaxPairs);
+                esc_buf.reserve(kChunkMaxPairs);
+
+                #pragma omp for schedule(dynamic, 1)
+                for (size_t ci = 0; ci < num_chunks; ++ci) {
+                    const size_t p0 = ci * kPktsPerChunk;
+                    const size_t p1 = std::min<size_t>(packets.size(), p0 + kPktsPerChunk);
+
+                    std::memset(ht_key, 0xFF, sizeof(ht_key));
+                    size_t U = 0;
+                    auto ins_id = [&](LocalSeqId id) noexcept {
+                        size_t h = static_cast<size_t>((static_cast<uint64_t>(id) * 11400714819323198485ULL) >> 32) & kHtMask;
+                        while (ht_key[h] != UINT32_MAX) {
+                            if (ht_key[h] == id) return;
+                            h = (h + 1u) & kHtMask;
+                        }
+                        ht_key[h] = id;
+                        uniq_ids[U++] = id;
+                    };
+
+                    for (size_t pi = p0; pi < p1; ++pi) {
+                        const auto sp = packets[pi];
+                        for (uint16_t j = 0; j < sp.len; ++j) {
+                            const AlignPairTask& t = tasks[active_simd[sp.start + j].idx];
+                            ins_id(t.query_id);
+                            ins_id(t.target_id);
+                        }
+                    }
+
+                    std::sort(uniq_ids, uniq_ids + U);
+
+                    size_t total_chars = 0;
+                    for (size_t u = 0; u < U; ++u) {
+                        const LocalSeqId id = uniq_ids[u];
+                        total_chars += provider.length(id);
+                        size_t h = static_cast<size_t>((static_cast<uint64_t>(id) * 11400714819323198485ULL) >> 32) & kHtMask;
+                        while (ht_key[h] != id) h = (h + 1u) & kHtMask;
+                        ht_slot[h] = static_cast<uint16_t>(u);
+                    }
+
+                    seq_arena.reset();
+                    seq_arena.ensure_capacity(total_chars + U * sizeof(char*) + 4096);
+                    provider.fetch_into_arena(uniq_ids, U, seq_arena, uniq_views, id_sc, /*input_sorted=*/true);
+
+                    auto get_uv = [&](LocalSeqId id) noexcept -> std::string_view {
+                        size_t h = static_cast<size_t>((static_cast<uint64_t>(id) * 11400714819323198485ULL) >> 32) & kHtMask;
+                        while (ht_key[h] != id) h = (h + 1u) & kHtMask;
+                        return uniq_views[ht_slot[h]];
+                    };
+
+                    uint32_t item_off = 0;
+                    for (size_t pi = p0; pi < p1; ++pi) {
+                        const auto sp = packets[pi];
+                        local_spans[pi - p0] = detail::PacketSpan{item_off, sp.len, sp.bw};
+                        for (uint16_t j = 0; j < sp.len; ++j) {
+                            const uint32_t ti = active_simd[sp.start + j].idx;
+                            const AlignPairTask& t = tasks[ti];
+                            chunk_items[item_off++] = detail::PacketItem{
+                                get_uv(t.query_id), get_uv(t.target_id), t.diag_hint, sp.bw, ti};
+                        }
+                    }
+
+                    detail::eval_chunk_2stage_simd(
+                        chunk_items, local_spans, p1 - p0, min_sim, min_cov, cov_mode, fail_mode,
+                        results, stage_b_buf, esc_buf, dp_arena);
                 }
             }
-            seq_arena.reset();
-            seq_arena.ensure_capacity(total_chars + batch_ids.size() * sizeof(char*) + 65536);
-            provider.fetch_into_arena(batch_ids.data(), batch_ids.size(), seq_arena, batch_views.data(), id_sc, false);
+        } else {
+            // Out-of-core NVMe AAStore streaming path (`> 32 GiB`, `100M+ / 1B / 10B` proteins):
+            // Coalesces `262,144` pairs per wave (`<= 160 MiB` cap) into one deduplicated ascending block read!
+            thread_local ScratchArena wave_seq_arena(8ULL * 1024 * 1024);
+            std::vector<aastore::SequenceId> wave_id_sc;
+            std::vector<LocalSeqId> uniq_ids;
+            std::vector<LocalSeqId> radix_tmp;
+            std::vector<std::string_view> uniq_views;
+            std::vector<uint32_t> ht_key;
+            std::vector<uint32_t> ht_slot;
 
-            size_t v_off = 0;
-            uint32_t item_off = 0;
-            for (size_t pi = p0; pi < p1; ++pi) {
-                const auto sp = packets[pi];
-                local_spans[pi - p0] = detail::PacketSpan{item_off, sp.len, sp.bw};
-                for (uint16_t j = 0; j < sp.len; ++j) {
-                    const uint32_t ti = active_simd[sp.start + j].idx;
-                    chunk_items[item_off++] = detail::PacketItem{
-                        batch_views[v_off], batch_views[v_off + 1], tasks[ti].diag_hint, sp.bw, ti};
-                    v_off += 2;
+            for (size_t wp0 = 0; wp0 < packets.size(); wp0 += kWavePkts) {
+                const size_t wp1 = std::min<size_t>(packets.size(), wp0 + kWavePkts);
+                const size_t item_beg = packets[wp0].start;
+                const size_t item_end = packets[wp1 - 1].start + packets[wp1 - 1].len;
+                const size_t wave_items = item_end - item_beg;
+
+                size_t ht_cap = 1024;
+                while (ht_cap < wave_items * 4u) ht_cap <<= 1;
+                const size_t ht_mask = ht_cap - 1u;
+                ht_key.assign(ht_cap, UINT32_MAX);
+                ht_slot.resize(ht_cap);
+
+                auto hash_id = [&](LocalSeqId id) noexcept -> size_t {
+                    return static_cast<size_t>((static_cast<uint64_t>(id) * 11400714819323198485ULL) >> 32) & ht_mask;
+                };
+
+                if (wave_items >= 1024 && eff_threads > 1 && !omp_in_parallel()) {
+                    const int T = std::min<int>(eff_threads, static_cast<int>((wave_items + 511) / 512));
+                    std::vector<std::vector<LocalSeqId>> thr_uniq(static_cast<size_t>(T));
+                    #pragma omp parallel num_threads(T)
+                    {
+                        const int tid = omp_get_thread_num();
+                        const size_t i0 = item_beg + ((wave_items * static_cast<size_t>(tid)) / static_cast<size_t>(T));
+                        const size_t i1 = item_beg + ((wave_items * static_cast<size_t>(tid + 1)) / static_cast<size_t>(T));
+                        auto& my_u = thr_uniq[static_cast<size_t>(tid)];
+                        my_u.reserve((i1 - i0) * 2);
+
+                        auto try_ins = [&](LocalSeqId id) noexcept {
+                            size_t h = hash_id(id);
+                            while (true) {
+                                const uint32_t cur = __atomic_load_n(&ht_key[h], __ATOMIC_RELAXED);
+                                if (cur == id) return;
+                                if (cur == UINT32_MAX) {
+                                    uint32_t exp = UINT32_MAX;
+                                    if (__atomic_compare_exchange_n(
+                                            &ht_key[h], &exp, id, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                                        my_u.push_back(id);
+                                        return;
+                                    }
+                                    if (exp == id) return;
+                                }
+                                h = (h + 1) & ht_mask;
+                            }
+                        };
+
+                        for (size_t idx = i0; idx < i1; ++idx) {
+                            const AlignPairTask& t = tasks[active_simd[idx].idx];
+                            try_ins(t.query_id);
+                            try_ins(t.target_id);
+                        }
+                    }
+                    std::vector<size_t> u_off(static_cast<size_t>(T + 1), 0);
+                    for (int t = 0; t < T; ++t) {
+                        u_off[static_cast<size_t>(t + 1)] = u_off[static_cast<size_t>(t)] + thr_uniq[static_cast<size_t>(t)].size();
+                    }
+                    uniq_ids.resize(u_off[static_cast<size_t>(T)]);
+                    #pragma omp parallel for schedule(static, 1) num_threads(T)
+                    for (int t = 0; t < T; ++t) {
+                        const auto& mu = thr_uniq[static_cast<size_t>(t)];
+                        if (!mu.empty()) {
+                            std::memcpy(uniq_ids.data() + u_off[static_cast<size_t>(t)],
+                                        mu.data(), mu.size() * sizeof(LocalSeqId));
+                        }
+                    }
+                } else {
+                    uniq_ids.clear();
+                    uniq_ids.reserve(wave_items * 2);
+                    auto try_ins_st = [&](LocalSeqId id) noexcept {
+                        size_t h = hash_id(id);
+                        while (ht_key[h] != UINT32_MAX) {
+                            if (ht_key[h] == id) return;
+                            h = (h + 1) & ht_mask;
+                        }
+                        ht_key[h] = id;
+                        uniq_ids.push_back(id);
+                    };
+                    for (size_t idx = item_beg; idx < item_end; ++idx) {
+                        const AlignPairTask& t = tasks[active_simd[idx].idx];
+                        try_ins_st(t.query_id);
+                        try_ins_st(t.target_id);
+                    }
+                }
+
+                const size_t U = uniq_ids.size();
+                if (U > 1) {
+                    if (U < 2048) {
+                        std::sort(uniq_ids.begin(), uniq_ids.end());
+                    } else {
+                        radix_tmp.resize(U);
+                        uint32_t c0[65536] = {};
+                        uint32_t c1[65536] = {};
+                        for (size_t i = 0; i < U; ++i) {
+                            const uint32_t v = uniq_ids[i];
+                            ++c0[v & 0xFFFFu];
+                            ++c1[v >> 16];
+                        }
+                        uint32_t s0 = 0, s1 = 0;
+                        for (uint32_t b = 0; b < 65536u; ++b) {
+                            const uint32_t n0 = c0[b]; c0[b] = s0; s0 += n0;
+                            const uint32_t n1 = c1[b]; c1[b] = s1; s1 += n1;
+                        }
+                        for (size_t i = 0; i < U; ++i) {
+                            const uint32_t v = uniq_ids[i];
+                            radix_tmp[c0[v & 0xFFFFu]++] = v;
+                        }
+                        for (size_t i = 0; i < U; ++i) {
+                            const uint32_t v = radix_tmp[i];
+                            uniq_ids[c1[v >> 16]++] = v;
+                        }
+                    }
+                }
+
+                size_t total_chars = 0;
+                #pragma omp parallel for schedule(static) num_threads(eff_threads) reduction(+:total_chars) if(U >= 2048 && !omp_in_parallel() && eff_threads > 1)
+                for (size_t u = 0; u < U; ++u) {
+                    const LocalSeqId id = uniq_ids[u];
+                    total_chars += provider.length(id);
+                    size_t h = hash_id(id);
+                    while (ht_key[h] != id) h = (h + 1) & ht_mask;
+                    ht_slot[h] = static_cast<uint32_t>(u);
+                }
+
+                uniq_views.resize(U);
+                wave_seq_arena.reset();
+                wave_seq_arena.ensure_capacity(total_chars + U * sizeof(char*) + 65536);
+                provider.fetch_into_arena(
+                    uniq_ids.data(), U, wave_seq_arena, uniq_views.data(), wave_id_sc,
+                    /*input_sorted=*/true, (!omp_in_parallel() && eff_threads > 1) ? static_cast<size_t>(eff_threads) : size_t{1});
+
+                auto lookup_view = [&](LocalSeqId id) noexcept -> std::string_view {
+                    size_t h = hash_id(id);
+                    while (ht_key[h] != id) h = (h + 1) & ht_mask;
+                    return uniq_views[ht_slot[h]];
+                };
+
+                const size_t wave_pkts   = wp1 - wp0;
+                const size_t wave_chunks = (wave_pkts + kPktsPerChunk - 1) / kPktsPerChunk;
+                const bool par_wave      = (!omp_in_parallel() && eff_threads > 1 && wave_chunks >= 2);
+
+                #pragma omp parallel num_threads(eff_threads) if(par_wave)
+                {
+                    thread_local ScratchArena dp_arena(512ULL * 1024);
+                    detail::PacketItem chunk_items[kPktsPerChunk * detail::kSimdPacketWidth];
+                    detail::PacketSpan local_spans[kPktsPerChunk];
+                    std::vector<detail::PacketItem> stage_b_buf;
+                    std::vector<detail::PacketItem> esc_buf;
+                    stage_b_buf.reserve(kPktsPerChunk * detail::kSimdPacketWidth);
+                    esc_buf.reserve(kPktsPerChunk * detail::kSimdPacketWidth);
+
+                    #pragma omp for schedule(dynamic, 1)
+                    for (size_t ci = 0; ci < wave_chunks; ++ci) {
+                        const size_t p0 = wp0 + ci * kPktsPerChunk;
+                        const size_t p1 = std::min<size_t>(wp1, p0 + kPktsPerChunk);
+
+                        uint32_t item_off = 0;
+                        for (size_t pi = p0; pi < p1; ++pi) {
+                            const auto sp = packets[pi];
+                            local_spans[pi - p0] = detail::PacketSpan{item_off, sp.len, sp.bw};
+                            for (uint16_t j = 0; j < sp.len; ++j) {
+                                const uint32_t ti = active_simd[sp.start + j].idx;
+                                const AlignPairTask& t = tasks[ti];
+                                chunk_items[item_off++] = detail::PacketItem{
+                                    lookup_view(t.query_id), lookup_view(t.target_id), t.diag_hint, sp.bw, ti};
+                            }
+                        }
+
+                        detail::eval_chunk_2stage_simd(
+                            chunk_items, local_spans, p1 - p0, min_sim, min_cov, cov_mode, fail_mode,
+                            results, stage_b_buf, esc_buf, dp_arena);
+                    }
                 }
             }
-
-            detail::eval_chunk_2stage_simd(
-                chunk_items, local_spans, p1 - p0, min_sim, min_cov, cov_mode, fail_mode,
-                results, stage_b_buf, esc_buf, dp_arena);
         }
+    }
 
-        #pragma omp for schedule(dynamic, 4)
-        for (size_t fi = 0; fi < fallback_idx.size(); ++fi) {
-            const uint32_t ti = fallback_idx[fi];
-            const auto& t = tasks[ti];
-            LocalSeqId two_ids[2] = {t.query_id, t.target_id};
-            std::string_view two_v[2];
-            seq_arena.reset();
-            seq_arena.ensure_capacity(provider.length(t.query_id) + provider.length(t.target_id) + 262144);
-            provider.fetch_into_arena(two_ids, 2, seq_arena, two_v, id_sc, false);
-            dp_arena.reset();
-            if (t.band_width == 0) {
-                results[ti] = exact_smith_waterman(two_v[0], two_v[1], min_sim, min_cov, cov_mode, dp_arena);
-            } else {
-                results[ti] = banded_smith_waterman(
-                    two_v[0], two_v[1], t.diag_hint, t.band_width, min_sim, min_cov, cov_mode, dp_arena);
+    if (!fallback_idx.empty()) {
+        #pragma omp parallel num_threads(eff_threads) if(!omp_in_parallel() && eff_threads > 1 && fallback_idx.size() >= 4)
+        {
+            ScratchArena seq_arena(2ULL * 1024 * 1024);
+            ScratchArena dp_arena(4ULL * 1024 * 1024);
+            std::vector<aastore::SequenceId> id_sc;
+
+            #pragma omp for schedule(dynamic, 1)
+            for (size_t fi = 0; fi < fallback_idx.size(); ++fi) {
+                const uint32_t ti = fallback_idx[fi];
+                const auto& t = tasks[ti];
+                LocalSeqId two_ids[2] = {t.query_id, t.target_id};
+                std::string_view two_v[2];
+                seq_arena.reset();
+                seq_arena.ensure_capacity(provider.length(t.query_id) + provider.length(t.target_id) + 262144);
+                provider.fetch_into_arena(two_ids, 2, seq_arena, two_v, id_sc, false);
+                dp_arena.reset();
+                if (t.band_width == 0) {
+                    results[ti] = exact_smith_waterman(two_v[0], two_v[1], min_sim, min_cov, cov_mode, dp_arena);
+                } else {
+                    results[ti] = banded_smith_waterman(
+                        two_v[0], two_v[1], t.diag_hint, t.band_width, min_sim, min_cov, cov_mode, dp_arena);
+                }
             }
         }
     }

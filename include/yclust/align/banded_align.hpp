@@ -29,6 +29,9 @@ inline int32_t estimate_best_diagonal(std::string_view query,
     const int32_t min_diag = -(tlen - 1);
     const int32_t max_diag = qlen - 1;
     const size_t num_bins = static_cast<size_t>((max_diag - min_diag) / 8 + 4);
+    if (cp == 0) {
+        arena.ensure_capacity(num_bins * (sizeof(uint16_t) + sizeof(int32_t)) + 32768);
+    }
     uint16_t* diag_bins = arena.allocate<uint16_t>(num_bins);
     int32_t* bin_rep_diag = arena.allocate<int32_t>(num_bins);
     std::fill(diag_bins, diag_bins + num_bins, uint16_t{0});
@@ -174,6 +177,12 @@ inline AlignPairResult banded_smith_waterman(std::string_view query,
                                       : static_cast<uint32_t>(static_cast<float>(std::max(qlen, tlen)) * min_coverage - 1e-3f);
     const uint32_t min_req_matches = static_cast<uint32_t>(
         static_cast<float>(min_req_cols) * min_similarity - 1e-3f);
+
+    if (cp == 0) {
+        arena.ensure_capacity(
+            static_cast<size_t>(qlen) + static_cast<size_t>(tlen) +
+            row_len * (2 * sizeof(int32_t) + 2 * sizeof(CellMeta)) + 1024);
+    }
 
     uint8_t* q_enc = arena.allocate<uint8_t>(static_cast<size_t>(qlen));
     uint8_t* t_enc = arena.allocate<uint8_t>(static_cast<size_t>(tlen));

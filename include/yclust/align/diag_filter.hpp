@@ -38,21 +38,30 @@ inline uint32_t count_exact_matches_simd(const char* a, const char* b, size_t le
     size_t i = 0;
 
 #if defined(__AVX512F__) && defined(__AVX512BW__)
+    const __m512i vx = _mm512_set1_epi8('X');
     while (i + 64 <= len) {
         const __m512i va = _mm512_loadu_si512(reinterpret_cast<const void*>(a + i));
         const __m512i vb = _mm512_loadu_si512(reinterpret_cast<const void*>(b + i));
         // Ignore 'X' matches so X-to-X never inflates identity
-        const __m512i vx = _mm512_set1_epi8('X');
         const __mmask64 eq_mask = _mm512_cmpeq_epi8_mask(va, vb);
         const __mmask64 non_x_mask = _mm512_cmpneq_epi8_mask(va, vx);
         matches += static_cast<uint32_t>(__builtin_popcountll(eq_mask & non_x_mask));
         i += 64;
     }
+    if (i < len) {
+        const __mmask64 tail_m = (uint64_t{1} << (len - i)) - 1ULL;
+        const __m512i va = _mm512_maskz_loadu_epi8(tail_m, a + i);
+        const __m512i vb = _mm512_maskz_loadu_epi8(tail_m, b + i);
+        const __mmask64 eq_mask = _mm512_mask_cmpeq_epi8_mask(tail_m, va, vb);
+        const __mmask64 non_x_mask = _mm512_cmpneq_epi8_mask(va, vx);
+        matches += static_cast<uint32_t>(__builtin_popcountll(eq_mask & non_x_mask));
+    }
+    return matches;
 #elif defined(__AVX2__)
+    const __m256i vx = _mm256_set1_epi8('X');
     while (i + 32 <= len) {
         const __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i));
         const __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i));
-        const __m256i vx = _mm256_set1_epi8('X');
         const __m256i eq = _mm256_cmpeq_epi8(va, vb);
         const __m256i is_x = _mm256_cmpeq_epi8(va, vx);
         const __m256i valid_eq = _mm256_andnot_si256(is_x, eq);
@@ -60,14 +69,20 @@ inline uint32_t count_exact_matches_simd(const char* a, const char* b, size_t le
         matches += static_cast<uint32_t>(__builtin_popcount(mask));
         i += 32;
     }
-#endif
-
     for (; i < len; ++i) {
         if (a[i] == b[i] && a[i] != 'X') {
             ++matches;
         }
     }
     return matches;
+#else
+    for (; i < len; ++i) {
+        if (a[i] == b[i] && a[i] != 'X') {
+            ++matches;
+        }
+    }
+    return matches;
+#endif
 }
 
 // Fast O(L) ungapped evaluation along anchor diagonal `diag = pos_q - pos_t`.

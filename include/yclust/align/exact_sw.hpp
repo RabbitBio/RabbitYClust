@@ -43,6 +43,11 @@ inline AlignPairResult exact_smith_waterman(std::string_view query,
 
     const size_t checkpoint = arena.checkpoint();
     const size_t row_len = static_cast<size_t>(tlen) + 1;
+    if (checkpoint == 0) {
+        arena.ensure_capacity(
+            static_cast<size_t>(qlen) + static_cast<size_t>(tlen) +
+            row_len * (2 * sizeof(int32_t) + 2 * sizeof(CellMeta)) + 1024);
+    }
 
     uint8_t* q_enc = arena.allocate<uint8_t>(qlen);
     uint8_t* t_enc = arena.allocate<uint8_t>(tlen);

@@ -18,7 +18,9 @@ public:
     static constexpr size_t kAlignment = 64;
 
     explicit ScratchArena(size_t initial_bytes = 4ULL * 1024 * 1024) {
-        reserve_capacity(initial_bytes);
+        if (initial_bytes > 0) {
+            reserve_capacity(initial_bytes);
+        }
     }
 
     ~ScratchArena() {
@@ -80,7 +82,7 @@ public:
             if (offset_ != 0) {
                 throw std::bad_alloc();
             }
-            size_t new_cap = capacity_ ? capacity_ : (4ULL * 1024 * 1024);
+            size_t new_cap = capacity_ ? capacity_ : 16384ULL;
             while (new_cap < next_off) new_cap *= 2;
             reserve_capacity(new_cap);
             return allocate<T>(count, align);
@@ -100,7 +102,7 @@ public:
         if (offset_ != 0) {
             throw std::logic_error("ScratchArena::ensure_capacity must be called at offset 0");
         }
-        size_t new_cap = capacity_ ? capacity_ : (4ULL * 1024 * 1024);
+        size_t new_cap = capacity_ ? capacity_ : 16384ULL;
         while (new_cap < min_bytes) new_cap *= 2;
         reserve_capacity(new_cap);
     }
