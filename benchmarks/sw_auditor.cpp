@@ -69,6 +69,46 @@ std::string strip_gt(std::string s) {
     return s;
 }
 
+template <size_t W>
+inline int32_t eval_bitpal_lcs20_reg(const uint64_t* __restrict__ q_pm,
+                                     const std::string& st,
+                                     const uint8_t (&aa20_lut)[256],
+                                     int32_t req_matches) noexcept {
+    uint64_t V[W];
+    for (size_t w = 0; w < W; ++w) V[w] = ~0ULL;
+    const uint32_t tlen = static_cast<uint32_t>(st.size());
+    const uint32_t chk1 = (tlen >= 96u) ? (tlen >> 1) : UINT32_MAX;
+    const uint32_t chk2 = (tlen >= 96u) ? ((tlen * 3u) >> 2) : UINT32_MAX;
+    for (uint32_t j = 0; j < tlen; ++j) {
+        const uint8_t c = aa20_lut[static_cast<unsigned char>(st[j])];
+        if (c < 20) {
+            const uint64_t* __restrict__ pm = q_pm + static_cast<size_t>(c) * W;
+            uint64_t carry = 0ULL;
+            for (size_t w = 0; w < W; ++w) {
+                const uint64_t vw = V[w];
+                const uint64_t pw = pm[w];
+                const uint64_t xw = vw & pw;
+                const uint64_t s1 = vw + xw;
+                const uint64_t c1 = (s1 < vw) ? 1ULL : 0ULL;
+                const uint64_t s2 = s1 + carry;
+                const uint64_t c2 = (s2 < s1) ? 1ULL : 0ULL;
+                carry = c1 | c2;
+                V[w] = s2 | (vw & ~pw);
+            }
+        }
+        if (j == chk1 || j == chk2) {
+            int32_t cur_lcs = static_cast<int32_t>(64u * W);
+            for (size_t w = 0; w < W; ++w) cur_lcs -= __builtin_popcountll(V[w]);
+            if (cur_lcs + static_cast<int32_t>(tlen - j - 1u) < req_matches) {
+                return -1;
+            }
+        }
+    }
+    int32_t lcs_val = static_cast<int32_t>(64u * W);
+    for (size_t w = 0; w < W; ++w) lcs_val -= __builtin_popcountll(V[w]);
+    return lcs_val;
+}
+
 // Parse cluster assignments into `rep_of[seq_id] = rep_seq_id`.
 // Supports formats:
 // - "yclust"  : `<member_name> <rep_name>` (whitespace separated)
@@ -786,7 +826,7 @@ int main(int argc, char* argv[]) {
                                        const Hist20& ht,
                                        bool& has_t_di,
                                        DimerHist& t_di) noexcept -> bool {
-            const uint32_t min_req_cols = (cov_mode == yclust::CoverageMode::Bidirectional)
+            const uint32_t min_req_cols = (cov_mode != yclust::CoverageMode::TargetShort)
                 ? static_cast<uint32_t>(std::floor(static_cast<double>(std::max(qlen, tlen)) * coverage - 1e-4))
                 : static_cast<uint32_t>(std::floor(static_cast<double>(std::min(qlen, tlen)) * coverage - 1e-4));
             const uint32_t max_err = static_cast<uint32_t>(
@@ -1087,9 +1127,9 @@ int main(int argc, char* argv[]) {
                 }
             }
         } else {
-            // Classic Jokinen-Ukkonen q-gram inverted index (`k=5` for s>=0.82, `k=3` for s>=0.68)
-            const int qgram_k = (similarity >= 0.82f) ? 5 : ((similarity >= 0.68f) ? 3 : 0);
-            const uint32_t qgram_buckets = (qgram_k == 5) ? 3200000u : ((qgram_k == 3) ? 8000u : 1u);
+            // Jokinen-Ukkonen 5-mer inverted index (`k=5` for s>=0.82); register-resident BitPal LCS20 + LinearGap for s<0.82!
+            const int qgram_k = (similarity >= 0.82f) ? 5 : 0;
+            const uint32_t qgram_buckets = (qgram_k == 5) ? 3200000u : 1u;
             std::vector<uint32_t> qg_head;
             struct QGramPost { uint32_t qi; uint32_t next; };
             std::vector<QGramPost> qg_pool;
@@ -1117,6 +1157,25 @@ int main(int argc, char* argv[]) {
             }
 
             if (qgram_k > 0) {
+                // Exact minimum alignment columns `min_safe_cols` guaranteeing `req_qgrams(c) >= 1` for ALL `c >= min_safe_cols`.
+                // Scanning downward from 4096 checks every integer around the ceiling boundary individually!
+                uint32_t min_safe_cols = 4096u;
+                while (min_safe_cols > 0u) {
+                    const uint32_t c_try = min_safe_cols - 1u;
+                    const uint32_t me = static_cast<uint32_t>(
+                        std::ceil(static_cast<double>(c_try) * (1.0 - static_cast<double>(similarity)) + 1e-4));
+                    const int64_t rq = static_cast<int64_t>(c_try) - qgram_k + 1 -
+                                       static_cast<int64_t>(qgram_k) * static_cast<int64_t>(me);
+                    if (rq < 1) break;
+                    min_safe_cols = c_try;
+                }
+                auto is_short_for_qgram = [&](uint32_t len) noexcept -> bool {
+                    if (static_cast<int>(len) < qgram_k) return true;
+                    const uint32_t c0 = static_cast<uint32_t>(
+                        std::floor(static_cast<double>(len) * static_cast<double>(coverage) - 1e-4));
+                    return c0 < min_safe_cols;
+                };
+
                 #pragma omp parallel
                 {
                     const int tid = omp_get_thread_num();
@@ -1163,14 +1222,18 @@ int main(int argc, char* argv[]) {
                             const uint32_t qlen = static_cast<uint32_t>(db.seqs[q].size());
                             if (!yclust::pass_length_gate(qlen, tlen, coverage, cov_mode)) continue;
 
-                            const uint32_t min_req_cols = (cov_mode == yclust::CoverageMode::Bidirectional)
+                            const uint32_t min_req_cols = (cov_mode != yclust::CoverageMode::TargetShort)
                                 ? static_cast<uint32_t>(std::floor(static_cast<double>(std::max(qlen, tlen)) * coverage - 1e-4))
                                 : static_cast<uint32_t>(std::floor(static_cast<double>(std::min(qlen, tlen)) * coverage - 1e-4));
+                            // Pairs with `min_req_cols < min_safe_cols` can have `req_qgrams <= 0` (0 shared k-mers);
+                            // skip them here and evaluate them losslessly in the disjoint short-sequence fallback below!
+                            if (min_req_cols < min_safe_cols) continue;
+
                             const uint32_t max_err = static_cast<uint32_t>(
                                 std::ceil(static_cast<double>(min_req_cols) * (1.0 - similarity) + 1e-4));
                             const int64_t req_qgrams = static_cast<int64_t>(min_req_cols) - qgram_k + 1 -
                                                        static_cast<int64_t>(qgram_k) * static_cast<int64_t>(max_err);
-                            if (req_qgrams > 0 && static_cast<int64_t>(hits) < req_qgrams) continue;
+                            if (static_cast<int64_t>(hits) < req_qgrams) continue;
 
                             if (pass_hist_and_dimer(qi, q, t, qlen, tlen, ht, has_t_di, t_di)) {
                                 local_out.push_back(AuditPair{qi, t});
@@ -1178,25 +1241,172 @@ int main(int argc, char* argv[]) {
                         }
                     }
                 }
+
+                // Exact disjoint fallback for short sequences where `min_req_cols < min_safe_cols` (`req_qgrams <= 0`)
+                std::vector<uint8_t> is_short_q(q_count, 0u);
+                std::vector<uint32_t> short_qis;
+                for (uint32_t qi = 0; qi < q_count; ++qi) {
+                    if (is_short_for_qgram(static_cast<uint32_t>(db.seqs[queries[qi]].size()))) {
+                        is_short_q[qi] = 1u;
+                        short_qis.push_back(qi);
+                    }
+                }
+                size_t short_t_end = 0;
+                while (short_t_end < n &&
+                       is_short_for_qgram(static_cast<uint32_t>(db.seqs[all_ids[short_t_end]].size()))) {
+                    ++short_t_end;
+                }
+
+                if (cov_mode != yclust::CoverageMode::TargetShort) {
+                    // `min_req_cols = floor(max(qlen, tlen) * cov) < min_safe_cols` iff BOTH `q` and `t` are short!
+                    if (!short_qis.empty() && short_t_end > 0) {
+                        #pragma omp parallel
+                        {
+                            const int tid = omp_get_thread_num();
+                            auto& local_out = thread_cands[static_cast<size_t>(tid)];
+                            #pragma omp for schedule(dynamic, 4)
+                            for (size_t si = 0; si < short_qis.size(); ++si) {
+                                const uint32_t qi = short_qis[si];
+                                const uint32_t q = queries[qi];
+                                const uint32_t qlen = static_cast<uint32_t>(db.seqs[q].size());
+                                for (size_t pos = 0; pos < short_t_end; ++pos) {
+                                    const uint32_t t = all_ids[pos];
+                                    if (t == q) continue;
+                                    const uint32_t tlen = static_cast<uint32_t>(db.seqs[t].size());
+                                    if (!yclust::pass_length_gate(qlen, tlen, coverage, cov_mode)) continue;
+                                    bool has_t_di = false;
+                                    DimerHist t_di{};
+                                    if (pass_hist_and_dimer(qi, q, t, qlen, tlen, hists[t], has_t_di, t_di)) {
+                                        local_out.push_back(AuditPair{qi, t});
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // `TargetShort`: `min_req_cols = floor(min(qlen, tlen) * cov) < min_safe_cols` iff EITHER is short!
+                    if (!short_qis.empty()) {
+                        #pragma omp parallel
+                        {
+                            const int tid = omp_get_thread_num();
+                            auto& local_out = thread_cands[static_cast<size_t>(tid)];
+                            #pragma omp for schedule(dynamic, 4)
+                            for (size_t si = 0; si < short_qis.size(); ++si) {
+                                const uint32_t qi = short_qis[si];
+                                const uint32_t q = queries[qi];
+                                const uint32_t qlen = static_cast<uint32_t>(db.seqs[q].size());
+                                for (uint32_t t = 0; t < n; ++t) {
+                                    if (t == q) continue;
+                                    const uint32_t tlen = static_cast<uint32_t>(db.seqs[t].size());
+                                    bool has_t_di = false;
+                                    DimerHist t_di{};
+                                    if (pass_hist_and_dimer(qi, q, t, qlen, tlen, hists[t], has_t_di, t_di)) {
+                                        local_out.push_back(AuditPair{qi, t});
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (short_t_end > 0) {
+                        #pragma omp parallel
+                        {
+                            const int tid = omp_get_thread_num();
+                            auto& local_out = thread_cands[static_cast<size_t>(tid)];
+                            #pragma omp for schedule(dynamic, 4)
+                            for (size_t pos = 0; pos < short_t_end; ++pos) {
+                                const uint32_t t = all_ids[pos];
+                                const uint32_t tlen = static_cast<uint32_t>(db.seqs[t].size());
+                                const Hist20& ht = hists[t];
+                                bool has_t_di = false;
+                                DimerHist t_di{};
+                                for (uint32_t qi = 0; qi < q_count; ++qi) {
+                                    if (is_short_q[qi]) continue;
+                                    const uint32_t q = queries[qi];
+                                    if (q == t) continue;
+                                    const uint32_t qlen = static_cast<uint32_t>(db.seqs[q].size());
+                                    if (pass_hist_and_dimer(qi, q, t, qlen, tlen, ht, has_t_di, t_di)) {
+                                        local_out.push_back(AuditPair{qi, t});
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             } else {
+                // Pure-CPU lossless filter (`s < 0.82`):
+                // Stage 0 (Exact Length Window + Hist20) -> Stage 1 (Register Bit-Parallel 20-AA LCS) -> Stage 2 (int32 Linear-Gap DP)
+                const double sim_safe = std::max(0.01, static_cast<double>(similarity) - 1e-5);
+                int32_t lin_sm = 5;
+                int32_t lin_sp = 4;
+                if (similarity >= 0.80f) {
+                    lin_sm = 1;
+                    lin_sp = 3;
+                } else if (similarity >= 0.68f) {
+                    lin_sm = 2;
+                    lin_sp = 3;
+                } else if (similarity >= 0.48f) {
+                    lin_sm = 5;
+                    lin_sp = 4;
+                } else {
+                    lin_sp = 4;
+                    lin_sm = static_cast<int32_t>(std::ceil(4.0 * (1.0 - sim_safe) / sim_safe) + 1.0);
+                }
+                const double lin_slope = static_cast<double>(lin_sm + lin_sp) * sim_safe - static_cast<double>(lin_sp);
+
                 #pragma omp parallel
                 {
                     const int tid = omp_get_thread_num();
                     auto& local_out = thread_cands[static_cast<size_t>(tid)];
+                    std::vector<uint64_t> q_pm;
+                    std::vector<uint64_t> dyn_V;
+                    std::vector<int32_t> lin_H;
 
                     #pragma omp for schedule(dynamic, 1)
                     for (uint32_t qi = 0; qi < q_count; ++qi) {
                         const uint32_t q = queries[qi];
-                        const uint32_t qlen = static_cast<uint32_t>(db.seqs[q].size());
+                        const std::string& sq = db.seqs[q];
+                        const uint32_t qlen = static_cast<uint32_t>(sq.size());
+                        if (qlen == 0) continue;
                         const Hist20& hq = hists[q];
+
+                        const size_t raw_W = (static_cast<size_t>(qlen) + 63u) >> 6;
+                        const size_t W =
+                            (raw_W <= 1u) ? 1u :
+                            (raw_W <= 2u) ? 2u :
+                            (raw_W <= 3u) ? 3u :
+                            (raw_W <= 4u) ? 4u :
+                            (raw_W <= 6u) ? 6u :
+                            (raw_W <= 8u) ? 8u :
+                            (raw_W <= 12u) ? 12u :
+                            (raw_W <= 16u) ? 16u : raw_W;
+                        q_pm.assign(20u * W, 0ULL);
+                        for (uint32_t pos = 0; pos < qlen; ++pos) {
+                            const uint8_t a = aa20_lut[static_cast<unsigned char>(sq[pos])];
+                            if (a < 20) {
+                                q_pm[static_cast<size_t>(a) * W + (pos >> 6)] |= (1ULL << (pos & 63u));
+                            }
+                        }
 
                         size_t lo_idx = 0;
                         size_t hi_idx = n;
-                        if (cov_mode != yclust::CoverageMode::TargetShort && coverage > 0.0f) {
+                        if (cov_mode == yclust::CoverageMode::Bidirectional && coverage > 0.0f) {
                             const uint32_t min_tlen = static_cast<uint32_t>(
                                 std::floor(static_cast<double>(qlen) * static_cast<double>(coverage) - 1e-4));
                             const uint32_t max_tlen = static_cast<uint32_t>(
                                 std::ceil(static_cast<double>(qlen) / static_cast<double>(coverage) + 1e-4));
+                            lo_idx = static_cast<size_t>(std::lower_bound(
+                                all_ids.begin(), all_ids.end(), min_tlen,
+                                [&](uint32_t id, uint32_t val) { return db.seqs[id].size() < val; }) - all_ids.begin());
+                            hi_idx = static_cast<size_t>(std::upper_bound(
+                                all_ids.begin(), all_ids.end(), max_tlen,
+                                [&](uint32_t val, uint32_t id) { return val < db.seqs[id].size(); }) - all_ids.begin());
+                        } else if (cov_mode == yclust::CoverageMode::QueryRep &&
+                                   coverage > 0.0f && similarity > 0.0f) {
+                            const double prod = std::max(1e-4, static_cast<double>(coverage) * sim_safe);
+                            const uint32_t min_tlen = static_cast<uint32_t>(
+                                std::floor(static_cast<double>(qlen) * prod - 1e-4));
+                            const uint32_t max_tlen = static_cast<uint32_t>(
+                                std::ceil(static_cast<double>(qlen) / prod + 1e-4));
                             lo_idx = static_cast<size_t>(std::lower_bound(
                                 all_ids.begin(), all_ids.end(), min_tlen,
                                 [&](uint32_t id, uint32_t val) { return db.seqs[id].size() < val; }) - all_ids.begin());
@@ -1208,23 +1418,109 @@ int main(int argc, char* argv[]) {
                         for (size_t pos = lo_idx; pos < hi_idx; ++pos) {
                             const uint32_t t = all_ids[pos];
                             if (t == q) continue;
-                            const uint32_t tlen = static_cast<uint32_t>(db.seqs[t].size());
+                            const std::string& st = db.seqs[t];
+                            const uint32_t tlen = static_cast<uint32_t>(st.size());
                             if (!yclust::pass_length_gate(qlen, tlen, coverage, cov_mode)) continue;
 
                             const uint32_t min_req_cols = (cov_mode == yclust::CoverageMode::TargetShort)
                                 ? static_cast<uint32_t>(std::floor(static_cast<double>(std::min(qlen, tlen)) * coverage - 1e-4))
                                 : static_cast<uint32_t>(std::floor(static_cast<double>(std::max(qlen, tlen)) * coverage - 1e-4));
                             const uint32_t req_matches = static_cast<uint32_t>(
-                                std::floor(static_cast<double>(min_req_cols) * similarity - 1e-4));
+                                std::floor(static_cast<double>(min_req_cols) * sim_safe - 1e-4));
 
                             const Hist20& ht = hists[t];
                             uint32_t max_possible_matches = 0;
                             for (int k = 0; k < 20; ++k) {
                                 max_possible_matches += std::min(hq.c[k], ht.c[k]);
                             }
-                            if (max_possible_matches >= req_matches) {
-                                local_out.push_back(AuditPair{qi, t});
+                            if (max_possible_matches < req_matches) continue;
+
+                            // Stage 1: Exact Register-Resident 20-AA Bit-Parallel LCS (`LCS20(q, t) >= matches >= req_matches`)
+                            if (req_matches > 0 && qlen <= 65535u && tlen <= 65535u) {
+                                int32_t lcs_val = 0;
+                                const int32_t rm_i32 = static_cast<int32_t>(req_matches);
+                                switch (W) {
+                                    case 1u:  lcs_val = eval_bitpal_lcs20_reg<1>(q_pm.data(), st, aa20_lut, rm_i32); break;
+                                    case 2u:  lcs_val = eval_bitpal_lcs20_reg<2>(q_pm.data(), st, aa20_lut, rm_i32); break;
+                                    case 3u:  lcs_val = eval_bitpal_lcs20_reg<3>(q_pm.data(), st, aa20_lut, rm_i32); break;
+                                    case 4u:  lcs_val = eval_bitpal_lcs20_reg<4>(q_pm.data(), st, aa20_lut, rm_i32); break;
+                                    case 6u:  lcs_val = eval_bitpal_lcs20_reg<6>(q_pm.data(), st, aa20_lut, rm_i32); break;
+                                    case 8u:  lcs_val = eval_bitpal_lcs20_reg<8>(q_pm.data(), st, aa20_lut, rm_i32); break;
+                                    case 12u: lcs_val = eval_bitpal_lcs20_reg<12>(q_pm.data(), st, aa20_lut, rm_i32); break;
+                                    case 16u: lcs_val = eval_bitpal_lcs20_reg<16>(q_pm.data(), st, aa20_lut, rm_i32); break;
+                                    default: {
+                                        dyn_V.assign(W, ~0ULL);
+                                        const uint32_t chk1 = (tlen >= 96u) ? (tlen >> 1) : UINT32_MAX;
+                                        const uint32_t chk2 = (tlen >= 96u) ? ((tlen * 3u) >> 2) : UINT32_MAX;
+                                        bool rej = false;
+                                        for (uint32_t j = 0; j < tlen; ++j) {
+                                            const uint8_t c = aa20_lut[static_cast<unsigned char>(st[j])];
+                                            if (c < 20) {
+                                                const uint64_t* pm = q_pm.data() + static_cast<size_t>(c) * W;
+                                                uint64_t carry = 0ULL;
+                                                for (size_t w = 0; w < W; ++w) {
+                                                    const uint64_t vw = dyn_V[w];
+                                                    const uint64_t pw = pm[w];
+                                                    const uint64_t xw = vw & pw;
+                                                    const uint64_t s1 = vw + xw;
+                                                    const uint64_t c1 = (s1 < vw) ? 1ULL : 0ULL;
+                                                    const uint64_t s2 = s1 + carry;
+                                                    const uint64_t c2 = (s2 < s1) ? 1ULL : 0ULL;
+                                                    carry = c1 | c2;
+                                                    dyn_V[w] = s2 | (vw & ~pw);
+                                                }
+                                            }
+                                            if (j == chk1 || j == chk2) {
+                                                int32_t cur_lcs = static_cast<int32_t>(64u * W);
+                                                for (size_t w = 0; w < W; ++w) cur_lcs -= __builtin_popcountll(dyn_V[w]);
+                                                if (cur_lcs + static_cast<int32_t>(tlen - j - 1u) < rm_i32) {
+                                                    rej = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if (rej) {
+                                            lcs_val = -1;
+                                        } else {
+                                            lcs_val = static_cast<int32_t>(64u * W);
+                                            for (size_t w = 0; w < W; ++w) lcs_val -= __builtin_popcountll(dyn_V[w]);
+                                        }
+                                        break;
+                                    }
+                                }
+                                if (lcs_val < rm_i32) continue;
+
+                                // Stage 2: Exact int32 Linear-Gap Local DP Screen
+                                const int32_t s_min = static_cast<int32_t>(
+                                    std::floor(lin_slope * static_cast<double>(min_req_cols) - 1e-4));
+                                if (s_min >= 1) {
+                                    lin_H.assign(static_cast<size_t>(tlen) + 1u, 0);
+                                    int32_t best_lin = 0;
+                                    bool lin_ok = false;
+                                    for (uint32_t i = 0; i < qlen; ++i) {
+                                        const uint8_t qs = aa20_lut[static_cast<unsigned char>(sq[i])];
+                                        int32_t prev_diag = 0;
+                                        int32_t left = 0;
+                                        for (uint32_t j = 1; j <= tlen; ++j) {
+                                            const uint8_t ts = aa20_lut[static_cast<unsigned char>(st[j - 1u])];
+                                            const int32_t up = lin_H[j];
+                                            const int32_t sub = (qs == ts && qs < 20) ? lin_sm : -lin_sp;
+                                            const int32_t cur = std::max(0, std::max(prev_diag + sub,
+                                                                                     std::max(up - lin_sp, left - lin_sp)));
+                                            prev_diag = up;
+                                            left = cur;
+                                            lin_H[j] = cur;
+                                            if (cur > best_lin) best_lin = cur;
+                                        }
+                                        if (best_lin >= s_min) {
+                                            lin_ok = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!lin_ok) continue;
+                                }
                             }
+                            local_out.push_back(AuditPair{qi, t});
                         }
                     }
                 }

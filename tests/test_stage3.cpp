@@ -1175,6 +1175,82 @@ void test_ultra_scale_64bit_and_row_spill_sketch_parity() {
     std::cout << "[Stage3] Ultra-scale 64-bit (>4.29B) & 0 B/seq RowSpill sketch parity tests passed!\n";
 }
 
+void test_auditor_cpu_zero_missed_adversarial_pairs() {
+    namespace fs = std::filesystem;
+    if (!fs::exists("./yclust_audit")) return;
+
+    const fs::path fa = fs::temp_directory_path() / "yclust_adv_audit.fa";
+    const fs::path tsv = fs::temp_directory_path() / "yclust_adv_audit.tsv";
+    const fs::path out_log = fs::temp_directory_path() / "yclust_adv_audit.log";
+    yclust::ScratchArena arena(1024 * 1024);
+
+    auto run_and_require_two_homologs = [&](const std::string& a,
+                                            const std::string& b,
+                                            float sim,
+                                            int cov_mode_int) {
+        const auto cm = static_cast<yclust::CoverageMode>(cov_mode_int);
+        YCLUST_REQUIRE(yclust::align::exact_smith_waterman(a, b, sim, 0.80f, cm, arena).passed);
+        YCLUST_REQUIRE(yclust::align::exact_smith_waterman(b, a, sim, 0.80f, cm, arena).passed);
+        {
+            std::ofstream ofs(fa);
+            ofs << ">s0\n" << a << "\n>s1\n" << b << "\n";
+        }
+        {
+            std::ofstream ofs(tsv);
+            ofs << "s0\ts0\ns1\ts0\n";
+        }
+        const std::string cmd =
+            "./yclust_audit -i " + fa.string() + " -c " + tsv.string() +
+            " -s " + std::to_string(sim) + " --cov 0.80 --cov-mode " + std::to_string(cov_mode_int) +
+            " --purity-samples 10 --recall-queries 2 -t 2 --no-gpu --no-progress > " + out_log.string() + " 2>&1";
+        YCLUST_REQUIRE(std::system(cmd.c_str()) == 0);
+        std::ifstream ifs(out_log);
+        const std::string log_str((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        YCLUST_REQUIRE(log_str.find("-> 2 true Exact-SW homolog pairs") != std::string::npos);
+        YCLUST_REQUIRE(log_str.find("Pairwise SW Recall    : 100.000% (2/2") != std::string::npos);
+    };
+
+    // 1. Adversarial s=0.70 (`qgram_k=3`): 23-aa pair with 16/23? Use 17/23 = 73.9% identity & ZERO shared 3-mers!
+    {
+        const std::string a = "ACDEFGHIKLMNPQRSTVWYACD";
+        std::string b = a;
+        // Mutate every 3rd position (indices 2, 5, 8, 11, 14, 17, 20 -> 7 edits? 16/23=69.5%; use 20-aa with 6 edits = 14/20 = 70.0%!)
+        const std::string a20 = "ACDEFGHIKLMNPQRSTVWY";
+        std::string b20 = a20;
+        for (size_t idx : {size_t{2}, size_t{5}, size_t{8}, size_t{11}, size_t{14}, size_t{17}}) {
+            b20[idx] = (b20[idx] == 'W') ? 'V' : 'W';
+        }
+        run_and_require_two_homologs(a20, b20, 0.70f, 0);
+    }
+
+    // 2. Adversarial s=0.82 (`qgram_k=5`): 24-aa pair with 20/24 = 83.3% identity & ZERO shared 5-mers!
+    {
+        const std::string a24 = "ACDEFGHIKLMNPQRSTVWYACDE";
+        std::string b24 = a24;
+        for (size_t idx : {size_t{4}, size_t{9}, size_t{14}, size_t{19}}) {
+            b24[idx] = (b24[idx] == 'W') ? 'V' : 'W';
+        }
+        run_and_require_two_homologs(a24, b24, 0.82f, 0);
+    }
+
+    // 3. Adversarial s=0.50 `--cov-mode 2` (`QueryRep`): 100-aa vs 180-aa (`tlen > qlen / 0.80 = 125`)!
+    {
+        std::mt19937_64 rng(777);
+        const std::string n50 = random_protein(50, rng);
+        const std::string c50 = random_protein(50, rng);
+        const std::string mid44 = random_protein(44, rng);
+        const std::string tail36 = random_protein(36, rng);
+        const std::string s100 = n50 + c50;
+        const std::string s180 = n50 + mid44 + c50 + tail36;
+        run_and_require_two_homologs(s100, s180, 0.50f, 2);
+    }
+
+    fs::remove(fa);
+    fs::remove(tsv);
+    fs::remove(out_log);
+    std::cout << "[Stage3] Auditor CPU zero-missed adversarial (0-3mer, 0-5mer, QueryRep) tests passed!\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1186,6 +1262,7 @@ int main() {
     test_connected_component_mode_and_mode_validation();
     test_fast_mode_single_shift_splice_and_zero_dp();
     test_ultra_scale_64bit_and_row_spill_sketch_parity();
-    std::cout << "[PASS] All Stage 3 single-seq, end-to-end 0.90/0.50 cascade, hub-flood, set-cover, mode-1 CC, --fast, ultra-scale 64-bit/RowSpill, and X/low-complexity tests passed!\n";
+    test_auditor_cpu_zero_missed_adversarial_pairs();
+    std::cout << "[PASS] All Stage 3 single-seq, end-to-end 0.90/0.50 cascade, hub-flood, set-cover, mode-1 CC, --fast, ultra-scale 64-bit/RowSpill, auditor-CPU, and X/low-complexity tests passed!\n";
     return 0;
 }

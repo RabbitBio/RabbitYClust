@@ -955,6 +955,15 @@ bool generate_lossless_bidirectional_candidates_cuda(
                     self_ref(sub_ptr + mid, sub_cnt - mid, self_ref);
                     return;
                 }
+                if (sub_ptr[0].t_end > sub_ptr[0].t_begin + 1u) {
+                    const uint32_t t_mid = sub_ptr[0].t_begin + (sub_ptr[0].t_end - sub_ptr[0].t_begin) / 2u;
+                    QueryGpuItem halves[2] = {sub_ptr[0], sub_ptr[0]};
+                    halves[0].t_end = t_mid;
+                    halves[1].t_begin = t_mid;
+                    self_ref(&halves[0], 1, self_ref);
+                    self_ref(&halves[1], 1, self_ref);
+                    return;
+                }
                 h_cnts[0] = kStage1Cap;
             }
             total_s1_survivors += h_cnts[0];
@@ -977,6 +986,16 @@ bool generate_lossless_bidirectional_candidates_cuda(
                     const size_t mid = sub_cnt / 2;
                     self_ref(sub_ptr, mid, self_ref);
                     self_ref(sub_ptr + mid, sub_cnt - mid, self_ref);
+                    return;
+                }
+                if (sub_ptr[0].t_end > sub_ptr[0].t_begin + 1u) {
+                    total_s1_survivors -= h_cnts[0];
+                    const uint32_t t_mid = sub_ptr[0].t_begin + (sub_ptr[0].t_end - sub_ptr[0].t_begin) / 2u;
+                    QueryGpuItem halves[2] = {sub_ptr[0], sub_ptr[0]};
+                    halves[0].t_end = t_mid;
+                    halves[1].t_begin = t_mid;
+                    self_ref(&halves[0], 1, self_ref);
+                    self_ref(&halves[1], 1, self_ref);
                     return;
                 }
                 h_cnts[2] = kStage2Cap;
