@@ -153,6 +153,8 @@ int main(int argc, char* argv[]) {
     bool ez_no_2d_key = false;
     bool ez_no_hub_tiers = false;
     bool ez_no_boundary_check = false;
+    bool ez_force_64bit = false;
+    bool ez_stream_sketch_rows = false;
 
     auto* sub_easy = app.add_subcommand("easy-cluster", "End-to-end FASTA/.aastore -> sketch -> cluster pipeline");
     sub_easy->add_option("-i,--input", ez_in, "Input FASTA file OR prebuilt .aastore directory")->required();
@@ -190,6 +192,8 @@ int main(int argc, char* argv[]) {
     sub_easy->add_flag("--no-2d-keying", ez_no_2d_key, "Ablation: disable alternating half-shifted 2D length/position LSH keying");
     sub_easy->add_flag("--no-hub-tiers", ez_no_hub_tiers, "Ablation: disable 3-tier mega/hub/recent k-mer inverted index");
     sub_easy->add_flag("--no-boundary-check", ez_no_boundary_check, "Ablation: disable multi-hop cascade boundary re-homing");
+    sub_easy->add_flag("--force-64bit", ez_force_64bit, "Force 64-bit SeqId64 execution engine even when sequence count < 4.29B");
+    sub_easy->add_flag("--stream-sketch-rows", ez_stream_sketch_rows, "Force 0 B/seq 8-lane radix-spill row-streaming sketch");
 
     CLI11_PARSE(app, argc, argv);
 
@@ -293,12 +297,17 @@ int main(int argc, char* argv[]) {
     }
 
     if (*sub_cluster) {
+        namespace fs = std::filesystem;
         const auto mode = yclust::parse_coverage_mode(cl_cov_mode);
         const auto cl_mode = yclust::parse_cluster_mode(cl_cluster_mode);
         yclust::SeqProviderOptions sp_opts{};
         sp_opts.memory_limit_bytes = static_cast<uint64_t>(std::max(0.0, cl_mem_gib) * 1024.0 * 1024.0 * 1024.0);
         sp_opts.io_threads = cl_threads;
-        sp_opts.preload_names = true;
+        std::error_code ec_nm;
+        const uint64_t nm_bytes = fs::exists(fs::path(cl_db) / "names.bin", ec_nm)
+                                      ? fs::file_size(fs::path(cl_db) / "names.bin", ec_nm)
+                                      : 0ULL;
+        sp_opts.preload_names = (nm_bytes > 0ULL && nm_bytes <= (1ULL << 30));
 
         yclust::SeqProvider provider(cl_db, sp_opts);
 
@@ -317,16 +326,19 @@ int main(int argc, char* argv[]) {
         popts.fast_mode = cl_fast;
         popts.use_gpu = cl_use_gpu;
         popts.show_progress = !cl_no_progress;
+        popts.spill_dir = fs::path(cl_db).parent_path().string();
         popts.output_format = cl_mmseqs_fmt ? yclust::OutputFormat::MmseqsRepMember
                                             : yclust::OutputFormat::YClustMemberRep;
 
-        std::vector<yclust::LocalSeqId> rep_of;
+        yclust::DualWidthIdBuffer rep_of;
         auto stats = yclust::ClusteringPipeline::run_from_sketch_file(provider, cl_sketch, popts, rep_of);
         stats.output_seconds = yclust::ClusteringPipeline::write_cluster_tsv(
             provider, rep_of, cl_out, popts.output_format, cl_threads, popts.show_progress);
 
         std::cerr << "================ RabbitYClust v2 Summary ================\n"
-                  << "Total Sequences      : " << stats.total_sequences << "\n"
+                  << "Total Sequences      : " << stats.total_sequences
+                  << " (" << (stats.used_64bit_ids ? "64-bit SeqId64" : "32-bit LocalSeqId")
+                  << (stats.used_row_spill_sketch ? ", 0 B/seq RowSpill Sketch" : "") << ")\n"
                   << "Total Clusters       : " << stats.total_clusters << " (singletons: "
                   << stats.singleton_clusters << ", max_size: " << stats.largest_cluster_size << ")\n"
                   << "LSH Grouping Time    : " << std::fixed << std::setprecision(3) << stats.grouping_seconds
@@ -374,7 +386,11 @@ int main(int argc, char* argv[]) {
         yclust::SeqProviderOptions sp_opts{};
         sp_opts.memory_limit_bytes = static_cast<uint64_t>(std::max(0.0, ez_mem_gib) * 1024.0 * 1024.0 * 1024.0);
         sp_opts.io_threads = ez_threads;
-        sp_opts.preload_names = true;
+        std::error_code ec_nm;
+        const uint64_t nm_bytes = fs::exists(db_path / "names.bin", ec_nm)
+                                      ? fs::file_size(db_path / "names.bin", ec_nm)
+                                      : 0ULL;
+        sp_opts.preload_names = (nm_bytes > 0ULL && nm_bytes <= (1ULL << 30));
 
         yclust::SeqProvider provider(db_path, sp_opts);
 
@@ -398,6 +414,9 @@ int main(int argc, char* argv[]) {
         popts.fast_mode = ez_fast;
         popts.use_gpu = ez_use_gpu;
         popts.show_progress = !ez_no_progress;
+        popts.force_64bit_ids = ez_force_64bit;
+        popts.stream_sketch_rows = ez_stream_sketch_rows;
+        popts.spill_dir = ez_tmp_dir.empty() ? db_path.parent_path().string() : ez_tmp_dir;
         popts.enable_lsh_edge_inheritance = !ez_no_edge_inherit;
         popts.enable_dynamic_graph_set_cover = !ez_no_dyn_setcover;
         popts.enable_root_neg_cache = !ez_no_root_neg;
@@ -408,7 +427,7 @@ int main(int argc, char* argv[]) {
         popts.output_format = ez_mmseqs_fmt ? yclust::OutputFormat::MmseqsRepMember
                                             : yclust::OutputFormat::YClustMemberRep;
 
-        std::vector<yclust::LocalSeqId> rep_of;
+        yclust::DualWidthIdBuffer rep_of;
         auto stats = yclust::ClusteringPipeline::run_end_to_end(provider, popts, rep_of);
         stats.output_seconds = yclust::ClusteringPipeline::write_cluster_tsv(
             provider, rep_of, ez_out, popts.output_format, ez_threads, popts.show_progress);
@@ -422,7 +441,9 @@ int main(int argc, char* argv[]) {
         const double align_false_edge_sec =
             stats.edge_filter_seconds + stats.edge_align_seconds + stats.boundary_check_seconds;
         std::cerr << "================ RabbitYClust v2 Summary ================\n"
-                  << "Total Sequences      : " << stats.total_sequences << "\n"
+                  << "Total Sequences      : " << stats.total_sequences
+                  << " (" << (stats.used_64bit_ids ? "64-bit SeqId64" : "32-bit LocalSeqId")
+                  << (stats.used_row_spill_sketch ? ", 0 B/seq RowSpill Sketch" : "") << ")\n"
                   << "Total Clusters       : " << stats.total_clusters << " (singletons: "
                   << stats.singleton_clusters << ", max_size: " << stats.largest_cluster_size << ")\n"
                   << "SIMD Sketch Time     : " << std::fixed << std::setprecision(3) << stats.sketch_seconds

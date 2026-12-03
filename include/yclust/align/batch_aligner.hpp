@@ -7,15 +7,19 @@
 
 namespace yclust {
 
-// 12-byte compact gapped-alignment request between two distinct candidate roots.
-// Designed so CPU only sends 12B integer tuples (never ASCII strings!) to VRAM-resident GPU kernels
+// Compact gapped-alignment request between two distinct candidate roots (`12B` for 32-bit IDs, `24B` for 64-bit IDs).
+// Designed so CPU only sends integer tuples (never ASCII strings!) to VRAM-resident GPU kernels
 // or multi-threaded AVX-512 worker pools.
-struct AlignPairTask {
-    LocalSeqId query_id = kInvalidLocalId;
-    LocalSeqId target_id = kInvalidLocalId;
+template <typename IdT = LocalSeqId>
+struct AlignPairTaskT {
+    IdT query_id = invalid_seq_id<IdT>();
+    IdT target_id = invalid_seq_id<IdT>();
     int16_t diag_hint = 0;       // Anchor diagonal pos_query - pos_target
     uint16_t band_width = 16;    // Half-bandwidth around diag_hint (0 = unbanded full local SW)
 };
+
+using AlignPairTask = AlignPairTaskT<LocalSeqId>;
+using AlignPairTask64 = AlignPairTaskT<SeqId64>;
 
 static_assert(sizeof(AlignPairTask) == 12, "AlignPairTask must remain compact 12 bytes");
 

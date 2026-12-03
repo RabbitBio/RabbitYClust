@@ -7,16 +7,19 @@
 
 namespace yclust {
 
-EdgeValidationStats AnchorEdgeValidator::validate_bucket(
-    const BucketItem* items,
+template <typename IdT>
+EdgeValidationStats AnchorEdgeValidatorT<IdT>::validate_bucket(
+    const BucketItemT<IdT>* items,
     size_t count,
-    EdgeValidatorWorkspace& ws,
-    std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_edges) const {
+    EdgeValidatorWorkspaceT<IdT>& ws,
+    std::vector<std::pair<IdT, IdT>>& out_edges) const {
+    using Item = BucketItemT<IdT>;
+    constexpr IdT kInvId = invalid_seq_id<IdT>();
     EdgeValidationStats st{};
     if (count <= 1) return st;
     ++st.buckets_seen;
 
-    const LocalSeqId first_root = items[0].prior_root;
+    const IdT first_root = items[0].prior_root;
     bool all_same_root = true;
     for (size_t i = 1; i < count; ++i) {
         if (items[i].prior_root != first_root) {
@@ -30,7 +33,7 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
     }
 
     ws.dedup_items.assign(items, items + count);
-    std::sort(ws.dedup_items.begin(), ws.dedup_items.end(), [&](const BucketItem& a, const BucketItem& b) {
+    std::sort(ws.dedup_items.begin(), ws.dedup_items.end(), [&](const Item& a, const Item& b) {
         if (a.prior_root != b.prior_root) return a.prior_root < b.prior_root;
         const uint32_t la = provider_.length(a.seq_id);
         const uint32_t lb = provider_.length(b.seq_id);
@@ -39,7 +42,7 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
 
     ws.group_orig_root.clear();
     size_t write_idx = 0;
-    LocalSeqId cur_r = kInvalidLocalId;
+    IdT cur_r = kInvId;
     size_t cur_r_cnt = 0;
     uint32_t num_prior_groups = 0;
     for (size_t i = 0; i < ws.dedup_items.size(); ++i) {
@@ -50,8 +53,8 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
             ++num_prior_groups;
         }
         if (cur_r_cnt < kMaxRepsPerPriorRoot) {
-            BucketItem it = ws.dedup_items[i];
-            it.prior_root = num_prior_groups - 1;
+            Item it = ws.dedup_items[i];
+            it.prior_root = static_cast<IdT>(num_prior_groups - 1);
             ws.dedup_items[write_idx++] = it;
             ++cur_r_cnt;
         }
@@ -60,7 +63,7 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
     const size_t m = ws.dedup_items.size();
     if (m <= 1 || num_prior_groups <= 1) return st;
 
-    std::sort(ws.dedup_items.begin(), ws.dedup_items.end(), [&](const BucketItem& a, const BucketItem& b) {
+    std::sort(ws.dedup_items.begin(), ws.dedup_items.end(), [&](const Item& a, const Item& b) {
         const uint32_t la = provider_.length(a.seq_id);
         const uint32_t lb = provider_.length(b.seq_id);
         return (la != lb) ? (la > lb) : (a.seq_id < b.seq_id);
@@ -114,7 +117,7 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
     ws.arena.ensure_capacity(total_seq_bytes + m * sizeof(char*) + m * sizeof(std::string_view) +
                              (4ULL * 1024 * 1024));
 
-    std::string_view* seq_views = ws.arena.allocate<std::string_view>(m);
+    std::string_view* seq_views = ws.arena.template allocate<std::string_view>(m);
     provider_.fetch_into_arena(
         ws.fetch_ids.data(), m, ws.arena, seq_views, ws.aastore_id_scratch, /*input_sorted=*/false);
 
@@ -128,13 +131,13 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
         if (ungapped_pivots >= kMaxPivotsPerBucket) break;
         ++ungapped_pivots;
 
-        const uint32_t ri = local_find(ws.dedup_items[i].prior_root);
+        const uint32_t ri = local_find(static_cast<uint32_t>(ws.dedup_items[i].prior_root));
         const uint32_t len_i = static_cast<uint32_t>(seq_views[i].size());
         const uint16_t pos_i = ws.dedup_items[i].pos16;
         if (pos_i >= PackedSketch::kPosOverflow) continue;
 
         for (size_t j = i + 1; j < m; ++j) {
-            const uint32_t rj = local_find(ws.dedup_items[j].prior_root);
+            const uint32_t rj = local_find(static_cast<uint32_t>(ws.dedup_items[j].prior_root));
             if (rj == ri) {
                 ws.settled[j] = 1;
                 continue;
@@ -174,16 +177,16 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
 
     for (size_t i = 0; i < m; ++i) {
         if (ws.settled[i]) continue;
-        uint32_t ri = local_find(ws.dedup_items[i].prior_root);
-        const LocalSeqId orig_ri = ws.group_orig_root[ws.dedup_items[i].prior_root];
+        const uint32_t ri = local_find(static_cast<uint32_t>(ws.dedup_items[i].prior_root));
+        const IdT orig_ri = ws.group_orig_root[static_cast<size_t>(ws.dedup_items[i].prior_root)];
 
         const uint32_t len_i = static_cast<uint32_t>(seq_views[i].size());
         const uint16_t pos_i = ws.dedup_items[i].pos16;
-        const LocalSeqId seq_i = ws.dedup_items[i].seq_id;
+        const IdT seq_i = ws.dedup_items[i].seq_id;
         size_t failed_probes = 0;
 
         for (size_t j = i + 1; j < m; ++j) {
-            const uint32_t rj = local_find(ws.dedup_items[j].prior_root);
+            const uint32_t rj = local_find(static_cast<uint32_t>(ws.dedup_items[j].prior_root));
             if (rj == ri) {
                 ws.settled[j] = 1;
                 continue;
@@ -215,8 +218,8 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
                 continue;
             }
 
-            const LocalSeqId seq_j = ws.dedup_items[j].seq_id;
-            const LocalSeqId orig_rj = ws.group_orig_root[ws.dedup_items[j].prior_root];
+            const IdT seq_j = ws.dedup_items[j].seq_id;
+            const IdT orig_rj = ws.group_orig_root[static_cast<size_t>(ws.dedup_items[j].prior_root)];
             const bool exact_pos = (pos_i < PackedSketch::kPosOverflow) &&
                                    (pos_j < PackedSketch::kPosOverflow);
             const int32_t diag = exact_pos
@@ -331,17 +334,22 @@ EdgeValidationStats AnchorEdgeValidator::validate_bucket(
     return st;
 }
 
-EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
-    const BucketItem* items,
+template <typename IdT>
+EdgeValidationStats AnchorEdgeValidatorT<IdT>::collect_gpu_tasks(
+    const BucketItemT<IdT>* items,
     size_t count,
-    EdgeValidatorWorkspace& ws,
-    std::vector<VerifiedEdge>& out_ungapped_edges,
-    std::vector<AlignPairTask>& out_gpu_tasks) const {
+    EdgeValidatorWorkspaceT<IdT>& ws,
+    std::vector<VerifiedEdgeT<IdT>>& out_ungapped_edges,
+    std::vector<AlignPairTaskT<IdT>>& out_gpu_tasks) const {
+    using Item = BucketItemT<IdT>;
+    using Edge = VerifiedEdgeT<IdT>;
+    using Task = AlignPairTaskT<IdT>;
+    constexpr IdT kInvId = invalid_seq_id<IdT>();
     EdgeValidationStats st{};
     if (count <= 1) return st;
     ++st.buckets_seen;
 
-    const LocalSeqId first_root = items[0].prior_root;
+    const IdT first_root = items[0].prior_root;
     bool all_same_root = true;
     for (size_t i = 1; i < count; ++i) {
         if (items[i].prior_root != first_root) {
@@ -355,7 +363,7 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
     }
 
     ws.dedup_items.assign(items, items + count);
-    std::sort(ws.dedup_items.begin(), ws.dedup_items.end(), [&](const BucketItem& a, const BucketItem& b) {
+    std::sort(ws.dedup_items.begin(), ws.dedup_items.end(), [&](const Item& a, const Item& b) {
         if (a.prior_root != b.prior_root) return a.prior_root < b.prior_root;
         const uint32_t la = provider_.length(a.seq_id);
         const uint32_t lb = provider_.length(b.seq_id);
@@ -364,7 +372,7 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
 
     ws.group_orig_root.clear();
     size_t write_idx = 0;
-    LocalSeqId cur_r = kInvalidLocalId;
+    IdT cur_r = kInvId;
     size_t cur_r_cnt = 0;
     uint32_t num_prior_groups = 0;
     for (size_t i = 0; i < ws.dedup_items.size(); ++i) {
@@ -375,8 +383,8 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
             ++num_prior_groups;
         }
         if (cur_r_cnt < kMaxRepsPerPriorRoot) {
-            BucketItem it = ws.dedup_items[i];
-            it.prior_root = num_prior_groups - 1;
+            Item it = ws.dedup_items[i];
+            it.prior_root = static_cast<IdT>(num_prior_groups - 1);
             ws.dedup_items[write_idx++] = it;
             ++cur_r_cnt;
         }
@@ -385,7 +393,7 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
     const size_t m = ws.dedup_items.size();
     if (m <= 1 || num_prior_groups <= 1) return st;
 
-    std::sort(ws.dedup_items.begin(), ws.dedup_items.end(), [&](const BucketItem& a, const BucketItem& b) {
+    std::sort(ws.dedup_items.begin(), ws.dedup_items.end(), [&](const Item& a, const Item& b) {
         const uint32_t la = provider_.length(a.seq_id);
         const uint32_t lb = provider_.length(b.seq_id);
         return (la != lb) ? (la > lb) : (a.seq_id < b.seq_id);
@@ -436,7 +444,7 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
     };
     ws.arena.ensure_capacity(total_seq_bytes + m * sizeof(char*) + m * sizeof(std::string_view) + 65536);
 
-    std::string_view* seq_views = ws.arena.allocate<std::string_view>(m);
+    std::string_view* seq_views = ws.arena.template allocate<std::string_view>(m);
     provider_.fetch_into_arena(
         ws.fetch_ids.data(), m, ws.arena, seq_views, ws.aastore_id_scratch, /*input_sorted=*/false);
 
@@ -451,13 +459,13 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
         if (pivots_used >= kMaxPivotsPerBucket) break;
         ++pivots_used;
 
-        const uint32_t ri = local_find(ws.dedup_items[i].prior_root);
+        const uint32_t ri = local_find(static_cast<uint32_t>(ws.dedup_items[i].prior_root));
         const uint32_t len_i = static_cast<uint32_t>(seq_views[i].size());
         const uint16_t pos_i = ws.dedup_items[i].pos16;
         if (pos_i >= PackedSketch::kPosOverflow) continue;
 
         for (size_t j = i + 1; j < m; ++j) {
-            const uint32_t rj = local_find(ws.dedup_items[j].prior_root);
+            const uint32_t rj = local_find(static_cast<uint32_t>(ws.dedup_items[j].prior_root));
             if (rj == ri) {
                 ws.settled[j] = 1;
                 continue;
@@ -481,7 +489,7 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
             const float uid = static_cast<float>(matches) / static_cast<float>(u_overlap);
             if (uid >= min_ungapped_accept) {
                 ++st.pairs_diag_accepted;
-                out_ungapped_edges.push_back(VerifiedEdge{
+                out_ungapped_edges.push_back(Edge{
                     ws.dedup_items[i].seq_id,
                     ws.dedup_items[j].seq_id,
                     pack_identity_q15(uid),
@@ -501,15 +509,15 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
 
     for (size_t i = 0; i < m; ++i) {
         if (ws.settled[i]) continue;
-        uint32_t ri = local_find(ws.dedup_items[i].prior_root);
-        const LocalSeqId orig_ri = ws.group_orig_root[ws.dedup_items[i].prior_root];
+        const uint32_t ri = local_find(static_cast<uint32_t>(ws.dedup_items[i].prior_root));
+        const IdT orig_ri = ws.group_orig_root[static_cast<size_t>(ws.dedup_items[i].prior_root)];
 
         const uint32_t len_i = static_cast<uint32_t>(seq_views[i].size());
         const uint16_t pos_i = ws.dedup_items[i].pos16;
         size_t probes_emitted = 0;
 
         for (size_t j = i + 1; j < m; ++j) {
-            const uint32_t rj = local_find(ws.dedup_items[j].prior_root);
+            const uint32_t rj = local_find(static_cast<uint32_t>(ws.dedup_items[j].prior_root));
             if (rj == ri) {
                 ws.settled[j] = 1;
                 continue;
@@ -530,8 +538,6 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
                 continue;
             }
 
-            // Deduplicate `(local_root_i, local_root_j)` only in hot buckets (`m > 64`) and NEVER
-            // on cached sequence-pair misses or ungapped anchor rejects (so `A1` is never shadowed by `A0`!)
             const uint64_t r_lo = std::min(ri, rj);
             const uint64_t r_hi = std::max(ri, rj);
             const uint64_t r_pair = (r_lo << 32) | r_hi;
@@ -542,9 +548,9 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
                 continue;
             }
 
-            const LocalSeqId seq_i = ws.dedup_items[i].seq_id;
-            const LocalSeqId seq_j = ws.dedup_items[j].seq_id;
-            const LocalSeqId orig_rj = ws.group_orig_root[ws.dedup_items[j].prior_root];
+            const IdT seq_i = ws.dedup_items[i].seq_id;
+            const IdT seq_j = ws.dedup_items[j].seq_id;
+            const IdT orig_rj = ws.group_orig_root[static_cast<size_t>(ws.dedup_items[j].prior_root)];
             const bool exact_pos = (pos_i < PackedSketch::kPosOverflow) &&
                                    (pos_j < PackedSketch::kPosOverflow);
             int32_t diag = exact_pos
@@ -565,7 +571,7 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
                 const auto diag_eval = align::evaluate_anchor_diagonal(seq_views[i], seq_views[j], diag, basin_prof);
                 if (diag_eval.decision == align::DiagDecision::AcceptUngapped) {
                     ++st.pairs_diag_accepted;
-                    out_ungapped_edges.push_back(VerifiedEdge{
+                    out_ungapped_edges.push_back(Edge{
                         seq_i, seq_j, pack_identity_q15(diag_eval.ungapped_identity), 0});
                     ++st.validated_edges;
                     ws.local_uf[rj] = ri;
@@ -593,7 +599,7 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
                     seq_views[i], seq_views[j], diag, basin_prof, ws.arena);
                 if (fs.passed) {
                     ++st.pairs_diag_accepted;
-                    out_ungapped_edges.push_back(VerifiedEdge{
+                    out_ungapped_edges.push_back(Edge{
                         seq_i, seq_j, pack_identity_q15(fs.identity), 0});
                     ++st.validated_edges;
                     ws.local_uf[rj] = ri;
@@ -615,7 +621,7 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
             }
 
             ++st.pairs_banded_dp;
-            out_gpu_tasks.push_back(AlignPairTask{
+            out_gpu_tasks.push_back(Task{
                 ws.dedup_items[i].seq_id,
                 ws.dedup_items[j].seq_id,
                 static_cast<int16_t>(std::clamp(diag, -32767, 32767)),
@@ -625,5 +631,8 @@ EdgeValidationStats AnchorEdgeValidator::collect_gpu_tasks(
 
     return st;
 }
+
+template class AnchorEdgeValidatorT<uint32_t>;
+template class AnchorEdgeValidatorT<uint64_t>;
 
 }  // namespace yclust

@@ -18,25 +18,33 @@
 
 namespace yclust {
 
-// Compact 12-byte collision-bucket item fed into AnchorEdgeValidator.
-struct BucketItem {
-    LocalSeqId seq_id = 0;
-    LocalSeqId prior_root = 0;
+// Compact collision-bucket item fed into AnchorEdgeValidator (`12B` for 32-bit IDs, `24B` for 64-bit IDs).
+template <typename IdT = LocalSeqId>
+struct BucketItemT {
+    IdT seq_id = 0;
+    IdT prior_root = 0;
     uint16_t compact_len = 0;
     uint16_t pos16 = 0;
 };
 
+using BucketItem = BucketItemT<LocalSeqId>;
+using BucketItem64 = BucketItemT<SeqId64>;
+
 static_assert(sizeof(BucketItem) == 12, "BucketItem must be 12 bytes");
 
-// Compact 12-byte verified homology edge inherited from LSH directly into FinalCluster
+// Compact verified homology edge inherited from LSH directly into FinalCluster
 // so intra-basin clustering never recomputes alignments already proven in LSH, and can
 // perform zero-cost Best-Identity (`id_q15`) representative re-homing!
-struct VerifiedEdge {
-    LocalSeqId u = 0;
-    LocalSeqId v = 0;
+template <typename IdT = LocalSeqId>
+struct VerifiedEdgeT {
+    IdT u = 0;
+    IdT v = 0;
     uint16_t id_q15 = 0;
     uint16_t pad = 0;
 };
+
+using VerifiedEdge = VerifiedEdgeT<LocalSeqId>;
+using VerifiedEdge64 = VerifiedEdgeT<SeqId64>;
 
 static_assert(sizeof(VerifiedEdge) == 12, "VerifiedEdge must be 12 bytes");
 
@@ -77,9 +85,7 @@ struct EdgeValidationStats {
 };
 
 // Lock-free direct-mapped negative alignment memoization cache across LSH rounds (32 MiB default).
-// Keyed by 64-bit fingerprint of `(min(u, v), max(u, v), diag >> 3)` so paralog families sharing
-// multiple conserved k-mers along the same diagonal never re-run `banded_smith_waterman` across
-// rounds 1..M, while off-diagonal internal repeats still evaluate distinct diagonals cleanly!
+// Full 128->64-bit collision-free pair mixer (`mix_seq_pair64`), supporting arbitrary 64-bit IDs (10B..30B+).
 class NegativePairCache {
 public:
     explicit NegativePairCache(size_t log2_slots = 22)
@@ -91,21 +97,21 @@ public:
         }
     }
 
-    bool contains(LocalSeqId u, LocalSeqId v, int32_t diag) const noexcept {
+    bool contains(uint64_t u, uint64_t v, int32_t diag) const noexcept {
         const auto [slot, fp] = make_entry(u, v, diag);
         return slots_[slot].load(std::memory_order_relaxed) == fp;
     }
 
-    void insert(LocalSeqId u, LocalSeqId v, int32_t diag) noexcept {
+    void insert(uint64_t u, uint64_t v, int32_t diag) noexcept {
         const auto [slot, fp] = make_entry(u, v, diag);
         slots_[slot].store(fp, std::memory_order_relaxed);
     }
 
 private:
-    std::pair<size_t, uint64_t> make_entry(LocalSeqId u, LocalSeqId v, int32_t diag) const noexcept {
+    std::pair<size_t, uint64_t> make_entry(uint64_t u, uint64_t v, int32_t diag) const noexcept {
         const uint64_t lo = std::min(u, v);
         const uint64_t hi = std::max(u, v);
-        const uint64_t pair64 = (lo << 32) | hi;
+        const uint64_t pair64 = (hi <= UINT32_MAX) ? ((lo << 32) | hi) : mix_seq_pair64(lo, hi);
         const int32_t cdiag = (u < v) ? diag : -diag;
         const uint64_t dbin = static_cast<uint64_t>(static_cast<uint32_t>((cdiag + 4) >> 3));
         const uint64_t fp = simd::murmur3_fmix64(pair64, dbin * 0x9E3779B97F4A7C15ULL) | 1ULL;
@@ -117,13 +123,7 @@ private:
     std::unique_ptr<std::atomic<uint64_t>[]> slots_;
 };
 
-// Lock-free Component Root-Pair Saturation Negative Cache (`(min_root, max_root, cdiag >> 5)`):
-// Upper 56 bits store the 56-bit fingerprint tag; lower 8 bits store a saturating counter [1..255]
-// of distinct clearly-rejected member alignments (`identity < s - 0.08` or low aligned span)
-// between two prior Union-Find components along the same 32-aa canonical diagonal band.
-// Once >= `kSaturationThreshold` clear rejections accumulate, subsequent low-identity collisions
-// between the same two paralogous components skip gapped DP in O(1) while preserving off-diagonal
-// tandem-repeat bridges and Pass-1 exact ungapped matches!
+// Lock-free Component Root-Pair Saturation Negative Cache (`(min_root, max_root, cdiag >> 5)`), 64-bit clean.
 class RootPairNegCache {
 public:
     static constexpr uint8_t kDefaultThreshold = 6;
@@ -137,8 +137,8 @@ public:
         }
     }
 
-    bool is_saturated(LocalSeqId root_a,
-                      LocalSeqId root_b,
+    bool is_saturated(uint64_t root_a,
+                      uint64_t root_b,
                       int32_t diag_a_to_b,
                       uint8_t threshold = kDefaultThreshold) const noexcept {
         if (root_a == root_b) return true;
@@ -147,7 +147,7 @@ public:
         return ((cur >> 8) == tag56) && ((cur & 0xFFULL) >= threshold);
     }
 
-    void record_clear_reject(LocalSeqId root_a, LocalSeqId root_b, int32_t diag_a_to_b) noexcept {
+    void record_clear_reject(uint64_t root_a, uint64_t root_b, int32_t diag_a_to_b) noexcept {
         if (root_a == root_b) return;
         const auto [slot, tag56] = make_tag(root_a, root_b, diag_a_to_b);
         uint64_t cur = slots_[slot].load(std::memory_order_relaxed);
@@ -168,10 +168,10 @@ public:
     }
 
 private:
-    std::pair<size_t, uint64_t> make_tag(LocalSeqId root_a, LocalSeqId root_b, int32_t diag_a_to_b) const noexcept {
+    std::pair<size_t, uint64_t> make_tag(uint64_t root_a, uint64_t root_b, int32_t diag_a_to_b) const noexcept {
         const uint64_t lo = std::min(root_a, root_b);
         const uint64_t hi = std::max(root_a, root_b);
-        const uint64_t pair64 = (lo << 32) | hi;
+        const uint64_t pair64 = (hi <= UINT32_MAX) ? ((lo << 32) | hi) : mix_seq_pair64(lo, hi);
         const int32_t cdiag = (root_a < root_b) ? diag_a_to_b : -diag_a_to_b;
         const uint64_t dbin32 = static_cast<uint64_t>(static_cast<uint32_t>((cdiag + 16) >> 5));
         const uint64_t raw = simd::murmur3_fmix64(pair64, dbin32 * 0x9E3779B97F4A7C15ULL);
@@ -184,48 +184,48 @@ private:
     std::unique_ptr<std::atomic<uint64_t>[]> slots_;
 };
 
-// Reusable per-thread workspace for AnchorEdgeValidator (zero heap alloc in steady state!).
-struct EdgeValidatorWorkspace {
+// Reusable per-thread workspace for AnchorEdgeValidatorT<IdT> (zero heap alloc in steady state!).
+template <typename IdT = LocalSeqId>
+struct EdgeValidatorWorkspaceT {
     ScratchArena arena{8ULL * 1024 * 1024};
-    std::vector<BucketItem> dedup_items;
-    std::vector<LocalSeqId> group_orig_root;
-    std::vector<LocalSeqId> fetch_ids;
+    std::vector<BucketItemT<IdT>> dedup_items;
+    std::vector<IdT> group_orig_root;
+    std::vector<IdT> fetch_ids;
     std::vector<aastore::SequenceId> aastore_id_scratch;
     std::vector<uint32_t> local_uf;
     std::vector<uint8_t> settled;
     std::vector<uint64_t> bucket_tested_root_pairs;
 };
 
+using EdgeValidatorWorkspace = EdgeValidatorWorkspaceT<LocalSeqId>;
+using EdgeValidatorWorkspace64 = EdgeValidatorWorkspaceT<SeqId64>;
+
 // Stateless 3-stage funnel + Two-Pass Intra-Bucket Pivot Condensation + Dual-Layer Negative Cache.
-class AnchorEdgeValidator {
+template <typename IdT = LocalSeqId>
+class AnchorEdgeValidatorT {
 public:
     static constexpr size_t kMaxRepsPerPriorRoot = 2;
     static constexpr size_t kMaxPivotsPerBucket  = 64;
 
-    AnchorEdgeValidator(const SimilarityProfile& profile,
-                        const SeqProvider& provider,
-                        NegativePairCache* neg_cache = nullptr,
-                        RootPairNegCache* root_neg_cache = nullptr)
+    AnchorEdgeValidatorT(const SimilarityProfile& profile,
+                         const SeqProvider& provider,
+                         NegativePairCache* neg_cache = nullptr,
+                         RootPairNegCache* root_neg_cache = nullptr)
         : profile_(profile),
           provider_(provider),
           neg_cache_(neg_cache),
           root_neg_cache_(root_neg_cache) {}
 
-    // Validate a single MinHash collision bucket `items[0..count-1]` and append surviving edges
-    // `(u, v)` to `out_edges` (legacy/test entrypoint).
-    EdgeValidationStats validate_bucket(const BucketItem* items,
+    EdgeValidationStats validate_bucket(const BucketItemT<IdT>* items,
                                         size_t count,
-                                        EdgeValidatorWorkspace& ws,
-                                        std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_edges) const;
+                                        EdgeValidatorWorkspaceT<IdT>& ws,
+                                        std::vector<std::pair<IdT, IdT>>& out_edges) const;
 
-    // CPU-filter + SIMD-ungapped condense a collision bucket, emitting `VerifiedEdge` tuples (with
-    // exact quantized ungapped identity `id_q15`) and compact 12-byte `AlignPairTask` requests for
-    // Multi-GPU or 64-core flat pair-parallel execution!
-    EdgeValidationStats collect_gpu_tasks(const BucketItem* items,
+    EdgeValidationStats collect_gpu_tasks(const BucketItemT<IdT>* items,
                                           size_t count,
-                                          EdgeValidatorWorkspace& ws,
-                                          std::vector<VerifiedEdge>& out_ungapped_edges,
-                                          std::vector<AlignPairTask>& out_gpu_tasks) const;
+                                          EdgeValidatorWorkspaceT<IdT>& ws,
+                                          std::vector<VerifiedEdgeT<IdT>>& out_ungapped_edges,
+                                          std::vector<AlignPairTaskT<IdT>>& out_gpu_tasks) const;
 
 private:
     SimilarityProfile profile_;
@@ -233,5 +233,8 @@ private:
     NegativePairCache* neg_cache_ = nullptr;
     RootPairNegCache* root_neg_cache_ = nullptr;
 };
+
+using AnchorEdgeValidator = AnchorEdgeValidatorT<LocalSeqId>;
+using AnchorEdgeValidator64 = AnchorEdgeValidatorT<SeqId64>;
 
 }  // namespace yclust

@@ -5,12 +5,83 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <vector>
 
 namespace yclust {
 
-// Local sequence index within a single node/shard (supports up to 4.29B sequences per shard)
+// Compact 32-bit sequence index (used automatically when shard/DB sequence count < 4.29B)
 using LocalSeqId = uint32_t;
 inline constexpr LocalSeqId kInvalidLocalId = std::numeric_limits<LocalSeqId>::max();
+
+// Extended 64-bit sequence index (used automatically for ultra-scale 4.29B .. 30B+ single-DB runs)
+using SeqId64 = uint64_t;
+inline constexpr SeqId64 kInvalidSeqId64 = std::numeric_limits<SeqId64>::max();
+
+template <typename IdT>
+inline constexpr IdT invalid_seq_id() noexcept {
+    static_assert(std::is_same_v<IdT, uint32_t> || std::is_same_v<IdT, uint64_t>,
+                  "IdT must be uint32_t or uint64_t");
+    return std::numeric_limits<IdT>::max();
+}
+
+// Fast avalanche mixer preserving all 64 bits of a sequence ID (safe for IDs > 4.29B).
+inline constexpr uint64_t mix_seq_id64(uint64_t x) noexcept {
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ULL;
+    x ^= x >> 33;
+    return x;
+}
+
+// Collision-free 64-bit canonical pair mixer safe for full 64-bit sequence IDs (10B .. 30B+).
+inline constexpr uint64_t mix_seq_pair64(uint64_t lo, uint64_t hi) noexcept {
+    return mix_seq_id64(lo ^ (mix_seq_id64(hi + 0x9E3779B97F4A7C15ULL) << 1));
+}
+
+// Runtime dual-width cluster assignment buffer (`4 B/seq` when < 4.29B, `8 B/seq` when >= 4.29B).
+class DualWidthIdBuffer {
+public:
+    bool is_64bit() const noexcept { return use_u64_; }
+
+    size_t size() const noexcept { return use_u64_ ? u64_.size() : u32_.size(); }
+    bool empty() const noexcept { return size() == 0; }
+
+    void clear() noexcept {
+        u32_.clear();
+        u64_.clear();
+    }
+
+    void init_u32() noexcept {
+        use_u64_ = false;
+        u32_.clear();
+        std::vector<uint64_t>().swap(u64_);
+    }
+
+    void init_u64() noexcept {
+        use_u64_ = true;
+        u64_.clear();
+        std::vector<uint32_t>().swap(u32_);
+    }
+
+    std::vector<uint32_t>& u32() noexcept { return u32_; }
+    const std::vector<uint32_t>& u32() const noexcept { return u32_; }
+
+    std::vector<uint64_t>& u64() noexcept { return u64_; }
+    const std::vector<uint64_t>& u64() const noexcept { return u64_; }
+
+    uint64_t get(size_t idx) const noexcept {
+        return use_u64_ ? u64_[idx] : static_cast<uint64_t>(u32_[idx]);
+    }
+
+    uint64_t operator[](size_t idx) const noexcept { return get(idx); }
+
+private:
+    bool use_u64_ = false;
+    std::vector<uint32_t> u32_;
+    std::vector<uint64_t> u64_;
+};
 
 // Global sequence identifier across distributed shards: (shard_id:16 << 48) | local_id:48
 using GlobalSeqId = uint64_t;

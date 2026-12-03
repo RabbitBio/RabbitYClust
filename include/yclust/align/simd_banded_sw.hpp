@@ -2372,8 +2372,8 @@ inline void build_packet_spans(const std::vector<OrderBinItem>& sorted,
 
 // Batch banded alignment over already in-memory `std::string_view` pairs (ZERO AAStore reads!).
 // `get_views(task_idx)` must return `std::pair<std::string_view, std::string_view>{query_view, target_view}`.
-template <typename ViewGetter>
-inline void align_banded_batch_views_simd(const AlignPairTask* tasks,
+template <typename IdT, typename ViewGetter>
+inline void align_banded_batch_views_simd(const AlignPairTaskT<IdT>* tasks,
                                           AlignPairResult* results,
                                           size_t count,
                                           ViewGetter&& get_views,
@@ -2579,12 +2579,13 @@ inline void align_banded_batch_views_simd(const AlignPairTask* tasks,
     }
 }
 
-// Batch banded alignment backed by `SeqProvider` (`AAStore`):
+// Batch banded alignment backed by `SeqProvider` (`AAStore`, parameterized over 32-bit / 64-bit `IdT`):
 // Uses scale-free Wave-Sorted Unique Sequence Fetch (`kWavePkts = 8192` -> max `262,144` pairs/wave,
-// strictly bounded `<= 160 MiB` memory whether N = 1M, 100M, or 10B!), deduplicating hot hub IDs and
+// strictly bounded `<= 160 MiB` memory whether N = 1M, 100M, 10B, or 30B!), deduplicating hot hub IDs and
 // reading 5-bit AAStore blocks sequentially (`input_sorted = true`) across all CPU cores!
+template <typename IdT>
 inline void align_banded_batch_provider_simd(const SeqProvider& provider,
-                                             const AlignPairTask* tasks,
+                                             const AlignPairTaskT<IdT>* tasks,
                                              AlignPairResult* results,
                                              size_t count,
                                              float min_sim,
@@ -2592,6 +2593,9 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
                                              CoverageMode cov_mode,
                                              FailSpanMode fail_mode,
                                              int nthreads) {
+    static_assert(std::is_same_v<IdT, uint32_t> || std::is_same_v<IdT, uint64_t>,
+                  "align_banded_batch_provider_simd requires uint32_t or uint64_t IdT");
+    constexpr IdT kInvId = invalid_seq_id<IdT>();
     if (count == 0) return;
     const int eff_threads = std::max(1, nthreads);
 
@@ -2717,9 +2721,9 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
                 constexpr size_t kHtCap         = 1024;                                         // <= 512 unique IDs -> <= 50% load
                 constexpr size_t kHtMask        = kHtCap - 1u;
 
-                thread_local uint32_t ht_key[kHtCap];
+                thread_local IdT ht_key[kHtCap];
                 thread_local uint16_t ht_slot[kHtCap];
-                thread_local LocalSeqId uniq_ids[kChunkMaxPairs * 2];
+                thread_local IdT uniq_ids[kChunkMaxPairs * 2];
                 thread_local std::string_view uniq_views[kChunkMaxPairs * 2];
                 thread_local detail::PacketItem chunk_items[kChunkMaxPairs];
                 detail::PacketSpan local_spans[kMaxPktsPerChunk];
@@ -2728,6 +2732,14 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
                 stage_b_buf.reserve(pkts_per_chunk * detail::kSimdPacketWidth);
                 esc_buf.reserve(pkts_per_chunk * detail::kSimdPacketWidth);
 
+                auto hash_chunk_id = [](IdT id) noexcept -> size_t {
+                    if constexpr (sizeof(IdT) == 4) {
+                        return static_cast<size_t>((static_cast<uint64_t>(id) * 11400714819323198485ULL) >> 32) & kHtMask;
+                    } else {
+                        return static_cast<size_t>(mix_seq_id64(static_cast<uint64_t>(id))) & kHtMask;
+                    }
+                };
+
                 #pragma omp for schedule(dynamic, 1)
                 for (size_t ci = 0; ci < num_chunks; ++ci) {
                     const size_t p0 = ci * pkts_per_chunk;
@@ -2735,9 +2747,9 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
 
                     std::memset(ht_key, 0xFF, sizeof(ht_key));
                     size_t U = 0;
-                    auto ins_id = [&](LocalSeqId id) noexcept {
-                        size_t h = static_cast<size_t>((static_cast<uint64_t>(id) * 11400714819323198485ULL) >> 32) & kHtMask;
-                        while (ht_key[h] != UINT32_MAX) {
+                    auto ins_id = [&](IdT id) noexcept {
+                        size_t h = hash_chunk_id(id);
+                        while (ht_key[h] != kInvId) {
                             if (ht_key[h] == id) return;
                             h = (h + 1u) & kHtMask;
                         }
@@ -2748,7 +2760,7 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
                     for (size_t pi = p0; pi < p1; ++pi) {
                         const auto sp = packets[pi];
                         for (uint16_t j = 0; j < sp.len; ++j) {
-                            const AlignPairTask& t = tasks[active_simd[sp.start + j].idx];
+                            const auto& t = tasks[active_simd[sp.start + j].idx];
                             ins_id(t.query_id);
                             ins_id(t.target_id);
                         }
@@ -2758,9 +2770,9 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
 
                     size_t total_chars = 0;
                     for (size_t u = 0; u < U; ++u) {
-                        const LocalSeqId id = uniq_ids[u];
+                        const IdT id = uniq_ids[u];
                         total_chars += provider.length(id);
-                        size_t h = static_cast<size_t>((static_cast<uint64_t>(id) * 11400714819323198485ULL) >> 32) & kHtMask;
+                        size_t h = hash_chunk_id(id);
                         while (ht_key[h] != id) h = (h + 1u) & kHtMask;
                         ht_slot[h] = static_cast<uint16_t>(u);
                     }
@@ -2769,8 +2781,8 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
                     seq_arena.ensure_capacity(total_chars + U * sizeof(char*) + 4096);
                     provider.fetch_into_arena(uniq_ids, U, seq_arena, uniq_views, id_sc, /*input_sorted=*/true);
 
-                    auto get_uv = [&](LocalSeqId id) noexcept -> std::string_view {
-                        size_t h = static_cast<size_t>((static_cast<uint64_t>(id) * 11400714819323198485ULL) >> 32) & kHtMask;
+                    auto get_uv = [&](IdT id) noexcept -> std::string_view {
+                        size_t h = hash_chunk_id(id);
                         while (ht_key[h] != id) h = (h + 1u) & kHtMask;
                         return uniq_views[ht_slot[h]];
                     };
@@ -2781,7 +2793,7 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
                         local_spans[pi - p0] = detail::PacketSpan{item_off, sp.len, sp.bw};
                         for (uint16_t j = 0; j < sp.len; ++j) {
                             const uint32_t ti = active_simd[sp.start + j].idx;
-                            const AlignPairTask& t = tasks[ti];
+                            const auto& t = tasks[ti];
                             chunk_items[item_off++] = detail::PacketItem{
                                 get_uv(t.query_id), get_uv(t.target_id), t.diag_hint, sp.bw, ti, false};
                         }
@@ -2793,14 +2805,14 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
                 }
             }
         } else {
-            // Out-of-core NVMe AAStore streaming path (`> 32 GiB`, `100M+ / 1B / 10B` proteins):
+            // Out-of-core NVMe AAStore streaming path (`> 32 GiB`, `100M+ / 1B / 10B / 30B` proteins):
             // Coalesces `262,144` pairs per wave (`<= 160 MiB` cap) into one deduplicated ascending block read!
             thread_local ScratchArena wave_seq_arena(8ULL * 1024 * 1024);
             std::vector<aastore::SequenceId> wave_id_sc;
-            std::vector<LocalSeqId> uniq_ids;
-            std::vector<LocalSeqId> radix_tmp;
+            std::vector<IdT> uniq_ids;
+            std::vector<IdT> radix_tmp;
             std::vector<std::string_view> uniq_views;
-            std::vector<uint32_t> ht_key;
+            std::vector<IdT> ht_key;
             std::vector<uint32_t> ht_slot;
 
             for (size_t wp0 = 0; wp0 < packets.size(); wp0 += kWavePkts) {
@@ -2812,16 +2824,20 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
                 size_t ht_cap = 1024;
                 while (ht_cap < wave_items * 4u) ht_cap <<= 1;
                 const size_t ht_mask = ht_cap - 1u;
-                ht_key.assign(ht_cap, UINT32_MAX);
+                ht_key.assign(ht_cap, kInvId);
                 ht_slot.resize(ht_cap);
 
-                auto hash_id = [&](LocalSeqId id) noexcept -> size_t {
-                    return static_cast<size_t>((static_cast<uint64_t>(id) * 11400714819323198485ULL) >> 32) & ht_mask;
+                auto hash_id = [&](IdT id) noexcept -> size_t {
+                    if constexpr (sizeof(IdT) == 4) {
+                        return static_cast<size_t>((static_cast<uint64_t>(id) * 11400714819323198485ULL) >> 32) & ht_mask;
+                    } else {
+                        return static_cast<size_t>(mix_seq_id64(static_cast<uint64_t>(id))) & ht_mask;
+                    }
                 };
 
                 if (wave_items >= 1024 && eff_threads > 1 && !omp_in_parallel()) {
                     const int T = std::min<int>(eff_threads, static_cast<int>((wave_items + 511) / 512));
-                    std::vector<std::vector<LocalSeqId>> thr_uniq(static_cast<size_t>(T));
+                    std::vector<std::vector<IdT>> thr_uniq(static_cast<size_t>(T));
                     #pragma omp parallel num_threads(T)
                     {
                         const int tid = omp_get_thread_num();
@@ -2830,13 +2846,13 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
                         auto& my_u = thr_uniq[static_cast<size_t>(tid)];
                         my_u.reserve((i1 - i0) * 2);
 
-                        auto try_ins = [&](LocalSeqId id) noexcept {
+                        auto try_ins = [&](IdT id) noexcept {
                             size_t h = hash_id(id);
                             while (true) {
-                                const uint32_t cur = __atomic_load_n(&ht_key[h], __ATOMIC_RELAXED);
+                                const IdT cur = __atomic_load_n(&ht_key[h], __ATOMIC_RELAXED);
                                 if (cur == id) return;
-                                if (cur == UINT32_MAX) {
-                                    uint32_t exp = UINT32_MAX;
+                                if (cur == kInvId) {
+                                    IdT exp = kInvId;
                                     if (__atomic_compare_exchange_n(
                                             &ht_key[h], &exp, id, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
                                         my_u.push_back(id);
@@ -2849,7 +2865,7 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
                         };
 
                         for (size_t idx = i0; idx < i1; ++idx) {
-                            const AlignPairTask& t = tasks[active_simd[idx].idx];
+                            const auto& t = tasks[active_simd[idx].idx];
                             try_ins(t.query_id);
                             try_ins(t.target_id);
                         }
@@ -2864,15 +2880,15 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
                         const auto& mu = thr_uniq[static_cast<size_t>(t)];
                         if (!mu.empty()) {
                             std::memcpy(uniq_ids.data() + u_off[static_cast<size_t>(t)],
-                                        mu.data(), mu.size() * sizeof(LocalSeqId));
+                                        mu.data(), mu.size() * sizeof(IdT));
                         }
                     }
                 } else {
                     uniq_ids.clear();
                     uniq_ids.reserve(wave_items * 2);
-                    auto try_ins_st = [&](LocalSeqId id) noexcept {
+                    auto try_ins_st = [&](IdT id) noexcept {
                         size_t h = hash_id(id);
-                        while (ht_key[h] != UINT32_MAX) {
+                        while (ht_key[h] != kInvId) {
                             if (ht_key[h] == id) return;
                             h = (h + 1) & ht_mask;
                         }
@@ -2880,7 +2896,7 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
                         uniq_ids.push_back(id);
                     };
                     for (size_t idx = item_beg; idx < item_end; ++idx) {
-                        const AlignPairTask& t = tasks[active_simd[idx].idx];
+                        const auto& t = tasks[active_simd[idx].idx];
                         try_ins_st(t.query_id);
                         try_ins_st(t.target_id);
                     }
@@ -2890,12 +2906,12 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
                 if (U > 1) {
                     if (U < 2048) {
                         std::sort(uniq_ids.begin(), uniq_ids.end());
-                    } else {
+                    } else if constexpr (sizeof(IdT) == 4) {
                         radix_tmp.resize(U);
                         uint32_t c0[65536] = {};
                         uint32_t c1[65536] = {};
                         for (size_t i = 0; i < U; ++i) {
-                            const uint32_t v = uniq_ids[i];
+                            const uint32_t v = static_cast<uint32_t>(uniq_ids[i]);
                             ++c0[v & 0xFFFFu];
                             ++c1[v >> 16];
                         }
@@ -2905,12 +2921,39 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
                             const uint32_t n1 = c1[b]; c1[b] = s1; s1 += n1;
                         }
                         for (size_t i = 0; i < U; ++i) {
-                            const uint32_t v = uniq_ids[i];
+                            const uint32_t v = static_cast<uint32_t>(uniq_ids[i]);
                             radix_tmp[c0[v & 0xFFFFu]++] = v;
                         }
                         for (size_t i = 0; i < U; ++i) {
-                            const uint32_t v = radix_tmp[i];
+                            const uint32_t v = static_cast<uint32_t>(radix_tmp[i]);
                             uniq_ids[c1[v >> 16]++] = v;
+                        }
+                    } else {
+                        radix_tmp.resize(U);
+                        IdT* src = uniq_ids.data();
+                        IdT* dst = radix_tmp.data();
+                        for (uint32_t shift = 0; shift < 64u; shift += 16u) {
+                            uint32_t cnt[65536] = {};
+                            for (size_t i = 0; i < U; ++i) {
+                                ++cnt[(static_cast<uint64_t>(src[i]) >> shift) & 0xFFFFULL];
+                            }
+                            bool single_bucket = false;
+                            uint32_t prefix = 0;
+                            for (uint32_t b = 0; b < 65536u; ++b) {
+                                const uint32_t n = cnt[b];
+                                if (n == U) { single_bucket = true; break; }
+                                cnt[b] = prefix;
+                                prefix += n;
+                            }
+                            if (single_bucket) continue;
+                            for (size_t i = 0; i < U; ++i) {
+                                const IdT v = src[i];
+                                dst[cnt[(static_cast<uint64_t>(v) >> shift) & 0xFFFFULL]++] = v;
+                            }
+                            std::swap(src, dst);
+                        }
+                        if (src != uniq_ids.data()) {
+                            std::memcpy(uniq_ids.data(), src, U * sizeof(IdT));
                         }
                     }
                 }
@@ -2918,7 +2961,7 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
                 size_t total_chars = 0;
                 #pragma omp parallel for schedule(static) num_threads(eff_threads) reduction(+:total_chars) if(U >= 2048 && !omp_in_parallel() && eff_threads > 1)
                 for (size_t u = 0; u < U; ++u) {
-                    const LocalSeqId id = uniq_ids[u];
+                    const IdT id = uniq_ids[u];
                     total_chars += provider.length(id);
                     size_t h = hash_id(id);
                     while (ht_key[h] != id) h = (h + 1) & ht_mask;
@@ -2932,7 +2975,7 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
                     uniq_ids.data(), U, wave_seq_arena, uniq_views.data(), wave_id_sc,
                     /*input_sorted=*/true, (!omp_in_parallel() && eff_threads > 1) ? static_cast<size_t>(eff_threads) : size_t{1});
 
-                auto lookup_view = [&](LocalSeqId id) noexcept -> std::string_view {
+                auto lookup_view = [&](IdT id) noexcept -> std::string_view {
                     size_t h = hash_id(id);
                     while (ht_key[h] != id) h = (h + 1) & ht_mask;
                     return uniq_views[ht_slot[h]];
@@ -2963,7 +3006,7 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
                             local_spans[pi - p0] = detail::PacketSpan{item_off, sp.len, sp.bw};
                             for (uint16_t j = 0; j < sp.len; ++j) {
                                 const uint32_t ti = active_simd[sp.start + j].idx;
-                                const AlignPairTask& t = tasks[ti];
+                                const auto& t = tasks[ti];
                                 chunk_items[item_off++] = detail::PacketItem{
                                     lookup_view(t.query_id), lookup_view(t.target_id), t.diag_hint, sp.bw, ti, false};
                             }
@@ -2989,7 +3032,7 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
             for (size_t fi = 0; fi < fallback_idx.size(); ++fi) {
                 const uint32_t ti = fallback_idx[fi];
                 const auto& t = tasks[ti];
-                LocalSeqId two_ids[2] = {t.query_id, t.target_id};
+                IdT two_ids[2] = {t.query_id, t.target_id};
                 std::string_view two_v[2];
                 seq_arena.reset();
                 seq_arena.ensure_capacity(provider.length(t.query_id) + provider.length(t.target_id) + 262144);

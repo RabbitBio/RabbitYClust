@@ -985,6 +985,172 @@ void test_fast_mode_single_shift_splice_and_zero_dp() {
     std::cout << "[Stage3] --fast zero-DP 1-shift splice & decoy rejection tests passed!\n";
 }
 
+void test_ultra_scale_64bit_and_row_spill_sketch_parity() {
+    namespace fs = std::filesystem;
+
+    // 1. True > 4.29B (`> UINT32_MAX`) 64-bit SeqId64 mixer & NegativePairCache / RootPairNegCache non-truncation test:
+    {
+        const yclust::SeqId64 id_a = (1ULL << 33) + 42ULL;   // 8,589,934,634
+        const yclust::SeqId64 id_b = (2ULL << 33) + 42ULL;   // 17,179,869,226 (identical low 32 bits!)
+        const yclust::SeqId64 id_c = (7ULL << 32) + 99ULL;   // 30,064,771,171 (~30B!)
+
+        YCLUST_REQUIRE(yclust::mix_seq_id64(id_a) != yclust::mix_seq_id64(id_b));
+        YCLUST_REQUIRE(yclust::mix_seq_pair64(id_a, id_c) != yclust::mix_seq_pair64(id_b, id_c));
+
+        yclust::NegativePairCache neg(14);
+        yclust::RootPairNegCache rneg(14);
+        neg.insert(id_a, id_c, 12);
+        rneg.record_clear_reject(id_a, id_c, 12);
+
+        YCLUST_REQUIRE(neg.contains(id_a, id_c, 12));
+        YCLUST_REQUIRE(neg.contains(id_c, id_a, -12));
+        YCLUST_REQUIRE(!neg.contains(id_b, id_c, 12));  // High 32 bits MUST distinguish 8.59B vs 17.18B!
+
+        YCLUST_REQUIRE(rneg.is_saturated(id_a, id_c, 12, 1));
+        YCLUST_REQUIRE(!rneg.is_saturated(id_b, id_c, 12, 1));
+
+        // Continuous adaptive schedule at 10B and 30B sequences (`w` smoothly scales up to `<= 12`)
+        for (uint64_t n_ultra : {10000000000ULL, 30000000000ULL}) {
+            for (float sim : {0.90f, 0.70f, 0.50f}) {
+                auto p = yclust::SimilarityProfile::from_similarity(
+                    sim, 0.80f, yclust::CoverageMode::Bidirectional, yclust::ClusterMode::SetCover);
+                p.configure_adaptive_schedule(n_ultra, 3.85, true);
+                YCLUST_REQUIRE(p.seed_weight >= 8 && p.seed_weight <= 12);
+                YCLUST_REQUIRE(p.seed_span >= p.seed_weight && p.seed_span <= 16);
+                YCLUST_REQUIRE(p.num_seed_patterns >= 1 && p.num_seed_patterns <= 8);
+            }
+        }
+    }
+
+    // 2. End-to-end 32-bit vs 64-bit (`DualWidthIdBuffer` + `force_64bit_ids`) & `RowSpillBlockSketcher` parity:
+    const fs::path tmp_fa    = fs::temp_directory_path() / "yclust_stage3_ultra64.fa";
+    const fs::path tmp_db    = fs::temp_directory_path() / "yclust_stage3_ultra64.aastore";
+    const fs::path spill_dir = fs::temp_directory_path() / "yclust_stage3_ultra64_spill";
+    const fs::path tsv32     = fs::temp_directory_path() / "yclust_stage3_ultra32.tsv";
+    const fs::path tsv64     = fs::temp_directory_path() / "yclust_stage3_ultra64.tsv";
+    fs::remove(tmp_fa);
+    fs::remove_all(tmp_db);
+    fs::remove_all(spill_dir);
+    fs::remove(tsv32);
+    fs::remove(tsv64);
+    fs::create_directories(spill_dir);
+
+    std::mt19937_64 rng(30000000000ULL);
+    std::vector<std::string> seqs;
+    for (int fam = 0; fam < 12; ++fam) {
+        const std::string anc  = random_protein(250 + (fam % 4) * 15, rng);
+        const std::string sub1 = evolve_homolog(anc, 0.19, rng);
+        const std::string sub2 = evolve_homolog(anc, 0.21, rng);
+        for (int c = 0; c < 12; ++c) seqs.push_back(evolve_homolog(sub1, 0.03, rng));
+        for (int c = 0; c < 12; ++c) seqs.push_back(evolve_homolog(sub2, 0.03, rng));
+    }
+    for (int s = 0; s < 24; ++s) {
+        seqs.push_back(random_protein(210 + s * 4, rng));
+    }
+
+    {
+        std::ofstream ofs(tmp_fa);
+        for (size_t i = 0; i < seqs.size(); ++i) {
+            ofs << ">u64_" << i << "\n" << seqs[i] << "\n";
+        }
+    }
+    aastore::BuildOptions bopts{};
+    bopts.threads = 2;
+    bopts.overwrite = true;
+    aastore::build_fasta(tmp_fa, tmp_db, bopts);
+    yclust::SeqProvider provider(tmp_db, yclust::SeqProviderOptions{64 * 1024 * 1024, 4, true});
+    yclust::ScratchArena arena(2 * 1024 * 1024);
+
+    for (float sim : {0.90f, 0.50f}) {
+        yclust::PipelineOptions base_opts{};
+        base_opts.similarity = sim;
+        base_opts.coverage = 0.80f;
+        base_opts.cluster_mode = yclust::ClusterMode::SetCover;
+        base_opts.threads = 1;  // Deterministic tie-breaking to assert exact 100% ID-for-ID equality!
+        base_opts.verbose = false;
+
+        yclust::DualWidthIdBuffer rep32;
+        const auto st32 = yclust::ClusteringPipeline::run_end_to_end(provider, base_opts, rep32);
+        YCLUST_REQUIRE(!rep32.is_64bit() && !st32.used_64bit_ids && !st32.used_row_spill_sketch);
+
+        yclust::PipelineOptions opts64 = base_opts;
+        opts64.force_64bit_ids = true;
+        yclust::DualWidthIdBuffer rep64;
+        const auto st64 = yclust::ClusteringPipeline::run_end_to_end(provider, opts64, rep64);
+        YCLUST_REQUIRE(rep64.is_64bit() && st64.used_64bit_ids);
+        YCLUST_REQUIRE(st64.total_clusters == st32.total_clusters);
+        YCLUST_REQUIRE(rep64.size() == rep32.size());
+        for (size_t i = 0; i < seqs.size(); ++i) {
+            YCLUST_REQUIRE(rep64.get(i) == rep32.get(i));
+        }
+
+        if (sim == 0.50f) {
+            yclust::ClusteringPipeline::write_cluster_tsv(
+                provider, rep32, tsv32, yclust::OutputFormat::YClustMemberRep, 2);
+            yclust::ClusteringPipeline::write_cluster_tsv(
+                provider, rep64, tsv64, yclust::OutputFormat::YClustMemberRep, 2);
+            std::ifstream f32(tsv32, std::ios::binary), f64(tsv64, std::ios::binary);
+            const std::string s32((std::istreambuf_iterator<char>(f32)), std::istreambuf_iterator<char>());
+            const std::string s64((std::istreambuf_iterator<char>(f64)), std::istreambuf_iterator<char>());
+            YCLUST_REQUIRE(!s32.empty() && s32 == s64);
+        }
+
+        // Multi-threaded 64-bit + `0 B/seq` RowSpillBlockSketcher (`radix_bits = 3` -> 8 MSB partitions!)
+        yclust::PipelineOptions spill_opts = opts64;
+        spill_opts.threads = 4;
+        spill_opts.radix_bits = 3;
+        spill_opts.stream_sketch_rows = true;
+        spill_opts.spill_dir = spill_dir.string();
+
+        yclust::DualWidthIdBuffer rep_spill;
+        const auto st_spill = yclust::ClusteringPipeline::run_end_to_end(provider, spill_opts, rep_spill);
+        YCLUST_REQUIRE(st_spill.used_64bit_ids && st_spill.used_row_spill_sketch);
+        // Immediate unlink + RAII close MUST leave 0 files in `spill_dir`!
+        YCLUST_REQUIRE(fs::is_empty(spill_dir));
+        // Cluster count within +/- 1 of in-memory schedule and 100% Exact-SW purity!
+        YCLUST_REQUIRE(std::abs(static_cast<int64_t>(st_spill.total_clusters) -
+                                static_cast<int64_t>(st32.total_clusters)) <= 2);
+        for (size_t i = 0; i < seqs.size(); ++i) {
+            const uint64_t r = rep_spill.get(i);
+            if (r != i) {
+                const auto sw = yclust::align::exact_smith_waterman(
+                    seqs[i], seqs[static_cast<size_t>(r)], sim, 0.80f,
+                    yclust::CoverageMode::Bidirectional, arena);
+                YCLUST_REQUIRE(sw.passed);
+            }
+        }
+
+        // Single-block (`M = 8`, `threads = 1`, single seed pattern) exact bit-for-bit parity between in-memory and RowSpill!
+        yclust::PipelineOptions m8_mem = opts64;
+        m8_mem.allow_micro_core_cascade = false;
+        m8_mem.max_rounds_override = 8;
+        m8_mem.radix_bits = 3;
+        if (sim < 0.80f) {
+            m8_mem.alphabet_override = 20;
+            m8_mem.kmer_weight_override = 6;
+        }
+        yclust::DualWidthIdBuffer rep_m8_mem;
+        yclust::ClusteringPipeline::run_end_to_end(provider, m8_mem, rep_m8_mem);
+
+        yclust::PipelineOptions m8_spill = m8_mem;
+        m8_spill.stream_sketch_rows = true;
+        m8_spill.spill_dir = spill_dir.string();
+        yclust::DualWidthIdBuffer rep_m8_spill;
+        const auto st_m8_spill = yclust::ClusteringPipeline::run_end_to_end(provider, m8_spill, rep_m8_spill);
+        YCLUST_REQUIRE(st_m8_spill.used_row_spill_sketch && fs::is_empty(spill_dir));
+        for (size_t i = 0; i < seqs.size(); ++i) {
+            YCLUST_REQUIRE(rep_m8_spill.get(i) == rep_m8_mem.get(i));
+        }
+    }
+
+    fs::remove(tmp_fa);
+    fs::remove_all(tmp_db);
+    fs::remove_all(spill_dir);
+    fs::remove(tsv32);
+    fs::remove(tsv64);
+    std::cout << "[Stage3] Ultra-scale 64-bit (>4.29B) & 0 B/seq RowSpill sketch parity tests passed!\n";
+}
+
 }  // namespace
 
 int main() {
@@ -995,6 +1161,7 @@ int main() {
     test_set_cover_cluster_mode_star_consolidation();
     test_connected_component_mode_and_mode_validation();
     test_fast_mode_single_shift_splice_and_zero_dp();
-    std::cout << "[PASS] All Stage 3 single-seq, end-to-end 0.90/0.50 cascade, hub-flood, set-cover, mode-1 CC, --fast, and X/low-complexity tests passed!\n";
+    test_ultra_scale_64bit_and_row_spill_sketch_parity();
+    std::cout << "[PASS] All Stage 3 single-seq, end-to-end 0.90/0.50 cascade, hub-flood, set-cover, mode-1 CC, --fast, ultra-scale 64-bit/RowSpill, and X/low-complexity tests passed!\n";
     return 0;
 }

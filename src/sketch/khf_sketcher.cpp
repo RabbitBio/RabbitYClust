@@ -315,9 +315,8 @@ SketchBuildStats KHFSketcher::build_all(const SeqProvider& provider,
 
         #pragma omp for schedule(dynamic, 1)
         for (uint64_t chunk_idx = 0; chunk_idx < num_chunks; ++chunk_idx) {
-            const LocalSeqId begin_id = static_cast<LocalSeqId>(chunk_idx * kChunkSize);
-            const LocalSeqId end_id = static_cast<LocalSeqId>(
-                std::min<uint64_t>(total_n, (chunk_idx + 1) * kChunkSize));
+            const uint64_t begin_id = chunk_idx * kChunkSize;
+            const uint64_t end_id = std::min<uint64_t>(total_n, (chunk_idx + 1) * kChunkSize);
 
             // Lock-free sequential block decode via RabbitAAStore AVX-512-VBMI2 kernel
             const aastore::Batch batch = provider.fetch_range(begin_id, end_id, 1);

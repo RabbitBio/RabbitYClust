@@ -44,6 +44,11 @@ struct PipelineOptions {
     bool verbose = true;
     bool show_progress = true;
 
+    // Ultra-scale (10B .. 30B+) dual-width & zero-resident row-streaming sketch controls
+    bool force_64bit_ids = false;           // Force 64-bit SeqId64 engine even when N < 4.29B
+    bool stream_sketch_rows = false;        // Force 0 B/seq 8-lane paged radix-spill sketch (auto when 72*N > budget)
+    std::string spill_dir;                  // Scratch directory for auto-unlinked spill files (empty = DB parent dir)
+
     // Core SOTA engine toggles (enabled by default; configurable for controlled ablations)
     bool enable_lsh_edge_inheritance = true;
     bool enable_dynamic_graph_set_cover = true;
@@ -63,6 +68,8 @@ struct PipelineStats {
     uint64_t largest_cluster_size = 0;
     uint32_t rounds_executed = 0;
     bool early_stopped = false;
+    bool used_64bit_ids = false;
+    bool used_row_spill_sketch = false;
 
     // Coarse & fine stage timings (seconds)
     double sketch_seconds = 0.0;
@@ -112,17 +119,55 @@ public:
         const PipelineOptions& opts,
         std::vector<LocalSeqId>& out_rep_of);
 
+    static PipelineStats run_from_sketch_file(
+        const SeqProvider& provider,
+        const std::filesystem::path& sketch_path,
+        const PipelineOptions& opts,
+        std::vector<SeqId64>& out_rep_of);
+
+    static PipelineStats run_from_sketch_file(
+        const SeqProvider& provider,
+        const std::filesystem::path& sketch_path,
+        const PipelineOptions& opts,
+        DualWidthIdBuffer& out_rep_of);
+
     // Run full in-memory / elastic-memory clustering on an open SeqProvider (supports automatic
-    // multi-stage micro-core condensation cascade for s < 0.75!).
+    // 32/64-bit dual-width dispatch for 10B..30B+ and 0 B/seq row-spill sketching!).
     static PipelineStats run_end_to_end(
         const SeqProvider& provider,
         const PipelineOptions& opts,
         std::vector<LocalSeqId>& out_rep_of);
 
-    // Write `<member>\t<rep>` or `<rep>\t<member>` cluster assignments in parallel using 8 MiB buffers.
+    static PipelineStats run_end_to_end(
+        const SeqProvider& provider,
+        const PipelineOptions& opts,
+        std::vector<SeqId64>& out_rep_of);
+
+    static PipelineStats run_end_to_end(
+        const SeqProvider& provider,
+        const PipelineOptions& opts,
+        DualWidthIdBuffer& out_rep_of);
+
+    // Write `<member>\t<rep>` or `<rep>\t<member>` cluster assignments in parallel (wave-streamed for >50M..30B!).
     static double write_cluster_tsv(
         const SeqProvider& provider,
         const std::vector<LocalSeqId>& rep_of,
+        const std::filesystem::path& output_path,
+        OutputFormat fmt,
+        size_t threads,
+        bool show_progress = false);
+
+    static double write_cluster_tsv(
+        const SeqProvider& provider,
+        const std::vector<SeqId64>& rep_of,
+        const std::filesystem::path& output_path,
+        OutputFormat fmt,
+        size_t threads,
+        bool show_progress = false);
+
+    static double write_cluster_tsv(
+        const SeqProvider& provider,
+        const DualWidthIdBuffer& rep_of,
         const std::filesystem::path& output_path,
         OutputFormat fmt,
         size_t threads,

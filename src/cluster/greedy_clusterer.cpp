@@ -59,21 +59,31 @@ inline void compute_sig128(std::string_view seq,
     }
 }
 
+template <typename IdT>
 struct CompactIdMap {
-    std::vector<LocalSeqId> keys;
+    static constexpr IdT kInv = invalid_seq_id<IdT>();
+    std::vector<IdT> keys;
     std::vector<uint32_t> vals;
     size_t mask = 0;
 
-    void build(const LocalSeqId* ids, size_t n) {
+    static size_t hash_key(IdT id, size_t m) noexcept {
+        if constexpr (sizeof(IdT) == 4) {
+            return static_cast<size_t>((static_cast<uint64_t>(id) * 11400714819323198485ULL) >> 32) & m;
+        } else {
+            return static_cast<size_t>(mix_seq_id64(static_cast<uint64_t>(id))) & m;
+        }
+    }
+
+    void build(const IdT* ids, size_t n) {
         size_t cap = 16;
         while (cap < n * 2 + 8) cap <<= 1;
         mask = cap - 1;
-        keys.assign(cap, kInvalidLocalId);
+        keys.assign(cap, kInv);
         vals.resize(cap);
         for (size_t i = 0; i < n; ++i) {
-            const LocalSeqId id = ids[i];
-            size_t h = (static_cast<uint64_t>(id) * 11400714819323198485ULL >> 32) & mask;
-            while (keys[h] != kInvalidLocalId && keys[h] != id) {
+            const IdT id = ids[i];
+            size_t h = hash_key(id, mask);
+            while (keys[h] != kInv && keys[h] != id) {
                 h = (h + 1) & mask;
             }
             keys[h] = id;
@@ -81,16 +91,82 @@ struct CompactIdMap {
         }
     }
 
-    uint32_t find(LocalSeqId id) const noexcept {
+    uint32_t find(IdT id) const noexcept {
         if (keys.empty()) return UINT32_MAX;
-        size_t h = (static_cast<uint64_t>(id) * 11400714819323198485ULL >> 32) & mask;
-        while (keys[h] != kInvalidLocalId) {
+        size_t h = hash_key(id, mask);
+        while (keys[h] != kInv) {
             if (keys[h] == id) return vals[h];
             h = (h + 1) & mask;
         }
         return UINT32_MAX;
     }
 };
+
+template <typename IdT>
+void sort_ids_desc_length(const SeqProvider& provider,
+                          const IdT* member_ids,
+                          size_t count,
+                          std::vector<IdT>& out_ids,
+                          int nthreads,
+                          size_t parallel_threshold) {
+    if (nthreads > 1 && count >= parallel_threshold) {
+        struct LenIdKey {
+            uint64_t sort_key;
+            IdT id;
+            uint32_t len;
+        };
+        std::vector<LenIdKey> keyed(count);
+        #pragma omp parallel for schedule(static) num_threads(nthreads)
+        for (size_t i = 0; i < count; ++i) {
+            const IdT id = member_ids[i];
+            const uint32_t len = provider.length(id);
+            uint64_t sk = 0;
+            if constexpr (sizeof(IdT) == 4) {
+                sk = (static_cast<uint64_t>(UINT32_MAX - len) << 32) | static_cast<uint64_t>(id);
+            } else {
+                const uint64_t inv_l16 = static_cast<uint64_t>(0xFFFFu - std::min<uint32_t>(len, 0xFFFFu));
+                sk = (inv_l16 << 48) | (static_cast<uint64_t>(id) & 0x0000FFFFFFFFFFFFULL);
+            }
+            keyed[i] = LenIdKey{sk, id, len};
+        }
+        ips2ra::parallel::sort(
+            keyed.begin(), keyed.end(),
+            [](const LenIdKey& k) noexcept { return k.sort_key; }, nthreads);
+        if constexpr (sizeof(IdT) == 8) {
+            // Exact tie-break fixup for rare proteins >= 65535 aa or IDs >= 2^48 (281T)
+            size_t i = 0;
+            while (i < count) {
+                if (keyed[i].len < 0xFFFFu && (static_cast<uint64_t>(keyed[i].id) >> 48) == 0ULL) {
+                    ++i;
+                    continue;
+                }
+                const uint64_t top16 = keyed[i].sort_key >> 48;
+                size_t j = i + 1;
+                while (j < count && (keyed[j].sort_key >> 48) == top16) ++j;
+                if (j - i > 1) {
+                    std::sort(keyed.begin() + static_cast<ptrdiff_t>(i),
+                              keyed.begin() + static_cast<ptrdiff_t>(j),
+                              [](const LenIdKey& a, const LenIdKey& b) noexcept {
+                                  return (a.len != b.len) ? (a.len > b.len) : (a.id < b.id);
+                              });
+                }
+                i = j;
+            }
+        }
+        out_ids.resize(count);
+        #pragma omp parallel for schedule(static) num_threads(nthreads)
+        for (size_t i = 0; i < count; ++i) {
+            out_ids[i] = keyed[i].id;
+        }
+    } else {
+        out_ids.assign(member_ids, member_ids + count);
+        std::sort(out_ids.begin(), out_ids.end(), [&](IdT a, IdT b) {
+            const uint32_t la = provider.length(a);
+            const uint32_t lb = provider.length(b);
+            return (la != lb) ? (la > lb) : (a < b);
+        });
+    }
+}
 
 struct FlatPairSet {
     std::vector<uint64_t> keys;
@@ -165,12 +241,13 @@ inline void canonicalize_and_dedup_edges(std::vector<VerifiedEdge>& edges, int n
 
 }  // namespace
 
-bool LocalGreedyClusterer::try_resolve_star_from_seed_edges(
-    const LocalSeqId* member_ids,
+template <typename IdT>
+bool LocalGreedyClustererT<IdT>::try_resolve_star_from_seed_edges(
+    const IdT* member_ids,
     size_t count,
-    const VerifiedEdge* seed_edges,
+    const VerifiedEdgeT<IdT>* seed_edges,
     size_t num_seed_edges,
-    std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments) const {
+    std::vector<std::pair<IdT, IdT>>& out_assignments) const {
     if (count < 2 || seed_edges == nullptr || num_seed_edges < count - 1) return false;
     if (count > 4096) return false;  // Keep stack/map tiny; giant basins run full centrality graph
 
@@ -178,12 +255,12 @@ bool LocalGreedyClusterer::try_resolve_star_from_seed_edges(
                                 profile_.cov_mode != CoverageMode::TargetShort);
 
     if (count == 2) {
-        const LocalSeqId a = member_ids[0];
-        const LocalSeqId b = member_ids[1];
+        const IdT a = member_ids[0];
+        const IdT b = member_ids[1];
         bool connected = false;
         for (size_t k = 0; k < num_seed_edges; ++k) {
-            const LocalSeqId u = seed_edges[k].u;
-            const LocalSeqId v = seed_edges[k].v;
+            const IdT u = seed_edges[k].u;
+            const IdT v = seed_edges[k].v;
             if ((u == a && v == b) || (u == b && v == a)) {
                 connected = true;
                 break;
@@ -197,17 +274,17 @@ bool LocalGreedyClusterer::try_resolve_star_from_seed_edges(
         const bool b_cov_a = pass_length_gate(la, lb, profile_.coverage, profile_.cov_mode);
         if (!a_cov_b && !b_cov_a) return false;
 
-        LocalSeqId rep = a;
+        IdT rep = a;
         if (!use_set_cover || subtree_meta_ == nullptr) {
             const bool a_longer = (la != lb) ? (la > lb) : (a < b);
             if (a_longer && a_cov_b) rep = a;
             else if (!a_longer && b_cov_a) rep = b;
             else rep = a_cov_b ? a : b;
         } else {
-            auto pair_score = [&](LocalSeqId r, uint32_t lr, LocalSeqId m, bool cov_ok) -> int64_t {
+            auto pair_score = [&](IdT r, uint32_t lr, IdT m, bool cov_ok) -> int64_t {
                 if (!cov_ok) return -1;
-                const uint32_t wr = std::max<uint32_t>(1u, subtree_meta_[r].weight);
-                const auto& mm = subtree_meta_[m];
+                const uint32_t wr = std::max<uint32_t>(1u, get_subtree_meta(r).weight);
+                const auto mm = get_subtree_meta(m);
                 const uint32_t wm = std::max<uint32_t>(1u, mm.weight);
                 int64_t sc = static_cast<int64_t>(wr) * 1024LL + static_cast<int64_t>(wr - 1u);
                 if (wm == 1u ||
@@ -230,10 +307,7 @@ bool LocalGreedyClusterer::try_resolve_star_from_seed_edges(
         return true;
     }
 
-    // General small/medium basin (`3 <= count <= 4096`):
-    // In LongestFirst mode, ONLY slot 0 (the longest sequence, tie-broken by smallest SeqId) can unify
-    // the entire basin into 1 cluster; in SetCover mode, ANY conflict-free degree-(count-1) center is optimal!
-    CompactIdMap id_map;
+    CompactIdMap<IdT> id_map;
     id_map.build(member_ids, count);
 
     std::vector<VerifiedEdge> edges;
@@ -268,7 +342,7 @@ bool LocalGreedyClusterer::try_resolve_star_from_seed_edges(
         auto can_safely_cover = [&](uint32_t r, uint32_t m) noexcept -> bool {
             if (!pass_length_gate(lens[m], lens[r], profile_.coverage, profile_.cov_mode)) return false;
             if (subtree_meta_ != nullptr) {
-                const auto& mm = subtree_meta_[member_ids[m]];
+                const auto mm = get_subtree_meta(member_ids[m]);
                 if (mm.weight > 1u &&
                     (!pass_length_gate(mm.min_len, lens[r], profile_.coverage, profile_.cov_mode) ||
                      !pass_length_gate(mm.max_len, lens[r], profile_.coverage, profile_.cov_mode))) {
@@ -297,7 +371,7 @@ bool LocalGreedyClusterer::try_resolve_star_from_seed_edges(
         for (uint32_t i = 0; i < count; ++i) {
             if (cov_cnt[i] != count - 1) continue;
             const uint32_t wi = (subtree_meta_ != nullptr)
-                                    ? std::max<uint32_t>(1u, subtree_meta_[member_ids[i]].weight)
+                                    ? std::max<uint32_t>(1u, get_subtree_meta(member_ids[i]).weight)
                                     : 1u;
             if (best_slot == UINT32_MAX ||
                 wi > best_w ||
@@ -314,19 +388,20 @@ bool LocalGreedyClusterer::try_resolve_star_from_seed_edges(
     }
 
     if (best_slot == UINT32_MAX) return false;
-    const LocalSeqId rep_id = member_ids[best_slot];
+    const IdT rep_id = member_ids[best_slot];
     for (size_t i = 0; i < count; ++i) {
         out_assignments.emplace_back(member_ids[i], rep_id);
     }
     return true;
 }
 
-GreedyClusterStats LocalGreedyClusterer::cluster_group(
-    const LocalSeqId* member_ids,
+template <typename IdT>
+GreedyClusterStats LocalGreedyClustererT<IdT>::cluster_group(
+    const IdT* member_ids,
     size_t count,
-    GreedyClusterWorkspace& ws,
-    std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments,
-    const VerifiedEdge* seed_edges,
+    GreedyClusterWorkspaceT<IdT>& ws,
+    std::vector<std::pair<IdT, IdT>>& out_assignments,
+    const VerifiedEdgeT<IdT>* seed_edges,
     size_t num_seed_edges,
     const NegativePairCache* neg_cache) const {
     GreedyClusterStats st{};
@@ -347,7 +422,7 @@ GreedyClusterStats LocalGreedyClusterer::cluster_group(
     }
 
     ws.sorted_ids.assign(member_ids, member_ids + count);
-    std::sort(ws.sorted_ids.begin(), ws.sorted_ids.end(), [&](LocalSeqId a, LocalSeqId b) {
+    std::sort(ws.sorted_ids.begin(), ws.sorted_ids.end(), [&](IdT a, IdT b) {
         const uint32_t la = provider_.length(a);
         const uint32_t lb = provider_.length(b);
         return (la != lb) ? (la > lb) : (a < b);
@@ -361,7 +436,7 @@ GreedyClusterStats LocalGreedyClusterer::cluster_group(
     ws.arena.ensure_capacity(total_chars + count * sizeof(char*) + count * sizeof(std::string_view) +
                              (8ULL * 1024 * 1024));
 
-    std::string_view* views = ws.arena.allocate<std::string_view>(count);
+    std::string_view* views = ws.arena.template allocate<std::string_view>(count);
     provider_.fetch_into_arena(
         ws.sorted_ids.data(), count, ws.arena, views, ws.aastore_id_scratch, /*input_sorted=*/false);
 
@@ -385,13 +460,14 @@ GreedyClusterStats LocalGreedyClusterer::cluster_group(
     return st;
 }
 
-GreedyClusterStats LocalGreedyClusterer::cluster_predecoded(
-    const LocalSeqId* sorted_ids,
+template <typename IdT>
+GreedyClusterStats LocalGreedyClustererT<IdT>::cluster_predecoded(
+    const IdT* sorted_ids,
     const std::string_view* views,
     size_t count,
-    GreedyClusterWorkspace& ws,
-    std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments,
-    const VerifiedEdge* seed_edges,
+    GreedyClusterWorkspaceT<IdT>& ws,
+    std::vector<std::pair<IdT, IdT>>& out_assignments,
+    const VerifiedEdgeT<IdT>* seed_edges,
     size_t num_seed_edges,
     const NegativePairCache* neg_cache) const {
     GreedyClusterStats st{};
@@ -433,13 +509,15 @@ GreedyClusterStats LocalGreedyClusterer::cluster_predecoded(
     return st;
 }
 
-void LocalGreedyClusterer::cluster_micro_group(
-    const LocalSeqId* sorted_ids,
+template <typename IdT>
+void LocalGreedyClustererT<IdT>::cluster_micro_group(
+    const IdT* sorted_ids,
     const std::string_view* views,
     size_t count,
-    GreedyClusterWorkspace& ws,
+    GreedyClusterWorkspaceT<IdT>& ws,
     GreedyClusterStats& st,
-    std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments) const {
+    std::vector<std::pair<IdT, IdT>>& out_assignments) const {
+    constexpr IdT kInvId = invalid_seq_id<IdT>();
     ws.sig_lo.resize(count);
     ws.sig_hi.resize(count);
     ws.rep_indices.clear();
@@ -455,7 +533,7 @@ void LocalGreedyClusterer::cluster_micro_group(
         const uint32_t len_i = static_cast<uint32_t>(seq_i.size());
         const int bits_i = __builtin_popcountll(ws.sig_lo[i]) + __builtin_popcountll(ws.sig_hi[i]);
 
-        LocalSeqId assigned_rep = kInvalidLocalId;
+        IdT assigned_rep = kInvId;
 
         for (uint32_t r_idx : ws.rep_indices) {
             const std::string_view seq_r = views[r_idx];
@@ -492,7 +570,7 @@ void LocalGreedyClusterer::cluster_micro_group(
             ws.arena.rewind(cp);
         }
 
-        if (assigned_rep == kInvalidLocalId) {
+        if (assigned_rep == kInvId) {
             ws.rep_indices.push_back(static_cast<uint32_t>(i));
             assigned_rep = sorted_ids[i];
             ++st.output_clusters;
@@ -501,14 +579,15 @@ void LocalGreedyClusterer::cluster_micro_group(
     }
 }
 
-void LocalGreedyClusterer::cluster_micro_set_cover(
-    const LocalSeqId* sorted_ids,
+template <typename IdT>
+void LocalGreedyClustererT<IdT>::cluster_micro_set_cover(
+    const IdT* sorted_ids,
     const std::string_view* views,
     size_t count,
-    GreedyClusterWorkspace& ws,
+    GreedyClusterWorkspaceT<IdT>& ws,
     GreedyClusterStats& st,
-    std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments,
-    const VerifiedEdge* seed_edges,
+    std::vector<std::pair<IdT, IdT>>& out_assignments,
+    const VerifiedEdgeT<IdT>* seed_edges,
     size_t num_seed_edges,
     const NegativePairCache* neg_cache) const {
     ws.sig_lo.resize(count);
@@ -527,7 +606,7 @@ void LocalGreedyClusterer::cluster_micro_set_cover(
 
     // Inherit pre-verified LSH edges (zero redundant DP!)
     if (seed_edges != nullptr && num_seed_edges > 0) {
-        auto find_slot = [&](LocalSeqId id) noexcept -> size_t {
+        auto find_slot = [&](IdT id) noexcept -> size_t {
             for (size_t s = 0; s < count; ++s) {
                 if (sorted_ids[s] == id) return s;
             }
@@ -642,7 +721,7 @@ void LocalGreedyClusterer::cluster_micro_set_cover(
                 score = static_cast<int64_t>(__builtin_popcountll(cov_mask));
             } else {
                 const uint32_t len_r = static_cast<uint32_t>(views[r].size());
-                const uint32_t self_w = std::max<uint32_t>(1u, subtree_meta_[sorted_ids[r]].weight);
+                const uint32_t self_w = std::max<uint32_t>(1u, get_subtree_meta(sorted_ids[r]).weight);
                 uint64_t cm = cov_mask;
                 while (cm != 0) {
                     const size_t m = static_cast<size_t>(__builtin_ctzll(cm));
@@ -650,7 +729,7 @@ void LocalGreedyClusterer::cluster_micro_set_cover(
                     if (m == r) {
                         score += static_cast<int64_t>(self_w) * 1024LL + static_cast<int64_t>(self_w - 1u);
                     } else {
-                        const auto& meta_m = subtree_meta_[sorted_ids[m]];
+                        const auto meta_m = get_subtree_meta(sorted_ids[m]);
                         const uint32_t wm = std::max<uint32_t>(1u, meta_m.weight);
                         if (wm == 1u ||
                             (pass_length_gate(meta_m.min_len, len_r, profile_.coverage, profile_.cov_mode) &&
@@ -685,7 +764,7 @@ void LocalGreedyClusterer::cluster_micro_set_cover(
         uint64_t rep_w[64] = {};
         for (size_t m = 0; m < count; ++m) {
             const uint32_t wm = (subtree_meta_ != nullptr)
-                                    ? std::max<uint32_t>(1u, subtree_meta_[sorted_ids[m]].weight)
+                                    ? std::max<uint32_t>(1u, get_subtree_meta(sorted_ids[m]).weight)
                                     : 1u;
             rep_w[assigned_slot[m]] += wm;
         }
@@ -696,7 +775,7 @@ void LocalGreedyClusterer::cluster_micro_set_cover(
 
             const size_t cur_r = assigned_slot[m];
             const uint32_t wm = (subtree_meta_ != nullptr)
-                                    ? std::max<uint32_t>(1u, subtree_meta_[sorted_ids[m]].weight)
+                                    ? std::max<uint32_t>(1u, get_subtree_meta(sorted_ids[m]).weight)
                                     : 1u;
             size_t best_r = cur_r;
             int best_safe = -1;
@@ -710,7 +789,7 @@ void LocalGreedyClusterer::cluster_micro_set_cover(
                 if (!pass_length_gate(len_m, len_r, profile_.coverage, profile_.cov_mode)) continue;
                 int safe = 1;
                 if (subtree_meta_ != nullptr) {
-                    const auto& mm = subtree_meta_[sorted_ids[m]];
+                    const auto mm = get_subtree_meta(sorted_ids[m]);
                     if (mm.weight > 1u &&
                         (!pass_length_gate(mm.min_len, len_r, profile_.coverage, profile_.cov_mode) ||
                          !pass_length_gate(mm.max_len, len_r, profile_.coverage, profile_.cov_mode))) {
@@ -742,18 +821,19 @@ void LocalGreedyClusterer::cluster_micro_set_cover(
     }
 }
 
-void LocalGreedyClusterer::prepare_micro_set_cover(
-    const LocalSeqId* sorted_ids,
+template <typename IdT>
+void LocalGreedyClustererT<IdT>::prepare_micro_set_cover(
+    const IdT* sorted_ids,
     const std::string_view* views,
     size_t count,
     uint32_t ids_off,
     uint16_t local_idx,
-    GreedyClusterWorkspace& ws,
+    GreedyClusterWorkspaceT<IdT>& ws,
     MicroBasinSetCoverState& state,
-    std::vector<AlignPairTask>& out_tasks,
+    std::vector<AlignPairTaskT<IdT>>& out_tasks,
     std::vector<MicroBasinPendingRef>& out_refs,
     uint64_t& inline_dp_calls,
-    const VerifiedEdge* seed_edges,
+    const VerifiedEdgeT<IdT>* seed_edges,
     size_t num_seed_edges,
     const NegativePairCache* neg_cache) const {
     state.ids_off = ids_off;
@@ -772,7 +852,7 @@ void LocalGreedyClusterer::prepare_micro_set_cover(
     }
 
     if (seed_edges != nullptr && num_seed_edges > 0) {
-        auto find_slot = [&](LocalSeqId id) noexcept -> size_t {
+        auto find_slot = [&](IdT id) noexcept -> size_t {
             for (size_t s = 0; s < count; ++s) {
                 if (sorted_ids[s] == id) return s;
             }
@@ -841,7 +921,7 @@ void LocalGreedyClusterer::prepare_micro_set_cover(
                 state.id_mat[j][i] = id_q15;
             } else if (de.decision == align::DiagDecision::NeedBandedDp) {
                 if (!profile_.fast_mode && diag >= -32767 && diag <= 32767) {
-                    out_tasks.push_back(AlignPairTask{
+                    out_tasks.push_back(AlignPairTaskT<IdT>{
                         sorted_ids[j], sorted_ids[i], static_cast<int16_t>(diag), profile_.band_width});
                     out_refs.push_back(MicroBasinPendingRef{
                         local_idx, static_cast<uint8_t>(i), static_cast<uint8_t>(j)});
@@ -863,11 +943,12 @@ void LocalGreedyClusterer::prepare_micro_set_cover(
     }
 }
 
-GreedyClusterStats LocalGreedyClusterer::finalize_micro_set_cover(
-    const LocalSeqId* sorted_ids,
+template <typename IdT>
+GreedyClusterStats LocalGreedyClustererT<IdT>::finalize_micro_set_cover(
+    const IdT* sorted_ids,
     const std::string_view* views,
     const MicroBasinSetCoverState& state,
-    std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments) const {
+    std::vector<std::pair<IdT, IdT>>& out_assignments) const {
     const size_t count = state.count;
     GreedyClusterStats st{};
     st.groups_clustered = 1;
@@ -906,7 +987,7 @@ GreedyClusterStats LocalGreedyClusterer::finalize_micro_set_cover(
                 score = static_cast<int64_t>(__builtin_popcountll(cov_mask));
             } else {
                 const uint32_t len_r = static_cast<uint32_t>(views[r].size());
-                const uint32_t self_w = std::max<uint32_t>(1u, subtree_meta_[sorted_ids[r]].weight);
+                const uint32_t self_w = std::max<uint32_t>(1u, get_subtree_meta(sorted_ids[r]).weight);
                 uint64_t cm = cov_mask;
                 while (cm != 0) {
                     const size_t m = static_cast<size_t>(__builtin_ctzll(cm));
@@ -914,7 +995,7 @@ GreedyClusterStats LocalGreedyClusterer::finalize_micro_set_cover(
                     if (m == r) {
                         score += static_cast<int64_t>(self_w) * 1024LL + static_cast<int64_t>(self_w - 1u);
                     } else {
-                        const auto& meta_m = subtree_meta_[sorted_ids[m]];
+                        const auto meta_m = get_subtree_meta(sorted_ids[m]);
                         const uint32_t wm = std::max<uint32_t>(1u, meta_m.weight);
                         if (wm == 1u ||
                             (pass_length_gate(meta_m.min_len, len_r, profile_.coverage, profile_.cov_mode) &&
@@ -947,7 +1028,7 @@ GreedyClusterStats LocalGreedyClusterer::finalize_micro_set_cover(
         uint64_t rep_w[16] = {};
         for (size_t m = 0; m < count; ++m) {
             const uint32_t wm = (subtree_meta_ != nullptr)
-                                    ? std::max<uint32_t>(1u, subtree_meta_[sorted_ids[m]].weight)
+                                    ? std::max<uint32_t>(1u, get_subtree_meta(sorted_ids[m]).weight)
                                     : 1u;
             rep_w[assigned_slot[m]] += wm;
         }
@@ -958,7 +1039,7 @@ GreedyClusterStats LocalGreedyClusterer::finalize_micro_set_cover(
 
             const size_t cur_r = assigned_slot[m];
             const uint32_t wm = (subtree_meta_ != nullptr)
-                                    ? std::max<uint32_t>(1u, subtree_meta_[sorted_ids[m]].weight)
+                                    ? std::max<uint32_t>(1u, get_subtree_meta(sorted_ids[m]).weight)
                                     : 1u;
             size_t best_r = cur_r;
             int best_safe = -1;
@@ -972,7 +1053,7 @@ GreedyClusterStats LocalGreedyClusterer::finalize_micro_set_cover(
                 if (!pass_length_gate(len_m, len_r, profile_.coverage, profile_.cov_mode)) continue;
                 int safe = 1;
                 if (subtree_meta_ != nullptr) {
-                    const auto& mm = subtree_meta_[sorted_ids[m]];
+                    const auto mm = get_subtree_meta(sorted_ids[m]);
                     if (mm.weight > 1u &&
                         (!pass_length_gate(mm.min_len, len_r, profile_.coverage, profile_.cov_mode) ||
                          !pass_length_gate(mm.max_len, len_r, profile_.coverage, profile_.cov_mode))) {
@@ -1004,12 +1085,13 @@ GreedyClusterStats LocalGreedyClusterer::finalize_micro_set_cover(
     return st;
 }
 
-void LocalGreedyClusterer::reorder_by_centrality(
-    LocalSeqId* ids,
+template <typename IdT>
+void LocalGreedyClustererT<IdT>::reorder_by_centrality(
+    IdT* ids,
     std::string_view* views,
     size_t count,
     int nthreads,
-    GreedyClusterWorkspace& ws) const {
+    GreedyClusterWorkspaceT<IdT>& ws) const {
     if (count <= 2) {
         ws.basin_len_deg.assign(count, 1ULL);
         return;
@@ -1018,7 +1100,7 @@ void LocalGreedyClusterer::reorder_by_centrality(
     std::vector<uint64_t> prefix_w(count + 1, 0);
     for (size_t i = 0; i < count; ++i) {
         const uint32_t wi = (subtree_meta_ != nullptr)
-                                ? std::max<uint32_t>(1u, subtree_meta_[ids[i]].weight)
+                                ? std::max<uint32_t>(1u, get_subtree_meta(ids[i]).weight)
                                 : 1u;
         prefix_w[i + 1] = prefix_w[i] + wi;
     }
@@ -1063,7 +1145,7 @@ void LocalGreedyClusterer::reorder_by_centrality(
             const std::string_view seq = views[i];
             if (seq.size() < index_span) continue;
             const uint32_t mult = (subtree_meta_ != nullptr)
-                                      ? std::min<uint32_t>(32u, std::max<uint32_t>(1u, subtree_meta_[ids[i]].weight))
+                                      ? std::min<uint32_t>(32u, std::max<uint32_t>(1u, get_subtree_meta(ids[i]).weight))
                                       : 1u;
             const size_t step = std::max<size_t>(1, (seq.size() - index_span + 1) / 64);
             size_t next_emit = 0;
@@ -1089,7 +1171,7 @@ void LocalGreedyClusterer::reorder_by_centrality(
             const std::string_view seq = views[i];
             if (seq.size() < index_span) continue;
             const uint32_t mult = (subtree_meta_ != nullptr)
-                                      ? std::min<uint32_t>(32u, std::max<uint32_t>(1u, subtree_meta_[ids[i]].weight))
+                                      ? std::min<uint32_t>(32u, std::max<uint32_t>(1u, get_subtree_meta(ids[i]).weight))
                                       : 1u;
             const size_t step = std::max<size_t>(1, (seq.size() - index_span + 1) / 64);
             size_t next_emit = 0;
@@ -1128,7 +1210,7 @@ void LocalGreedyClusterer::reorder_by_centrality(
     auto compute_item = [&](size_t i) noexcept -> CentralityItem {
         const std::string_view seq = views[i];
         const uint32_t self_mult = (subtree_meta_ != nullptr)
-                                       ? std::min<uint32_t>(32u, std::max<uint32_t>(1u, subtree_meta_[ids[i]].weight))
+                                       ? std::min<uint32_t>(32u, std::max<uint32_t>(1u, get_subtree_meta(ids[i]).weight))
                                        : 1u;
         uint64_t sum_f = 0;
         uint32_t cnt_f = 0;
@@ -1159,7 +1241,7 @@ void LocalGreedyClusterer::reorder_by_centrality(
         const double deg_rel = static_cast<double>(len_deg[i]) * inv_max_ld;
         const double deg_weight = deg_ratio * deg_rel * deg_rel;
         const uint32_t full_w = (subtree_meta_ != nullptr)
-                                    ? std::max<uint32_t>(1u, subtree_meta_[ids[i]].weight)
+                                    ? std::max<uint32_t>(1u, get_subtree_meta(ids[i]).weight)
                                     : 1u;
         const double hub_boost = (full_w > 1u) ? (1.0 + 0.08 * std::log2(static_cast<double>(full_w))) : 1.0;
         const uint32_t qscore = static_cast<uint32_t>(
@@ -1181,7 +1263,7 @@ void LocalGreedyClusterer::reorder_by_centrality(
         });
     }
 
-    std::vector<LocalSeqId> new_ids(count);
+    std::vector<IdT> new_ids(count);
     std::vector<std::string_view> new_views(count);
     ws.basin_len_deg.resize(count);
     for (size_t i = 0; i < count; ++i) {
@@ -1194,17 +1276,18 @@ void LocalGreedyClusterer::reorder_by_centrality(
     std::copy(new_views.begin(), new_views.end(), views);
 }
 
-void LocalGreedyClusterer::prepare_basin_graph(
-    const LocalSeqId* member_ids,
+template <typename IdT>
+void LocalGreedyClustererT<IdT>::prepare_basin_graph(
+    const IdT* member_ids,
     size_t count,
-    const VerifiedEdge* seed_edges,
+    const VerifiedEdgeT<IdT>* seed_edges,
     size_t num_seed_edges,
     uint32_t basin_wave_idx,
     size_t threads,
     const NegativePairCache* neg_cache,
-    GreedyClusterWorkspace& ws,
-    BasinGraphState& state,
-    std::vector<AlignPairTask>& out_tasks,
+    GreedyClusterWorkspaceT<IdT>& ws,
+    BasinGraphStateT<IdT>& state,
+    std::vector<AlignPairTaskT<IdT>>& out_tasks,
     std::vector<BasinGraphPendingRef>& out_refs) const {
     state.resolved_fast = false;
     state.needs_residual_pass = false;
@@ -1229,34 +1312,8 @@ void LocalGreedyClusterer::prepare_basin_graph(
 
     const int nthreads = static_cast<int>(std::max<size_t>(1, threads));
 
-    // 1. Sort strictly by descending sequence length (tie-broken by ascending SeqId)
-    state.ids.resize(count);
-    if (nthreads > 1 && count >= 1024) {
-        struct LenIdKey {
-            uint64_t sort_key;
-            LocalSeqId id;
-            uint32_t pad;
-        };
-        std::vector<LenIdKey> keyed(count);
-        #pragma omp parallel for schedule(static) num_threads(nthreads)
-        for (size_t i = 0; i < count; ++i) {
-            const LocalSeqId id = member_ids[i];
-            const uint32_t len = provider_.length(id);
-            keyed[i] = LenIdKey{(static_cast<uint64_t>(UINT32_MAX - len) << 32) | id, id, 0};
-        }
-        ips2ra::parallel::sort(
-            keyed.begin(), keyed.end(),
-            [](const LenIdKey& k) noexcept { return k.sort_key; }, nthreads);
-        #pragma omp parallel for schedule(static) num_threads(nthreads)
-        for (size_t i = 0; i < count; ++i) state.ids[i] = keyed[i].id;
-    } else {
-        state.ids.assign(member_ids, member_ids + count);
-        std::sort(state.ids.begin(), state.ids.end(), [&](LocalSeqId a, LocalSeqId b) {
-            const uint32_t la = provider_.length(a);
-            const uint32_t lb = provider_.length(b);
-            return (la != lb) ? (la > lb) : (a < b);
-        });
-    }
+    // 1. Sort strictly by descending sequence length (tie-broken by ascending SeqId, 64-bit clean)
+    sort_ids_desc_length(provider_, member_ids, count, state.ids, nthreads, 1024);
 
     // 2. Decode basin sequences into `state.arena` and order slots by consensus k-mer centrality!
     state.arena.reset();
@@ -1264,7 +1321,7 @@ void LocalGreedyClusterer::prepare_basin_graph(
     for (size_t i = 0; i < count; ++i) total_chars += provider_.length(state.ids[i]);
     state.arena.ensure_capacity(
         total_chars + count * (sizeof(char*) + sizeof(std::string_view)) + 4096);
-    state.views = state.arena.allocate<std::string_view>(count);
+    state.views = state.arena.template allocate<std::string_view>(count);
     provider_.fetch_into_arena(
         state.ids.data(), count, state.arena, state.views, ws.aastore_id_scratch,
         /*input_sorted=*/false, (nthreads > 1 && count >= 1024) ? static_cast<size_t>(nthreads) : size_t{1});
@@ -1272,7 +1329,7 @@ void LocalGreedyClusterer::prepare_basin_graph(
     reorder_by_centrality(state.ids.data(), state.views, count, nthreads, ws);
 
     // 3. Map `seed_edges` into centrality-ordered slots `0..count-1` and build O(1) `seen_pairs`
-    CompactIdMap id_map;
+    CompactIdMap<IdT> id_map;
     id_map.build(state.ids.data(), count);
     if (seed_edges != nullptr && num_seed_edges > 0) {
         state.slot_edges.reserve(num_seed_edges);
@@ -1910,21 +1967,22 @@ void LocalGreedyClusterer::prepare_basin_graph(
         for (size_t k = 0; k < all_pending.size(); ++k) {
             if (k > 0 && all_pending[k].pair_key == all_pending[k - 1].pair_key) continue;
             const auto& pt = all_pending[k];
-            out_tasks.push_back(AlignPairTask{
+            out_tasks.push_back(AlignPairTaskT<IdT>{
                 state.ids[pt.q_slot], state.ids[pt.t_slot], pt.diag_hint, profile_.band_width});
             out_refs.push_back(BasinGraphPendingRef{basin_wave_idx, pt.q_slot, pt.t_slot});
         }
     }
 }
 
-GreedyClusterStats LocalGreedyClusterer::begin_basin_set_cover_collect_residual(
+template <typename IdT>
+GreedyClusterStats LocalGreedyClustererT<IdT>::begin_basin_set_cover_collect_residual(
     uint32_t basin_wave_idx,
     size_t threads,
-    GreedyClusterWorkspace& ws,
-    BasinGraphState& state,
-    std::vector<AlignPairTask>& out_extra_tasks,
+    GreedyClusterWorkspaceT<IdT>& ws,
+    BasinGraphStateT<IdT>& state,
+    std::vector<AlignPairTaskT<IdT>>& out_extra_tasks,
     std::vector<BasinGraphPendingRef>& out_extra_refs,
-    std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments) const {
+    std::vector<std::pair<IdT, IdT>>& out_assignments) const {
     GreedyClusterStats st{};
     st.groups_clustered = 1;
     state.needs_residual_pass = false;
@@ -1954,8 +2012,8 @@ GreedyClusterStats LocalGreedyClusterer::begin_basin_set_cover_collect_residual(
         }
         const uint32_t r_lo = static_cast<uint32_t>(std::ceil(static_cast<float>(len_r) * profile_.coverage));
         const uint32_t r_hi = static_cast<uint32_t>(static_cast<float>(len_r) / profile_.coverage);
-        const uint32_t sub_lo = std::min(mm.min_len, len_m);
-        const uint32_t sub_hi = std::max(mm.max_len, len_m);
+        const uint32_t sub_lo = std::min<uint32_t>(mm.min_len, len_m);
+        const uint32_t sub_hi = std::max<uint32_t>(mm.max_len, len_m);
         const uint32_t ov_lo = std::max(sub_lo, r_lo);
         const uint32_t ov_hi = std::min(sub_hi, r_hi);
         if (ov_hi < ov_lo) return false;
@@ -1969,7 +2027,7 @@ GreedyClusterStats LocalGreedyClusterer::begin_basin_set_cover_collect_residual(
         const uint32_t len_m = static_cast<uint32_t>(state.views[m].size());
         if (!pass_length_gate(len_m, len_r, profile_.coverage, profile_.cov_mode)) return 0;
         if (subtree_meta_ == nullptr) return 1024LL;
-        const auto& mm = subtree_meta_[state.ids[m]];
+        const auto mm = get_subtree_meta(state.ids[m]);
         const uint32_t wm = std::max<uint32_t>(1u, mm.weight);
         uint64_t ov = 1;
         uint64_t span = 1;
@@ -1982,7 +2040,7 @@ GreedyClusterStats LocalGreedyClusterer::begin_basin_set_cover_collect_residual(
 
     auto self_cov_gain = [&](uint32_t r) noexcept -> int64_t {
         if (subtree_meta_ == nullptr) return 1024LL;
-        const uint32_t wr = std::max<uint32_t>(1u, subtree_meta_[state.ids[r]].weight);
+        const uint32_t wr = std::max<uint32_t>(1u, get_subtree_meta(state.ids[r]).weight);
         return static_cast<int64_t>(wr) * 1024LL + static_cast<int64_t>(wr - 1u);
     };
 
@@ -2089,13 +2147,13 @@ GreedyClusterStats LocalGreedyClusterer::begin_basin_set_cover_collect_residual(
     run_lazy_dynamic_set_cover();
 
     if (rep_slots.size() >= 2) {
-        std::vector<LocalSeqId> r_ids(rep_slots.size());
+        std::vector<IdT> r_ids(rep_slots.size());
         std::vector<std::string_view> r_views(rep_slots.size());
         for (size_t k = 0; k < rep_slots.size(); ++k) {
             r_ids[k] = state.ids[rep_slots[k]];
             r_views[k] = state.views[rep_slots[k]];
         }
-        std::vector<std::pair<LocalSeqId, LocalSeqId>> r_assign;
+        std::vector<std::pair<IdT, IdT>> r_assign;
         GreedyClusterStats rst{};
         if (count >= 16384 && rep_slots.size() >= 512 && nthreads > 1 && !profile_.fast_mode) {
             // Sort already-decoded `(r_ids, r_views)` in memory by descending length (zero disk I/O on 707M!)
@@ -2107,7 +2165,7 @@ GreedyClusterStats LocalGreedyClusterer::begin_basin_set_cover_collect_residual(
                 const size_t lb = r_views[b].size();
                 return (la != lb) ? (la > lb) : (r_ids[a] < r_ids[b]);
             });
-            std::vector<LocalSeqId> ord_ids(rep_slots.size());
+            std::vector<IdT> ord_ids(rep_slots.size());
             std::vector<std::string_view> ord_views(rep_slots.size());
             for (size_t k = 0; k < rep_slots.size(); ++k) {
                 ord_ids[k]   = r_ids[ord[k]];
@@ -2126,7 +2184,7 @@ GreedyClusterStats LocalGreedyClusterer::begin_basin_set_cover_collect_residual(
         st.banded_alignments += rst.banded_alignments;
 
         if (rst.output_clusters < rep_slots.size()) {
-            CompactIdMap slot_lookup;
+            CompactIdMap<IdT> slot_lookup;
             slot_lookup.build(state.ids.data(), count);
 
             std::vector<uint32_t> member_head(count, UINT32_MAX);
@@ -2201,7 +2259,7 @@ GreedyClusterStats LocalGreedyClusterer::begin_basin_set_cover_collect_residual(
                         } else if (ev.kind == 2) {
                             const uint32_t u = demoted_pairs[idx].u;
                             const uint32_t keep_r = demoted_pairs[idx].keep_r;
-                            out_extra_tasks.push_back(AlignPairTask{
+                            out_extra_tasks.push_back(AlignPairTaskT<IdT>{
                                 state.ids[u], state.ids[keep_r], ev.diag16, profile_.band_width});
                             out_extra_refs.push_back(BasinGraphPendingRef{basin_wave_idx, u, keep_r});
                             ++added_extra_dp;
@@ -2233,7 +2291,7 @@ GreedyClusterStats LocalGreedyClusterer::begin_basin_set_cover_collect_residual(
                             }
                         } else {
                             ws.arena.rewind(cp);
-                            out_extra_tasks.push_back(AlignPairTask{
+                            out_extra_tasks.push_back(AlignPairTaskT<IdT>{
                                 state.ids[u], state.ids[keep_r],
                                 static_cast<int16_t>(std::clamp(diag, -32767, 32767)),
                                 profile_.band_width});
@@ -2262,7 +2320,7 @@ GreedyClusterStats LocalGreedyClusterer::begin_basin_set_cover_collect_residual(
         std::vector<uint64_t> rep_weight(count, 0);
         for (uint32_t u = 0; u < count; ++u) {
             const uint32_t w = (subtree_meta_ != nullptr)
-                                   ? std::max<uint32_t>(1u, subtree_meta_[state.ids[u]].weight)
+                                   ? std::max<uint32_t>(1u, get_subtree_meta(state.ids[u]).weight)
                                    : 1u;
             rep_weight[assigned[u]] += w;
         }
@@ -2270,7 +2328,7 @@ GreedyClusterStats LocalGreedyClusterer::begin_basin_set_cover_collect_residual(
             if (is_rep[u]) continue;
             const uint32_t cur_r = assigned[u];
             const uint32_t wu = (subtree_meta_ != nullptr)
-                                    ? std::max<uint32_t>(1u, subtree_meta_[state.ids[u]].weight)
+                                    ? std::max<uint32_t>(1u, get_subtree_meta(state.ids[u]).weight)
                                     : 1u;
             uint32_t best_r = cur_r;
             int best_safe = -1;
@@ -2285,7 +2343,7 @@ GreedyClusterStats LocalGreedyClusterer::begin_basin_set_cover_collect_residual(
                 if (!pass_length_gate(len_u, len_r, profile_.coverage, profile_.cov_mode)) continue;
                 int safe = 1;
                 if (subtree_meta_ != nullptr) {
-                    const auto& mu = subtree_meta_[state.ids[u]];
+                    const auto mu = get_subtree_meta(state.ids[u]);
                     uint64_t ov = 1;
                     uint64_t span = 1;
                     if (!subtree_mostly_fits(mu, len_u, len_r, ov, span)) {
@@ -2318,10 +2376,11 @@ GreedyClusterStats LocalGreedyClusterer::begin_basin_set_cover_collect_residual(
     return st;
 }
 
-GreedyClusterStats LocalGreedyClusterer::complete_basin_set_cover_after_residual(
+template <typename IdT>
+GreedyClusterStats LocalGreedyClustererT<IdT>::complete_basin_set_cover_after_residual(
     size_t threads,
-    BasinGraphState& state,
-    std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments) const {
+    BasinGraphStateT<IdT>& state,
+    std::vector<std::pair<IdT, IdT>>& out_assignments) const {
     GreedyClusterStats st{};
     const size_t count = state.ids.size();
     const int nthreads = static_cast<int>(std::max<size_t>(1, threads));
@@ -2340,8 +2399,8 @@ GreedyClusterStats LocalGreedyClusterer::complete_basin_set_cover_after_residual
         }
         const uint32_t r_lo = static_cast<uint32_t>(std::ceil(static_cast<float>(len_r) * profile_.coverage));
         const uint32_t r_hi = static_cast<uint32_t>(static_cast<float>(len_r) / profile_.coverage);
-        const uint32_t sub_lo = std::min(mm.min_len, len_m);
-        const uint32_t sub_hi = std::max(mm.max_len, len_m);
+        const uint32_t sub_lo = std::min<uint32_t>(mm.min_len, len_m);
+        const uint32_t sub_hi = std::max<uint32_t>(mm.max_len, len_m);
         const uint32_t ov_lo = std::max(sub_lo, r_lo);
         const uint32_t ov_hi = std::min(sub_hi, r_hi);
         if (ov_hi < ov_lo) return false;
@@ -2355,7 +2414,7 @@ GreedyClusterStats LocalGreedyClusterer::complete_basin_set_cover_after_residual
         const uint32_t len_m = static_cast<uint32_t>(state.views[m].size());
         if (!pass_length_gate(len_m, len_r, profile_.coverage, profile_.cov_mode)) return 0;
         if (subtree_meta_ == nullptr) return 1024LL;
-        const auto& mm = subtree_meta_[state.ids[m]];
+        const auto mm = get_subtree_meta(state.ids[m]);
         const uint32_t wm = std::max<uint32_t>(1u, mm.weight);
         uint64_t ov = 1;
         uint64_t span = 1;
@@ -2368,7 +2427,7 @@ GreedyClusterStats LocalGreedyClusterer::complete_basin_set_cover_after_residual
 
     auto self_cov_gain = [&](uint32_t r) noexcept -> int64_t {
         if (subtree_meta_ == nullptr) return 1024LL;
-        const uint32_t wr = std::max<uint32_t>(1u, subtree_meta_[state.ids[r]].weight);
+        const uint32_t wr = std::max<uint32_t>(1u, get_subtree_meta(state.ids[r]).weight);
         return static_cast<int64_t>(wr) * 1024LL + static_cast<int64_t>(wr - 1u);
     };
 
@@ -2467,7 +2526,7 @@ GreedyClusterStats LocalGreedyClusterer::complete_basin_set_cover_after_residual
         std::vector<uint64_t> rep_weight(count, 0);
         for (uint32_t u = 0; u < count; ++u) {
             const uint32_t w = (subtree_meta_ != nullptr)
-                                   ? std::max<uint32_t>(1u, subtree_meta_[state.ids[u]].weight)
+                                   ? std::max<uint32_t>(1u, get_subtree_meta(state.ids[u]).weight)
                                    : 1u;
             rep_weight[assigned[u]] += w;
         }
@@ -2475,7 +2534,7 @@ GreedyClusterStats LocalGreedyClusterer::complete_basin_set_cover_after_residual
             if (is_rep[u]) continue;
             const uint32_t cur_r = assigned[u];
             const uint32_t wu = (subtree_meta_ != nullptr)
-                                    ? std::max<uint32_t>(1u, subtree_meta_[state.ids[u]].weight)
+                                    ? std::max<uint32_t>(1u, get_subtree_meta(state.ids[u]).weight)
                                     : 1u;
             uint32_t best_r = cur_r;
             int best_safe = -1;
@@ -2490,7 +2549,7 @@ GreedyClusterStats LocalGreedyClusterer::complete_basin_set_cover_after_residual
                 if (!pass_length_gate(len_u, len_r, profile_.coverage, profile_.cov_mode)) continue;
                 int safe = 1;
                 if (subtree_meta_ != nullptr) {
-                    const auto& mu = subtree_meta_[state.ids[u]];
+                    const auto mu = get_subtree_meta(state.ids[u]);
                     uint64_t ov = 1;
                     uint64_t span = 1;
                     if (!subtree_mostly_fits(mu, len_u, len_r, ov, span)) {
@@ -2523,13 +2582,14 @@ GreedyClusterStats LocalGreedyClusterer::complete_basin_set_cover_after_residual
     return st;
 }
 
-GreedyClusterStats LocalGreedyClusterer::finalize_basin_graph_set_cover(
+template <typename IdT>
+GreedyClusterStats LocalGreedyClustererT<IdT>::finalize_basin_graph_set_cover(
     size_t threads,
     IBatchAligner* batch_aligner,
-    GreedyClusterWorkspace& ws,
-    BasinGraphState& state,
-    std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments) const {
-    std::vector<AlignPairTask> extra_tasks;
+    GreedyClusterWorkspaceT<IdT>& ws,
+    BasinGraphStateT<IdT>& state,
+    std::vector<std::pair<IdT, IdT>>& out_assignments) const {
+    std::vector<AlignPairTaskT<IdT>> extra_tasks;
     std::vector<BasinGraphPendingRef> extra_refs;
     GreedyClusterStats st = begin_basin_set_cover_collect_residual(
         0, threads, ws, state, extra_tasks, extra_refs, out_assignments);
@@ -2539,9 +2599,20 @@ GreedyClusterStats LocalGreedyClusterer::finalize_basin_graph_set_cover(
 
     const int nthreads = static_cast<int>(std::max<size_t>(1, threads));
     std::vector<AlignPairResult> eres(extra_tasks.size());
-    if (batch_aligner != nullptr && extra_tasks.size() >= 64) {
-        batch_aligner->align_batch(extra_tasks.data(), eres.data(), extra_tasks.size());
+    if constexpr (sizeof(IdT) == 4) {
+        if (batch_aligner != nullptr && extra_tasks.size() >= 64) {
+            batch_aligner->align_batch(extra_tasks.data(), eres.data(), extra_tasks.size());
+        } else {
+            align::align_banded_batch_views_simd(
+                extra_tasks.data(), eres.data(), extra_tasks.size(),
+                [&](size_t k) noexcept {
+                    return std::pair<std::string_view, std::string_view>{
+                        state.views[extra_refs[k].u_slot], state.views[extra_refs[k].v_slot]};
+                },
+                profile_.similarity, profile_.coverage, profile_.cov_mode, FailSpanMode::None, nthreads);
+        }
     } else {
+        (void)batch_aligner;
         align::align_banded_batch_views_simd(
             extra_tasks.data(), eres.data(), extra_tasks.size(),
             [&](size_t k) noexcept {
@@ -2562,19 +2633,20 @@ GreedyClusterStats LocalGreedyClusterer::finalize_basin_graph_set_cover(
     return st;
 }
 
-GreedyClusterStats LocalGreedyClusterer::cluster_basin_graph_set_cover(
-    const LocalSeqId* member_ids,
+template <typename IdT>
+GreedyClusterStats LocalGreedyClustererT<IdT>::cluster_basin_graph_set_cover(
+    const IdT* member_ids,
     size_t count,
-    const VerifiedEdge* seed_edges,
+    const VerifiedEdgeT<IdT>* seed_edges,
     size_t num_seed_edges,
     size_t threads,
     IBatchAligner* batch_aligner,
     const NegativePairCache* neg_cache,
-    GreedyClusterWorkspace& ws,
-    std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments,
+    GreedyClusterWorkspaceT<IdT>& ws,
+    std::vector<std::pair<IdT, IdT>>& out_assignments,
     ProgressBar* progress) const {
-    BasinGraphState state;
-    std::vector<AlignPairTask> tasks;
+    BasinGraphStateT<IdT> state;
+    std::vector<AlignPairTaskT<IdT>> tasks;
     std::vector<BasinGraphPendingRef> refs;
     prepare_basin_graph(
         member_ids, count, seed_edges, num_seed_edges, 0, threads, neg_cache, ws, state, tasks, refs);
@@ -2583,9 +2655,20 @@ GreedyClusterStats LocalGreedyClusterer::cluster_basin_graph_set_cover(
         state.local_dp_calls += tasks.size();
         const int nthreads = static_cast<int>(std::max<size_t>(1, threads));
         std::vector<AlignPairResult> res(tasks.size());
-        if (batch_aligner != nullptr && tasks.size() >= 64) {
-            batch_aligner->align_batch(tasks.data(), res.data(), tasks.size());
+        if constexpr (sizeof(IdT) == 4) {
+            if (batch_aligner != nullptr && tasks.size() >= 64) {
+                batch_aligner->align_batch(tasks.data(), res.data(), tasks.size());
+            } else {
+                align::align_banded_batch_views_simd(
+                    tasks.data(), res.data(), tasks.size(),
+                    [&](size_t k) noexcept {
+                        return std::pair<std::string_view, std::string_view>{
+                            state.views[refs[k].u_slot], state.views[refs[k].v_slot]};
+                    },
+                    profile_.similarity, profile_.coverage, profile_.cov_mode, FailSpanMode::None, nthreads);
+            }
         } else {
+            (void)batch_aligner;
             align::align_banded_batch_views_simd(
                 tasks.data(), res.data(), tasks.size(),
                 [&](size_t k) noexcept {
@@ -2607,13 +2690,14 @@ GreedyClusterStats LocalGreedyClusterer::cluster_basin_graph_set_cover(
     return st;
 }
 
-void LocalGreedyClusterer::cluster_macro_group(
-    const LocalSeqId* sorted_ids,
+template <typename IdT>
+void LocalGreedyClustererT<IdT>::cluster_macro_group(
+    const IdT* sorted_ids,
     const std::string_view* views,
     size_t count,
-    GreedyClusterWorkspace& ws,
+    GreedyClusterWorkspaceT<IdT>& ws,
     GreedyClusterStats& st,
-    std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments) const {
+    std::vector<std::pair<IdT, IdT>>& out_assignments) const {
     size_t total_est_kmers = 0;
     for (size_t i = 0; i < count; ++i) {
         const size_t L = views[i].size();
@@ -2940,12 +3024,13 @@ void LocalGreedyClusterer::cluster_macro_group(
     }
 }
 
-GreedyClusterStats LocalGreedyClusterer::cluster_group_parallel(
-    const LocalSeqId* member_ids,
+template <typename IdT>
+GreedyClusterStats LocalGreedyClustererT<IdT>::cluster_group_parallel(
+    const IdT* member_ids,
     size_t count,
     size_t threads,
-    GreedyClusterWorkspace& ws,
-    std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments,
+    GreedyClusterWorkspaceT<IdT>& ws,
+    std::vector<std::pair<IdT, IdT>>& out_assignments,
     ProgressBar* progress) const {
     if (count < 256 || threads <= 1) {
         const auto st = cluster_group(member_ids, count, ws, out_assignments);
@@ -2958,35 +3043,7 @@ GreedyClusterStats LocalGreedyClusterer::cluster_group_parallel(
     st.sequences_clustered = count;
     const int nthreads = static_cast<int>(threads);
 
-    if (count >= 4096) {
-        struct LenIdKey {
-            uint64_t sort_key;
-            LocalSeqId id;
-            uint32_t pad;
-        };
-        std::vector<LenIdKey> keyed(count);
-        #pragma omp parallel for schedule(static) num_threads(nthreads)
-        for (size_t i = 0; i < count; ++i) {
-            const LocalSeqId id = member_ids[i];
-            const uint32_t len = provider_.length(id);
-            keyed[i] = LenIdKey{(static_cast<uint64_t>(UINT32_MAX - len) << 32) | id, id, 0};
-        }
-        ips2ra::parallel::sort(
-            keyed.begin(), keyed.end(),
-            [](const LenIdKey& k) noexcept { return k.sort_key; }, nthreads);
-        ws.sorted_ids.resize(count);
-        #pragma omp parallel for schedule(static) num_threads(nthreads)
-        for (size_t i = 0; i < count; ++i) {
-            ws.sorted_ids[i] = keyed[i].id;
-        }
-    } else {
-        ws.sorted_ids.assign(member_ids, member_ids + count);
-        std::sort(ws.sorted_ids.begin(), ws.sorted_ids.end(), [&](LocalSeqId a, LocalSeqId b) {
-            const uint32_t la = provider_.length(a);
-            const uint32_t lb = provider_.length(b);
-            return (la != lb) ? (la > lb) : (a < b);
-        });
-    }
+    sort_ids_desc_length(provider_, member_ids, count, ws.sorted_ids, nthreads, 4096);
 
     ws.arena.reset();
     size_t total_chars = 0;
@@ -2995,7 +3052,7 @@ GreedyClusterStats LocalGreedyClusterer::cluster_group_parallel(
     }
     ws.arena.ensure_capacity(total_chars + count * sizeof(char*) + count * sizeof(std::string_view) +
                              (4ULL * 1024 * 1024));
-    std::string_view* views = ws.arena.allocate<std::string_view>(count);
+    std::string_view* views = ws.arena.template allocate<std::string_view>(count);
     provider_.fetch_into_arena(
         ws.sorted_ids.data(), count, ws.arena, views, ws.aastore_id_scratch, /*input_sorted=*/false, threads);
 
@@ -3635,14 +3692,15 @@ GreedyClusterStats LocalGreedyClusterer::cluster_group_parallel(
     return st;
 }
 
-void LocalGreedyClusterer::cluster_predecoded_simd_tiled(
-    const LocalSeqId* ordered_ids,
+template <typename IdT>
+void LocalGreedyClustererT<IdT>::cluster_predecoded_simd_tiled(
+    const IdT* ordered_ids,
     const std::string_view* views,
     size_t count,
     size_t threads,
-    GreedyClusterWorkspace& ws,
+    GreedyClusterWorkspaceT<IdT>& ws,
     GreedyClusterStats& st,
-    std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments,
+    std::vector<std::pair<IdT, IdT>>& out_assignments,
     ProgressBar* progress) const {
     st.groups_clustered = 1;
     st.sequences_clustered = count;
@@ -4450,14 +4508,15 @@ void LocalGreedyClusterer::cluster_predecoded_simd_tiled(
     }
 }
 
-void LocalGreedyClusterer::cluster_macro_group_exact_simd(
-    const LocalSeqId* sorted_ids,
+template <typename IdT>
+void LocalGreedyClustererT<IdT>::cluster_macro_group_exact_simd(
+    const IdT* sorted_ids,
     const std::string_view* views,
     size_t count,
     size_t threads,
-    GreedyClusterWorkspace& ws,
+    GreedyClusterWorkspaceT<IdT>& ws,
     GreedyClusterStats& st,
-    std::vector<std::pair<LocalSeqId, LocalSeqId>>& out_assignments) const {
+    std::vector<std::pair<IdT, IdT>>& out_assignments) const {
     if (count < 64 || profile_.fast_mode) {
         cluster_macro_group(sorted_ids, views, count, ws, st, out_assignments);
         return;
@@ -4953,5 +5012,8 @@ void LocalGreedyClusterer::cluster_macro_group_exact_simd(
         b_start += tile_n;
     }
 }
+
+template class LocalGreedyClustererT<uint32_t>;
+template class LocalGreedyClustererT<uint64_t>;
 
 }  // namespace yclust

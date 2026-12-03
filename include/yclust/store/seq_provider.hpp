@@ -33,27 +33,35 @@ public:
     aastore::StorageMode storage_mode() const noexcept { return store_.storage_mode(); }
     const char* decode_kernel_name() const noexcept { return store_.decode_kernel_name(); }
 
-    // 1-ns O(1) exact sequence length lookup from resident compact table.
-    uint32_t length(LocalSeqId id) const noexcept {
-        const uint16_t v = compact_lengths_[id];
+    // 1-ns O(1) exact sequence length lookup from resident compact table (64-bit clean for 10B..30B+).
+    uint32_t length(uint64_t id) const noexcept {
+        const uint16_t v = compact_lengths_[static_cast<size_t>(id)];
         return (v != kLengthOverflowSentinel) ? static_cast<uint32_t>(v) : lookup_long_length(id);
     }
 
-    uint16_t compact_length(LocalSeqId id) const noexcept {
-        return compact_lengths_[id];
+    uint16_t compact_length(uint64_t id) const noexcept {
+        return compact_lengths_[static_cast<size_t>(id)];
     }
 
     const uint16_t* compact_lengths_data() const noexcept {
         return compact_lengths_.data();
     }
 
-    // Contiguous range fetch (ideal for lock-free chunked sketching).
-    aastore::Batch fetch_range(LocalSeqId begin_id,
-                               LocalSeqId end_id,
+    // Contiguous range fetch (ideal for lock-free chunked sketching across 0 .. 30B+).
+    aastore::Batch fetch_range(uint64_t begin_id,
+                               uint64_t end_id,
                                size_t threads = 1) const;
 
-    // Decode an arbitrary batch of sequence IDs directly into caller's ScratchArena (ZERO heap alloc!).
-    void fetch_into_arena(const LocalSeqId* ids,
+    // Decode an arbitrary batch of 32-bit or 64-bit sequence IDs directly into caller's ScratchArena (ZERO heap alloc!).
+    void fetch_into_arena(const uint32_t* ids,
+                          size_t count,
+                          ScratchArena& arena,
+                          std::string_view* out_views,
+                          std::vector<aastore::SequenceId>& scratch_id_buf,
+                          bool input_sorted = false,
+                          size_t threads = 1) const;
+
+    void fetch_into_arena(const uint64_t* ids,
                           size_t count,
                           ScratchArena& arena,
                           std::string_view* out_views,
@@ -64,13 +72,13 @@ public:
     const aastore::Store& raw_store() const noexcept { return store_; }
 
 private:
-    uint32_t lookup_long_length(LocalSeqId id) const noexcept;
+    uint32_t lookup_long_length(uint64_t id) const noexcept;
 
     aastore::Store store_;
     uint64_t num_seqs_ = 0;
     size_t default_io_threads_ = 1;
     std::vector<uint16_t> compact_lengths_;
-    std::unordered_map<LocalSeqId, uint32_t> overflow_lengths_;
+    std::unordered_map<uint64_t, uint32_t> overflow_lengths_;
 };
 
 }  // namespace yclust

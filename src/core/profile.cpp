@@ -367,14 +367,14 @@ void SimilarityProfile::configure_adaptive_schedule(uint64_t active_sequences,
 
     const double h2_eff = 0.92 * h2;
     const double t_sim = std::clamp((static_cast<double>(similarity) - 0.50) / 0.22, 0.0, 1.0);
-    const double w_cont = std::clamp((log2_n + 5.32 + 0.32 * t_sim - len_bits) / h2_eff, 6.0, 11.0);
+    const double w_cont = std::clamp((log2_n + 5.32 + 0.32 * t_sim - len_bits) / h2_eff, 6.0, 12.0);
     const uint8_t w_lo = static_cast<uint8_t>(std::floor(w_cont));
     const double frac = w_cont - static_cast<double>(w_lo);
 
-    if (w_lo >= 11u || frac < 0.24) {
-        apply_seed_override(std::min<uint8_t>(11u, w_lo), 15);
+    if (w_lo >= 12u || frac < 0.24) {
+        apply_seed_override(std::min<uint8_t>(12u, w_lo), 15);
     } else if (frac > 0.76) {
-        apply_seed_override(std::min<uint8_t>(11u, static_cast<uint8_t>(w_lo + 1u)), 15);
+        apply_seed_override(std::min<uint8_t>(12u, static_cast<uint8_t>(w_lo + 1u)), 15);
     } else {
         // Transition interval `[w_lo + 0.24, w_lo + 0.78]`: interleave 4 complementary patterns of `w* = w_lo + 1`
         // (even blocks `0,2,4,6`) and 4 complementary patterns of `w* - 1 = w_lo` (odd blocks `1,3,5,7`) so any
