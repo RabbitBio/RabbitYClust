@@ -24,7 +24,7 @@ struct PipelineOptions {
     float similarity = 0.90f;
     float coverage = 0.80f;
     CoverageMode cov_mode = CoverageMode::Bidirectional;
-    ClusterMode cluster_mode = ClusterMode::LongestFirst;
+    ClusterMode cluster_mode = ClusterMode::SetCover;
 
     uint32_t min_seq_len = 11;
     uint8_t kmer_weight_override = 0;   // 0 = profile auto; 5..12 overrides seed weight / k

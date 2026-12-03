@@ -27,7 +27,7 @@ struct SimilarityProfile {
     float similarity = 0.90f;
     float coverage = 0.80f;
     CoverageMode cov_mode = CoverageMode::Bidirectional;
-    ClusterMode cluster_mode = ClusterMode::LongestFirst;
+    ClusterMode cluster_mode = ClusterMode::SetCover;
 
     // Alphabet lookup: ASCII char -> 0..(alphabet_size-1), or kInvalidResidue (skips X/B/Z/J/U/O)
     alignas(64) uint8_t alphabet_lut[256] = {};
@@ -62,7 +62,7 @@ struct SimilarityProfile {
     static SimilarityProfile from_similarity(float similarity,
                                              float coverage = 0.80f,
                                              CoverageMode mode = CoverageMode::Bidirectional,
-                                             ClusterMode cl_mode = ClusterMode::LongestFirst);
+                                             ClusterMode cl_mode = ClusterMode::SetCover);
 
     // Optional experimental override for k-mer / spaced-seed weight (5..12) and alphabet size (12, 15, 20)
     void apply_seed_override(uint8_t weight_override, uint8_t alphabet_override = 0);

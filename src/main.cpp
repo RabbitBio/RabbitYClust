@@ -84,7 +84,7 @@ int main(int argc, char* argv[]) {
     float cl_sim = 0.90f;
     float cl_cov = 0.80f;
     int cl_cov_mode = 0;
-    int cl_cluster_mode = 2;
+    int cl_cluster_mode = 0;
     uint32_t cl_m_override = 0;
     uint32_t cl_r_override = 0;
     uint32_t cl_radix_bits = 0;
@@ -107,7 +107,7 @@ int main(int argc, char* argv[]) {
         ->check(CLI::IsMember({0, 1, 2}));
     sub_cluster->add_option(
         "--cluster-mode", cl_cluster_mode,
-        "Clustering mode: 0=set-cover, 1=connected-component (fast coarse single-linkage, non-pairwise), 2=longest-first (default)")
+        "Clustering mode: 0=set-cover (default), 1=connected-component (fast coarse single-linkage, non-pairwise), 2=longest-first")
         ->check(CLI::IsMember({0, 1, 2}));
     sub_cluster->add_option("-m,--num-hashes", cl_m_override, "Max hash columns to stream (0 = all in sketch)");
     sub_cluster->add_option("-r,--band-size", cl_r_override, "Hashes per band R (default 1)");
@@ -129,7 +129,7 @@ int main(int argc, char* argv[]) {
     float ez_sim = 0.90f;
     float ez_cov = 0.80f;
     int ez_cov_mode = 0;
-    int ez_cluster_mode = 2;
+    int ez_cluster_mode = 0;
     uint32_t ez_min_len = 11;
     uint32_t ez_kmer_weight = 0;
     uint32_t ez_alphabet_size = 0;
@@ -166,7 +166,7 @@ int main(int argc, char* argv[]) {
         ->check(CLI::IsMember({0, 1, 2}));
     sub_easy->add_option(
         "--cluster-mode", ez_cluster_mode,
-        "Clustering mode: 0=set-cover, 1=connected-component (fast coarse single-linkage, non-pairwise), 2=longest-first (default)")
+        "Clustering mode: 0=set-cover (default), 1=connected-component (fast coarse single-linkage, non-pairwise), 2=longest-first")
         ->check(CLI::IsMember({0, 1, 2}));
     sub_easy->add_option("--min-len", ez_min_len, "Minimum sequence length (default 11)");
     sub_easy->add_option("-k,--kmer-weight", ez_kmer_weight, "Override k-mer / spaced-seed weight 5..12 (0 = auto)");

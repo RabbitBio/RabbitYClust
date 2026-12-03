@@ -662,7 +662,10 @@ void test_set_cover_cluster_mode_star_consolidation() {
 void test_connected_component_mode_and_mode_validation() {
     namespace fs = std::filesystem;
 
-    // 1. Strict C++ API validation: invalid `--cluster-mode` / `--cov-mode` MUST throw (never fall back to mode 2!)
+    // 1. Strict C++ API validation: default MUST be SetCover (0), and invalid modes MUST throw!
+    YCLUST_REQUIRE(yclust::PipelineOptions{}.cluster_mode == yclust::ClusterMode::SetCover);
+    YCLUST_REQUIRE(yclust::SimilarityProfile{}.cluster_mode == yclust::ClusterMode::SetCover);
+    YCLUST_REQUIRE(yclust::SimilarityProfile::from_similarity(0.90f).cluster_mode == yclust::ClusterMode::SetCover);
     YCLUST_REQUIRE(yclust::parse_cluster_mode(0) == yclust::ClusterMode::SetCover);
     YCLUST_REQUIRE(yclust::parse_cluster_mode(1) == yclust::ClusterMode::ConnectedComponent);
     YCLUST_REQUIRE(yclust::parse_cluster_mode(2) == yclust::ClusterMode::LongestFirst);

@@ -149,9 +149,9 @@ enum class CoverageMode : uint8_t {
 // - 1 (`ConnectedComponent`) is an optional fast coarse single-linkage mode for family/superfamily
 //   or downstream MSA/structure pre-grouping (does NOT guarantee intra-cluster pairwise similarity).
 enum class ClusterMode : uint8_t {
-    SetCover           = 0,  // Greedy Set-Cover (degree / consensus-centrality first; MMseqs2 mode 0)
+    SetCover           = 0,  // Greedy Set-Cover (degree / consensus-centrality first; MMseqs2 mode 0, default)
     ConnectedComponent = 1,  // Connected components of verified homology edges (single-linkage, skips FinalCluster)
-    LongestFirst       = 2   // Longest sequence first (CD-HIT / UniRef canonical seed definition, default)
+    LongestFirst       = 2   // Longest sequence first (CD-HIT / UniRef canonical seed definition)
 };
 
 inline constexpr bool is_valid_coverage_mode(int raw) noexcept {

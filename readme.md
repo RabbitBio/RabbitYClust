@@ -12,8 +12,8 @@ Unlike heuristic-only prefilter pipelines that sacrifice cluster purity or split
 - **Collision-Entropy Adaptive Spaced-Seed Sketching**: Samples dataset Renyi collision entropy $H_2$ online to select contiguous 20-AA seeds (`k = 8..12`) at high identity and 8-pattern complementary 15-AA BLOSUM62 spaced seeds (`w = 5..12`) in the twilight zone, accelerated by `BMI2 PEXT` and `AVX-512` / `AVX2` rolling KHF MinHash lanes with 2D length/anchor keying.
 - **Percolation-Controlled Alignment Verification**: Prevents chimeric and multi-domain hub snowballs *during* LSH grouping via 64-way `AVX-512BW` ungapped diagonal filtering and 32-way `AVX-512` (or CUDA Multi-GPU) affine-gap Gotoh banded Smith-Waterman verification, paired with multi-stage geometric dimensionality reduction (`Pass 1 -> Pass 2 -> Pass 3`) for `s < 0.75`.
 - **Three Clustering Semantics**:
-  - `--cluster-mode 0` (**Dynamic Graph Set-Cover**): Maximizes homologous family consolidation while strictly enforcing pairwise alignment thresholds between every member and its representative.
-  - `--cluster-mode 2` (**Longest-First Greedy**, default): Classic CD-HIT length-ordered greedy representative selection.
+  - `--cluster-mode 0` (**Dynamic Graph Set-Cover**, default): Maximizes homologous family consolidation while strictly enforcing pairwise alignment thresholds between every member and its representative.
+  - `--cluster-mode 2` (**Longest-First Greedy**): Classic CD-HIT length-ordered greedy representative selection.
   - `--cluster-mode 1` (**Connected Component**): Ultra-fast single-linkage homology basin extraction without intra-basin pairwise partitioning.
 - **True `10B–30B` Ultra-Scale Architecture**:
   - **Runtime Dual-Width IDs**: Zero-overhead `32-bit` (`uint32_t`) execution below `4.29B` sequences, automatically promoting to `64-bit` (`uint64_t`) above `4,294,967,294` sequences (or via `--force-64bit`).
@@ -70,20 +70,18 @@ Build artifacts produced in `build/`:
 ### 1. One-Shot End-to-End Clustering from FASTA (`easy-cluster`)
 
 ```bash
-# High-sensitivity Set-Cover clustering at 90%, 70%, or 50% sequence identity
+# High-sensitivity Set-Cover clustering (default --cluster-mode 0) at 90% identity
 ./build/yclust easy-cluster \
   -i proteins.fasta \
   -o clusters_s90.tsv \
-  -s 0.90 --cov 0.80 --cov-mode 0 \
-  --cluster-mode 0 \
+  -s 0.90 --cov 0.80 \
   -t 64
 
 # Twilight-zone family clustering (50% identity, automatic 3-pass geometric cascade)
 ./build/yclust easy-cluster \
   -i proteins.fasta \
   -o clusters_s50.tsv \
-  -s 0.50 --cov 0.80 --cov-mode 0 \
-  --cluster-mode 0 \
+  -s 0.50 --cov 0.80 \
   -t 64
 ```
 
@@ -102,7 +100,7 @@ For large databases (such as NCBI NR or UniRef) or multi-threshold runs, build t
 ./build/yclust easy-cluster \
   -i nr.aastore \
   -o nr90.tsv \
-  -s 0.90 --cov 0.80 --cluster-mode 0 \
+  -s 0.90 --cov 0.80 \
   --memory-limit 128 -t 64
 ```
 
@@ -115,7 +113,7 @@ When clustering billions of sequences on bounded-RAM nodes, point `--tmp-dir` to
   -i metaclust_10b.aastore \
   -o metaclust_10b_s50.tsv \
   --tmp-dir /nvme/yclust_spill \
-  -s 0.50 --cov 0.80 --cluster-mode 0 \
+  -s 0.50 --cov 0.80 \
   --memory-limit 256 \
   -t 128
 ```
@@ -143,7 +141,7 @@ When clustering billions of sequences on bounded-RAM nodes, point `--tmp-dir` to
 | `-s, --similarity FLOAT` | `0.90` | Minimum sequence identity threshold in `[0.50, 0.99]`. |
 | `--cov FLOAT` | `0.80` | Minimum alignment span coverage in `[0.10, 1.00]`. |
 | `--cov-mode {0,1,2}` | `0` | Coverage definition: `0` = bidirectional (`query` & `rep`), `1` = shorter/member sequence, `2` = representative sequence. |
-| `--cluster-mode {0,1,2}` | `2` | `0` = Dynamic Graph Set-Cover (highest recall & compactness), `1` = Connected Component (coarse single-linkage), `2` = Longest-First greedy. |
+| `--cluster-mode {0,1,2}` | `0` | `0` = Dynamic Graph Set-Cover (default, highest recall & compactness), `1` = Connected Component (coarse single-linkage), `2` = Longest-First greedy. |
 | `-t, --threads INT` | Hardware max | Number of worker threads. |
 | `--memory-limit FLOAT` | `32.0` | Memory budget in GiB governing sequence preload, MSB radix partitioning, sketch spilling, and LSH edge inheritance. |
 | `--tmp-dir PATH` | Output dir | Scratch directory for temporary `.aastore` creation (when input is FASTA) and radix-spill sketch files. |
