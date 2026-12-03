@@ -321,9 +321,14 @@ void SimilarityProfile::configure_adaptive_schedule(uint64_t active_sequences,
         // High / upper-medium identity (`similarity in [0.75, 1.00]`, 20-AA alphabet):
         // Closed-form continuous seed weight `k*` from expected MinHash bucket-pair load, unlocking
         // `0.75 <= s < 0.85` smoothly alongside `s >= 0.85` up to `k = 10..12` at 100M..707M+ scale!
-        if (active_sequences <= 5000000ULL && similarity >= 0.85f) {
-            num_hashes = std::max<uint32_t>(num_hashes, 24u);
-            early_stop_merge_ratio = 1.0e-4f;
+        if (similarity >= 0.85f) {
+            // Smooth log-scale round & convergence schedule across [~1.5M, 16.8M] (`log2_n` in [20.5, 24.0]):
+            // sparse sets allow up to 24 rounds (`tau = 1e-4`), smoothly tightening to 16 rounds (`tau = 3e-4`)
+            // on dense multi-10M+ graphs with zero hardcoded step cliffs!
+            const double dense_t = std::clamp((log2_n - 20.5) / 3.5, 0.0, 1.0);
+            const uint32_t smooth_m = static_cast<uint32_t>(std::lround(24.0 - 8.0 * dense_t));
+            num_hashes = std::max<uint32_t>(num_hashes, smooth_m);
+            early_stop_merge_ratio = static_cast<float>(1.0e-4 * std::pow(3.0, dense_t));
         }
         const double h2_eff = 0.462 * h2;
         const double t_sim = std::clamp((static_cast<double>(similarity) - 0.75) / 0.15, 0.0, 1.0);
@@ -361,8 +366,12 @@ void SimilarityProfile::configure_adaptive_schedule(uint64_t active_sequences,
     // Closed-form collision-entropy seed weight `w*` with zero discrete `45M / 180M / 250M` cliffs!
     fill_alphabet_15(alphabet_lut);
     alphabet_size = 15;
-    if (active_sequences >= 500000ULL && active_sequences <= 2500000ULL && similarity < 0.62f) {
-        num_hashes = 32;
+    if (similarity < 0.62f) {
+        // Smooth monotonic log-scale round cap across [~1.5M, 16.8M] (`log2_n` in [20.5, 24.0]):
+        // sparse/small sets converge cleanly in 28 rounds, ramping smoothly up to 48 rounds on dense
+        // multi-10M+ evolutionary graphs with zero non-monotonic windows or step cliffs!
+        const double scale_t = std::clamp((log2_n - 20.5) / 3.5, 0.0, 1.0);
+        num_hashes = static_cast<uint32_t>(std::lround(28.0 + 20.0 * scale_t));
     }
 
     const double h2_eff = 0.92 * h2;

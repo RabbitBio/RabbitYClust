@@ -1141,6 +1141,27 @@ void test_ultra_scale_64bit_and_row_spill_sketch_parity() {
         for (size_t i = 0; i < seqs.size(); ++i) {
             YCLUST_REQUIRE(rep_m8_spill.get(i) == rep_m8_mem.get(i));
         }
+
+        // Verify strict `--memory-limit` cap on `lsh_verified_edges` & basin edge partitioning:
+        // a tiny budget (`12 KiB` -> `edge_ram_budget = 4096 B` -> `<= 56` 64-bit edges) strictly caps
+        // `inherited_lsh_edges` while `LocalGreedyClustererT` rediscovers intra-basin edges with 100% SW purity!
+        if (sim == 0.90f) {
+            yclust::PipelineOptions capped_opts = opts64;
+            capped_opts.allow_micro_core_cascade = false;
+            capped_opts.memory_limit_bytes = 12ULL * 1024ULL;
+            yclust::DualWidthIdBuffer rep_cap;
+            const auto st_cap = yclust::ClusteringPipeline::run_end_to_end(provider, capped_opts, rep_cap);
+            YCLUST_REQUIRE(st_cap.inherited_lsh_edges <= (4096ULL / (sizeof(yclust::VerifiedEdge64) * 3ULL)));
+            for (size_t i = 0; i < seqs.size(); ++i) {
+                const uint64_t r = rep_cap.get(i);
+                if (r != i) {
+                    const auto sw = yclust::align::exact_smith_waterman(
+                        seqs[i], seqs[static_cast<size_t>(r)], sim, 0.80f,
+                        yclust::CoverageMode::Bidirectional, arena);
+                    YCLUST_REQUIRE(sw.passed);
+                }
+            }
+        }
     }
 
     fs::remove(tmp_fa);

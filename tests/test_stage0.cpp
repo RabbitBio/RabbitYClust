@@ -487,6 +487,32 @@ void test_milestone1_continuous_schedule_and_spaced_seeds() {
         p_80_big.configure_adaptive_schedule(707000000ULL, 4.035, true);
         YCLUST_REQUIRE(p_80_big.seed_weight >= 11);
     }
+
+    // 4. Verify smooth monotonic round scaling across 100K..10B (zero [0.5M, 2.5M] dip or <=5M step cliffs!)
+    {
+        const uint64_t scales[] = {
+            100000ULL, 400000ULL, 1000000ULL, 3000000ULL, 6000000ULL, 12000000ULL, 50000000ULL, 10000000000ULL};
+        uint32_t prev_m50 = 0;
+        uint32_t prev_m90 = UINT32_MAX;
+        for (uint64_t n : scales) {
+            auto p50 = SimilarityProfile::from_similarity(0.50f, 0.80f);
+            p50.configure_adaptive_schedule(n, 3.68, true);
+            YCLUST_REQUIRE(p50.num_hashes >= prev_m50);
+            prev_m50 = p50.num_hashes;
+
+            auto p90 = SimilarityProfile::from_similarity(0.90f, 0.80f);
+            p90.configure_adaptive_schedule(n, 4.05, true);
+            YCLUST_REQUIRE(p90.num_hashes <= prev_m90);
+            prev_m90 = p90.num_hashes;
+        }
+        auto p50_4m = SimilarityProfile::from_similarity(0.50f, 0.80f);
+        p50_4m.configure_adaptive_schedule(4000000ULL, 3.68, true);
+        YCLUST_REQUIRE(p50_4m.num_hashes > 28u && p50_4m.num_hashes < 48u);
+
+        auto p90_4m = SimilarityProfile::from_similarity(0.90f, 0.80f);
+        p90_4m.configure_adaptive_schedule(4000000ULL, 4.05, true);
+        YCLUST_REQUIRE(p90_4m.num_hashes > 16u && p90_4m.num_hashes < 24u);
+    }
     std::cout << "[Stage0-M1] Verified w=10/11/12 8-seed spaced templates & continuous collision-entropy schedule!\n";
 }
 

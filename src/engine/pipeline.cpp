@@ -2202,10 +2202,21 @@ void execute_single_pass(const SeqProvider& provider,
 
     const bool run_final_clustering = opts.enable_final_clustering && cluster_mode_runs_final(prof.cluster_mode);
     const bool collect_verified_edges = run_final_clustering && opts.enable_lsh_edge_inheritance;
-    const size_t max_verified_edges = static_cast<size_t>(std::max<uint64_t>(16ULL << 20, sub_n));
+    // Bound `lsh_verified_edges` + `FinalCluster` edge partitioning (`tagged` + `basin_edges`) strictly within
+    // `--memory-limit`: peak transition footprint is `~3 * sizeof(VerEdgeId)` bytes per retained edge.
+    const uint64_t edge_peak_bytes_per_item = static_cast<uint64_t>(sizeof(VerEdgeId)) * 3ULL;
+    const uint64_t edge_ram_budget =
+        (opts.memory_limit_bytes > 0)
+            ? std::max<uint64_t>(4096ULL, opts.memory_limit_bytes / 3ULL)
+            : UINT64_MAX;
+    const uint64_t budget_max_edges = edge_ram_budget / edge_peak_bytes_per_item;
+    const size_t max_verified_edges = static_cast<size_t>(
+        std::min<uint64_t>(std::max<uint64_t>(16ULL << 20, sub_n), budget_max_edges));
     std::vector<VerEdgeId> lsh_verified_edges;
-    if (collect_verified_edges) {
-        lsh_verified_edges.reserve(static_cast<size_t>(std::min<uint64_t>(sub_n / 2 + 1024, 32ULL << 20)));
+    if (collect_verified_edges && max_verified_edges > 0) {
+        const uint64_t init_res =
+            std::min<uint64_t>({sub_n / 2 + 1024, 32ULL << 20, static_cast<uint64_t>(max_verified_edges)});
+        lsh_verified_edges.reserve(static_cast<size_t>(init_res));
     }
 
     const CoverageMode lsh_cov_mode =
@@ -2236,29 +2247,27 @@ void execute_single_pass(const SeqProvider& provider,
 #endif
     uint64_t prev_components = sub_n;
     uint32_t stalled_streak = 0;
+    const double stop_t =
+        std::clamp((std::log2(std::max(1.0, static_cast<double>(sub_n))) - 22.0) / 3.6, 0.0, 1.0);
+    const double min_r_hi = (prof.similarity >= 0.62f) ? 12.0 : 16.0;
     const uint32_t min_rounds_before_stop =
         !is_final_pass
-            ? ((sub_n >= 50000000ULL) ? 6u : ((sub_n >= 10000000ULL) ? 8u : 16u))
+            ? static_cast<uint32_t>(std::lround(16.0 - 10.0 * stop_t))
             : ((prof.similarity >= 0.80f)
-                   ? ((sub_n >= 20000000ULL) ? 8u : ((sub_n >= 10000000ULL) ? 10u : 20u))
-                   : ((sub_n >= 20000000ULL)
-                          ? ((prof.similarity >= 0.62f) ? 12u : 16u)
-                          : ((sub_n >= 10000000ULL) ? 20u : 24u)));
+                   ? static_cast<uint32_t>(std::lround(20.0 - 12.0 * stop_t))
+                   : static_cast<uint32_t>(std::lround(24.0 - (24.0 - min_r_hi) * stop_t)));
+    const double base_hi_tau = std::max(1.0e-5, static_cast<double>(prof.early_stop_merge_ratio));
     const double early_stop_tau =
         !is_final_pass
-            ? ((sub_n >= 50000000ULL) ? 1.5e-3 : ((sub_n >= 20000000ULL) ? 1.2e-3 : ((sub_n >= 10000000ULL) ? 1.0e-3 : 3.0e-4)))
-            : ((sub_n >= 50000000ULL)
-                   ? 8.0e-4
-                   : ((sub_n >= 20000000ULL)
-                          ? 6.0e-4
-                          : ((sub_n >= 10000000ULL)
-                                 ? 4.0e-4
-                                 : ((prof.similarity < 0.80f) ? 3.2e-4 : static_cast<double>(prof.early_stop_merge_ratio)))));
+            ? (3.0e-4 * std::pow(5.0, stop_t))
+            : ((prof.similarity >= 0.80f)
+                   ? (base_hi_tau * std::pow(8.0e-4 / base_hi_tau, stop_t))
+                   : (3.2e-4 * std::pow(2.5, stop_t)));
     const double dp_yield_tau =
         !is_final_pass
             ? 0.012
             : ((prof.similarity >= 0.80f) ? 0.0035 : 0.0075);
-    const uint32_t req_stalled_streak = (sub_n >= 10000000ULL) ? 2u : 3u;
+    const uint32_t req_stalled_streak = (stop_t >= 0.35) ? 2u : 3u;
     const uint32_t num_blocks8 = avail_cols / 8u;
     const bool interleave_seed_blocks =
         !sketch_src.is_block_streamed() && (r_band == 1 && num_blocks8 >= 2 && (avail_cols % 8u == 0));
@@ -3367,18 +3376,49 @@ void execute_single_pass(const SeqProvider& provider,
         nthreads);
 
     // Partition LSH `VerifiedEdgeT<IdT>`s into contiguous per-basin slices `basin_edges[basin_edge_off[bi] .. bi+1]`!
+    // Uses `IdT` (`uint32_t` / `uint64_t`) basin indices and switches from dense `O(sub_n)` lookup to a compact
+    // sorted `(root_id, basin_idx)` table at `sub_n >= 200M`, eliminating `120..240 GiB` dense root tables at 10B..30B!
     std::vector<VerEdgeId> basin_edges;
     std::vector<uint64_t> basin_edge_off(basins.size() + 1, 0);
     if (!basins.empty() && !lsh_verified_edges.empty()) {
-        std::vector<uint32_t> root_to_basin(static_cast<size_t>(sub_n), UINT32_MAX);
-        #pragma omp parallel for schedule(static) num_threads(nthreads)
-        for (size_t bi = 0; bi < basins.size(); ++bi) {
-            const IdT r = root_pairs[basins[bi].offset].root_id;
-            root_to_basin[static_cast<size_t>(r)] = static_cast<uint32_t>(bi);
+        const bool use_compact_root_map = (sub_n >= 200000000ULL);
+        std::vector<IdT> root_to_basin;
+        struct RootBasinEntry {
+            IdT root_id;
+            IdT basin_idx;
+        };
+        std::vector<RootBasinEntry> compact_root_map;
+        if (use_compact_root_map) {
+            compact_root_map.resize(basins.size());
+            #pragma omp parallel for schedule(static) num_threads(nthreads)
+            for (size_t bi = 0; bi < basins.size(); ++bi) {
+                compact_root_map[bi] = RootBasinEntry{
+                    root_pairs[basins[bi].offset].root_id, static_cast<IdT>(bi)};
+            }
+            ips2ra::parallel::sort(
+                compact_root_map.begin(), compact_root_map.end(),
+                [](const RootBasinEntry& e) noexcept { return e.root_id; }, nthreads);
+        } else {
+            root_to_basin.assign(static_cast<size_t>(sub_n), kInvId);
+            #pragma omp parallel for schedule(static) num_threads(nthreads)
+            for (size_t bi = 0; bi < basins.size(); ++bi) {
+                const IdT r = root_pairs[basins[bi].offset].root_id;
+                root_to_basin[static_cast<size_t>(r)] = static_cast<IdT>(bi);
+            }
         }
 
+        const auto lookup_basin_idx = [&](IdT r) noexcept -> IdT {
+            if (!use_compact_root_map) {
+                return root_to_basin[static_cast<size_t>(r)];
+            }
+            const auto it = std::lower_bound(
+                compact_root_map.begin(), compact_root_map.end(), r,
+                [](const RootBasinEntry& e, IdT key) noexcept { return e.root_id < key; });
+            return (it != compact_root_map.end() && it->root_id == r) ? it->basin_idx : kInvId;
+        };
+
         struct TaggedEdge {
-            uint32_t basin_idx;
+            IdT basin_idx;
             VerEdgeId edge;
         };
         std::vector<TaggedEdge> tagged(lsh_verified_edges.size());
@@ -3389,37 +3429,39 @@ void execute_single_pass(const SeqProvider& provider,
             const IdT sv = lookup_sub_idx(ve.v);
             const IdT ru = sub_uf.direct_parent(su);
             const IdT rv = sub_uf.direct_parent(sv);
-            const uint32_t bidx = (ru == rv) ? root_to_basin[static_cast<size_t>(ru)] : UINT32_MAX;
+            const IdT bidx = (ru == rv) ? lookup_basin_idx(ru) : kInvId;
             tagged[i] = TaggedEdge{bidx, ve};
         }
         std::vector<VerEdgeId>().swap(lsh_verified_edges);
-        std::vector<uint32_t>().swap(root_to_basin);
+        std::vector<IdT>().swap(root_to_basin);
+        std::vector<RootBasinEntry>().swap(compact_root_map);
 
         ips2ra::parallel::sort(
             tagged.begin(), tagged.end(),
             [](const TaggedEdge& t) noexcept { return t.basin_idx; }, nthreads);
 
         size_t valid_end = tagged.size();
-        while (valid_end > 0 && tagged[valid_end - 1].basin_idx == UINT32_MAX) --valid_end;
+        while (valid_end > 0 && tagged[valid_end - 1].basin_idx == kInvId) --valid_end;
         size_t lo = 0, hi = valid_end;
         while (lo < hi) {
             const size_t mid = lo + (hi - lo) / 2;
-            if (tagged[mid].basin_idx == UINT32_MAX) hi = mid;
+            if (tagged[mid].basin_idx == kInvId) hi = mid;
             else lo = mid + 1;
         }
         valid_end = lo;
 
+        for (size_t i = 0; i < valid_end; ++i) {
+            ++basin_edge_off[static_cast<size_t>(tagged[i].basin_idx) + 1];
+        }
+        for (size_t bi = 0; bi < basins.size(); ++bi) {
+            basin_edge_off[bi + 1] += basin_edge_off[bi];
+        }
         basin_edges.resize(valid_end);
         #pragma omp parallel for schedule(static) num_threads(nthreads)
         for (size_t i = 0; i < valid_end; ++i) {
             basin_edges[i] = tagged[i].edge;
         }
-        for (size_t i = 0; i < valid_end; ++i) {
-            ++basin_edge_off[tagged[i].basin_idx + 1];
-        }
-        for (size_t bi = 0; bi < basins.size(); ++bi) {
-            basin_edge_off[bi + 1] += basin_edge_off[bi];
-        }
+        std::vector<TaggedEdge>().swap(tagged);
         stats_accum.inherited_lsh_edges += valid_end;
     } else {
         std::vector<VerEdgeId>().swap(lsh_verified_edges);
@@ -5117,11 +5159,13 @@ PipelineStats run_end_to_end_impl(
         sb_opts.progress_label = "Sketch";
 
         const uint32_t eff_m0 = (opts.max_rounds_override > 0) ? opts.max_rounds_override : target_prof.num_hashes;
-        const bool stream_sk0 = should_use_streaming_sketch(total_n, eff_m0, opts);
+        PipelineOptions pass_opts = opts;
+        pass_opts.max_rounds_override = eff_m0;
+        const bool stream_sk0 = should_use_streaming_sketch(total_n, eff_m0, pass_opts);
         if (stream_sk0) {
             StreamingBlockSketchSource<IdT> stream_src(provider, nullptr, target_prof, sb_opts, &stats.sketch_seconds);
             execute_single_pass<IdT>(
-                provider, stream_src, target_prof, opts, /*active_ids=*/nullptr, out_rep_of, stats,
+                provider, stream_src, target_prof, pass_opts, /*active_ids=*/nullptr, out_rep_of, stats,
                 /*is_final_pass=*/true, "", shared_gpu.get());
         } else {
             KHFSketcher sketcher(target_prof, sb_opts);
@@ -5131,7 +5175,7 @@ PipelineStats run_end_to_end_impl(
 
             MemorySketchSource mem_src(mat);
             execute_single_pass<IdT>(
-                provider, mem_src, target_prof, opts, /*active_ids=*/nullptr, out_rep_of, stats,
+                provider, mem_src, target_prof, pass_opts, /*active_ids=*/nullptr, out_rep_of, stats,
                 /*is_final_pass=*/true, "", shared_gpu.get());
         }
     } else {
@@ -5160,9 +5204,7 @@ PipelineStats run_end_to_end_impl(
             const float p2_sim = static_cast<float>(0.72 - 0.04 * cascade_dense_t);
             const float p2_cov = std::max(opts.coverage, static_cast<float>(0.95 - 0.05 * cascade_dense_t));
             const uint32_t p2_rounds = (cascade_dense_t >= 0.5) ? 18u : 20u;
-            const uint32_t p3_rounds =
-                (opts.max_rounds_override > 0) ? opts.max_rounds_override
-                                               : ((total_n <= 5000000ULL) ? 28u : 0u);
+            const uint32_t p3_rounds = opts.max_rounds_override;
             stages.push_back(CascadeStage{p1_sim, p1_cov, CoverageMode::Bidirectional, p1_rounds});
             stages.push_back(CascadeStage{p2_sim, p2_cov, CoverageMode::Bidirectional, p2_rounds});
             stages.push_back(CascadeStage{opts.similarity, opts.coverage, opts.cov_mode, p3_rounds});
@@ -5216,11 +5258,12 @@ PipelineStats run_end_to_end_impl(
                 }
             }
 
+            const uint32_t eff_m = (stg.max_rounds > 0) ? stg.max_rounds : stg_prof.num_hashes;
             PipelineOptions stg_opts = opts;
             stg_opts.similarity = stg_prof.similarity;
             stg_opts.coverage = stg_prof.coverage;
             stg_opts.cov_mode = stg_prof.cov_mode;
-            stg_opts.max_rounds_override = stg.max_rounds;
+            stg_opts.max_rounds_override = eff_m;
             if (!is_last) stg_opts.enable_rep_consolidation = false;
 
             KmerBlacklist stg_bl;
@@ -5235,11 +5278,10 @@ PipelineStats run_end_to_end_impl(
             if (si == 0) {
                 SketchBuildOptions sb{};
                 sb.min_seq_len = opts.min_seq_len;
-                sb.num_hashes_override = stg.max_rounds;
+                sb.num_hashes_override = eff_m;
                 sb.threads = opts.threads;
                 sb.show_progress = opts.verbose && opts.show_progress;
                 sb.progress_label = "Sketch " + pass_tag;
-                const uint32_t eff_m = (stg.max_rounds > 0) ? stg.max_rounds : stg_prof.num_hashes;
                 const bool stream_sk = should_use_streaming_sketch(total_n, eff_m, stg_opts);
                 if (stream_sk) {
                     StreamingBlockSketchSource<IdT> src(provider, nullptr, stg_prof, sb, &stats.sketch_seconds);
@@ -5303,12 +5345,11 @@ PipelineStats run_end_to_end_impl(
                 const size_t sub_sorted_cnt =
                     (compact_sub_meta && !cur_sub_meta.empty()) ? active_reps.size() : 0;
 
-                const uint32_t eff_m = (stg.max_rounds > 0) ? stg.max_rounds : stg_prof.num_hashes;
                 const bool stream_sk = should_use_streaming_sketch(cur_n, eff_m, stg_opts);
                 if (stream_sk) {
                     SketchBuildOptions sb{};
                     sb.min_seq_len = opts.min_seq_len;
-                    sb.num_hashes_override = stg.max_rounds;
+                    sb.num_hashes_override = eff_m;
                     sb.threads = opts.threads;
                     sb.blacklist = stg_bl.empty() ? nullptr : &stg_bl;
                     sb.show_progress = opts.verbose && opts.show_progress;
@@ -5321,7 +5362,7 @@ PipelineStats run_end_to_end_impl(
                 } else {
                     double sk_sec = 0.0;
                     SketchMatrix mat = build_subset_sketch_matrix<IdT>(
-                        provider, active_reps, stg_prof, opts.min_seq_len, stg.max_rounds,
+                        provider, active_reps, stg_prof, opts.min_seq_len, eff_m,
                         stg_bl.empty() ? nullptr : &stg_bl, opts.threads,
                         opts.verbose && opts.show_progress, "Sketch " + pass_tag, sk_sec);
                     stats.sketch_seconds += sk_sec;

@@ -1,61 +1,201 @@
-# `RabbitYClust`
-## Installtion
+# RabbitYClust v2.0
 
-### Install from source code
+**RabbitYClust** is an ultra-scalable, alignment-verified protein sequence clustering engine designed to scale smoothly from million-sequence benchmarks (`1M`) through full NCBI NR (`707M+`) up to tens of billions (`10B–30B`) of metagenomic proteins on a single shared-memory node.
 
-#### Dependancy
-cmake version 3.0
-c++17
+Unlike heuristic-only prefilter pipelines that sacrifice cluster purity or split homologous families at twilight identity (`50%`), RabbitYClust combines **Renyi collision-entropy adaptive spaced-seed MinHash sketching**, **percolation-controlled wave LSH**, **64-way/32-way AVX-512 (and optional Multi-GPU CUDA) affine-gap banded Smith-Waterman validation**, and **intra-basin Dynamic Sparse-Graph Set-Cover** to maintain **>99.3% Exact-SW cluster purity** alongside high homologous recall across `s = 0.50–0.99`.
 
-#### Libs Dependancy
-git clone git@github.com:RabbitBio/Rabbitlibcdhit.git
-mkdir build
-cd build
-cmake .. -DCMAKE_INSTALL_PREFIX=~/libcdhit
-make install
+---
 
-#### Compile and install
-git clone git@github.com:RabbitBio/RabbitYClust.git
-cp ~/libcdhit/lib . -r
-cp ~/libcdhit/include . -r
-mkdir build
-cd build
-cmake ..
-make
+## Key Features
 
-## Usage
-```bash
-# build MinHash sketch for a protein FastA file
-Usage: ./yclust sketch <-i> input-FA-filename <-o> output-sketch-result-filename [Options]
-Required:
-	-i,--input			  set the input file name, fasta or gziped fasta formats
-	-o,--skechfile-output set the output file name of the MinHash Sketches
-Options:
-	-h,--help	look for more informations
-	-x,--xxhash-flag 	set the flag on to use xxhash to generate MinHash sketch, default is false
-	-t,--threads INT	set the thread number, default 1 thread
-	--min-len    INT	set the filter minimum length , protein length less than minLen will be ignore, default 10;
-	-k,--kmer-size INT  set the kmer size, default 8
-	-m,--sketch-size INT	set the number of hash functions will be used, default 15
-```
+- **Self-Contained 5-Bit Protein Store (`RabbitAAStore`)**: Embedded `thirdparty/RabbitAAStore` packs amino acids into `5 bits/residue` (`~0.625 B/aa`) with SIMD batch decoding and memory-bounded `pread` streaming—no external CD-HIT or sequence library installation required.
+- **Collision-Entropy Adaptive Spaced-Seed Sketching**: Samples dataset Renyi collision entropy $H_2$ online to select contiguous 20-AA seeds (`k = 8..12`) at high identity and 8-pattern complementary 15-AA BLOSUM62 spaced seeds (`w = 5..12`) in the twilight zone, accelerated by `BMI2 PEXT` and `AVX-512` / `AVX2` rolling KHF MinHash lanes with 2D length/anchor keying.
+- **Percolation-Controlled Alignment Verification**: Prevents chimeric and multi-domain hub snowballs *during* LSH grouping via 64-way `AVX-512BW` ungapped diagonal filtering and 32-way `AVX-512` (or CUDA Multi-GPU) affine-gap Gotoh banded Smith-Waterman verification, paired with multi-stage geometric dimensionality reduction (`Pass 1 -> Pass 2 -> Pass 3`) for `s < 0.75`.
+- **Three Clustering Semantics**:
+  - `--cluster-mode 0` (**Dynamic Graph Set-Cover**): Maximizes homologous family consolidation while strictly enforcing pairwise alignment thresholds between every member and its representative.
+  - `--cluster-mode 2` (**Longest-First Greedy**, default): Classic CD-HIT length-ordered greedy representative selection.
+  - `--cluster-mode 1` (**Connected Component**): Ultra-fast single-linkage homology basin extraction without intra-basin pairwise partitioning.
+- **True `10B–30B` Ultra-Scale Architecture**:
+  - **Runtime Dual-Width IDs**: Zero-overhead `32-bit` (`uint32_t`) execution below `4.29B` sequences, automatically promoting to `64-bit` (`uint64_t`) above `4,294,967,294` sequences (or via `--force-64bit`).
+  - **`0 B/seq` Paged Radix-Spill Sketching**: Automatically activates 8-lane MSB radix-partitioned disk spill (`--stream-sketch-rows`) when in-memory row buffers would exceed `--memory-limit`, keeping sketch RAM flat regardless of sequence count.
+  - **Bounded Memory Lifecycle**: `--memory-limit` strictly bounds sequence preload, MSB radix sort partitions, LSH verified-edge inheritance, compact basin maps, and wave-streamed TSV output.
+
+---
+
+## Installation
+
+### Dependencies
+
+- **OS**: Linux (`x86_64`; `AVX-512BW` + `BMI2` recommended for peak throughput, automatic `AVX2` / scalar fallback supported)
+- **Build System**: `CMake >= 3.16`
+- **Compiler**: `C++17` compiler (`GCC >= 8.5` or `Clang >= 10`)
+- **System Libraries**: `OpenMP`, `Intel TBB` (`tbb-devel` / `libtbb-dev`), `zlib` (`zlib-devel` / `zlib1g-dev`)
+- **Optional GPU Backend**: `CUDA Toolkit >= 11.4` (only when `-DYCLUST_ENABLE_CUDA=ON`)
+
+All third-party C++ dependencies (`RabbitAAStore`, `ips2ra`, `CLI11`, `kseq.h`) are Vendored inside `thirdparty/`.
+
+### Build (Pure-CPU, Default)
 
 ```bash
-# clustering
-Usage: ./yclust cluster <-i> input-FA-filename <-o> output-sketch-result-filename [Options]
-Required:
-	-i,--input			  set the input file name, fasta or gziped fasta formats
-	-o,--skechfile-output set the output file name of the MinHash Sketches
-	-S,--skech-file-name  set the file name of MinHash Sketch
-Options:
-	-h,--help
-	-t,--threads INT	set the thread number, default 1 thread
-	-m,--sketch-size INT	set the number of hash functions will be used, default 15
-	-r,--r-size INT set the number of block
-	-c,--cluster-on 		enable clustering after grouping
-	-f,--final-cluster-off  turn off the final clustering, only work with -c is on;
+git clone https://github.com/RabbitBio/RabbitYClust.git
+cd RabbitYClust
+
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j $(nproc)
+
+# Run unit & parity test suite
+ctest --test-dir build --output-on-failure -V
 ```
-## Example
 
-## Output
+### Build with Optional CUDA Multi-GPU Acceleration
 
+```bash
+cmake -B build_cuda \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DYCLUST_ENABLE_CUDA=ON
 
+cmake --build build_cuda -j $(nproc)
+```
+
+> **Tip**: Pass `-DYCLUST_CUDA_PORTABLE=ON` to build a multi-architecture CUDA fatbinary (`SM 70..90`) or `-DYCLUST_MARCH_NATIVE=OFF` when cross-packaging portable CPU binaries.
+
+Build artifacts produced in `build/`:
+- `yclust`: Main CLI executable (`makedb`, `easy-cluster`, `sketch`, `cluster`, `info`)
+- `yclust_audit`: Exact Smith-Waterman ground-truth purity & recall auditor
+
+---
+
+## Quick Start
+
+### 1. One-Shot End-to-End Clustering from FASTA (`easy-cluster`)
+
+```bash
+# High-sensitivity Set-Cover clustering at 90%, 70%, or 50% sequence identity
+./build/yclust easy-cluster \
+  -i proteins.fasta \
+  -o clusters_s90.tsv \
+  -s 0.90 --cov 0.80 --cov-mode 0 \
+  --cluster-mode 0 \
+  -t 64
+
+# Twilight-zone family clustering (50% identity, automatic 3-pass geometric cascade)
+./build/yclust easy-cluster \
+  -i proteins.fasta \
+  -o clusters_s50.tsv \
+  -s 0.50 --cov 0.80 --cov-mode 0 \
+  --cluster-mode 0 \
+  -t 64
+```
+
+### 2. Build Reusable `.aastore` Database Once (`makedb` + `easy-cluster`)
+
+For large databases (such as NCBI NR or UniRef) or multi-threshold runs, build the compact 5-bit `.aastore` directory once and pass it directly to `easy-cluster`:
+
+```bash
+# Step 1: Pack uncompressed FASTA into 5-bit RabbitAAStore (~5x smaller than ASCII FASTA)
+./build/yclust makedb \
+  -i nr.fasta \
+  -o nr.aastore \
+  -t 64 --overwrite
+
+# Step 2: Cluster directly from nr.aastore (supports --fast for s >= 0.85 or --gpu with CUDA build)
+./build/yclust easy-cluster \
+  -i nr.aastore \
+  -o nr90.tsv \
+  -s 0.90 --cov 0.80 --cluster-mode 0 \
+  --memory-limit 128 -t 64
+```
+
+### 3. Ultra-Scale `1B–30B` Metagenomic Clustering
+
+When clustering billions of sequences on bounded-RAM nodes, point `--tmp-dir` to fast local NVMe storage and set `--memory-limit` (in GiB). RabbitYClust automatically activates `64-bit` sequence IDs (`N >= 4.29B`) and `0 B/seq` radix-spill sketching whenever row buffers exceed the memory budget:
+
+```bash
+./build/yclust easy-cluster \
+  -i metaclust_10b.aastore \
+  -o metaclust_10b_s50.tsv \
+  --tmp-dir /nvme/yclust_spill \
+  -s 0.50 --cov 0.80 --cluster-mode 0 \
+  --memory-limit 256 \
+  -t 128
+```
+
+---
+
+## Command-Line Reference
+
+### Subcommands
+
+| Subcommand | Description |
+| :--- | :--- |
+| `easy-cluster` | End-to-end pipeline from FASTA or `.aastore` directory to final cluster TSV (recommended). |
+| `makedb` | Convert an uncompressed FASTA file into a compact 5-bit `.aastore` database directory. |
+| `sketch` | Precompute columnar KHF MinHash sketches with anchor positions to a `.sketch` file. |
+| `cluster` | Run streaming LSH + alignment-verified clustering from an existing `.aastore` + `.sketch` pair. |
+| `info` | Inspect compiled SIMD/BMI2 capabilities, adaptive profile parameters, and `.aastore` metadata. |
+
+### `yclust easy-cluster` Options
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `-i, --input PATH` | *Required* | Input uncompressed FASTA file **or** prebuilt `.aastore` directory. |
+| `-o, --output PATH` | *Required* | Output cluster assignment TSV path. |
+| `-s, --similarity FLOAT` | `0.90` | Minimum sequence identity threshold in `[0.50, 0.99]`. |
+| `--cov FLOAT` | `0.80` | Minimum alignment span coverage in `[0.10, 1.00]`. |
+| `--cov-mode {0,1,2}` | `0` | Coverage definition: `0` = bidirectional (`query` & `rep`), `1` = shorter/member sequence, `2` = representative sequence. |
+| `--cluster-mode {0,1,2}` | `2` | `0` = Dynamic Graph Set-Cover (highest recall & compactness), `1` = Connected Component (coarse single-linkage), `2` = Longest-First greedy. |
+| `-t, --threads INT` | Hardware max | Number of worker threads. |
+| `--memory-limit FLOAT` | `32.0` | Memory budget in GiB governing sequence preload, MSB radix partitioning, sketch spilling, and LSH edge inheritance. |
+| `--tmp-dir PATH` | Output dir | Scratch directory for temporary `.aastore` creation (when input is FASTA) and radix-spill sketch files. |
+| `--keep-db` | `false` | Retain generated `.aastore` directory when `-i` is a FASTA file. |
+| `--mmseqs-tsv` | `false` | Emit `<rep_id>\t<member_id>` (MMseqs2 order) instead of default `<member_id>\t<rep_id>`. |
+| `--fast` | `false` | Linear `O(L)` ungapped + single-shift splice validator for `s >= 0.85` (bypasses banded SW DP). |
+| `--gpu` | `false` | Enable CUDA Multi-GPU batch banded Smith-Waterman validation (requires `-DYCLUST_ENABLE_CUDA=ON`). |
+| `--min-len INT` | `11` | Minimum protein length to sketch (`< min-len` sequences remain singletons). |
+| `-k, --kmer-weight INT` | `0` (auto) | Manual k-mer / spaced-seed weight override in `[5, 12]`. |
+| `--alphabet-size INT` | `0` (auto) | Manual reduced alphabet override (`12`, `15`, or `20`). |
+| `-m, --num-hashes INT` | `0` (auto) | Manual LSH round / hash column override. |
+| `--radix-bits INT` | `0` (auto) | Manual MSB radix partition bits (`2^b` partitions; auto-scales up to `11` bits = `2,048` partitions). |
+| `-b, --blacklist PATH` | None | Optional high-frequency seed blacklist file. |
+| `--stream-sketch-rows` | `false` | Force `0 B/seq` 8-lane paged radix-spill sketching regardless of sequence count. |
+| `--force-64bit` | `false` | Force `64-bit` (`SeqId64`) engine even when `N < 4.29B` (for ultra-scale parity testing). |
+| `--no-progress` | `false` | Disable interactive terminal progress bars. |
+
+---
+
+## Output Format
+
+RabbitYClust writes one tab-separated line per input sequence:
+
+- **Default (`<member>\t<representative>`)**:
+  ```text
+  WP_012345678.1	WP_000111222.1
+  WP_000111222.1	WP_000111222.1
+  ```
+- **With `--mmseqs-tsv` (`<representative>\t<member>`)**:
+  ```text
+  WP_000111222.1	WP_000111222.1
+  WP_000111222.1	WP_012345678.1
+  ```
+
+---
+
+## Exact Smith-Waterman Accuracy Auditing (`yclust_audit`)
+
+When built with `-DYCLUST_BUILD_BENCHMARKS=ON` (enabled by default), `yclust_audit` evaluates cluster assignments from RabbitYClust, MMseqs2 (`--format mmseqs`), or CD-HIT (`--format cdhit`) against unbanded **Exact Affine-Gap Gotoh Smith-Waterman** (`BLOSUM62`, gap open `-11`, gap extend `-1`):
+
+```bash
+./build/yclust_audit \
+  -i proteins.fasta \
+  -c clusters_s50.tsv \
+  -s 0.50 --cov 0.80 --cov-mode 0 \
+  --purity-samples 1000000 \
+  --recall-queries 2000 \
+  --seed 42 \
+  -t 64
+```
+
+Reported ground-truth metrics include:
+- **Member->Rep Purity**: Fraction of non-representative members satisfying exact Smith-Waterman identity & coverage to their assigned representative.
+- **Pairwise & Macro Query SW Recall**: Exact-SW homologous pair co-clustering recall across length-stratified queries, broken down across 5 identity bands.
+- **Cluster Distribution & Over-Splitting**: Singleton ratio, $N \cdot \text{HHI}$ concentration index, size histogram, and redundant representative rate.
