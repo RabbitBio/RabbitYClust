@@ -172,6 +172,29 @@ public:
         OutputFormat fmt,
         size_t threads,
         bool show_progress = false);
+
+    // Wave-streamed multi-threaded representative FASTA writer (`rep_of[i] == i` in exact ascending ID order;
+    // bounded `< 64 MiB` peak decode buffer even on 10B..30B datasets!).
+    static double write_rep_fasta(
+        const SeqProvider& provider,
+        const std::vector<LocalSeqId>& rep_of,
+        const std::filesystem::path& fasta_output_path,
+        size_t threads,
+        bool show_progress = false);
+
+    static double write_rep_fasta(
+        const SeqProvider& provider,
+        const std::vector<SeqId64>& rep_of,
+        const std::filesystem::path& fasta_output_path,
+        size_t threads,
+        bool show_progress = false);
+
+    static double write_rep_fasta(
+        const SeqProvider& provider,
+        const DualWidthIdBuffer& rep_of,
+        const std::filesystem::path& fasta_output_path,
+        size_t threads,
+        bool show_progress = false);
 };
 
 }  // namespace yclust

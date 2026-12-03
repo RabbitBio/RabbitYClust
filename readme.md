@@ -8,7 +8,8 @@ Unlike heuristic-only prefilter pipelines that sacrifice cluster purity or split
 
 ## Key Features
 
-- **Self-Contained 5-Bit Protein Store (`RabbitAAStore`)**: Embedded `thirdparty/RabbitAAStore` packs amino acids into `5 bits/residue` (`~0.625 B/aa`) with SIMD batch decoding and memory-bounded `pread` streaming—no external CD-HIT or sequence library installation required.
+- **Self-Contained 5-Bit Protein Store (`RabbitAAStore`)**: Embedded `thirdparty/RabbitAAStore` packs amino acids into `5 bits/residue` (`~0.625 B/aa`) with zero-disk `.fa.gz` streaming ingestion, SIMD batch decoding, memory-bounded `pread` streaming, and wave-streamed non-redundant representative FASTA export (`--rep-fasta`)—no external CD-HIT or sequence library installation required.
+- **Native Protein Sequence & Fragment Deduplication**: Supports both full-length near-identical dereplication (`-s 0.99..1.00 --cov 0.95 --cov-mode 0 --fast`) and substring/ORF fragment containment deduplication (`--cov-mode 1 --cluster-mode 2`) via a post-LSH sliding-window containment-minimizer pass that absorbs truncated fragments into full-length parent proteins without multi-domain chimeric bridging.
 - **Collision-Entropy Adaptive Spaced-Seed Sketching**: Samples dataset Renyi collision entropy $H_2$ online to select contiguous 20-AA seeds (`k = 8..12`) at high identity and 8-pattern complementary 15-AA BLOSUM62 spaced seeds (`w = 5..12`) in the twilight zone, accelerated by `BMI2 PEXT` and `AVX-512` / `AVX2` rolling KHF MinHash lanes with 2D length/anchor keying.
 - **Percolation-Controlled Alignment Verification**: Prevents chimeric and multi-domain hub snowballs *during* LSH grouping via 64-way `AVX-512BW` ungapped diagonal filtering and 32-way `AVX-512` (or CUDA Multi-GPU) affine-gap Gotoh banded Smith-Waterman verification, paired with multi-stage geometric dimensionality reduction (`Pass 1 -> Pass 2 -> Pass 3`) for `s < 0.75`.
 - **Three Clustering Semantics**:
@@ -85,14 +86,38 @@ Build artifacts produced in `build/`:
   -t 64
 ```
 
-### 2. Build Reusable `.aastore` Database Once (`makedb` + `easy-cluster`)
+### 2. Protein Sequence & Fragment Deduplication (`.fa.gz` -> `--rep-fasta`)
 
-For large databases (such as NCBI NR or UniRef) or multi-threshold runs, build the compact 5-bit `.aastore` directory once and pass it directly to `easy-cluster`:
+Stream directly from `.fa.gz` without uncompressed temporary files and export a non-redundant representative FASTA (`--rep-fasta`, with optional `--keep-descriptions`):
 
 ```bash
-# Step 1: Pack uncompressed FASTA into 5-bit RabbitAAStore (~5x smaller than ASCII FASTA)
+# Substring / Metagenomic ORF fragment deduplication (absorbs truncated fragments into full-length parents)
+./build/yclust easy-cluster \
+  -i metagenome_orfs.fa.gz \
+  -o nr99_clusters.tsv \
+  --rep-fasta nr99_reps.fasta \
+  --keep-descriptions \
+  -s 0.99 --cov 0.90 --cov-mode 1 \
+  --cluster-mode 2 --fast \
+  -t 64
+
+# Strict full-length near-identical dereplication (bidirectional coverage)
+./build/yclust easy-cluster \
+  -i proteins.fa.gz \
+  --rep-fasta derep100.fasta \
+  -s 1.00 --cov 0.99 --cov-mode 0 \
+  --cluster-mode 2 --fast \
+  -t 64
+```
+
+### 3. Build Reusable `.aastore` Database Once (`makedb` + `easy-cluster`)
+
+For large databases (such as NCBI NR or UniRef) or multi-threshold runs, build the compact 5-bit `.aastore` directory once (from `.fasta` or `.fa.gz`) and pass it directly to `easy-cluster`:
+
+```bash
+# Step 1: Pack FASTA or FASTA.gz into 5-bit RabbitAAStore (~5x smaller than ASCII FASTA)
 ./build/yclust makedb \
-  -i nr.fasta \
+  -i nr.fa.gz \
   -o nr.aastore \
   -t 64 --overwrite
 
@@ -104,7 +129,7 @@ For large databases (such as NCBI NR or UniRef) or multi-threshold runs, build t
   --memory-limit 128 -t 64
 ```
 
-### 3. Ultra-Scale `1B–30B` Metagenomic Clustering
+### 4. Ultra-Scale `1B–30B` Metagenomic Clustering
 
 When clustering billions of sequences on bounded-RAM nodes, point `--tmp-dir` to fast local NVMe storage and set `--memory-limit` (in GiB). RabbitYClust automatically activates `64-bit` sequence IDs (`N >= 4.29B`) and `0 B/seq` radix-spill sketching whenever row buffers exceed the memory budget:
 
@@ -126,8 +151,8 @@ When clustering billions of sequences on bounded-RAM nodes, point `--tmp-dir` to
 
 | Subcommand | Description |
 | :--- | :--- |
-| `easy-cluster` | End-to-end pipeline from FASTA or `.aastore` directory to final cluster TSV (recommended). |
-| `makedb` | Convert an uncompressed FASTA file into a compact 5-bit `.aastore` database directory. |
+| `easy-cluster` | End-to-end pipeline from `.fasta` / `.fa.gz` or `.aastore` directory to cluster TSV and/or representative FASTA (recommended). |
+| `makedb` | Convert a `.fasta` or `.fa.gz` file into a compact 5-bit `.aastore` database directory. |
 | `sketch` | Precompute columnar KHF MinHash sketches with anchor positions to a `.sketch` file. |
 | `cluster` | Run streaming LSH + alignment-verified clustering from an existing `.aastore` + `.sketch` pair. |
 | `info` | Inspect compiled SIMD/BMI2 capabilities, adaptive profile parameters, and `.aastore` metadata. |
@@ -136,11 +161,13 @@ When clustering billions of sequences on bounded-RAM nodes, point `--tmp-dir` to
 
 | Option | Default | Description |
 | :--- | :--- | :--- |
-| `-i, --input PATH` | *Required* | Input uncompressed FASTA file **or** prebuilt `.aastore` directory. |
-| `-o, --output PATH` | *Required* | Output cluster assignment TSV path. |
-| `-s, --similarity FLOAT` | `0.90` | Minimum sequence identity threshold in `[0.50, 0.99]`. |
+| `-i, --input PATH` | *Required* | Input `.fasta` / `.fa.gz` file **or** prebuilt `.aastore` directory. |
+| `-o, --output PATH` | Optional* | Output cluster assignment TSV path (*at least one of `-o` or `--rep-fasta` is required). |
+| `--rep-fasta PATH` | Optional* | Output FASTA path for non-redundant cluster representative sequences. |
+| `--keep-descriptions` | `false` | Preserve FASTA header descriptions when building from FASTA/FASTA.gz for `--rep-fasta`. |
+| `-s, --similarity FLOAT` | `0.90` | Minimum sequence identity threshold in `[0.50, 1.00]`. |
 | `--cov FLOAT` | `0.80` | Minimum alignment span coverage in `[0.10, 1.00]`. |
-| `--cov-mode {0,1,2}` | `0` | Coverage definition: `0` = bidirectional (`query` & `rep`), `1` = shorter/member sequence, `2` = representative sequence. |
+| `--cov-mode {0,1,2}` | `0` | Coverage definition: `0` = bidirectional (`query` & `rep`), `1` = shorter/member sequence (enables fragment containment absorption), `2` = representative sequence. |
 | `--cluster-mode {0,1,2}` | `0` | `0` = Dynamic Graph Set-Cover (default, highest recall & compactness), `1` = Connected Component (coarse single-linkage), `2` = Longest-First greedy. |
 | `-t, --threads INT` | Hardware max | Number of worker threads. |
 | `--memory-limit FLOAT` | `32.0` | Memory budget in GiB governing sequence preload, MSB radix partitioning, sketch spilling, and LSH edge inheritance. |

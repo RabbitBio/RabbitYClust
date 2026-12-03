@@ -13,6 +13,7 @@
 #include <random>
 #include <string>
 #include <vector>
+#include <zlib.h>
 
 #define YCLUST_REQUIRE(cond)                                                               \
     do {                                                                                   \
@@ -1251,6 +1252,249 @@ void test_auditor_cpu_zero_missed_adversarial_pairs() {
     std::cout << "[Stage3] Auditor CPU zero-missed adversarial (0-3mer, 0-5mer, QueryRep) tests passed!\n";
 }
 
+void test_dedup_short_fragment_containment_gz_and_rep_fasta() {
+    namespace fs = std::filesystem;
+    const fs::path fa_gz      = fs::temp_directory_path() / "yclust_stage3_dedup.fa.gz";
+    const fs::path bad_gz     = fs::temp_directory_path() / "yclust_stage3_bad.fa.gz";
+    const fs::path db_gz      = fs::temp_directory_path() / "yclust_stage3_dedup.aastore";
+    const fs::path bad_db     = fs::temp_directory_path() / "yclust_stage3_bad.aastore";
+    const fs::path rep_fa32   = fs::temp_directory_path() / "yclust_stage3_dedup_rep32.fa";
+    const fs::path rep_fa64   = fs::temp_directory_path() / "yclust_stage3_dedup_rep64.fa";
+    const fs::path cli_rep_fa = fs::temp_directory_path() / "yclust_stage3_dedup_cli_rep.fa";
+    fs::remove(fa_gz);
+    fs::remove(bad_gz);
+    fs::remove_all(db_gz);
+    fs::remove_all(bad_db);
+    fs::remove(rep_fa32);
+    fs::remove(rep_fa64);
+    fs::remove(cli_rep_fa);
+
+    std::mt19937_64 rng(20261203ULL);
+
+    // 1. Construct two unrelated full-length polyproteins (`1,200 aa` and `1,180 aa`) that EVEN share a
+    //    conserved `70 aa` domain (`70 / 1180 = 5.9% << 90%`, so P_A and P_B must NEVER merge!), plus:
+    //    - Two 70-aa domain fragments (`d0, d1`, which first form a 2-member cluster in Phase A and must BOTH
+    //      be 1-hop absorbed into the longer parent P_A without leaving a 2-hop chain or bridging P_B!),
+    //    - 16 truncated fragments (`42, 55, 80, 140, 250 aa` across N-term, mid, and C-term of P_A and P_B,
+    //      including point substitutions and 1-aa indels at >= 97% identity).
+    const std::string shared_dom70 = random_protein(70, rng);
+    const std::string parent_a =
+        random_protein(450, rng) + shared_dom70 + random_protein(680, rng);  // 1,200 aa (seq 2)
+    const std::string parent_b =
+        random_protein(520, rng) + shared_dom70 + random_protein(590, rng);  // 1,180 aa (seq 7)
+
+    auto mutate_one = [](std::string s, size_t pos) {
+        s[pos] = (s[pos] == 'W') ? 'Y' : 'W';
+        return s;
+    };
+
+    std::vector<std::string> names;
+    std::vector<std::string> descs;
+    std::vector<std::string> seqs;
+    auto add_rec = [&](std::string nm, std::string ds, std::string sq) {
+        names.push_back(std::move(nm));
+        descs.push_back(std::move(ds));
+        seqs.push_back(std::move(sq));
+    };
+
+    // Place short fragments BEFORE and AFTER parents to ensure representative order is purely length-driven!
+    add_rec("fragA_n42",  "N-term 42aa fragment of A",  parent_a.substr(15, 42));                       // 0
+    add_rec("fragB_c55",  "C-term 55aa fragment of B",  mutate_one(parent_b.substr(1100, 55), 25));     // 1
+    add_rec("parent_A",   "full-length polyprotein A",  parent_a);                                      // 2 (1,200 aa)
+    add_rec("dom70_0",    "shared domain copy 0",       shared_dom70);                                  // 3 (70 aa)
+    add_rec("dom70_1",    "shared domain copy 1",       mutate_one(shared_dom70, 35));                  // 4 (70 aa)
+    add_rec("fragA_m80",  "middle 80aa fragment of A",  mutate_one(parent_a.substr(700, 80), 40));      // 5
+    add_rec("fragA_c140", "C-term 140aa 1-del of A",
+            parent_a.substr(1020, 70) + parent_a.substr(1091, 70));                                     // 6 (140 aa, 1-aa del)
+    add_rec("parent_B",   "full-length polyprotein B",  parent_b);                                      // 7 (1,180 aa)
+    add_rec("fragB_n45",  "N-term 45aa fragment of B",  parent_b.substr(80, 45));                       // 8
+    add_rec("fragB_m95",  "middle 95aa fragment of B",  mutate_one(parent_b.substr(250, 95), 48));      // 9
+    add_rec("fragB_i150", "151aa 1-ins fragment of B",
+            parent_b.substr(800, 75) + "G" + parent_b.substr(875, 75));                                 // 10 (151 aa, 1-aa ins)
+    add_rec("fragA_250",  "250aa sub-ORF of A",         mutate_one(parent_a.substr(120, 250), 100));    // 11
+    add_rec("fragB_240",  "240aa sub-ORF of B",         mutate_one(parent_b.substr(140, 240), 100));    // 12
+
+    // Write gzip-compressed FASTA (`fa_gz`) with descriptions
+    {
+        std::string fasta_text;
+        for (size_t i = 0; i < seqs.size(); ++i) {
+            fasta_text += ">" + names[i] + " " + descs[i] + "\n" + seqs[i] + "\n";
+        }
+        gzFile gz = ::gzopen(fa_gz.c_str(), "wb6");
+        YCLUST_REQUIRE(gz != nullptr);
+        const int wr = ::gzwrite(gz, fasta_text.data(), static_cast<unsigned>(fasta_text.size()));
+        YCLUST_REQUIRE(wr == static_cast<int>(fasta_text.size()));
+        YCLUST_REQUIRE(::gzclose(gz) == Z_OK);
+    }
+
+    // Corrupted gzip header AND mid-stream truncated `.fa.gz` MUST both throw `std::runtime_error` cleanly!
+    {
+        std::ofstream bad_ofs(bad_gz, std::ios::binary);
+        const unsigned char trunc_hdr[6] = {0x1fu, 0x8bu, 0x08u, 0x00u, 0x00u, 0x00u};
+        bad_ofs.write(reinterpret_cast<const char*>(trunc_hdr), sizeof(trunc_hdr));
+        bad_ofs.close();
+
+        aastore::BuildOptions bopts_bad{};
+        bopts_bad.threads = 1;
+        bopts_bad.overwrite = true;
+        bool threw_gz = false;
+        try {
+            (void)yclust::build_aastore_from_fasta(bad_gz, bad_db, bopts_bad);
+        } catch (const std::exception&) {
+            threw_gz = true;
+        }
+        YCLUST_REQUIRE(threw_gz);
+        fs::remove_all(bad_db);
+
+        // Also test mid-stream truncation of a real `.fa.gz` (valid gzip header, missing deflate end/CRC trailer)
+        std::ifstream full_gz_ifs(fa_gz, std::ios::binary);
+        const std::string full_gz_bytes((std::istreambuf_iterator<char>(full_gz_ifs)),
+                                        std::istreambuf_iterator<char>());
+        YCLUST_REQUIRE(full_gz_bytes.size() > 64);
+        std::ofstream half_ofs(bad_gz, std::ios::binary | std::ios::trunc);
+        half_ofs.write(full_gz_bytes.data(), static_cast<std::streamsize>(full_gz_bytes.size() / 2));
+        half_ofs.close();
+
+        bool threw_half_gz = false;
+        try {
+            (void)yclust::build_aastore_from_fasta(bad_gz, bad_db, bopts_bad);
+        } catch (const std::exception&) {
+            threw_half_gz = true;
+        }
+        YCLUST_REQUIRE(threw_half_gz);
+        fs::remove_all(bad_db);
+    }
+
+    // Build `.aastore` directly from `.fa.gz` with descriptions enabled
+    aastore::BuildOptions bopts{};
+    bopts.threads = 2;
+    bopts.overwrite = true;
+    bopts.write_names = true;
+    bopts.write_descriptions = true;
+    const auto bstats = yclust::build_aastore_from_fasta(fa_gz, db_gz, bopts);
+    YCLUST_REQUIRE(bstats.sequences == seqs.size());
+
+    yclust::SeqProvider provider(db_gz, yclust::SeqProviderOptions{32 * 1024 * 1024, 2, true});
+    yclust::ScratchArena arena(4 * 1024 * 1024);
+
+    // 2. Verify `--cov-mode 1` (`TargetShort`) + `--cluster-mode 2` (`LongestFirst`) in both normal SW and `--fast` modes,
+    //    AND across 32-bit (`LocalSeqId`) and 64-bit (`SeqId64` via `DualWidthIdBuffer`):
+    for (bool fast_flag : {false, true}) {
+        for (bool force64 : {false, true}) {
+            yclust::PipelineOptions dopts{};
+            dopts.similarity = 0.96f;
+            dopts.coverage = 0.90f;
+            dopts.cov_mode = yclust::CoverageMode::TargetShort;
+            dopts.cluster_mode = yclust::ClusterMode::LongestFirst;
+            dopts.fast_mode = fast_flag;
+            dopts.force_64bit_ids = force64;
+            dopts.threads = 2;
+            dopts.verbose = false;
+
+            yclust::DualWidthIdBuffer rep;
+            const auto st = yclust::ClusteringPipeline::run_end_to_end(provider, dopts, rep);
+            YCLUST_REQUIRE(rep.is_64bit() == force64);
+            // Exactly 2 surviving clusters: `parent_A` (id 2, 1200 aa) and `parent_B` (id 7, 1180 aa)!
+            YCLUST_REQUIRE(st.total_clusters == 2);
+            YCLUST_REQUIRE(st.singleton_clusters == 0);
+            YCLUST_REQUIRE(rep.get(2) == 2ULL);
+            YCLUST_REQUIRE(rep.get(7) == 7ULL);
+            // Shared 70-aa domain copies (`3, 4`) MUST both point 1-hop to `parent_A` (`1200 aa > 1180 aa`)!
+            YCLUST_REQUIRE(rep.get(3) == 2ULL && rep.get(4) == 2ULL);
+
+            // Every sequence must be 1-hop (`rep[rep[i]] == rep[i]`) and satisfy Exact-SW TargetShort!
+            for (size_t i = 0; i < seqs.size(); ++i) {
+                const size_t r = static_cast<size_t>(rep.get(i));
+                YCLUST_REQUIRE(r == 2u || r == 7u);
+                YCLUST_REQUIRE(rep.get(r) == r);
+                if (r != i) {
+                    const auto sw = yclust::align::exact_smith_waterman(
+                        seqs[i], seqs[r], 0.96f, 0.90f, yclust::CoverageMode::TargetShort, arena);
+                    YCLUST_REQUIRE(sw.passed);
+                }
+            }
+
+            if (fast_flag) {
+                const fs::path& out_fa = force64 ? rep_fa64 : rep_fa32;
+                yclust::ClusteringPipeline::write_rep_fasta(provider, rep, out_fa, 2, false);
+            }
+        }
+    }
+
+    // 3. Verify `write_rep_fasta` 32-bit == 64-bit byte-for-byte AND exact FASTA header + description + sequence content!
+    {
+        std::ifstream f32(rep_fa32, std::ios::binary), f64(rep_fa64, std::ios::binary);
+        const std::string s32((std::istreambuf_iterator<char>(f32)), std::istreambuf_iterator<char>());
+        const std::string s64((std::istreambuf_iterator<char>(f64)), std::istreambuf_iterator<char>());
+        const std::string expected_fa =
+            ">parent_A full-length polyprotein A\n" + parent_a + "\n" +
+            ">parent_B full-length polyprotein B\n" + parent_b + "\n";
+        YCLUST_REQUIRE(s32 == expected_fa);
+        YCLUST_REQUIRE(s64 == expected_fa);
+
+        // CLI `easy-cluster` directly from `.fa.gz` to `--rep-fasta` (WITHOUT `-o`!) + `--keep-descriptions`:
+        if (fs::exists("./yclust")) {
+            const std::string cmd_cli =
+                "./yclust easy-cluster -i " + fa_gz.string() + " --rep-fasta " + cli_rep_fa.string() +
+                " --keep-descriptions -s 0.96 --cov 0.90 --cov-mode 1 --cluster-mode 2 --fast -t 2 --no-progress > /dev/null 2>&1";
+            YCLUST_REQUIRE(std::system(cmd_cli.c_str()) == 0);
+            std::ifstream fc(cli_rep_fa, std::ios::binary);
+            const std::string sc((std::istreambuf_iterator<char>(fc)), std::istreambuf_iterator<char>());
+            YCLUST_REQUIRE(sc == expected_fa);
+
+            // Missing BOTH `-o` and `--rep-fasta` MUST fail with non-zero exit code!
+            const std::string cmd_no_out =
+                "./yclust easy-cluster -i " + fa_gz.string() + " -s 0.96 --no-progress > /dev/null 2>&1";
+            YCLUST_REQUIRE(std::system(cmd_no_out.c_str()) != 0);
+        }
+    }
+
+    // 4. Exact `s = 1.00` deduplication guard: `298/300 = 99.33%` ungapped variant MUST NOT be falsely merged at `-s 1.00`!
+    {
+        const fs::path fa100 = fs::temp_directory_path() / "yclust_stage3_s100.fa";
+        const fs::path db100 = fs::temp_directory_path() / "yclust_stage3_s100.aastore";
+        fs::remove(fa100);
+        fs::remove_all(db100);
+        const std::string p300 = random_protein(300, rng);
+        std::string p300_mut2 = p300;
+        p300_mut2[50]  = (p300_mut2[50] == 'W') ? 'Y' : 'W';
+        p300_mut2[200] = (p300_mut2[200] == 'W') ? 'Y' : 'W';  // 298/300 = 99.33% < 100%!
+        {
+            std::ofstream ofs(fa100);
+            ofs << ">exact0\n" << p300 << "\n>exact1\n" << p300 << "\n>near993\n" << p300_mut2 << "\n";
+        }
+        aastore::BuildOptions b100{};
+        b100.threads = 1;
+        b100.overwrite = true;
+        yclust::build_aastore_from_fasta(fa100, db100, b100);
+        yclust::SeqProvider prov100(db100, yclust::SeqProviderOptions{16 * 1024 * 1024, 1, true});
+        for (bool fm : {false, true}) {
+            yclust::PipelineOptions o100{};
+            o100.similarity = 1.00f;
+            o100.coverage = 1.00f;
+            o100.cov_mode = yclust::CoverageMode::Bidirectional;
+            o100.cluster_mode = yclust::ClusterMode::LongestFirst;
+            o100.fast_mode = fm;
+            o100.threads = 1;
+            o100.verbose = false;
+            std::vector<yclust::LocalSeqId> r100;
+            const auto st100 = yclust::ClusteringPipeline::run_end_to_end(prov100, o100, r100);
+            YCLUST_REQUIRE(st100.total_clusters == 2);
+            YCLUST_REQUIRE(r100[0] == 0 && r100[1] == 0 && r100[2] == 2);
+        }
+        fs::remove(fa100);
+        fs::remove_all(db100);
+    }
+
+    fs::remove(fa_gz);
+    fs::remove(bad_gz);
+    fs::remove_all(db_gz);
+    fs::remove(rep_fa32);
+    fs::remove(rep_fa64);
+    fs::remove(cli_rep_fa);
+    std::cout << "[Stage3] .fa.gz streaming, --cov-mode 1 fragment containment, --rep-fasta, and s=1.00 tests passed!\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1263,6 +1507,7 @@ int main() {
     test_fast_mode_single_shift_splice_and_zero_dp();
     test_ultra_scale_64bit_and_row_spill_sketch_parity();
     test_auditor_cpu_zero_missed_adversarial_pairs();
-    std::cout << "[PASS] All Stage 3 single-seq, end-to-end 0.90/0.50 cascade, hub-flood, set-cover, mode-1 CC, --fast, ultra-scale 64-bit/RowSpill, auditor-CPU, and X/low-complexity tests passed!\n";
+    test_dedup_short_fragment_containment_gz_and_rep_fasta();
+    std::cout << "[PASS] All Stage 3 single-seq, end-to-end 0.90/0.50 cascade, hub-flood, set-cover, mode-1 CC, --fast, ultra-scale 64-bit/RowSpill, auditor-CPU, dedup/.fa.gz/--rep-fasta, and X/low-complexity tests passed!\n";
     return 0;
 }

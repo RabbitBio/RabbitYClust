@@ -147,7 +147,7 @@ SimilarityProfile SimilarityProfile::from_similarity(float similarity,
         p.hashes_per_band = 1;
         p.max_indel_ratio = std::max(0.08f, 1.20f * (1.0f - p.similarity));
         p.band_width = 16;
-        p.ungapped_accept_identity = std::min(0.99f, p.similarity + 0.02f);
+        p.ungapped_accept_identity = std::max(p.similarity, std::min(0.99f, p.similarity + 0.02f));
         p.ungapped_reject_blosum_per_100aa = 35;
         p.enable_micro_core_prepass = false;
     } else if (p.similarity >= 0.75f) {

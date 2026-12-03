@@ -19,6 +19,12 @@ struct SeqProviderOptions {
     bool preload_names = false;
 };
 
+// Build a 5-bit RabbitAAStore database from either an uncompressed FASTA file or a gzip-compressed
+// `.fa.gz` / `.fasta.gz` stream (zero temporary uncompressed disk footprint via in-memory POSIX pipe!).
+aastore::BuildStats build_aastore_from_fasta(const std::filesystem::path& fasta_or_gz_path,
+                                             const std::filesystem::path& store_path,
+                                             const aastore::BuildOptions& options);
+
 // High-throughput sequence & metadata provider backed by RabbitAAStore (5-bit packed + SIMD decode).
 // Keeps a compact resident `uint16_t lengths_[N]` array (2 bytes/seq = 2 GB per 1B proteins) for
 // 1-ns O(1) length/overhang gating without touching sequence bytes on disk or over the network.

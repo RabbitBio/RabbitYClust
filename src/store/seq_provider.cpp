@@ -1,9 +1,19 @@
 #include "yclust/store/seq_provider.hpp"
 
+#include <fcntl.h>
 #include <omp.h>
+#include <pthread.h>
+#include <signal.h>
+#include <unistd.h>
+#include <zlib.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <cstring>
 #include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
 
 namespace yclust {
 
@@ -121,6 +131,125 @@ void SeqProvider::fetch_into_arena(const uint64_t* ids,
                                    bool input_sorted,
                                    size_t threads) const {
     fetch_into_arena_impl(*this, store_, ids, count, arena, out_views, scratch_id_buf, input_sorted, threads);
+}
+
+aastore::BuildStats build_aastore_from_fasta(const std::filesystem::path& fasta_or_gz_path,
+                                             const std::filesystem::path& store_path,
+                                             const aastore::BuildOptions& options) {
+    int probe_fd = ::open(fasta_or_gz_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (probe_fd < 0) {
+        throw std::runtime_error("cannot open FASTA: " + fasta_or_gz_path.string());
+    }
+    unsigned char magic[2] = {0, 0};
+    ssize_t n_probe = 0;
+    do {
+        n_probe = ::read(probe_fd, magic, 2);
+    } while (n_probe < 0 && errno == EINTR);
+    ::close(probe_fd);
+
+    const bool is_gzip = (n_probe == 2 && magic[0] == 0x1fu && magic[1] == 0x8bu);
+    if (!is_gzip) {
+        return aastore::build_fasta(fasta_or_gz_path, store_path, options);
+    }
+
+    int pfd[2] = {-1, -1};
+#ifdef __linux__
+    if (::pipe2(pfd, O_CLOEXEC) != 0) {
+        throw std::runtime_error("pipe2 failed for gzip FASTA stream: " + std::string(std::strerror(errno)));
+    }
+#ifdef F_SETPIPE_SZ
+    (void)::fcntl(pfd[1], F_SETPIPE_SZ, 1 << 20);
+#endif
+#else
+    if (::pipe(pfd) != 0) {
+        throw std::runtime_error("pipe failed for gzip FASTA stream: " + std::string(std::strerror(errno)));
+    }
+#endif
+
+    std::string gz_err;
+    const int write_fd = pfd[1];
+    std::thread producer([&fasta_or_gz_path, write_fd, &gz_err]() {
+        sigset_t sigset;
+        sigemptyset(&sigset);
+        sigaddset(&sigset, SIGPIPE);
+        (void)::pthread_sigmask(SIG_BLOCK, &sigset, nullptr);
+
+        gzFile gz = ::gzopen(fasta_or_gz_path.c_str(), "rb");
+        if (!gz) {
+            gz_err = "gzopen failed on " + fasta_or_gz_path.string();
+            ::close(write_fd);
+            return;
+        }
+        ::gzbuffer(gz, 1u << 20);
+
+        std::vector<char> buf(1u << 20);
+        bool broken_pipe = false;
+        bool checked_direct = false;
+        while (!broken_pipe) {
+            const int nr = ::gzread(gz, buf.data(), static_cast<unsigned>(buf.size()));
+            if (!checked_direct) {
+                checked_direct = true;
+                if (::gzdirect(gz) != 0) {
+                    gz_err = "corrupt or truncated gzip header";
+                    break;
+                }
+            }
+            if (nr < 0) {
+                int zerr = Z_OK;
+                const char* msg = ::gzerror(gz, &zerr);
+                gz_err = (msg && *msg) ? std::string(msg) : "gzread error";
+                break;
+            }
+            if (nr == 0) {
+                int zerr = Z_OK;
+                const char* msg = ::gzerror(gz, &zerr);
+                if (zerr != Z_OK && zerr != Z_STREAM_END) {
+                    gz_err = (msg && *msg) ? std::string(msg) : "truncated gzip stream";
+                }
+                break;
+            }
+            size_t off = 0;
+            const size_t total = static_cast<size_t>(nr);
+            while (off < total) {
+                const ssize_t nw = ::write(write_fd, buf.data() + off, total - off);
+                if (nw < 0) {
+                    if (errno == EINTR) continue;
+                    broken_pipe = true;
+                    break;
+                }
+                off += static_cast<size_t>(nw);
+            }
+        }
+        const int close_rc = ::gzclose(gz);
+        if (close_rc != Z_OK && gz_err.empty() && !broken_pipe) {
+            gz_err = "incomplete or corrupted gzip stream (gzclose code " + std::to_string(close_rc) + ")";
+        }
+        ::close(write_fd);
+    });
+
+    const std::filesystem::path pipe_path = "/proc/self/fd/" + std::to_string(pfd[0]);
+    aastore::BuildStats stats{};
+    std::exception_ptr build_exc;
+    try {
+        stats = aastore::build_fasta(pipe_path, store_path, options);
+    } catch (...) {
+        build_exc = std::current_exception();
+    }
+
+    if (pfd[0] >= 0) {
+        ::close(pfd[0]);
+        pfd[0] = -1;
+    }
+    if (producer.joinable()) {
+        producer.join();
+    }
+    if (!gz_err.empty()) {
+        throw std::runtime_error("Failed reading gzip FASTA " + fasta_or_gz_path.string() + ": " + gz_err);
+    }
+    if (build_exc) {
+        std::rethrow_exception(build_exc);
+    }
+    return stats;
 }
 
 }  // namespace yclust

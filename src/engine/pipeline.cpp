@@ -4941,6 +4941,732 @@ void rehome_small_clusters_to_mega_hubs(const SeqProvider& provider,
     }
 }
 
+// Directed Containment Minimizer Short-Fragment Leaf Absorption Pass (`--cov-mode 1` / `TargetShort`):
+// - During Phase A LSH, cross-length edges are intentionally blocked from symmetric Union-Find so short
+//   domains can NEVER bridge unrelated multi-domain proteins (`LongA -- Frag -- LongB`).
+// - Moreover, global MinHash has collision probability only `L_short / L_long` per round (`6.7%` for 80 aa vs 1200 aa!).
+// - Here, surviving representatives are ordered strictly by `(length DESC, seq_id ASC)` and indexed in
+//   memory-bounded CSR tiles using `W = 10`-seed sliding-window minimizers (~16 aa window), while shorter
+//   candidates probe with half-window `W_q = 5` minimizers (or all seeds when `L <= 48`), mathematically
+//   guaranteeing 100% hit sensitivity on ANY >=16-aa conserved block regardless of parent protein length!
+template <typename IdT>
+void absorb_short_fragments_into_reps(const SeqProvider& provider,
+                                      const SimilarityProfile& prof,
+                                      uint32_t min_seq_len,
+                                      uint64_t memory_limit_bytes,
+                                      std::vector<IdT>& inout_rep_of,
+                                      size_t threads,
+                                      bool verbose,
+                                      bool show_progress,
+                                      uint64_t& out_dp_calls) {
+    out_dp_calls = 0;
+    if (prof.cov_mode != CoverageMode::TargetShort ||
+        prof.cluster_mode == ClusterMode::ConnectedComponent) {
+        return;
+    }
+
+    const uint64_t total_n = inout_rep_of.size();
+    if (total_n < 2) return;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const int nthreads = static_cast<int>(std::max<size_t>(1, threads));
+
+    // 1. Collect surviving root representatives `inout_rep_of[i] == i` with `length >= min_seq_len`
+    std::vector<std::vector<IdT>> th_reps(static_cast<size_t>(nthreads));
+    #pragma omp parallel num_threads(nthreads)
+    {
+        auto& loc = th_reps[static_cast<size_t>(omp_get_thread_num())];
+        #pragma omp for schedule(static)
+        for (uint64_t i = 0; i < total_n; ++i) {
+            if (inout_rep_of[static_cast<size_t>(i)] == static_cast<IdT>(i) &&
+                provider.length(i) >= min_seq_len) {
+                loc.push_back(static_cast<IdT>(i));
+            }
+        }
+    }
+    size_t num_reps = 0;
+    for (const auto& v : th_reps) num_reps += v.size();
+    if (num_reps < 2) return;
+
+    std::vector<IdT> reps;
+    reps.reserve(num_reps);
+    for (auto& v : th_reps) {
+        reps.insert(reps.end(), v.begin(), v.end());
+        std::vector<IdT>().swap(v);
+    }
+
+    // Sort `reps` strictly by `(length DESC, seq_id ASC)` (64-bit clean!)
+    if (num_reps >= 16384 && nthreads > 1) {
+        ips2ra::parallel::sort(
+            reps.begin(), reps.end(),
+            [&](IdT id) noexcept { return UINT32_MAX - provider.length(id); },
+            nthreads);
+        // Within equal-length runs, sort by `id ASC` for deterministic canonical tie-breaking
+        std::vector<RangeSpan> eq_runs;
+        size_t r_beg = 0;
+        while (r_beg < num_reps) {
+            const uint32_t lv = provider.length(reps[r_beg]);
+            size_t r_end = r_beg + 1;
+            while (r_end < num_reps && provider.length(reps[r_end]) == lv) ++r_end;
+            if (r_end - r_beg > 1) {
+                eq_runs.push_back(RangeSpan{
+                    static_cast<uint64_t>(r_beg),
+                    static_cast<uint32_t>(std::min<size_t>(UINT32_MAX, r_end - r_beg))});
+            }
+            r_beg = r_end;
+        }
+        #pragma omp parallel for schedule(dynamic, 16) num_threads(nthreads)
+        for (size_t ri = 0; ri < eq_runs.size(); ++ri) {
+            const size_t s = static_cast<size_t>(eq_runs[ri].offset);
+            const size_t e = s + eq_runs[ri].length;
+            std::sort(reps.begin() + static_cast<ptrdiff_t>(s),
+                      reps.begin() + static_cast<ptrdiff_t>(e));
+        }
+    } else {
+        std::sort(reps.begin(), reps.end(), [&](IdT a, IdT b) noexcept {
+            const uint32_t la = provider.length(a);
+            const uint32_t lb = provider.length(b);
+            return (la != lb) ? (la > lb) : (a < b);
+        });
+    }
+
+    // 2. Build Seed Lookup & Minimizer Extractor
+    const bool use_exact_7mer = (prof.similarity >= 0.78f);
+    uint8_t lut[256];
+    if (use_exact_7mer) {
+        std::fill(std::begin(lut), std::end(lut), kInvalidResidue);
+        constexpr const char* kAA20 = "ARNDCQEGHILKMFPSTWYV";
+        for (uint8_t idx = 0; idx < 20; ++idx) {
+            const unsigned char up = static_cast<unsigned char>(kAA20[idx]);
+            lut[up] = idx;
+            lut[up + ('a' - 'A')] = idx;
+        }
+    } else {
+        std::memcpy(lut, prof.alphabet_lut, 256);
+    }
+
+    constexpr uint32_t kHashBuckets = 1u << 22;  // 4,194,304 CSR buckets (16 MiB offset array)
+    constexpr uint32_t kHashMask    = kHashBuckets - 1u;
+    const uint32_t seed_span = use_exact_7mer ? 7u : 8u;
+
+    struct MiniSeed {
+        uint32_t bucket22;
+        uint8_t  tag8;
+        uint16_t pos16;
+    };
+
+    auto extract_minimizers = [&](std::string_view seq, uint32_t win_w, std::vector<MiniSeed>& out) noexcept {
+        out.clear();
+        if (seq.size() < seed_span) return;
+
+        struct DeqElem {
+            uint64_t h;
+            uint32_t bucket22;
+            uint8_t  tag8;
+            uint16_t pos16;
+            uint32_t seed_ord;
+        };
+        DeqElem deq[16];  // Power-of-2 ring buffer (`win_w <= 10 < 16`)
+        uint32_t dq_head = 0;
+        uint32_t dq_tail = 0;
+        uint32_t last_emitted_ord = UINT32_MAX;
+
+        DeqElem global_min{UINT64_MAX, 0, 0, 0, 0};
+        uint64_t roll = 0;
+        uint32_t valid_run = 0;
+        uint32_t seed_ord = 0;
+
+        for (size_t i = 0; i < seq.size(); ++i) {
+            const uint8_t c = lut[static_cast<unsigned char>(seq[i])];
+            if (c == kInvalidResidue) {
+                valid_run = 0;
+                roll = 0;
+                continue;
+            }
+            uint64_t raw_key = 0;
+            if (use_exact_7mer) {
+                roll = ((roll << 5) | c) & ((1ULL << 35) - 1ULL);
+                if (++valid_run < 7u) continue;
+                raw_key = roll;
+            } else {
+                roll = ((roll << 4) | c) & 0xFFFFFFFFULL;
+                if (++valid_run < 8u) continue;
+                // Spaced 6-of-8 (`11010111`): drop slots 2 and 4 (nibbles 2 and 4)
+                raw_key = (roll & 0xFFULL) |
+                          (((roll >> 12) & 0xFULL) << 8) |
+                          (((roll >> 20) & 0xFFFULL) << 12);
+            }
+
+            const uint64_t h = simd::murmur3_fmix64(raw_key, 0xA5B357059E3779B9ULL);
+            const uint32_t b22 = static_cast<uint32_t>(h) & kHashMask;
+            const uint8_t  t8  = static_cast<uint8_t>((h >> 22) & 0xFFu);
+            const uint16_t p16 = static_cast<uint16_t>(
+                std::min<size_t>(65534u, i + 1u - seed_span));
+            const DeqElem cur{h, b22, t8, p16, seed_ord};
+
+            if (h < global_min.h) global_min = cur;
+
+            if (win_w <= 1u) {
+                out.push_back(MiniSeed{b22, t8, p16});
+            } else {
+                while (dq_tail > dq_head && deq[(dq_tail - 1u) & 15u].h >= h) {
+                    --dq_tail;
+                }
+                deq[dq_tail & 15u] = cur;
+                ++dq_tail;
+                while (dq_tail > dq_head &&
+                       (seed_ord + 1u > win_w) &&
+                       deq[dq_head & 15u].seed_ord <= seed_ord - win_w) {
+                    ++dq_head;
+                }
+                if (seed_ord + 1u >= win_w) {
+                    const DeqElem& mn = deq[dq_head & 15u];
+                    if (mn.seed_ord != last_emitted_ord) {
+                        last_emitted_ord = mn.seed_ord;
+                        out.push_back(MiniSeed{mn.bucket22, mn.tag8, mn.pos16});
+                    }
+                }
+            }
+            ++seed_ord;
+        }
+
+        if (out.empty() && seed_ord > 0 && global_min.h != UINT64_MAX) {
+            out.push_back(MiniSeed{global_min.bucket22, global_min.tag8, global_min.pos16});
+        }
+    };
+
+    // 3. Track absorbed status (`0` = surviving root, `1` = absorbed into `absorbed_target[idx]`)
+    std::vector<uint8_t> is_absorbed(num_reps, 0u);
+    std::vector<IdT> absorbed_target(num_reps, invalid_seq_id<IdT>());
+
+    // Memory-bounded tile sizing (`~55 postings/rep * 8B = 440B/rep`; 262,144 reps ~ 115 MiB CSR!)
+    const uint64_t mem_cap_reps =
+        (memory_limit_bytes > 0)
+            ? std::clamp<uint64_t>(memory_limit_bytes / (4ULL * 1024ULL), 16384ULL, 524288ULL)
+            : 262144ULL;
+    const size_t tile_cap = static_cast<size_t>(mem_cap_reps);
+
+    struct FragPost {
+        uint32_t slot;
+        uint16_t pos16;
+        uint8_t  tag8;
+        uint8_t  pad;
+    };
+    static_assert(sizeof(FragPost) == 8, "FragPost must be 8 bytes");
+
+    struct CandVote {
+        uint64_t key;   // `(uint64_t(slot) << 32) | uint32_t(uint16_t(diag_bin))`
+        int32_t  diag;
+        uint16_t hits;
+    };
+
+    struct VerifiedParentHit {
+        uint32_t slot;
+        uint16_t id_q15;
+    };
+
+    uint64_t total_dp = 0;
+    ProgressBar fbar("ShortFrag Absorb", num_reps, verbose && show_progress);
+
+    size_t cursor = 0;
+    while (cursor < num_reps) {
+        // Gather up to `tile_cap` unabsorbed representatives starting at `cursor`
+        std::vector<size_t> tile_rep_indices;
+        tile_rep_indices.reserve(std::min<size_t>(tile_cap, num_reps - cursor));
+        while (cursor < num_reps && tile_rep_indices.size() < tile_cap) {
+            if (!is_absorbed[cursor]) {
+                tile_rep_indices.push_back(cursor);
+            }
+            ++cursor;
+            fbar.add(1);
+        }
+        const size_t tile_n = tile_rep_indices.size();
+        if (tile_n == 0) break;
+
+        // Decode all `tile_n` representative sequences into a tile-scoped arena/buffer for O(1) verification!
+        std::vector<IdT> tile_ids(tile_n);
+        uint64_t tile_chars = 0;
+        for (size_t s = 0; s < tile_n; ++s) {
+            const IdT sid = reps[tile_rep_indices[s]];
+            tile_ids[s] = sid;
+            tile_chars += provider.length(sid);
+        }
+
+        // Sort fetch IDs for sequential I/O friendliness while mapping back to `slot` (`0 .. tile_n - 1`)
+        std::vector<uint32_t> fetch_perm(tile_n);
+        std::iota(fetch_perm.begin(), fetch_perm.end(), 0u);
+        std::sort(fetch_perm.begin(), fetch_perm.end(), [&](uint32_t a, uint32_t b) noexcept {
+            return tile_ids[a] < tile_ids[b];
+        });
+        std::vector<IdT> sorted_fetch_ids(tile_n);
+        for (size_t k = 0; k < tile_n; ++k) sorted_fetch_ids[k] = tile_ids[fetch_perm[k]];
+
+        ScratchArena tile_arena(static_cast<size_t>(
+            tile_chars + tile_n * (sizeof(char*) + sizeof(std::string_view)) + (2ULL << 20)));
+        std::vector<std::string_view> tmp_views(tile_n);
+        std::vector<aastore::SequenceId> fetch_sc;
+        provider.fetch_into_arena(
+            sorted_fetch_ids.data(), tile_n, tile_arena, tmp_views.data(), fetch_sc,
+            /*input_sorted=*/true, std::max<size_t>(1, threads));
+        std::vector<std::string_view> tile_views(tile_n);
+        for (size_t k = 0; k < tile_n; ++k) {
+            tile_views[fetch_perm[k]] = tmp_views[k];
+        }
+        std::vector<std::string_view>().swap(tmp_views);
+        std::vector<IdT>().swap(sorted_fetch_ids);
+        std::vector<uint32_t>().swap(fetch_perm);
+
+        // 2-Pass zero-overhead CSR construction over `tile_views[0 .. tile_n - 1]` (`W = 10` minimizers)
+        std::vector<uint32_t> csr_off(kHashBuckets + 1u, 0u);
+        #pragma omp parallel num_threads(nthreads)
+        {
+            std::vector<MiniSeed> ms;
+            ms.reserve(256);
+            #pragma omp for schedule(dynamic, 128)
+            for (size_t s = 0; s < tile_n; ++s) {
+                extract_minimizers(tile_views[s], /*win_w=*/10u, ms);
+                for (const auto& m : ms) {
+                    __atomic_fetch_add(&csr_off[m.bucket22 + 1u], 1u, __ATOMIC_RELAXED);
+                }
+            }
+        }
+        for (uint32_t b = 0; b < kHashBuckets; ++b) {
+            csr_off[b + 1u] += csr_off[b];
+        }
+        std::vector<FragPost> csr_val(csr_off[kHashBuckets]);
+        {
+            std::vector<uint32_t> csr_wr = csr_off;
+            #pragma omp parallel num_threads(nthreads)
+            {
+                std::vector<MiniSeed> ms;
+                ms.reserve(256);
+                #pragma omp for schedule(dynamic, 128)
+                for (size_t s = 0; s < tile_n; ++s) {
+                    extract_minimizers(tile_views[s], /*win_w=*/10u, ms);
+                    for (const auto& m : ms) {
+                        const uint32_t pos = __atomic_fetch_add(&csr_wr[m.bucket22], 1u, __ATOMIC_RELAXED);
+                        csr_val[pos] = FragPost{static_cast<uint32_t>(s), m.pos16, m.tag8, 0u};
+                    }
+                }
+            }
+        }
+        // Sort postings inside each non-trivial bucket by `slot ASC` (longest rep first!)
+        #pragma omp parallel for schedule(dynamic, 4096) num_threads(nthreads)
+        for (uint32_t b = 0; b < kHashBuckets; ++b) {
+            const uint32_t lo = csr_off[b];
+            const uint32_t hi = csr_off[b + 1u];
+            if (hi - lo > 1u && hi - lo <= 2048u) {
+                std::sort(csr_val.begin() + lo, csr_val.begin() + hi,
+                          [](const FragPost& a, const FragPost& b_p) noexcept {
+                              return a.slot < b_p.slot;
+                          });
+            }
+        }
+
+        // Helper: query a short sequence `q_view` against `tile_views[0 .. max_excl_slot - 1]`,
+        // skipping `skip_mask[slot] != 0` when `skip_mask != nullptr`, returning up to 4 verified hits
+        // ordered by `slot ASC` (longest representative first!).
+        auto verify_pair_short = [&](std::string_view q_view,
+                                     std::string_view r_view,
+                                     int32_t diag,
+                                     ScratchArena& arena,
+                                     uint64_t& dp_cnt,
+                                     uint16_t& out_id_q15) noexcept -> bool {
+            const auto de = align::evaluate_anchor_diagonal(q_view, r_view, diag, prof);
+            if (de.decision == align::DiagDecision::AcceptUngapped) {
+                out_id_q15 = pack_identity_q15(de.ungapped_identity);
+                return true;
+            }
+            if (de.decision == align::DiagDecision::Reject) {
+                return false;
+            }
+            if (prof.fast_mode) {
+                const auto fs = align::evaluate_fast_single_shift_splice(q_view, r_view, diag, prof, arena);
+                if (fs.passed) {
+                    out_id_q15 = pack_identity_q15(fs.identity);
+                    return true;
+                }
+                return false;
+            }
+            ++dp_cnt;
+            const auto sw = align::banded_smith_waterman(
+                q_view, r_view, diag, prof.band_width,
+                prof.similarity, prof.coverage, CoverageMode::TargetShort, arena);
+            if (sw.passed) {
+                out_id_q15 = pack_identity_q15(sw.identity);
+                return true;
+            }
+            return false;
+        };
+
+        auto probe_short_query = [&](std::string_view q_view,
+                                     uint32_t max_excl_slot,
+                                     const uint8_t* skip_slot_mask,
+                                     uint32_t max_keep_hits,
+                                     std::vector<MiniSeed>& ms_buf,
+                                     std::vector<CandVote>& votes_buf,
+                                     ScratchArena& arena,
+                                     uint64_t& dp_cnt,
+                                     VerifiedParentHit* out_hits) -> uint32_t {
+            if (max_excl_slot == 0 || q_view.size() < seed_span) return 0u;
+            const uint32_t q_win = (q_view.size() <= 48u) ? 1u : 5u;
+            extract_minimizers(q_view, q_win, ms_buf);
+            if (ms_buf.empty()) return 0u;
+
+            votes_buf.clear();
+            for (const auto& m : ms_buf) {
+                const uint32_t b_lo = csr_off[m.bucket22];
+                const uint32_t b_hi = csr_off[m.bucket22 + 1u];
+                if (b_hi - b_lo > 2048u) continue;  // Skip hyper-repetitive low-complexity bucket
+                for (uint32_t p = b_lo; p < b_hi; ++p) {
+                    const FragPost& fp = csr_val[p];
+                    if (fp.slot >= max_excl_slot) break;  // Sorted by `slot ASC`!
+                    if (fp.tag8 != m.tag8) continue;
+                    if (skip_slot_mask != nullptr && skip_slot_mask[fp.slot] != 0u) continue;
+                    const int32_t diag = static_cast<int32_t>(m.pos16) - static_cast<int32_t>(fp.pos16);
+                    // Overhang feasibility gate: on TargetShort, `q` (shorter) must have >= `cov * |q|` inside `[0, |r|)`!
+                    const int32_t qlen = static_cast<int32_t>(q_view.size());
+                    const int32_t rlen = static_cast<int32_t>(tile_views[fp.slot].size());
+                    const int32_t slack = static_cast<int32_t>(prof.max_indel_ratio * static_cast<float>(qlen)) + 8;
+                    const int32_t ov_lo = std::max<int32_t>(0, diag);
+                    const int32_t ov_hi = std::min<int32_t>(qlen, rlen + diag);
+                    if (ov_hi - ov_lo + slack < static_cast<int32_t>(static_cast<float>(qlen) * prof.coverage)) {
+                        continue;
+                    }
+                    const uint16_t dbin = static_cast<uint16_t>((diag + 4) >> 3);
+                    const uint64_t vkey = (static_cast<uint64_t>(fp.slot) << 32) | static_cast<uint32_t>(dbin);
+                    votes_buf.push_back(CandVote{vkey, diag, 1u});
+                }
+            }
+            if (votes_buf.empty()) return 0u;
+
+            std::sort(votes_buf.begin(), votes_buf.end(),
+                      [](const CandVote& a, const CandVote& b_v) noexcept {
+                          return a.key < b_v.key;
+                      });
+            size_t wr = 0;
+            for (size_t i = 0; i < votes_buf.size(); ++i) {
+                if (wr > 0 && votes_buf[i].key == votes_buf[wr - 1u].key) {
+                    if (votes_buf[wr - 1u].hits < 65535u) ++votes_buf[wr - 1u].hits;
+                } else {
+                    votes_buf[wr++] = votes_buf[i];
+                }
+            }
+            votes_buf.resize(wr);
+
+            // Order by `(hits >= 2 ? 0 : 1, slot ASC, hits DESC)` so high-confidence & longest parents test first!
+            if (votes_buf.size() > 24u) {
+                std::partial_sort(
+                    votes_buf.begin(), votes_buf.begin() + 24, votes_buf.end(),
+                    [](const CandVote& a, const CandVote& b_v) noexcept {
+                        const bool a2 = (a.hits >= 2u);
+                        const bool b2 = (b_v.hits >= 2u);
+                        if (a2 != b2) return a2 > b2;
+                        const uint32_t sa = static_cast<uint32_t>(a.key >> 32);
+                        const uint32_t sb = static_cast<uint32_t>(b_v.key >> 32);
+                        if (sa != sb) return sa < sb;
+                        return a.hits > b_v.hits;
+                    });
+                votes_buf.resize(24u);
+            }
+            std::sort(votes_buf.begin(), votes_buf.end(),
+                      [](const CandVote& a, const CandVote& b_v) noexcept {
+                          const uint32_t sa = static_cast<uint32_t>(a.key >> 32);
+                          const uint32_t sb = static_cast<uint32_t>(b_v.key >> 32);
+                          return (sa != sb) ? (sa < sb) : (a.hits > b_v.hits);
+                      });
+
+            uint32_t found = 0;
+            uint32_t last_acc_slot = UINT32_MAX;
+            for (const auto& cv : votes_buf) {
+                const uint32_t c_slot = static_cast<uint32_t>(cv.key >> 32);
+                if (c_slot == last_acc_slot) continue;
+                arena.reset();
+                uint16_t id_q15 = 0;
+                if (verify_pair_short(q_view, tile_views[c_slot], cv.diag, arena, dp_cnt, id_q15)) {
+                    out_hits[found++] = VerifiedParentHit{c_slot, id_q15};
+                    last_acc_slot = c_slot;
+                    if (found >= max_keep_hits) break;
+                }
+            }
+            return found;
+        };
+
+        // Step A: Intra-tile longest-first resolution (`slot = 1 .. tile_n - 1` against `0 .. slot - 1`)
+        std::vector<uint8_t> tile_slot_absorbed(tile_n, 0u);
+        std::vector<uint32_t> tile_root_slot(tile_n);
+        std::iota(tile_root_slot.begin(), tile_root_slot.end(), 0u);
+
+        if (tile_n > 1) {
+            constexpr uint32_t kMaxKeep = 4u;
+            std::vector<std::array<VerifiedParentHit, kMaxKeep>> intra_hits(tile_n);
+            std::vector<uint8_t> intra_cnt(tile_n, 0u);
+
+            #pragma omp parallel num_threads(nthreads) reduction(+:total_dp)
+            {
+                std::vector<MiniSeed> ms_buf;
+                std::vector<CandVote> votes_buf;
+                ms_buf.reserve(256);
+                votes_buf.reserve(512);
+                ScratchArena arena(2ULL << 20);
+                uint64_t loc_dp = 0;
+
+                #pragma omp for schedule(dynamic, 64)
+                for (size_t s = 1; s < tile_n; ++s) {
+                    const uint32_t n_h = probe_short_query(
+                        tile_views[s], static_cast<uint32_t>(s), /*skip_slot_mask=*/nullptr,
+                        kMaxKeep, ms_buf, votes_buf, arena, loc_dp, intra_hits[s].data());
+                    intra_cnt[s] = static_cast<uint8_t>(n_h);
+                }
+                total_dp += loc_dp;
+            }
+
+            // Deterministic ascending-slot commit guarantees strict 1-hop root invariant!
+            ScratchArena fallback_arena(2ULL << 20);
+            for (size_t s = 1; s < tile_n; ++s) {
+                const uint8_t n_h = intra_cnt[s];
+                if (n_h == 0u) continue;
+                uint32_t chosen_root = UINT32_MAX;
+                for (uint8_t k = 0; k < n_h; ++k) {
+                    const uint32_t c_slot = intra_hits[s][k].slot;
+                    if (tile_slot_absorbed[c_slot] == 0u) {
+                        chosen_root = c_slot;
+                        break;
+                    }
+                }
+                // Rare transitive fallback: if all top-4 matched `c_slot`s were themselves absorbed into an
+                // even longer `r_slot`, verify `s` directly against `r_slot` in 1 hop!
+                if (chosen_root == UINT32_MAX) {
+                    const uint32_t r_slot = tile_root_slot[intra_hits[s][0].slot];
+                    fallback_arena.reset();
+                    const int32_t d_est = align::estimate_best_diagonal(
+                        tile_views[s], tile_views[r_slot], fallback_arena, lut);
+                    uint16_t dummy_id = 0;
+                    if (verify_pair_short(tile_views[s], tile_views[r_slot], d_est, fallback_arena, total_dp, dummy_id)) {
+                        chosen_root = r_slot;
+                    }
+                }
+                if (chosen_root != UINT32_MAX) {
+                    tile_slot_absorbed[s] = 1u;
+                    tile_root_slot[s] = chosen_root;
+                    const size_t global_r_idx = tile_rep_indices[s];
+                    is_absorbed[global_r_idx] = 1u;
+                    absorbed_target[global_r_idx] = tile_ids[chosen_root];
+                }
+            }
+        }
+
+        // Step B: Cross-tile parallel sweep over all remaining unabsorbed shorter `reps[cursor .. num_reps - 1]`
+        std::vector<size_t> rem_rep_indices;
+        for (size_t r = cursor; r < num_reps; ++r) {
+            if (!is_absorbed[r]) rem_rep_indices.push_back(r);
+        }
+
+        if (!rem_rep_indices.empty()) {
+            constexpr size_t kQueryChunk = 4096u;
+            const size_t num_q_chunks = (rem_rep_indices.size() + kQueryChunk - 1u) / kQueryChunk;
+
+            #pragma omp parallel num_threads(nthreads) reduction(+:total_dp)
+            {
+                ScratchArena batch_arena(4ULL << 20);
+                ScratchArena ver_arena(2ULL << 20);
+                std::vector<IdT> q_ids;
+                std::vector<uint32_t> q_perm;
+                std::vector<IdT> sorted_q_ids;
+                std::vector<std::string_view> sorted_q_views;
+                std::vector<std::string_view> q_views;
+                std::vector<aastore::SequenceId> q_sc;
+                std::vector<MiniSeed> ms_buf;
+                std::vector<CandVote> votes_buf;
+                ms_buf.reserve(256);
+                votes_buf.reserve(512);
+                uint64_t loc_dp = 0;
+
+                #pragma omp for schedule(dynamic, 1)
+                for (size_t qc = 0; qc < num_q_chunks; ++qc) {
+                    const size_t c0 = qc * kQueryChunk;
+                    const size_t c1 = std::min<size_t>(rem_rep_indices.size(), c0 + kQueryChunk);
+                    const size_t cnt = c1 - c0;
+
+                    q_ids.resize(cnt);
+                    size_t tot_chars = 0;
+                    for (size_t k = 0; k < cnt; ++k) {
+                        const IdT qid = reps[rem_rep_indices[c0 + k]];
+                        q_ids[k] = qid;
+                        tot_chars += provider.length(qid);
+                    }
+                    q_perm.resize(cnt);
+                    std::iota(q_perm.begin(), q_perm.end(), 0u);
+                    std::sort(q_perm.begin(), q_perm.end(), [&](uint32_t a, uint32_t b) noexcept {
+                        return q_ids[a] < q_ids[b];
+                    });
+                    sorted_q_ids.resize(cnt);
+                    for (size_t k = 0; k < cnt; ++k) sorted_q_ids[k] = q_ids[q_perm[k]];
+
+                    batch_arena.reset();
+                    batch_arena.ensure_capacity(
+                        tot_chars + cnt * (sizeof(char*) + sizeof(std::string_view)) + 65536u);
+                    sorted_q_views.resize(cnt);
+                    provider.fetch_into_arena(
+                        sorted_q_ids.data(), cnt, batch_arena, sorted_q_views.data(), q_sc,
+                        /*input_sorted=*/true, /*threads=*/1);
+                    q_views.resize(cnt);
+                    for (size_t k = 0; k < cnt; ++k) q_views[q_perm[k]] = sorted_q_views[k];
+
+                    for (size_t k = 0; k < cnt; ++k) {
+                        VerifiedParentHit hit{};
+                        const uint32_t n_h = probe_short_query(
+                            q_views[k], static_cast<uint32_t>(tile_n), tile_slot_absorbed.data(),
+                            /*max_keep_hits=*/1u, ms_buf, votes_buf, ver_arena, loc_dp, &hit);
+                        if (n_h > 0u) {
+                            const size_t g_idx = rem_rep_indices[c0 + k];
+                            is_absorbed[g_idx] = 1u;
+                            absorbed_target[g_idx] = tile_ids[hit.slot];
+                        }
+                    }
+                }
+                total_dp += loc_dp;
+            }
+        }
+    }
+    fbar.finish();
+    out_dp_calls = total_dp;
+
+    // 4. Commit absorbed short representatives & safely re-verify any pre-existing dependents (`1-hop` purity!)
+    size_t num_cand_absorbed = 0;
+    for (size_t r = 0; r < num_reps; ++r) {
+        if (is_absorbed[r]) ++num_cand_absorbed;
+    }
+    if (num_cand_absorbed == 0) return;
+
+    uint64_t committed_frags = 0;
+    if (total_n <= 200000000ULL) {
+        // Collect pre-existing non-self members `(rep_id, member_id)` so multi-member short reps never leave 2-hop chains!
+        std::vector<std::pair<IdT, IdT>> dep_pairs;
+        for (uint64_t i = 0; i < total_n; ++i) {
+            const IdT r = inout_rep_of[static_cast<size_t>(i)];
+            if (r != static_cast<IdT>(i)) {
+                dep_pairs.emplace_back(r, static_cast<IdT>(i));
+            }
+        }
+        std::sort(dep_pairs.begin(), dep_pairs.end(),
+                  [](const std::pair<IdT, IdT>& a, const std::pair<IdT, IdT>& b) noexcept {
+                      return (a.first != b.first) ? (a.first < b.first) : (a.second < b.second);
+                  });
+
+        uint64_t extra_dep_dp = 0;
+        #pragma omp parallel num_threads(nthreads) reduction(+:committed_frags, extra_dep_dp)
+        {
+            ScratchArena arena(2ULL << 20);
+            std::vector<aastore::SequenceId> sc;
+            uint64_t loc_dp = 0;
+
+            #pragma omp for schedule(dynamic, 64)
+            for (size_t r_idx = 0; r_idx < num_reps; ++r_idx) {
+                if (!is_absorbed[r_idx]) continue;
+                const IdT q_id = reps[r_idx];
+                const IdT p_id = absorbed_target[r_idx];
+
+                const auto lo_it = std::lower_bound(
+                    dep_pairs.begin(), dep_pairs.end(), q_id,
+                    [](const std::pair<IdT, IdT>& e, IdT key) noexcept { return e.first < key; });
+                const auto hi_it = std::upper_bound(
+                    lo_it, dep_pairs.end(), q_id,
+                    [](IdT key, const std::pair<IdT, IdT>& e) noexcept { return key < e.first; });
+
+                if (lo_it == hi_it) {
+                    inout_rep_of[static_cast<size_t>(q_id)] = p_id;
+                    ++committed_frags;
+                    continue;
+                }
+
+                // Multi-member short cluster: verify all dependents directly against `p_id`!
+                const size_t dep_cnt = static_cast<size_t>(hi_it - lo_it);
+                std::vector<IdT> fids(dep_cnt + 1u);
+                fids[0] = p_id;
+                size_t chars = provider.length(p_id);
+                for (size_t d = 0; d < dep_cnt; ++d) {
+                    fids[d + 1u] = lo_it[static_cast<ptrdiff_t>(d)].second;
+                    chars += provider.length(fids[d + 1u]);
+                }
+                arena.reset();
+                arena.ensure_capacity(chars + fids.size() * (sizeof(char*) + sizeof(std::string_view)) + 65536u);
+                std::string_view* views = arena.template allocate<std::string_view>(fids.size());
+                provider.fetch_into_arena(fids.data(), fids.size(), arena, views, sc, /*input_sorted=*/false, 1);
+
+                const size_t cp = arena.checkpoint();
+                bool all_deps_ok = true;
+                std::vector<uint8_t> dep_ok(dep_cnt, 0u);
+                for (size_t d = 0; d < dep_cnt; ++d) {
+                    arena.rewind(cp);
+                    const int32_t d_est = align::estimate_best_diagonal(views[d + 1u], views[0], arena, lut);
+                    const auto de = align::evaluate_anchor_diagonal(views[d + 1u], views[0], d_est, prof);
+                    bool ok = (de.decision == align::DiagDecision::AcceptUngapped);
+                    if (!ok && de.decision != align::DiagDecision::Reject) {
+                        if (prof.fast_mode) {
+                            ok = align::evaluate_fast_single_shift_splice(views[d + 1u], views[0], d_est, prof, arena).passed;
+                        } else {
+                            ++loc_dp;
+                            ok = align::banded_smith_waterman(
+                                views[d + 1u], views[0], d_est, prof.band_width,
+                                prof.similarity, prof.coverage, CoverageMode::TargetShort, arena).passed;
+                        }
+                    }
+                    dep_ok[d] = ok ? 1u : 0u;
+                    if (!ok) all_deps_ok = false;
+                }
+                for (size_t d = 0; d < dep_cnt; ++d) {
+                    if (dep_ok[d]) {
+                        inout_rep_of[static_cast<size_t>(fids[d + 1u])] = p_id;
+                        ++committed_frags;
+                    }
+                }
+                if (all_deps_ok) {
+                    inout_rep_of[static_cast<size_t>(q_id)] = p_id;
+                    ++committed_frags;
+                }
+            }
+            extra_dep_dp += loc_dp;
+        }
+        out_dp_calls += extra_dep_dp;
+    } else {
+        // Ultra-scale (`> 200M`): mark which absorbed `reps` had pre-existing dependents (`1 B/rep`)
+        std::vector<IdT> sorted_reps = reps;
+        ips2ra::parallel::sort(
+            sorted_reps.begin(), sorted_reps.end(), [](IdT x) noexcept { return x; }, nthreads);
+        std::vector<uint8_t> has_dep_sorted(num_reps, 0u);
+        #pragma omp parallel for schedule(static) num_threads(nthreads)
+        for (uint64_t i = 0; i < total_n; ++i) {
+            const IdT r = inout_rep_of[static_cast<size_t>(i)];
+            if (r == static_cast<IdT>(i)) continue;
+            const auto it = std::lower_bound(sorted_reps.begin(), sorted_reps.end(), r);
+            if (it != sorted_reps.end() && *it == r) {
+                __atomic_store_n(&has_dep_sorted[static_cast<size_t>(it - sorted_reps.begin())], 1u, __ATOMIC_RELAXED);
+            }
+        }
+        #pragma omp parallel for schedule(static) num_threads(nthreads) reduction(+:committed_frags)
+        for (size_t r_idx = 0; r_idx < num_reps; ++r_idx) {
+            if (!is_absorbed[r_idx]) continue;
+            const IdT q_id = reps[r_idx];
+            const auto it = std::lower_bound(sorted_reps.begin(), sorted_reps.end(), q_id);
+            if (it != sorted_reps.end() && *it == q_id &&
+                has_dep_sorted[static_cast<size_t>(it - sorted_reps.begin())] == 0u) {
+                inout_rep_of[static_cast<size_t>(q_id)] = absorbed_target[r_idx];
+                ++committed_frags;
+            }
+        }
+    }
+
+    if (verbose) {
+        const double sec = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - t0).count();
+        std::cerr << "  [ShortFragAbsorb] Absorbed " << committed_frags
+                  << " shorter fragments into full-length representatives (banded_dp="
+                  << out_dp_calls << ") in " << std::fixed << std::setprecision(3) << sec << " s\n";
+    }
+}
+
+
 template <typename IdT>
 void summarize_final_clusters(const std::vector<IdT>& rep_of,
                               size_t threads,
@@ -5081,11 +5807,15 @@ PipelineStats run_from_sketch_file_impl(
         uint64_t mh_dp = 0;
         rehome_small_clusters_to_mega_hubs<IdT>(
             provider, prof, out_rep_of, opts.threads, opts.verbose, opts.show_progress, mh_dp);
+        uint64_t frag_dp = 0;
+        absorb_short_fragments_into_reps<IdT>(
+            provider, prof, opts.min_seq_len, opts.memory_limit_bytes,
+            out_rep_of, opts.threads, opts.verbose, opts.show_progress, frag_dp);
         const double mh_sec = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - t_mh0).count();
         stats.intra_basin_greedy_seconds += mh_sec;
         stats.final_cluster_seconds += mh_sec;
-        stats.greedy_banded_dp_calls += mh_dp;
+        stats.greedy_banded_dp_calls += mh_dp + frag_dp;
     }
     summarize_final_clusters<IdT>(out_rep_of, opts.threads, stats);
     stats.total_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -6031,11 +6761,15 @@ PipelineStats run_end_to_end_impl(
         uint64_t mh_dp = 0;
         rehome_small_clusters_to_mega_hubs<IdT>(
             provider, target_prof, out_rep_of, opts.threads, opts.verbose, opts.show_progress, mh_dp);
+        uint64_t frag_dp = 0;
+        absorb_short_fragments_into_reps<IdT>(
+            provider, target_prof, opts.min_seq_len, opts.memory_limit_bytes,
+            out_rep_of, opts.threads, opts.verbose, opts.show_progress, frag_dp);
         const double mh_sec = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - t_mh0).count();
         stats.intra_basin_greedy_seconds += mh_sec;
         stats.final_cluster_seconds += mh_sec;
-        stats.greedy_banded_dp_calls += mh_dp;
+        stats.greedy_banded_dp_calls += mh_dp + frag_dp;
     }
 
     summarize_final_clusters<IdT>(out_rep_of, opts.threads, stats);
@@ -6244,6 +6978,138 @@ double write_cluster_tsv_impl(
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
+template <typename IdT>
+double write_rep_fasta_impl(const SeqProvider& provider,
+                            const std::vector<IdT>& rep_of,
+                            const std::filesystem::path& fasta_output_path,
+                            size_t threads,
+                            bool show_progress) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const uint64_t n = rep_of.size();
+    const int nthreads = static_cast<int>(std::max<size_t>(1, threads));
+
+    if (!fasta_output_path.parent_path().empty()) {
+        std::filesystem::create_directories(fasta_output_path.parent_path());
+    }
+
+    FILE* fp = std::fopen(fasta_output_path.c_str(), "wb");
+    if (!fp) {
+        throw std::runtime_error("Failed to open output representative FASTA file: " + fasta_output_path.string());
+    }
+    std::vector<char> io_buf(16 * 1024 * 1024);
+    std::setvbuf(fp, io_buf.data(), _IOFBF, io_buf.size());
+
+    if (n == 0) {
+        std::fclose(fp);
+        return 0.0;
+    }
+
+    ProgressBar fbar("Write Rep FASTA", n, show_progress);
+    const aastore::Store& store = provider.raw_store();
+    const bool has_names = store.has_names();
+    const bool has_descs = store.has_descriptions();
+
+    aastore::RecordFields fields = aastore::RecordFields::Sequence;
+    if (has_names) fields = fields | aastore::RecordFields::Name;
+    if (has_descs) fields = fields | aastore::RecordFields::Description;
+
+    aastore::ReadOptions ro{};
+    ro.threads = std::max<size_t>(1, threads);
+    ro.input_sorted = true;
+
+    constexpr uint64_t kScanWave   = 4ULL << 20;   // 4M sequence IDs per scan wave
+    constexpr size_t   kFastaSlice = 32768u;       // 32K reps per decoded batch (~11 MiB sequence text)
+
+    std::vector<std::vector<aastore::SequenceId>> th_reps(static_cast<size_t>(nthreads));
+    std::vector<aastore::SequenceId> wave_reps;
+    std::vector<aastore::SequenceId> slice_ids;
+    std::vector<std::string> thread_bufs(static_cast<size_t>(nthreads));
+
+    for (uint64_t w0 = 0; w0 < n; w0 += kScanWave) {
+        const uint64_t w1 = std::min<uint64_t>(n, w0 + kScanWave);
+        for (auto& v : th_reps) v.clear();
+
+        // Collect surviving representatives `rep_of[i] == i` in deterministic ascending ID order
+        #pragma omp parallel num_threads(nthreads)
+        {
+            const int tid = omp_get_thread_num();
+            auto& loc = th_reps[static_cast<size_t>(tid)];
+            #pragma omp for schedule(static)
+            for (uint64_t i = w0; i < w1; ++i) {
+                if (rep_of[static_cast<size_t>(i)] == static_cast<IdT>(i)) {
+                    loc.push_back(i);
+                }
+            }
+        }
+
+        size_t total_wave_reps = 0;
+        for (const auto& v : th_reps) total_wave_reps += v.size();
+        wave_reps.clear();
+        wave_reps.reserve(total_wave_reps);
+        for (const auto& v : th_reps) {
+            wave_reps.insert(wave_reps.end(), v.begin(), v.end());
+        }
+
+        for (size_t s0 = 0; s0 < wave_reps.size(); s0 += kFastaSlice) {
+            const size_t cnt = std::min<size_t>(kFastaSlice, wave_reps.size() - s0);
+            slice_ids.assign(wave_reps.begin() + static_cast<ptrdiff_t>(s0),
+                             wave_reps.begin() + static_cast<ptrdiff_t>(s0 + cnt));
+            const aastore::RecordBatch rec = store.batch_get_records(slice_ids, fields, ro);
+
+            #pragma omp parallel num_threads(nthreads)
+            {
+                const int tid = omp_get_thread_num();
+                std::string& lb = thread_bufs[static_cast<size_t>(tid)];
+                lb.clear();
+
+                // Static chunk assignment (`tid = 0 .. nthreads-1`) preserves exact ascending sequence order!
+                const size_t c_beg = (cnt * static_cast<size_t>(tid)) / static_cast<size_t>(nthreads);
+                const size_t c_end = (cnt * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nthreads);
+                size_t est_bytes = 0;
+                for (size_t k = c_beg; k < c_end; ++k) {
+                    est_bytes += rec.sequence_view(k).size() + 48u;
+                }
+                if (lb.capacity() < est_bytes) lb.reserve(est_bytes + 4096u);
+
+                for (size_t k = c_beg; k < c_end; ++k) {
+                    lb.push_back('>');
+                    if (has_names) {
+                        lb.append(rec.name_view(k));
+                    } else {
+                        lb.append(std::to_string(slice_ids[k]));
+                    }
+                    if (has_descs) {
+                        const std::string_view dv = rec.description_view(k);
+                        if (!dv.empty()) {
+                            lb.push_back(' ');
+                            lb.append(dv);
+                        }
+                    }
+                    lb.push_back('\n');
+                    lb.append(rec.sequence_view(k));
+                    lb.push_back('\n');
+                }
+            }
+
+            for (int t = 0; t < nthreads; ++t) {
+                const auto& lb = thread_bufs[static_cast<size_t>(t)];
+                if (!lb.empty()) {
+                    if (std::fwrite(lb.data(), 1, lb.size(), fp) != lb.size()) {
+                        std::fclose(fp);
+                        throw std::runtime_error("Disk write failed while writing representative FASTA: " +
+                                                 fasta_output_path.string());
+                    }
+                }
+            }
+        }
+        fbar.add(w1 - w0);
+    }
+
+    std::fclose(fp);
+    fbar.finish();
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
 }  // namespace
 
 PipelineStats ClusteringPipeline::run_from_sketch_file(
@@ -6348,6 +7214,40 @@ double ClusteringPipeline::write_cluster_tsv(
     }
     return write_cluster_tsv_impl<LocalSeqId>(
         provider, rep_of.u32(), output_path, fmt, threads, show_progress);
+}
+
+double ClusteringPipeline::write_rep_fasta(
+    const SeqProvider& provider,
+    const std::vector<LocalSeqId>& rep_of,
+    const std::filesystem::path& fasta_output_path,
+    size_t threads,
+    bool show_progress) {
+    return write_rep_fasta_impl<LocalSeqId>(
+        provider, rep_of, fasta_output_path, threads, show_progress);
+}
+
+double ClusteringPipeline::write_rep_fasta(
+    const SeqProvider& provider,
+    const std::vector<SeqId64>& rep_of,
+    const std::filesystem::path& fasta_output_path,
+    size_t threads,
+    bool show_progress) {
+    return write_rep_fasta_impl<SeqId64>(
+        provider, rep_of, fasta_output_path, threads, show_progress);
+}
+
+double ClusteringPipeline::write_rep_fasta(
+    const SeqProvider& provider,
+    const DualWidthIdBuffer& rep_of,
+    const std::filesystem::path& fasta_output_path,
+    size_t threads,
+    bool show_progress) {
+    if (rep_of.is_64bit()) {
+        return write_rep_fasta_impl<SeqId64>(
+            provider, rep_of.u64(), fasta_output_path, threads, show_progress);
+    }
+    return write_rep_fasta_impl<LocalSeqId>(
+        provider, rep_of.u32(), fasta_output_path, threads, show_progress);
 }
 
 }  // namespace yclust

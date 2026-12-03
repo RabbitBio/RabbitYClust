@@ -29,13 +29,15 @@ int main(int argc, char* argv[]) {
     size_t makedb_threads = hw_threads;
     bool makedb_overwrite = false;
     bool makedb_no_desc = true;
+    bool makedb_keep_desc = false;
 
-    auto* sub_makedb = app.add_subcommand("makedb", "Build compact 5-bit RabbitAAStore database from FASTA");
-    sub_makedb->add_option("-i,--input", makedb_in, "Input uncompressed FASTA file")->required();
+    auto* sub_makedb = app.add_subcommand("makedb", "Build compact 5-bit RabbitAAStore database from FASTA or FASTA.gz");
+    sub_makedb->add_option("-i,--input", makedb_in, "Input FASTA or gzip-compressed FASTA.gz file")->required();
     sub_makedb->add_option("-o,--output", makedb_out, "Output .aastore directory path")->required();
     sub_makedb->add_option("-t,--threads", makedb_threads, "Number of threads");
     sub_makedb->add_flag("--overwrite", makedb_overwrite, "Overwrite existing database directory");
     sub_makedb->add_flag("--no-descriptions", makedb_no_desc, "Omit FASTA header descriptions (default: true)");
+    sub_makedb->add_flag("--keep-descriptions", makedb_keep_desc, "Store FASTA header descriptions for --rep-fasta");
 
     // ---- Subcommand: info (Inspect .aastore DB & compiled SIMD/Profile capabilities) ----
     std::string info_db;
@@ -45,7 +47,7 @@ int main(int argc, char* argv[]) {
 
     auto* sub_info = app.add_subcommand("info", "Inspect hardware SIMD capabilities, profile, and .aastore database");
     sub_info->add_option("-d,--db", info_db, "Optional .aastore database path to inspect");
-    sub_info->add_option("-s,--similarity", info_sim, "Target sequence similarity in [0.50, 0.99]");
+    sub_info->add_option("-s,--similarity", info_sim, "Target sequence similarity in [0.50, 1.00]");
     sub_info->add_option("-c,--coverage", info_cov, "Target alignment coverage in [0.10, 1.00]");
     sub_info->add_option("--cov-mode", info_cov_mode, "Coverage mode: 0=bidirectional, 1=short, 2=rep")
         ->check(CLI::IsMember({0, 1, 2}));
@@ -66,7 +68,7 @@ int main(int argc, char* argv[]) {
     auto* sub_sketch = app.add_subcommand("sketch", "Generate columnar KHF MinHash sketches with anchor positions");
     sub_sketch->add_option("-i,--input,-d,--db", sketch_db, "Input .aastore database directory")->required();
     sub_sketch->add_option("-o,--output", sketch_out, "Output .sketch file path")->required();
-    sub_sketch->add_option("-s,--similarity", sketch_sim, "Target similarity in [0.50, 0.99] (default 0.90)");
+    sub_sketch->add_option("-s,--similarity", sketch_sim, "Target similarity in [0.50, 1.00] (default 0.90)");
     sub_sketch->add_option("-c,--coverage", sketch_cov, "Target coverage in [0.10, 1.00] (default 0.80)");
     sub_sketch->add_option("--cov-mode", sketch_cov_mode, "Coverage mode: 0=bidirectional, 1=short, 2=rep")
         ->check(CLI::IsMember({0, 1, 2}));
@@ -81,6 +83,7 @@ int main(int argc, char* argv[]) {
     std::string cl_db;
     std::string cl_sketch;
     std::string cl_out;
+    std::string cl_rep_fasta;
     float cl_sim = 0.90f;
     float cl_cov = 0.80f;
     int cl_cov_mode = 0;
@@ -100,8 +103,9 @@ int main(int argc, char* argv[]) {
     auto* sub_cluster = app.add_subcommand("cluster", "Run percolation-controlled streaming LSH clustering");
     sub_cluster->add_option("-i,--input,-d,--db", cl_db, "Input .aastore database directory")->required();
     sub_cluster->add_option("-S,--sketch", cl_sketch, "Input .sketch file path")->required();
-    sub_cluster->add_option("-o,--output", cl_out, "Output cluster TSV path")->required();
-    sub_cluster->add_option("-s,--similarity", cl_sim, "Target similarity in [0.50, 0.99] (default 0.90)");
+    sub_cluster->add_option("-o,--output", cl_out, "Output cluster TSV path (optional if --rep-fasta is set)");
+    sub_cluster->add_option("--rep-fasta", cl_rep_fasta, "Optional output FASTA path for non-redundant representative sequences");
+    sub_cluster->add_option("-s,--similarity", cl_sim, "Target similarity in [0.50, 1.00] (default 0.90)");
     sub_cluster->add_option("--cov", cl_cov, "Target alignment coverage in [0.10, 1.00] (default 0.80)");
     sub_cluster->add_option("--cov-mode", cl_cov_mode, "Coverage mode: 0=bidirectional, 1=short, 2=rep")
         ->check(CLI::IsMember({0, 1, 2}));
@@ -121,9 +125,10 @@ int main(int argc, char* argv[]) {
     sub_cluster->add_flag("--gpu", cl_use_gpu, "Use CUDA Multi-GPU batch Smith-Waterman edge validation");
     sub_cluster->add_flag("--no-progress", cl_no_progress, "Disable runtime progress bars");
 
-    // ---- Subcommand: easy-cluster (One-shot FASTA or .aastore -> cluster TSV) ----
+    // ---- Subcommand: easy-cluster (One-shot FASTA or .aastore -> cluster TSV / rep FASTA) ----
     std::string ez_in;
     std::string ez_out;
+    std::string ez_rep_fasta;
     std::string ez_tmp_dir;
     std::string ez_blacklist;
     float ez_sim = 0.90f;
@@ -144,6 +149,7 @@ int main(int argc, char* argv[]) {
     bool ez_consolidate_reps = false;
     bool ez_mmseqs_fmt = false;
     bool ez_keep_db = false;
+    bool ez_keep_desc = false;
     bool ez_fast = false;
     bool ez_use_gpu = false;
     bool ez_no_progress = false;
@@ -156,11 +162,12 @@ int main(int argc, char* argv[]) {
     bool ez_force_64bit = false;
     bool ez_stream_sketch_rows = false;
 
-    auto* sub_easy = app.add_subcommand("easy-cluster", "End-to-end FASTA/.aastore -> sketch -> cluster pipeline");
-    sub_easy->add_option("-i,--input", ez_in, "Input FASTA file OR prebuilt .aastore directory")->required();
-    sub_easy->add_option("-o,--output", ez_out, "Output cluster TSV path")->required();
+    auto* sub_easy = app.add_subcommand("easy-cluster", "End-to-end FASTA/FASTA.gz/.aastore -> sketch -> cluster/dedup pipeline");
+    sub_easy->add_option("-i,--input", ez_in, "Input FASTA / FASTA.gz file OR prebuilt .aastore directory")->required();
+    sub_easy->add_option("-o,--output", ez_out, "Output cluster TSV path (optional if --rep-fasta is set)");
+    sub_easy->add_option("--rep-fasta", ez_rep_fasta, "Optional output FASTA path for non-redundant representative sequences");
     sub_easy->add_option("--tmp-dir", ez_tmp_dir, "Temporary directory if building .aastore from FASTA");
-    sub_easy->add_option("-s,--similarity", ez_sim, "Target similarity in [0.50, 0.99] (default 0.90)");
+    sub_easy->add_option("-s,--similarity", ez_sim, "Target similarity in [0.50, 1.00] (default 0.90)");
     sub_easy->add_option("--cov", ez_cov, "Target alignment coverage in [0.10, 1.00] (default 0.80)");
     sub_easy->add_option("--cov-mode", ez_cov_mode, "Coverage mode: 0=bidirectional, 1=short, 2=rep")
         ->check(CLI::IsMember({0, 1, 2}));
@@ -183,6 +190,7 @@ int main(int argc, char* argv[]) {
     sub_easy->add_flag("--consolidate-reps", ez_consolidate_reps, "Run exhaustive sliding-window representative consolidation (for small dereplicated sparse sets)");
     sub_easy->add_flag("--mmseqs-tsv", ez_mmseqs_fmt, "Output `<rep>\\t<member>` order instead of `<member>\\t<rep>`");
     sub_easy->add_flag("--keep-db", ez_keep_db, "Keep generated .aastore directory when input is FASTA");
+    sub_easy->add_flag("--keep-descriptions", ez_keep_desc, "Preserve FASTA header descriptions when writing --rep-fasta");
     sub_easy->add_flag("--fast", ez_fast, "Fast linear O(L) ungapped + 1-shift splice mode for s >= 0.85 (skips banded SW DP)");
     sub_easy->add_flag("--gpu", ez_use_gpu, "Use CUDA Multi-GPU batch Smith-Waterman edge validation");
     sub_easy->add_flag("--no-progress", ez_no_progress, "Disable runtime progress bars");
@@ -203,9 +211,9 @@ int main(int argc, char* argv[]) {
         opts.threads = makedb_threads;
         opts.overwrite = makedb_overwrite;
         opts.write_names = true;
-        opts.write_descriptions = !makedb_no_desc;
+        opts.write_descriptions = makedb_keep_desc || !makedb_no_desc;
 
-        const auto stats = aastore::build_fasta(makedb_in, makedb_out, opts);
+        const auto stats = yclust::build_aastore_from_fasta(makedb_in, makedb_out, opts);
         const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
         std::cerr << "[makedb] Built RabbitAAStore database: " << makedb_out << "\n"
@@ -298,6 +306,10 @@ int main(int argc, char* argv[]) {
 
     if (*sub_cluster) {
         namespace fs = std::filesystem;
+        if (cl_out.empty() && cl_rep_fasta.empty()) {
+            std::cerr << "Error: Specify at least one of -o/--output or --rep-fasta\n";
+            return 1;
+        }
         const auto mode = yclust::parse_coverage_mode(cl_cov_mode);
         const auto cl_mode = yclust::parse_cluster_mode(cl_cluster_mode);
         yclust::SeqProviderOptions sp_opts{};
@@ -332,8 +344,15 @@ int main(int argc, char* argv[]) {
 
         yclust::DualWidthIdBuffer rep_of;
         auto stats = yclust::ClusteringPipeline::run_from_sketch_file(provider, cl_sketch, popts, rep_of);
-        stats.output_seconds = yclust::ClusteringPipeline::write_cluster_tsv(
-            provider, rep_of, cl_out, popts.output_format, cl_threads, popts.show_progress);
+        stats.output_seconds = 0.0;
+        if (!cl_out.empty()) {
+            stats.output_seconds += yclust::ClusteringPipeline::write_cluster_tsv(
+                provider, rep_of, cl_out, popts.output_format, cl_threads, popts.show_progress);
+        }
+        if (!cl_rep_fasta.empty()) {
+            stats.output_seconds += yclust::ClusteringPipeline::write_rep_fasta(
+                provider, rep_of, cl_rep_fasta, cl_threads, popts.show_progress);
+        }
 
         std::cerr << "================ RabbitYClust v2 Summary ================\n"
                   << "Total Sequences      : " << stats.total_sequences
@@ -358,6 +377,10 @@ int main(int argc, char* argv[]) {
 
     if (*sub_easy) {
         namespace fs = std::filesystem;
+        if (ez_out.empty() && ez_rep_fasta.empty()) {
+            std::cerr << "Error: Specify at least one of -o/--output or --rep-fasta\n";
+            return 1;
+        }
         const auto mode = yclust::parse_coverage_mode(ez_cov_mode);
         const auto cl_mode = yclust::parse_cluster_mode(ez_cluster_mode);
         const auto t_wall0 = std::chrono::steady_clock::now();
@@ -366,16 +389,17 @@ int main(int argc, char* argv[]) {
         bool created_temp_db = false;
 
         if (!input_is_db) {
-            const fs::path base_tmp = ez_tmp_dir.empty() ? fs::path(ez_out).parent_path() : fs::path(ez_tmp_dir);
+            const fs::path ref_out = !ez_out.empty() ? fs::path(ez_out) : fs::path(ez_rep_fasta);
+            const fs::path base_tmp = ez_tmp_dir.empty() ? ref_out.parent_path() : fs::path(ez_tmp_dir);
             db_path = (base_tmp.empty() ? fs::current_path() : base_tmp) /
-                      (fs::path(ez_out).filename().string() + ".tmp.aastore");
+                      (ref_out.filename().string() + ".tmp.aastore");
             aastore::BuildOptions bopts{};
             bopts.threads = ez_threads;
             bopts.overwrite = true;
             bopts.write_names = true;
-            bopts.write_descriptions = false;
+            bopts.write_descriptions = ez_keep_desc;
             const auto t_db0 = std::chrono::steady_clock::now();
-            const auto bstats = aastore::build_fasta(ez_in, db_path, bopts);
+            const auto bstats = yclust::build_aastore_from_fasta(ez_in, db_path, bopts);
             const double db_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_db0).count();
             std::cerr << "[easy-cluster] Built 5-bit AAStore (" << bstats.sequences << " seqs, "
                       << std::fixed << std::setprecision(1) << (bstats.packed_bytes / (1024.0 * 1024.0))
@@ -429,8 +453,15 @@ int main(int argc, char* argv[]) {
 
         yclust::DualWidthIdBuffer rep_of;
         auto stats = yclust::ClusteringPipeline::run_end_to_end(provider, popts, rep_of);
-        stats.output_seconds = yclust::ClusteringPipeline::write_cluster_tsv(
-            provider, rep_of, ez_out, popts.output_format, ez_threads, popts.show_progress);
+        stats.output_seconds = 0.0;
+        if (!ez_out.empty()) {
+            stats.output_seconds += yclust::ClusteringPipeline::write_cluster_tsv(
+                provider, rep_of, ez_out, popts.output_format, ez_threads, popts.show_progress);
+        }
+        if (!ez_rep_fasta.empty()) {
+            stats.output_seconds += yclust::ClusteringPipeline::write_rep_fasta(
+                provider, rep_of, ez_rep_fasta, ez_threads, popts.show_progress);
+        }
 
         if (created_temp_db && !ez_keep_db) {
             fs::remove_all(db_path);
