@@ -161,17 +161,25 @@ When clustering billions of sequences on bounded-RAM nodes, point `--tmp-dir` to
 
 ### 5. Distributed Multi-Node & Supercomputer MPI Clustering (`1B–100B+`)
 
-When built with `-DYCLUST_ENABLE_MPI=ON`, `yclust` automatically activates the 2D-Grid Member-Stationary distributed engine whenever launched with `mpirun` / `srun` (`world_size > 1`). Note: pass `--bind-to none` (OpenMPI) or `--cpu-bind=none` / socket binding (Slurm `srun`) so each rank's `-t` OpenMP threads span its assigned CPU cores cleanly:
+When built with `-DYCLUST_ENABLE_MPI=ON`, `yclust` runs as an `MPI + OpenMP` hybrid engine supporting up to **`4,194,303` MPI ranks** (`22-bit` shard header × `42-bit` `4.40T` local sequences/rank). For multi-socket / multi-NUMA supercomputer nodes, spawn **1 MPI rank per NUMA domain** and set `-t` to the core count of each NUMA domain (note: `-t` defaults to `1` when omitted to prevent silent thread oversubscription):
 
 ```bash
-# Direct parallel byte-range FASTA ingestion across MPI ranks (0 temporary files on Lustre/GPFS!)
-mpirun --bind-to none -np 64 ./build_mpi/yclust easy-cluster \
+# Slurm (srun): e.g. 4 NUMA domains/node x 32 OpenMP threads/NUMA across N nodes (0 temp files on Lustre/GPFS!)
+srun --nodes=N --ntasks-per-node=4 --cpus-per-task=32 --cpu-bind=ldoms \
+  ./build_mpi/yclust easy-cluster \
   -i metaclust_100b.fasta \
   -o metaclust_100b_s50.tsv \
   --rep-fasta metaclust_100b_reps.fasta \
   -s 0.50 --cov 0.80 \
   --checkpoint-dir /lustre/scratch/yclust_ckpt \
-  -t 64
+  -t 32
+
+# OpenMPI (mpirun): 1 MPI rank per NUMA domain, bound to NUMA cores
+mpirun --map-by ppr:1:numa --bind-to numa ./build_mpi/yclust easy-cluster \
+  -i metaclust_100b.fasta \
+  -o metaclust_100b_s50.tsv \
+  -s 0.50 --cov 0.80 \
+  -t 32
 
 # Optional: Prebuild an MDS-safe hierarchical sharded 5-bit database (.dist_aastore) once
 mpirun --bind-to none -np 64 ./build_mpi/yclust makedb \
@@ -206,7 +214,7 @@ mpirun --bind-to none -np 64 ./build_mpi/yclust makedb \
 | `--cov FLOAT` | `0.80` | Minimum alignment span coverage in `[0.10, 1.00]`. |
 | `--cov-mode {0,1,2}` | `0` | Coverage definition: `0` = bidirectional (`query` & `rep`), `1` = shorter/member sequence (enables fragment containment absorption), `2` = representative sequence. |
 | `--cluster-mode {0,1,2}` | `0` | `0` = Dynamic Graph Set-Cover (default, highest recall & compactness), `1` = Connected Component (coarse single-linkage), `2` = Longest-First greedy. |
-| `-t, --threads INT` | Hardware max | Number of worker threads. |
+| `-t, --threads INT` | `1` | Number of OpenMP worker threads per process (defaults to `1` to prevent oversubscription). |
 | `--memory-limit FLOAT` | `32.0` | Memory budget in GiB governing sequence preload, MSB radix partitioning, sketch spilling, and LSH edge inheritance. |
 | `--tmp-dir PATH` | Output dir | Scratch directory for temporary `.aastore` creation (when input is FASTA) and radix-spill sketch files. |
 | `--keep-db` | `false` | Retain generated `.aastore` directory when `-i` is a FASTA file. |

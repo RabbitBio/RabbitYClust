@@ -172,7 +172,7 @@ DistStoreStats DistSeqStore::open_or_ingest(const MpiGrid& grid,
                                             const std::filesystem::path& input_path,
                                             const DistIngestOptions& opts) {
     const auto t0 = std::chrono::steady_clock::now();
-    shard_id_ = static_cast<uint16_t>(grid.rank());
+    shard_id_ = static_cast<ShardId>(grid.rank());
 
     if (!std::filesystem::exists(input_path)) {
         throw std::runtime_error("Input path does not exist: " + input_path.string());

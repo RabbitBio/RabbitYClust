@@ -377,7 +377,7 @@ void compute_active_subtree_meta(const MpiGrid& grid,
 
 // Compose `current_local_rep_of[m] = next_rep_of_active(current_local_rep_of[m])` across shards.
 void compose_cascade_assignments(const MpiGrid& grid,
-                                 uint16_t my_shard,
+                                 ShardId my_shard,
                                  const std::vector<GlobalSeqId>& active_next_rep_local,
                                  std::vector<GlobalSeqId>& inout_local_rep_of) {
     std::vector<GlobalSeqId> rem_reps;
@@ -451,7 +451,7 @@ void run_single_distributed_pass(const MpiGrid& grid,
                                  PipelineStats& io_stats,
                                  bool is_final_target_pass) {
     const int nthreads = static_cast<int>(std::max<size_t>(1, opts.base.threads));
-    const uint16_t my_shard = store.my_shard_id();
+    const ShardId my_shard = store.my_shard_id();
     const size_t local_n = static_cast<size_t>(store.local_num_sequences());
 
     out_pass_rep_local.resize(local_n);
@@ -2530,7 +2530,7 @@ void run_distributed_short_frag_absorption(const MpiGrid& grid,
     const auto t0 = std::chrono::steady_clock::now();
     const int nthreads = static_cast<int>(std::max<size_t>(1, opts.base.threads));
     const size_t local_n = inout_rep_local.size();
-    const uint16_t my_shard = store.my_shard_id();
+    const ShardId my_shard = store.my_shard_id();
 
     // Collect local surviving representatives (`rep_of[lid] == self_gid && len >= min_seq_len`)
     std::vector<uint64_t> local_rep_lids;
@@ -2921,7 +2921,7 @@ void run_distributed_rep_consolidation(const MpiGrid& grid,
     const auto t0 = std::chrono::steady_clock::now();
     const int nthreads = static_cast<int>(std::max<size_t>(1, opts.base.threads));
     const size_t local_n = inout_rep_local.size();
-    const uint16_t my_shard = store.my_shard_id();
+    const ShardId my_shard = store.my_shard_id();
 
     std::vector<uint64_t> rep_lids;
     for (size_t lid = 0; lid < local_n; ++lid) {
@@ -3424,7 +3424,7 @@ void run_distributed_mega_hub_rehome(const MpiGrid& grid,
     const auto t0 = std::chrono::steady_clock::now();
     const int nthreads = static_cast<int>(std::max<size_t>(1, opts.base.threads));
     const size_t local_n = inout_rep_local.size();
-    const uint16_t my_shard = store.my_shard_id();
+    const ShardId my_shard = store.my_shard_id();
 
     constexpr uint32_t kMinHubSz = 16u;
     const uint32_t size_ratio = (prof.similarity >= 0.62f) ? 4u : 6u;

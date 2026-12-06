@@ -83,20 +83,26 @@ private:
     std::vector<uint64_t> u64_;
 };
 
-// Global sequence identifier across distributed shards: (shard_id:16 << 48) | local_id:48
+// Global sequence identifier across distributed shards: (shard_id:22 << 42) | local_id:42
+// Supports up to 4,194,303 MPI ranks x 4.40 trillion sequences per single rank!
 using GlobalSeqId = uint64_t;
+using ShardId = uint32_t;
+inline constexpr uint32_t kGlobalLocalBits = 42u;
+inline constexpr uint32_t kGlobalShardBits = 64u - kGlobalLocalBits;
+inline constexpr ShardId  kMaxGlobalShards = (1u << kGlobalShardBits) - 1u;  // 4,194,303 MPI ranks
+inline constexpr uint64_t kGlobalLocalMask = (1ULL << kGlobalLocalBits) - 1ULL;
 inline constexpr GlobalSeqId kInvalidGlobalId = std::numeric_limits<GlobalSeqId>::max();
 
-constexpr GlobalSeqId make_global_id(uint16_t shard_id, uint64_t local_id) noexcept {
-    return (static_cast<GlobalSeqId>(shard_id) << 48) | (local_id & 0x0000FFFFFFFFFFFFULL);
+constexpr GlobalSeqId make_global_id(ShardId shard_id, uint64_t local_id) noexcept {
+    return (static_cast<GlobalSeqId>(shard_id) << kGlobalLocalBits) | (local_id & kGlobalLocalMask);
 }
 
-constexpr uint16_t shard_of(GlobalSeqId gid) noexcept {
-    return static_cast<uint16_t>(gid >> 48);
+constexpr ShardId shard_of(GlobalSeqId gid) noexcept {
+    return static_cast<ShardId>(gid >> kGlobalLocalBits);
 }
 
 constexpr uint64_t local_of(GlobalSeqId gid) noexcept {
-    return gid & 0x0000FFFFFFFFFFFFULL;
+    return gid & kGlobalLocalMask;
 }
 
 // Sequence length sentinel for proteins >= 65535 aa (falls back to full offset table)

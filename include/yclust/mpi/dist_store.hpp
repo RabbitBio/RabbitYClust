@@ -18,7 +18,7 @@
 namespace yclust::mpi {
 
 struct DistIngestOptions {
-    size_t threads = 8;
+    size_t threads = 1;
     bool keep_descriptions = false;
     bool load_names = true;
     bool verbose = true;
@@ -74,7 +74,7 @@ public:
                                              bool overwrite,
                                              const DistIngestOptions& opts = {});
 
-    uint16_t my_shard_id() const noexcept { return shard_id_; }
+    ShardId my_shard_id() const noexcept { return shard_id_; }
     uint64_t local_num_sequences() const noexcept { return local_n_; }
     uint64_t global_num_sequences() const noexcept { return global_n_; }
     uint64_t global_id_offset() const noexcept { return global_id_offset_; }
@@ -170,7 +170,7 @@ private:
     void write_shard_binary(const std::filesystem::path& shard_file, bool write_descriptions) const;
     void read_shard_binary(const std::filesystem::path& shard_file, bool read_headers);
 
-    uint16_t shard_id_ = 0;
+    ShardId shard_id_ = 0;
     uint64_t local_n_ = 0;
     uint64_t global_n_ = 0;
     uint64_t global_id_offset_ = 0;

@@ -29,7 +29,7 @@ class WaitFreeUnionFindT final : public IDisjointSetEngine {
 public:
     using id_type = IdT;
 
-    explicit WaitFreeUnionFindT(uint64_t num_elements = 0, uint16_t shard_id = 0)
+    explicit WaitFreeUnionFindT(uint64_t num_elements = 0, ShardId shard_id = 0)
         : shard_id_(shard_id) {
         reset(num_elements);
     }
@@ -179,7 +179,7 @@ public:
     }
 
 private:
-    uint16_t shard_id_ = 0;
+    ShardId shard_id_ = 0;
     size_t size_ = 0;
     std::unique_ptr<std::atomic<IdT>[]> parent_;
 };

@@ -29,9 +29,18 @@ namespace {
 
 void test_types_and_packed_sketch() {
     using namespace yclust;
-    const GlobalSeqId gid = make_global_id(42, 0x123456789ABCULL);
+    const GlobalSeqId gid = make_global_id(42, 0x123456789ABULL);
     YCLUST_REQUIRE(shard_of(gid) == 42);
-    YCLUST_REQUIRE(local_of(gid) == 0x123456789ABCULL);
+    YCLUST_REQUIRE(local_of(gid) == 0x123456789ABULL);
+
+    // Verify ultra-scale 22-bit shard_id (> 65,535 up to 4,194,302 = kMaxGlobalShards - 1)
+    // and 42-bit local_id (up to 4.40 trillion sequences per rank) never collide with kInvalidGlobalId!
+    const ShardId hi_shard = kMaxGlobalShards - 1u;  // 4,194,302 (> 2.56M cores across 20k nodes!)
+    const uint64_t hi_local = kGlobalLocalMask;
+    const GlobalSeqId hi_gid = make_global_id(hi_shard, hi_local);
+    YCLUST_REQUIRE(hi_gid != kInvalidGlobalId);
+    YCLUST_REQUIRE(shard_of(hi_gid) == hi_shard);
+    YCLUST_REQUIRE(local_of(hi_gid) == hi_local);
 
     const PackedSketch empty_sk{};
     YCLUST_REQUIRE(empty_sk.empty());

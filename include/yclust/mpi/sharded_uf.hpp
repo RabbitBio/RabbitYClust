@@ -40,7 +40,7 @@ public:
 
     // Initialize only an active subset `active_local_ids` (`parent` indexed by `0 .. active_local_ids.size()-1`,
     // or full shard with inactive nodes left as self-roots). Using full-shard indexing keeps O(1) `local_of(gid)`!
-    uint16_t my_shard_id() const noexcept { return shard_id_; }
+    ShardId my_shard_id() const noexcept { return shard_id_; }
     size_t local_size() const noexcept { return parent_gid_.size(); }
 
     GlobalSeqId parent_gid(uint64_t local_id) const noexcept {
@@ -68,7 +68,7 @@ private:
                                  std::vector<DistUfEdge>& inout_edges) const;
     void flatten_pointer_jumping(const MpiGrid& grid, int omp_threads);
 
-    uint16_t shard_id_ = 0;
+    ShardId shard_id_ = 0;
     std::vector<GlobalSeqId> parent_gid_;
     std::vector<uint32_t> parent_len_;
 };

@@ -15,7 +15,7 @@ namespace yclust {
 
 struct SeqProviderOptions {
     uint64_t memory_limit_bytes = 32ULL * 1024 * 1024 * 1024;  // Default 32 GiB preload budget
-    size_t io_threads = 8;
+    size_t io_threads = 1;
     bool preload_names = false;
 };
 

@@ -81,9 +81,10 @@ MpiSession::MpiSession(int* argc, char*** argv) {
     }
     MPI_Comm_rank(MPI_COMM_WORLD, &rank_);
     MPI_Comm_size(MPI_COMM_WORLD, &size_);
-    if (size_ > 65535) {
+    if (static_cast<uint32_t>(size_) > kMaxGlobalShards) {
         throw std::runtime_error(
-            "RabbitYClust GlobalSeqId 16-bit shard header supports up to 65,535 MPI ranks (requested " +
+            "RabbitYClust GlobalSeqId 22-bit shard header supports up to " +
+            std::to_string(kMaxGlobalShards) + " MPI ranks (requested " +
             std::to_string(size_) + ")");
     }
 }

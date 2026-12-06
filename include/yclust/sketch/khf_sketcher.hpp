@@ -16,7 +16,7 @@ namespace yclust {
 struct SketchBuildOptions {
     uint32_t min_seq_len = 11;
     uint32_t num_hashes_override = 0;  // 0 = use profile.num_hashes
-    size_t threads = 16;
+    size_t threads = 1;
     uint64_t seed = 0x9e3779b97f4a7c15ULL;
     const KmerBlacklist* blacklist = nullptr;
     bool show_progress = false;

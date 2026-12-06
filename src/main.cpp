@@ -31,12 +31,12 @@ int main(int argc, char* argv[]) {
     CLI::App app{"RabbitYClust v2.0.0 — Ultra-scalable high-sensitivity protein clustering"};
     app.require_subcommand(1);
 
-    const size_t hw_threads = std::max<size_t>(1, std::thread::hardware_concurrency());
+    const size_t default_threads = 1;
 
     // ---- Subcommand: makedb (RabbitAAStore 5-bit database builder) ----
     std::string makedb_in;
     std::string makedb_out;
-    size_t makedb_threads = hw_threads;
+    size_t makedb_threads = default_threads;
     bool makedb_overwrite = false;
     bool makedb_no_desc = true;
     bool makedb_keep_desc = false;
@@ -45,7 +45,7 @@ int main(int argc, char* argv[]) {
     auto* sub_makedb = app.add_subcommand("makedb", "Build compact 5-bit RabbitAAStore database from FASTA or FASTA.gz");
     sub_makedb->add_option("-i,--input", makedb_in, "Input FASTA or gzip-compressed FASTA.gz file")->required();
     sub_makedb->add_option("-o,--output", makedb_out, "Output .aastore or .dist_aastore directory path")->required();
-    sub_makedb->add_option("-t,--threads", makedb_threads, "Number of threads");
+    sub_makedb->add_option("-t,--threads", makedb_threads, "Number of worker threads (default 1)");
     sub_makedb->add_flag("--overwrite", makedb_overwrite, "Overwrite existing database directory");
     sub_makedb->add_flag("--no-descriptions", makedb_no_desc, "Omit FASTA header descriptions (default: true)");
     sub_makedb->add_flag("--keep-descriptions", makedb_keep_desc, "Store FASTA header descriptions for --rep-fasta");
@@ -74,7 +74,7 @@ int main(int argc, char* argv[]) {
     uint32_t sketch_m_override = 0;
     uint32_t sketch_min_len = 11;
     double sketch_mem_gib = 32.0;
-    size_t sketch_threads = hw_threads;
+    size_t sketch_threads = default_threads;
     bool sketch_no_progress = false;
 
     auto* sub_sketch = app.add_subcommand("sketch", "Generate columnar KHF MinHash sketches with anchor positions");
@@ -88,7 +88,7 @@ int main(int argc, char* argv[]) {
     sub_sketch->add_option("--min-len", sketch_min_len, "Minimum sequence length (default 11)");
     sub_sketch->add_option("-b,--blacklist", sketch_blacklist, "Optional high-frequency k-mer blacklist file");
     sub_sketch->add_option("--memory-limit", sketch_mem_gib, "Max sequence preload budget in GiB (default 32)");
-    sub_sketch->add_option("-t,--threads", sketch_threads, "Number of worker threads");
+    sub_sketch->add_option("-t,--threads", sketch_threads, "Number of worker threads (default 1)");
     sub_sketch->add_flag("--no-progress", sketch_no_progress, "Disable runtime progress bars");
 
     // ---- Subcommand: cluster (Stream from .aastore + .sketch on disk) ----
@@ -104,7 +104,7 @@ int main(int argc, char* argv[]) {
     uint32_t cl_r_override = 0;
     uint32_t cl_radix_bits = 0;
     double cl_mem_gib = 32.0;
-    size_t cl_threads = hw_threads;
+    size_t cl_threads = default_threads;
     bool cl_no_edge_val = false;
     bool cl_no_final = false;
     bool cl_mmseqs_fmt = false;
@@ -129,7 +129,7 @@ int main(int argc, char* argv[]) {
     sub_cluster->add_option("-r,--band-size", cl_r_override, "Hashes per band R (default 1)");
     sub_cluster->add_option("--radix-bits", cl_radix_bits, "MSB radix partition bits 0..8 (0 = auto)");
     sub_cluster->add_option("--memory-limit", cl_mem_gib, "Max sequence preload budget in GiB (default 32)");
-    sub_cluster->add_option("-t,--threads", cl_threads, "Number of worker threads");
+    sub_cluster->add_option("-t,--threads", cl_threads, "Number of worker threads (default 1)");
     sub_cluster->add_flag("--no-edge-validate", cl_no_edge_val, "Disable per-round bad-edge breaking");
     sub_cluster->add_flag("-f,--no-final-cluster", cl_no_final, "Disable Phase 4 intra-basin greedy refinement");
     sub_cluster->add_flag("--mmseqs-tsv", cl_mmseqs_fmt, "Output `<rep>\\t<member>` order instead of `<member>\\t<rep>`");
@@ -154,7 +154,7 @@ int main(int argc, char* argv[]) {
     uint32_t ez_r_override = 0;
     uint32_t ez_radix_bits = 0;
     double ez_mem_gib = 32.0;
-    size_t ez_threads = hw_threads;
+    size_t ez_threads = default_threads;
     bool ez_no_edge_val = false;
     bool ez_no_final = false;
     bool ez_no_cascade = false;
@@ -202,7 +202,7 @@ int main(int argc, char* argv[]) {
     sub_easy->add_option("--radix-bits", ez_radix_bits, "MSB radix partition bits 0..8 (0 = auto)");
     sub_easy->add_option("-b,--blacklist", ez_blacklist, "Optional high-frequency k-mer blacklist file");
     sub_easy->add_option("--memory-limit", ez_mem_gib, "Max sequence preload budget in GiB (default 32)");
-    sub_easy->add_option("-t,--threads", ez_threads, "Number of worker threads");
+    sub_easy->add_option("-t,--threads", ez_threads, "Number of worker threads per process (default 1)");
     sub_easy->add_flag("--no-edge-validate", ez_no_edge_val, "Disable per-round bad-edge breaking");
     sub_easy->add_flag("-f,--no-final-cluster", ez_no_final, "Disable Phase 4 intra-basin greedy refinement");
     sub_easy->add_flag("--no-cascade", ez_no_cascade, "Disable automatic micro-core cascade for s < 0.75");
@@ -512,7 +512,8 @@ int main(int argc, char* argv[]) {
             const double wall_sec =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t_wall0).count();
             if (grid.rank() == 0) {
-                std::cerr << "============= RabbitYClust v2 MPI Summary (" << grid.size() << " ranks) =============\n"
+                std::cerr << "============= RabbitYClust v2 MPI Summary (" << grid.size()
+                          << " ranks x " << ez_threads << " threads) =============\n"
                           << "Total Sequences      : " << stats.total_sequences << " (64-bit GlobalSeqId)\n"
                           << "Total Clusters       : " << stats.total_clusters << " (singletons: "
                           << stats.singleton_clusters << ", max_size: " << stats.largest_cluster_size << ")\n"
