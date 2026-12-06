@@ -65,7 +65,8 @@ public:
 
 private:
     void resolve_current_parents(const MpiGrid& grid,
-                                 std::vector<DistUfEdge>& inout_edges) const;
+                                 std::vector<DistUfEdge>& inout_edges,
+                                 int omp_threads) const;
     void flatten_pointer_jumping(const MpiGrid& grid, int omp_threads);
 
     ShardId shard_id_ = 0;

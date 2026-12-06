@@ -13,6 +13,10 @@
 
 #include <zlib.h>
 #include <omp.h>
+#if defined(__unix__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -640,6 +644,409 @@ int run_streaming_aastore_audit(const std::string& db_path,
     return 0;
 }
 
+// Zero-OOM Streaming Raw FASTA Auditor for multi-hundred-GB FASTAs (e.g. `707M nr-2024.fasta`, `--recall-queries 0`):
+// Streams TSV once (`< 6 GiB` RAM on 707M!), computes exact cluster statistics via IPS2Ra parallel radix sort,
+// reservoir-samples `purity_samples` `<member, rep>` pairs, resolves ONLY the `<= 2 * purity_samples` needed
+// sequences via parallel 128 MiB `pread` windows + L3 Bloom filter (`< 10 GiB` total RSS!), and runs Exact Unbanded SW!
+int run_streaming_fasta_audit(const std::string& fasta_path,
+                              const std::vector<std::string>& clstr_paths,
+                              const std::string& clstr_format,
+                              float similarity,
+                              float coverage,
+                              yclust::CoverageMode cov_mode,
+                              uint32_t purity_samples,
+                              int threads,
+                              uint64_t seed,
+                              bool no_gpu,
+                              bool show_progress) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const int nthreads = std::max(1, threads);
+
+    for (const std::string& tsv_path : clstr_paths) {
+        const auto tc0 = std::chrono::steady_clock::now();
+        FILE* fp = std::fopen(tsv_path.c_str(), "rb");
+        if (!fp) {
+            std::cerr << "Error opening cluster file: " << tsv_path << "\n";
+            return 2;
+        }
+        std::vector<char> fbuf(32 * 1024 * 1024);
+        std::setvbuf(fp, fbuf.data(), _IOFBF, fbuf.size());
+
+        std::string fmt = clstr_format;
+        std::vector<std::pair<std::string, std::string>> head_lines;
+        char line[8192];
+        if (fmt == "auto") {
+            std::unordered_set<uint64_t> seen1, seen2;
+            uint64_t dup1 = 0, dup2 = 0;
+            while (head_lines.size() < 8192 && std::fgets(line, sizeof(line), fp)) {
+                if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') continue;
+                char* sep = std::strpbrk(line, "\t ");
+                if (!sep) continue;
+                *sep = '\0';
+                char* c2 = sep + 1;
+                while (*c2 == '\t' || *c2 == ' ') ++c2;
+                size_t l2 = std::strlen(c2);
+                while (l2 > 0 && (c2[l2 - 1] == '\n' || c2[l2 - 1] == '\r' || c2[l2 - 1] == ' ')) c2[--l2] = '\0';
+                std::string s1 = strip_gt(line);
+                std::string s2 = strip_gt(std::string(c2, l2));
+                if (!seen1.insert(hash64_name(s1)).second) ++dup1;
+                if (!seen2.insert(hash64_name(s2)).second) ++dup2;
+                head_lines.emplace_back(std::move(s1), std::move(s2));
+            }
+            fmt = (dup1 > dup2) ? "mmseqs" : "yclust";
+        }
+
+        std::vector<uint64_t> rep_hashes;
+        rep_hashes.reserve(1ULL << 24);
+        std::vector<std::pair<std::string, std::string>> sampled;
+        sampled.reserve(purity_samples);
+        std::mt19937_64 rng(seed);
+        uint64_t non_singletons = 0;
+
+        auto ingest_pair = [&](std::string_view c1, std::string_view c2) {
+            const std::string_view mem = (fmt == "mmseqs") ? c2 : c1;
+            const std::string_view rep = (fmt == "mmseqs") ? c1 : c2;
+            rep_hashes.push_back(hash64_name(rep));
+            if (mem == rep) return;
+            ++non_singletons;
+            if (purity_samples == 0) return;
+            if (sampled.size() < purity_samples) {
+                sampled.emplace_back(std::string(mem), std::string(rep));
+            } else {
+                const uint64_t j = rng() % non_singletons;
+                if (j < purity_samples) {
+                    sampled[static_cast<size_t>(j)] = {std::string(mem), std::string(rep)};
+                }
+            }
+        };
+
+        for (const auto& kv : head_lines) ingest_pair(kv.first, kv.second);
+        std::vector<std::pair<std::string, std::string>>().swap(head_lines);
+
+        while (std::fgets(line, sizeof(line), fp)) {
+            if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') continue;
+            char* sep = std::strpbrk(line, "\t ");
+            if (!sep) continue;
+            *sep = '\0';
+            char* c2 = sep + 1;
+            while (*c2 == '\t' || *c2 == ' ') ++c2;
+            size_t l2 = std::strlen(c2);
+            while (l2 > 0 && (c2[l2 - 1] == '\n' || c2[l2 - 1] == '\r' || c2[l2 - 1] == ' ')) c2[--l2] = '\0';
+            std::string_view sv1(line);
+            if (!sv1.empty() && sv1.front() == '>') sv1.remove_prefix(1);
+            std::string_view sv2(c2, l2);
+            if (!sv2.empty() && sv2.front() == '>') sv2.remove_prefix(1);
+            ingest_pair(sv1, sv2);
+        }
+        std::fclose(fp);
+
+        const uint64_t total_rows = rep_hashes.size();
+        ips2ra::parallel::sort(
+            rep_hashes.begin(), rep_hashes.end(), [](uint64_t x) noexcept { return x; }, nthreads);
+
+        constexpr size_t kBinLo[11] = {1, 2, 3, 5, 9, 17, 33, 65, 129, 513, 2049};
+        constexpr size_t kBinHi[11] = {1, 2, 4, 8, 16, 32, 64, 128, 512, 2048, SIZE_MAX};
+        constexpr const char* kBinLbl[11] = {
+            "1", "2", "3-4", "5-8", "9-16", "17-32", "33-64", "65-128", "129-512", "513-2k", ">2k"};
+        uint64_t b_cl[11] = {};
+        uint64_t b_sq[11] = {};
+        uint64_t total_clusters = 0, singletons = 0;
+        double sum_sq = 0.0;
+        std::vector<std::pair<uint64_t, uint64_t>> top10;
+
+        size_t s = 0;
+        while (s < rep_hashes.size()) {
+            size_t e = s + 1;
+            while (e < rep_hashes.size() && rep_hashes[e] == rep_hashes[s]) ++e;
+            const uint64_t sz = e - s;
+            ++total_clusters;
+            if (sz == 1) ++singletons;
+            sum_sq += static_cast<double>(sz) * static_cast<double>(sz);
+            for (int b = 0; b < 11; ++b) {
+                if (sz >= kBinLo[b] && sz <= kBinHi[b]) {
+                    ++b_cl[b];
+                    b_sq[b] += sz;
+                    break;
+                }
+            }
+            if (top10.size() < 10 || sz > top10.back().first) {
+                top10.emplace_back(sz, rep_hashes[s]);
+                std::sort(top10.begin(), top10.end(),
+                          [](const auto& a, const auto& b) { return a.first > b.first; });
+                if (top10.size() > 10) top10.resize(10);
+            }
+            s = e;
+        }
+        std::vector<uint64_t>().swap(rep_hashes);
+
+        // Build read-only `needed_map` + L3-resident 2 MiB Bloom filter over sampled `<member, rep>` names
+        constexpr size_t kBloomBits = 1ULL << 24;
+        std::vector<uint64_t> bloom(kBloomBits / 64, 0ULL);
+        std::unordered_map<std::string, uint32_t> needed_map;
+        needed_map.reserve(sampled.size() * 2 + 1024);
+        auto reg_needed = [&](const std::string& nm) {
+            if (needed_map.find(nm) == needed_map.end()) {
+                const uint32_t id = static_cast<uint32_t>(needed_map.size());
+                needed_map.emplace(nm, id);
+                const uint64_t hb = hash64_name(nm) & (kBloomBits - 1);
+                bloom[hb >> 6] |= (1ULL << (hb & 63));
+            }
+        };
+        for (const auto& kv : sampled) {
+            reg_needed(kv.first);
+            reg_needed(kv.second);
+        }
+        const size_t num_needed = needed_map.size();
+        std::vector<std::string> needed_seqs(num_needed);
+        std::unique_ptr<std::atomic<uint8_t>[]> slot_claimed(new std::atomic<uint8_t>[num_needed]());
+        std::vector<std::string> top10_names(top10.size(), "?");
+
+        bool used_parallel_pread = false;
+#if defined(__unix__) || defined(__APPLE__)
+        const int fd = ::open(fasta_path.c_str(), O_RDONLY);
+        if (fd >= 0) {
+            unsigned char magic2[2] = {0, 0};
+            const ssize_t mr = ::pread(fd, magic2, 2, 0);
+            const bool is_gz = (mr == 2 && magic2[0] == 0x1fu && magic2[1] == 0x8bu);
+            const uint64_t file_bytes = std::filesystem::file_size(fasta_path);
+            if (!is_gz && file_bytes > 0) {
+                used_parallel_pread = true;
+                auto pread_exact_into = [&](char* dst, size_t len, uint64_t off) {
+                    size_t done = 0;
+                    while (done < len) {
+                        const ssize_t r = ::pread(fd, dst + done, len - done, static_cast<off_t>(off + done));
+                        if (r <= 0) break;
+                        done += static_cast<size_t>(r);
+                    }
+                    return done;
+                };
+
+                constexpr uint64_t kWinBytes = 128ULL << 20;
+                const uint64_t num_wins = (file_bytes + kWinBytes - 1ULL) / kWinBytes;
+                yclust::ProgressBar fbar("Scan FASTA Windows", num_wins, show_progress);
+
+                #pragma omp parallel num_threads(nthreads)
+                {
+                    std::vector<char> wbuf;
+                    wbuf.reserve(static_cast<size_t>(kWinBytes) + (1ULL << 20));
+                    std::string clean_seq;
+                    clean_seq.reserve(4096);
+
+                    #pragma omp for schedule(dynamic, 1)
+                    for (uint64_t w = 0; w < num_wins; ++w) {
+                        const uint64_t w_beg = w * kWinBytes;
+                        const uint64_t w_end = std::min<uint64_t>(file_bytes, w_beg + kWinBytes);
+                        const uint64_t read_beg = (w_beg > 0ULL) ? (w_beg - 1ULL) : 0ULL;
+                        const size_t init_len = static_cast<size_t>(w_end - read_beg);
+                        wbuf.resize(init_len);
+                        size_t valid_len = pread_exact_into(wbuf.data(), init_len, read_beg);
+                        const size_t own_end = valid_len;
+
+                        size_t pos = own_end;
+                        if (w_beg == 0ULL) {
+                            for (size_t k = 0; k < own_end; ++k) {
+                                if (wbuf[k] == '>' && (k == 0 || wbuf[k - 1] == '\n')) {
+                                    pos = k;
+                                    break;
+                                }
+                            }
+                        } else {
+                            for (size_t k = 1; k < own_end; ++k) {
+                                if (wbuf[k] == '>' && wbuf[k - 1] == '\n') {
+                                    pos = k;
+                                    break;
+                                }
+                            }
+                        }
+
+                        while (pos < own_end) {
+                            // Locate next `\n>` record boundary (appending continuation chunks if last record crosses `w_end`)
+                            size_t next_rec = std::string_view::npos;
+                            size_t sp = pos + 1u;
+                            while (true) {
+                                std::string_view cur_sv(wbuf.data(), valid_len);
+                                while (sp < valid_len) {
+                                    const size_t nl = cur_sv.find('\n', sp);
+                                    if (nl == std::string_view::npos) {
+                                        sp = valid_len;
+                                        break;
+                                    }
+                                    if (nl + 1u < valid_len) {
+                                        if (wbuf[nl + 1u] == '>') {
+                                            next_rec = nl + 1u;
+                                            break;
+                                        }
+                                        sp = nl + 1u;
+                                    } else {
+                                        sp = nl;  // Need 1 more byte past `nl` to test `>`!
+                                        break;
+                                    }
+                                }
+                                if (next_rec != std::string_view::npos || (read_beg + valid_len) >= file_bytes) {
+                                    break;
+                                }
+                                const uint64_t rem_file = file_bytes - (read_beg + valid_len);
+                                const size_t extra = static_cast<size_t>(std::min<uint64_t>(rem_file, 65536ULL));
+                                const size_t old_v = valid_len;
+                                wbuf.resize(old_v + extra);
+                                const size_t got = pread_exact_into(wbuf.data() + old_v, extra, read_beg + old_v);
+                                if (got == 0) break;
+                                valid_len += got;
+                            }
+
+                            const size_t rec_end = (next_rec == std::string_view::npos) ? valid_len : next_rec;
+                            std::string_view rec(wbuf.data() + pos, rec_end - pos);
+                            const size_t nl = rec.find('\n');
+                            std::string_view hdr =
+                                (nl == std::string_view::npos) ? rec.substr(1) : rec.substr(1, nl - 1);
+                            if (!hdr.empty() && hdr.back() == '\r') hdr.remove_suffix(1);
+                            size_t hsp = 0;
+                            while (hsp < hdr.size() && hdr[hsp] != ' ' && hdr[hsp] != '\t') ++hsp;
+                            const std::string_view sv = hdr.substr(0, hsp);
+
+                            const uint64_t hfull = hash64_name(sv);
+                            for (size_t ti = 0; ti < top10.size(); ++ti) {
+                                if (top10[ti].second == hfull) {
+                                    #pragma omp critical
+                                    { top10_names[ti] = std::string(sv); }
+                                }
+                            }
+                            const uint64_t hb = hfull & (kBloomBits - 1);
+                            if (((bloom[hb >> 6] >> (hb & 63)) & 1ULL) != 0ULL) {
+                                const auto it = needed_map.find(std::string(sv));
+                                if (it != needed_map.end()) {
+                                    const uint32_t slot = it->second;
+                                    uint8_t exp = 0;
+                                    if (slot_claimed[slot].compare_exchange_strong(
+                                            exp, 1u, std::memory_order_acq_rel)) {
+                                        clean_seq.clear();
+                                        if (nl != std::string_view::npos) {
+                                            for (char ch : rec.substr(nl + 1)) {
+                                                if (static_cast<unsigned char>(ch) > 32u) clean_seq.push_back(ch);
+                                            }
+                                        }
+                                        needed_seqs[slot] = clean_seq;
+                                    }
+                                }
+                            }
+                            pos = rec_end;
+                        }
+                        fbar.add(1);
+                    }
+                }
+                fbar.finish();
+            }
+            ::close(fd);
+        }
+#endif
+        if (!used_parallel_pread) {
+            gzFile gz = gzopen(fasta_path.c_str(), "r");
+            if (!gz) {
+                std::cerr << "Failed opening FASTA: " << fasta_path << "\n";
+                return 2;
+            }
+            kseq_t* ks = kseq_init(gz);
+            while (kseq_read(ks) >= 0) {
+                std::string_view sv(ks->name.s, ks->name.l);
+                if (!sv.empty() && sv.front() == '>') sv.remove_prefix(1);
+                const uint64_t hfull = hash64_name(sv);
+                for (size_t ti = 0; ti < top10.size(); ++ti) {
+                    if (top10[ti].second == hfull) top10_names[ti] = std::string(sv);
+                }
+                const uint64_t hb = hfull & (kBloomBits - 1);
+                if (((bloom[hb >> 6] >> (hb & 63)) & 1ULL) == 0ULL) continue;
+                const auto it = needed_map.find(std::string(sv));
+                if (it != needed_map.end() && needed_seqs[it->second].empty()) {
+                    needed_seqs[it->second].assign(ks->seq.s, ks->seq.l);
+                }
+            }
+            kseq_destroy(ks);
+            gzclose(gz);
+        }
+
+        std::vector<yclust::AlignPairTask> ptasks;
+        ptasks.reserve(sampled.size());
+        for (const auto& kv : sampled) {
+            const auto it_m = needed_map.find(kv.first);
+            const auto it_r = needed_map.find(kv.second);
+            if (it_m != needed_map.end() && it_r != needed_map.end() &&
+                !needed_seqs[it_m->second].empty() && !needed_seqs[it_r->second].empty()) {
+                ptasks.push_back(yclust::AlignPairTask{it_m->second, it_r->second, 0, 0});
+            }
+        }
+
+        uint64_t passed = 0;
+        const size_t valid_pairs = ptasks.size();
+        double sum_id = 0.0;
+        if (valid_pairs > 0) {
+            bool ran_gpu = false;
+#ifdef YCLUST_HAS_CUDA
+            if (!no_gpu && yclust::CudaBatchAligner::available_gpu_count() > 0) {
+                yclust::CudaBatchAligner gpu_al(needed_seqs, similarity, coverage, cov_mode);
+                std::cout << "Audit Backend         : " << gpu_al.backend_name() << "\n";
+                std::vector<yclust::AlignPairResult> pres(valid_pairs);
+                gpu_al.align_batch(ptasks.data(), pres.data(), valid_pairs);
+                for (size_t k = 0; k < valid_pairs; ++k) {
+                    sum_id += pres[k].identity;
+                    if (pres[k].passed) ++passed;
+                }
+                ran_gpu = true;
+            }
+#endif
+            if (!ran_gpu) {
+                #pragma omp parallel num_threads(nthreads) reduction(+:passed, sum_id)
+                {
+                    yclust::ScratchArena arena(16ULL * 1024 * 1024);
+                    #pragma omp for schedule(dynamic, 16)
+                    for (size_t k = 0; k < valid_pairs; ++k) {
+                        const uint32_t mid = ptasks[k].query_id;
+                        const uint32_t rid = ptasks[k].target_id;
+                        const auto sw = yclust::align::exact_smith_waterman(
+                            needed_seqs[mid], needed_seqs[rid], similarity, coverage, cov_mode, arena);
+                        sum_id += sw.identity;
+                        if (sw.passed) ++passed;
+                    }
+                }
+            }
+        }
+
+        const double file_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count();
+        std::cout << "================ Audit: " << tsv_path << " ================\n"
+                  << "Sequences (N)         : " << total_rows << "\n"
+                  << "Total Clusters        : " << total_clusters << "\n"
+                  << "Singleton Clusters    : " << singletons << " ("
+                  << std::fixed << std::setprecision(2)
+                  << (total_clusters ? (100.0 * singletons / total_clusters) : 0.0) << "%)\n"
+                  << "Largest Cluster Size  : " << (top10.empty() ? 0 : top10[0].first)
+                  << " (" << (top10_names.empty() ? "?" : top10_names[0]) << ")\n"
+                  << "N*HHI Concentration   : " << std::setprecision(2)
+                  << (total_rows ? (sum_sq / total_rows) : 0.0) << "\n"
+                  << "Top10Clusters         :";
+        for (size_t ti = 0; ti < top10.size(); ++ti) {
+            std::cout << " " << top10_names[ti] << "=" << top10[ti].first;
+        }
+        std::cout << "\nSizeHistogram (bin:clusters:seqs):";
+        for (int b = 0; b < 11; ++b) {
+            std::cout << " " << kBinLbl[b] << ":" << b_cl[b] << ":" << b_sq[b];
+        }
+        std::cout << "\n";
+        if (valid_pairs > 0) {
+            std::cout << "Member->Rep Purity    : " << std::fixed << std::setprecision(3)
+                      << (100.0 * passed / valid_pairs) << "% ("
+                      << passed << "/" << valid_pairs
+                      << ", mean_id=" << std::setprecision(4) << (sum_id / valid_pairs) << ")\n";
+        } else {
+            std::cout << "Member->Rep Purity    : N/A (0 non-singleton members)\n";
+        }
+        std::cout << "File Audit Time       : " << std::setprecision(2) << file_sec << " s\n";
+    }
+
+    const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::cout << "Audit Elapsed Time    : " << std::fixed << std::setprecision(3) << elapsed << " s\n"
+              << "====================================================================\n";
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -687,6 +1094,12 @@ int main(int argc, char* argv[]) {
 
     if (is_aastore_dir && recall_queries == 0 && ref_clstr_path.empty() && min_len == 0) {
         return run_streaming_aastore_audit(
+            fasta_path, clstr_paths, clstr_format, similarity, coverage, cov_mode,
+            purity_samples, threads, seed, no_gpu, !no_progress);
+    }
+    if (!is_aastore_dir && recall_queries == 0 && ref_clstr_path.empty() && min_len == 0 &&
+        std::filesystem::exists(fasta_path) && std::filesystem::file_size(fasta_path) >= (1ULL << 30)) {
+        return run_streaming_fasta_audit(
             fasta_path, clstr_paths, clstr_format, similarity, coverage, cov_mode,
             purity_samples, threads, seed, no_gpu, !no_progress);
     }

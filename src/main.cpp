@@ -452,7 +452,8 @@ int main(int argc, char* argv[]) {
                           << " sequences (" << ing_st.global_residues << " aa) across "
                           << grid.size() << " MPI ranks (" << grid.num_groups() << "x"
                           << grid.min_lanes() << " 2D grid) in "
-                          << std::fixed << std::setprecision(3) << ing_st.ingest_seconds << " s\n";
+                          << std::fixed << std::setprecision(3) << ing_st.ingest_seconds << " s\n"
+                          << std::flush;
             }
 
             yclust::mpi::DistPipelineOptions dopts{};
