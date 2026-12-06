@@ -223,6 +223,7 @@ mpirun --bind-to none -np 64 ./build_mpi/yclust makedb \
 | `--force-64bit` | `false` | Force `64-bit` (`SeqId64`) engine even when `N < 4.29B` (for ultra-scale parity testing). |
 | `--mpi-group-size INT` | `0` (auto) | Intra-group size hint for 2D MPI grid collectives (`0` = automatic $\lfloor\sqrt{P}\rfloor$). |
 | `--mpi-mega-basin INT` | `250000` | Basin size threshold above which MPI switches to parallel `MPI_Bcast` Hub-Canopy stripping. |
+| `--mpi-round-sync` | `false` | Synchronize Union-Find after every individual LSH round instead of progressive `[1, 1, 2, 4, 8, 8, ...]` supersteps. |
 | `--sharded-output` | `false` | Write hierarchical sharded `group_XXXX/part_YYYYYY` outputs instead of single collective `MPI-IO` file. |
 | `--checkpoint-dir PATH` | None | Save cascade pass checkpoints (with intra-group buddy-rank mirror) after each pass. |
 | `--resume` | `false` | Resume distributed cascade from the latest valid pass in `--checkpoint-dir`. |

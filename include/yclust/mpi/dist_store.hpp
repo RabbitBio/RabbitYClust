@@ -88,6 +88,11 @@ public:
         return make_global_id(shard_id_, local_id);
     }
 
+    // O(1) P-invariant 0-based global sequence ordinal (`0 .. global_n_ - 1`), matching single-node SeqId!
+    uint64_t canonical_ordinal(GlobalSeqId gid) const noexcept {
+        return shard_global_offsets_[shard_of(gid)] + local_of(gid);
+    }
+
     uint32_t length(uint64_t local_id) const noexcept {
         const uint16_t v = compact_lengths_[static_cast<size_t>(local_id)];
         return (v != kLengthOverflowSentinel) ? static_cast<uint32_t>(v) : lookup_overflow_length(local_id);
@@ -171,6 +176,7 @@ private:
     uint64_t global_id_offset_ = 0;
     uint64_t local_residues_ = 0;
     uint64_t global_residues_ = 0;
+    std::vector<uint64_t> shard_global_offsets_;  // P + 1 prefix offsets (`160 KB` at P = 20,000)
 
     std::vector<uint64_t> seq_byte_offsets_;  // local_n_ + 1
     std::vector<uint8_t> packed_data_;        // +16 zero padding bytes for safe 64-bit word loads

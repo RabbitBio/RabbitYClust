@@ -470,6 +470,54 @@ void test_end_to_end_modes_cascade_megabasin_shortfrag_and_ckpt() {
         }
     }
 
+    // 4. Test strict Rank-Count (`P`) & Thread-Count (`-t`) byte-for-byte TSV invariance (`P = world` vs `P = 1`)
+    //    plus `--mpi-round-sync` mode across both `s = 0.90` and `s = 0.50`!
+    for (bool round_sync : {false, true}) {
+        for (float sim_test : {0.90f, 0.50f}) {
+            yclust::mpi::DistSeqStore store_w;
+            store_w.open_or_ingest(grid, fa_path, {2, false, true, false});
+
+            yclust::mpi::DistPipelineOptions dopts{};
+            dopts.base.similarity = sim_test;
+            dopts.base.coverage = 0.80f;
+            dopts.base.cluster_mode = yclust::ClusterMode::SetCover;
+            dopts.base.threads = 2;
+            dopts.base.verbose = false;
+            dopts.round_sync_lsh = round_sync;
+
+            std::vector<yclust::GlobalSeqId> rep_w;
+            const auto st_w = yclust::mpi::DistClusteringPipeline::run_end_to_end(grid, store_w, dopts, rep_w);
+            const fs::path tsv_w = work_dir / "inv_world.tsv";
+            yclust::mpi::DistClusteringPipeline::write_cluster_tsv(
+                grid, store_w, rep_w, tsv_w, yclust::OutputFormat::YClustMemberRep, 2, false);
+            grid.barrier();
+
+            if (grid.rank() == 0) {
+                yclust::mpi::MpiGrid self_grid(MPI_COMM_SELF);
+                yclust::mpi::DistSeqStore store_1;
+                store_1.open_or_ingest(self_grid, fa_path, {1, false, true, false});
+
+                yclust::mpi::DistPipelineOptions dopts1 = dopts;
+                dopts1.base.threads = 1;
+                std::vector<yclust::GlobalSeqId> rep_1;
+                const auto st_1 =
+                    yclust::mpi::DistClusteringPipeline::run_end_to_end(self_grid, store_1, dopts1, rep_1);
+                YCLUST_MPI_REQUIRE(st_1.total_clusters == st_w.total_clusters);
+
+                const fs::path tsv_1 = work_dir / "inv_self.tsv";
+                yclust::mpi::DistClusteringPipeline::write_cluster_tsv(
+                    self_grid, store_1, rep_1, tsv_1, yclust::OutputFormat::YClustMemberRep, 1, false);
+
+                std::ifstream fw(tsv_w, std::ios::binary);
+                std::ifstream f1(tsv_1, std::ios::binary);
+                const std::string bytes_w((std::istreambuf_iterator<char>(fw)), std::istreambuf_iterator<char>());
+                const std::string bytes_1((std::istreambuf_iterator<char>(f1)), std::istreambuf_iterator<char>());
+                YCLUST_MPI_REQUIRE(bytes_w == bytes_1);
+            }
+            grid.barrier();
+        }
+    }
+
     grid.barrier();
     if (grid.rank() == 0) {
         fs::remove_all(work_dir);

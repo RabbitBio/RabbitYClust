@@ -19,6 +19,7 @@ struct DistPipelineOptions {
 
     int mpi_group_size = 0;                 // 0 = auto sqrt(P) 2D grid
     uint32_t mega_basin_threshold = 250000; // Switch to parallel Hub-Canopy stripping above this size
+    bool round_sync_lsh = false;            // Per-round LSH sync (--mpi-round-sync) for exact single-node LSH parity
     bool keep_descriptions = false;
     bool sharded_output = false;            // Write group_XXXX/part_YYYYYY.tsv instead of single MPI-IO file
     std::string checkpoint_dir;             // Optional cascade pass checkpoint directory

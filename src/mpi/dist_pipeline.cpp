@@ -99,22 +99,59 @@ struct EpochRange {
     uint32_t r_end;
 };
 
-std::vector<EpochRange> build_superstep_epochs(uint32_t total_rounds) {
+std::vector<EpochRange> build_superstep_epochs(uint32_t total_rounds, bool round_sync) {
     std::vector<EpochRange> out;
     if (total_rounds == 0) return out;
-    const uint32_t cuts[5] = {
+    if (round_sync) {
+        out.reserve(total_rounds);
+        for (uint32_t r = 0; r < total_rounds; ++r) {
+            out.push_back(EpochRange{r, r + 1u});
+        }
+        return out;
+    }
+    const uint32_t cuts[8] = {
         0u,
+        std::min<uint32_t>(1u, total_rounds),
         std::min<uint32_t>(2u, total_rounds),
+        std::min<uint32_t>(4u, total_rounds),
         std::min<uint32_t>(8u, total_rounds),
+        std::min<uint32_t>(16u, total_rounds),
         std::min<uint32_t>(24u, total_rounds),
         total_rounds};
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 7; ++i) {
         if (cuts[i] < cuts[i + 1]) {
             out.push_back(EpochRange{cuts[i], cuts[i + 1]});
         }
     }
     return out;
 }
+
+// Strictly P-invariant & thread-race-free 4-way per-member negative memoization cache (`16 B/seq`):
+// Keyed by 0-based global `pivot_ordinal` (`0 .. global_N - 1`), so two members NEVER evict each other
+// regardless of how shards are partitioned across `P = 1, 3, 4, ..., 20,000` MPI ranks!
+class PerMemberNegCache {
+public:
+    explicit PerMemberNegCache(size_t local_n) : slots_(local_n * 4u, 0u) {}
+
+    bool contains(uint64_t local_member_id, uint64_t pivot_ordinal, int32_t diag) const noexcept {
+        const auto [way, tag32] = make_entry(pivot_ordinal, diag);
+        return slots_[static_cast<size_t>(local_member_id) * 4u + way] == tag32;
+    }
+
+    void insert(uint64_t local_member_id, uint64_t pivot_ordinal, int32_t diag) noexcept {
+        const auto [way, tag32] = make_entry(pivot_ordinal, diag);
+        slots_[static_cast<size_t>(local_member_id) * 4u + way] = tag32;
+    }
+
+private:
+    static std::pair<size_t, uint32_t> make_entry(uint64_t pivot_ordinal, int32_t diag) noexcept {
+        const uint64_t dbin = static_cast<uint64_t>(static_cast<uint32_t>((diag + 4) >> 3));
+        const uint64_t h = simd::murmur3_fmix64(pivot_ordinal + 1ULL, dbin * 0x9E3779B97F4A7C15ULL);
+        return {static_cast<size_t>(h & 3ULL), static_cast<uint32_t>(h >> 32) | 1u};
+    }
+
+    std::vector<uint32_t> slots_;
+};
 
 std::string sharded_part_rel_path(int rank, const char* prefix, const char* ext) {
     const int grp = rank / 256;
@@ -439,15 +476,17 @@ void run_single_distributed_pass(const MpiGrid& grid,
     sk_opts.blacklist = blacklist.empty() ? nullptr : &blacklist;
 
     KHFSketcher sketcher(prof, sk_opts);
+    const uint32_t avail_cols = sketcher.num_hashes();
+    const uint32_t num_blocks8 = avail_cols / 8u;
     const uint32_t r_band = std::max<uint32_t>(
         1u, opts.base.hashes_per_band_override > 0 ? opts.base.hashes_per_band_override : prof.hashes_per_band);
-    const uint32_t total_rounds = std::max<uint32_t>(1u, sketcher.num_hashes() / r_band);
-    const auto epochs = build_superstep_epochs(total_rounds);
+    const uint32_t total_rounds = std::max<uint32_t>(1u, avail_cols / r_band);
+    const auto epochs = build_superstep_epochs(total_rounds, opts.round_sync_lsh);
 
     ShardedSVUnionFind uf;
     uf.init_all(store);
 
-    NegativePairCache neg_cache(21);  // 16 MiB direct-mapped memoization cache per rank
+    PerMemberNegCache neg_cache(local_n);
 
     const CoverageMode basin_cov_mode =
         (prof.cluster_mode == ClusterMode::ConnectedComponent)
@@ -463,11 +502,70 @@ void run_single_distributed_pass(const MpiGrid& grid,
     const double half_log_bin = use_length_key ? -std::log(static_cast<double>(prof.coverage)) : 1.0;
     const double full_log_bin = 2.0 * half_log_bin;
 
-    // Cap inherited LSH verified edges per rank at <= 25% of `--memory-limit` (`sizeof(VerifiedEdge64) == 24B`)
+    // Exact adaptive early-stop thresholds matching single-node `pipeline.cpp:2250-2273`!
+    const double stop_t =
+        std::clamp((std::log2(std::max(1.0, static_cast<double>(global_active_n))) - 22.0) / 3.6, 0.0, 1.0);
+    const double min_r_hi = (prof.similarity >= 0.62f) ? 12.0 : 16.0;
+    const uint32_t min_rounds_before_stop =
+        !is_final_target_pass
+            ? static_cast<uint32_t>(std::lround(16.0 - 10.0 * stop_t))
+            : ((prof.similarity >= 0.80f)
+                   ? static_cast<uint32_t>(std::lround(20.0 - 12.0 * stop_t))
+                   : static_cast<uint32_t>(std::lround(24.0 - (24.0 - min_r_hi) * stop_t)));
+    const double base_hi_tau = std::max(1.0e-5, static_cast<double>(prof.early_stop_merge_ratio));
+    const double early_stop_tau =
+        !is_final_target_pass
+            ? (3.0e-4 * std::pow(5.0, stop_t))
+            : ((prof.similarity >= 0.80f)
+                   ? (base_hi_tau * std::pow(8.0e-4 / base_hi_tau, stop_t))
+                   : (3.2e-4 * std::pow(2.5, stop_t)));
+    const double dp_yield_tau =
+        !is_final_target_pass
+            ? 0.012
+            : ((prof.similarity >= 0.80f) ? 0.0035 : 0.0075);
+    const uint32_t req_stalled_streak = (stop_t >= 0.35) ? 2u : 3u;
+    uint32_t stalled_rounds = 0;
+
+    // Cache full pass sketch matrix in local RAM when `max_local_act * avail_cols * 8B <= memory_limit / 4`
+    // (`~96 MB/rank` on 1M / 4 ranks, sketches each sequence ONCE and unlocks `interleave_seed_blocks`!).
+    // Automatically falls back to 0-resident per-Epoch streaming on low-RAM ultra-scale runs!
+    const size_t n_act = active_local_ids.size();
+    const uint64_t max_sk_bytes =
+        grid.allreduce_max_u64(static_cast<uint64_t>(n_act) * avail_cols * sizeof(PackedSketch));
+    const bool cache_full_sketches =
+        (opts.base.memory_limit_bytes == 0ULL) || (max_sk_bytes * 4ULL <= opts.base.memory_limit_bytes);
+    const bool interleave_seed_blocks =
+        cache_full_sketches && (r_band == 1u && num_blocks8 >= 2u && (avail_cols % 8u == 0u));
+
+    std::vector<PackedSketch> resident_sketches;
+    if (cache_full_sketches && n_act > 0) {
+        const auto t_sk0 = std::chrono::steady_clock::now();
+        resident_sketches.resize(n_act * avail_cols);
+        #pragma omp parallel num_threads(nthreads)
+        {
+            ScratchArena s_arena(1ULL << 20);
+            #pragma omp for schedule(dynamic, 64)
+            for (size_t ai = 0; ai < n_act; ++ai) {
+                s_arena.reset();
+                const uint64_t lid = active_local_ids[ai];
+                s_arena.ensure_capacity(static_cast<size_t>(store.length(lid)) + 256u);
+                const std::string_view sv = store.decode_local_into_arena(lid, s_arena);
+                sketcher.sketch_sequence(sv, resident_sketches.data() + ai * avail_cols);
+            }
+        }
+        io_stats.sketch_seconds +=
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t_sk0).count();
+    }
+
+    // Cap inherited LSH verified edges only when an explicit `--memory-limit` is tight; keep >= 4M floor
+    // so medium runs (`1M .. 50M`) never truncate edges differently across different rank counts `P`!
     const size_t max_inherited_edges =
-        opts.base.enable_lsh_edge_inheritance
-            ? std::max<size_t>(65536u, static_cast<size_t>(opts.base.memory_limit_bytes / (4ULL * sizeof(VerifiedEdge64))))
-            : 0u;
+        !opts.base.enable_lsh_edge_inheritance
+            ? 0u
+            : ((opts.base.memory_limit_bytes == 0ULL)
+                   ? SIZE_MAX
+                   : std::max<size_t>(1u << 22,
+                                      static_cast<size_t>(opts.base.memory_limit_bytes / (4ULL * sizeof(VerifiedEdge64)))));
     std::vector<VerifiedEdge64> inherited_edges;
 
     uint32_t rounds_done = 0;
@@ -481,34 +579,35 @@ void run_single_distributed_pass(const MpiGrid& grid,
         const uint32_t r_end = epochs[ep_idx].r_end;
         const uint32_t r_cnt = r_end - r_beg;
         const uint32_t blk_beg = (r_beg * r_band) / 8u;
-        const uint32_t blk_end = std::min<uint32_t>(sketcher.num_hashes() / 8u, ((r_end * r_band) + 7u) / 8u);
+        const uint32_t blk_end = std::min<uint32_t>(num_blocks8, ((r_end * r_band) + 7u) / 8u);
         const uint32_t num_blks = blk_end - blk_beg;
 
-        // ---- Step A: Compute Block-8 Sketches for Epoch `[r_beg, r_end)` ----
-        const auto t_sk0 = std::chrono::steady_clock::now();
-        const size_t n_act = active_local_ids.size();
+        // ---- Step A: Compute Block-8 Sketches for Epoch `[r_beg, r_end)` if not cached ----
         const size_t lanes_in_ep = static_cast<size_t>(num_blks) * 8u;
-        std::vector<PackedSketch> ep_sketches(n_act * lanes_in_ep);
-
-        #pragma omp parallel num_threads(nthreads)
-        {
-            ScratchArena s_arena(1ULL << 20);
-            PackedSketch blk_out[8];
-            #pragma omp for schedule(dynamic, 64)
-            for (size_t ai = 0; ai < n_act; ++ai) {
-                s_arena.reset();
-                const uint64_t lid = active_local_ids[ai];
-                s_arena.ensure_capacity(static_cast<size_t>(store.length(lid)) + 256u);
-                const std::string_view sv = store.decode_local_into_arena(lid, s_arena);
-                PackedSketch* dst = ep_sketches.data() + ai * lanes_in_ep;
-                for (uint32_t b = 0; b < num_blks; ++b) {
-                    sketcher.sketch_sequence_block8(sv, blk_beg + b, blk_out);
-                    std::memcpy(dst + static_cast<size_t>(b) * 8u, blk_out, 8u * sizeof(PackedSketch));
+        std::vector<PackedSketch> ep_sketches;
+        if (!cache_full_sketches) {
+            const auto t_sk0 = std::chrono::steady_clock::now();
+            ep_sketches.resize(n_act * lanes_in_ep);
+            #pragma omp parallel num_threads(nthreads)
+            {
+                ScratchArena s_arena(1ULL << 20);
+                PackedSketch blk_out[8];
+                #pragma omp for schedule(dynamic, 64)
+                for (size_t ai = 0; ai < n_act; ++ai) {
+                    s_arena.reset();
+                    const uint64_t lid = active_local_ids[ai];
+                    s_arena.ensure_capacity(static_cast<size_t>(store.length(lid)) + 256u);
+                    const std::string_view sv = store.decode_local_into_arena(lid, s_arena);
+                    PackedSketch* dst = ep_sketches.data() + ai * lanes_in_ep;
+                    for (uint32_t b = 0; b < num_blks; ++b) {
+                        sketcher.sketch_sequence_block8(sv, blk_beg + b, blk_out);
+                        std::memcpy(dst + static_cast<size_t>(b) * 8u, blk_out, 8u * sizeof(PackedSketch));
+                    }
                 }
             }
+            io_stats.sketch_seconds +=
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t_sk0).count();
         }
-        io_stats.sketch_seconds +=
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - t_sk0).count();
 
         // Memory-bounded MSB sub-wave partitioning inside Epoch if tuple volume is large
         const uint64_t max_local_tuples = grid.allreduce_max_u64(static_cast<uint64_t>(n_act) * r_cnt);
@@ -542,21 +641,31 @@ void run_single_distributed_pass(const MpiGrid& grid,
                     const GlobalSeqId sgid = store.local_to_global_id(lid);
                     const GlobalSeqId proot = uf.parent_gid(lid);
                     const uint32_t slen = std::max<uint32_t>(1u, store.length(lid));
-                    const PackedSketch* sk_row = ep_sketches.data() + ai * lanes_in_ep;
+                    const PackedSketch* sk_row = cache_full_sketches
+                                                     ? (resident_sketches.data() + ai * avail_cols)
+                                                     : (ep_sketches.data() + ai * lanes_in_ep);
 
                     for (uint32_t rnd = r_beg; rnd < r_end; ++rnd) {
-                        const uint32_t c0 = rnd * r_band - blk_beg * 8u;
-                        const PackedSketch sk1 = sk_row[c0];
+                        const uint32_t col0 =
+                            interleave_seed_blocks
+                                ? (((rnd % num_blocks8) * 8u) + (rnd / num_blocks8))
+                                : (cache_full_sketches ? (rnd * r_band) : (rnd * r_band - blk_beg * 8u));
+                        const PackedSketch sk1 = sk_row[col0];
                         if (sk1.empty()) continue;
                         uint64_t hkey = sk1.hash48();
                         if (r_band >= 2u) {
-                            const PackedSketch sk2 = sk_row[c0 + 1u];
+                            const PackedSketch sk2 = sk_row[col0 + 1u];
                             if (sk2.empty()) continue;
                             hkey = simd::murmur3_fmix64(hkey, sk2.hash48()) >> 16;
                         }
                         const uint16_t pos16 = sk1.pos16();
                         if (use_length_key) {
-                            const uint32_t phase4 = (rnd + (rnd / 8u)) & 3u;
+                            const uint32_t phase4 =
+                                !cache_full_sketches
+                                    ? ((rnd + (rnd / 8u)) & 3u)
+                                    : ((interleave_seed_blocks && prof.num_seed_patterns > 1)
+                                           ? ((rnd + (rnd / num_blocks8)) & 3u)
+                                           : (rnd & 3u));
                             const double round_log_phase = (phase4 & 1u) ? half_log_bin : 0.0;
                             const uint32_t round_pos_phase = ((phase4 >> 1u) & 1u);
                             const uint64_t lbin = static_cast<uint64_t>(
@@ -730,10 +839,11 @@ void run_single_distributed_pass(const MpiGrid& grid,
                         continue;
                     }
 
-                    // For small buckets (`m <= 16`), evaluate all distinct-root pairs (matches single-node 100%).
-                    // For larger buckets (`m > 16`), elect up to 8 distinct-root Pivots (`pivots[0..P_b-1]`) so
-                    // even a 100,000-member bucket generates O(m) tasks balanced across member home shards!
-                    if (m <= 16u) {
+                    // For buckets `m <= 64`, evaluate all distinct-root pairs (matches single-node
+                    // `AnchorEdgeValidator::kMaxPivotsPerBucket = 64` 100%!).
+                    // For hot super-buckets (`m > 64`), elect up to 64 distinct-root Pivots + adjacent
+                    // length-sorted neighbors `(j-1, j)` so 100k-member buckets stay strictly O(m) linear!
+                    if (m <= 64u) {
                         for (size_t i = 0; i < m; ++i) {
                             const auto& piv = dedup[i];
                             for (size_t j = i + 1; j < m; ++j) {
@@ -756,9 +866,9 @@ void run_single_distributed_pass(const MpiGrid& grid,
                             }
                         }
                     } else {
-                        size_t pivot_slots[8];
+                        size_t pivot_slots[64];
                         size_t n_piv = 0;
-                        for (size_t i = 0; i < m && n_piv < 8u; ++i) {
+                        for (size_t i = 0; i < m && n_piv < 64u; ++i) {
                             bool dup_root = false;
                             for (size_t p = 0; p < n_piv; ++p) {
                                 if (dedup[pivot_slots[p]].prior_root == dedup[i].prior_root) {
@@ -838,7 +948,8 @@ void run_single_distributed_pass(const MpiGrid& grid,
                           [](const PivotAlignTask& a, const PivotAlignTask& b) noexcept {
                               if (a.member_gid != b.member_gid) return a.member_gid < b.member_gid;
                               if (a.pivot_gid != b.pivot_gid) return a.pivot_gid < b.pivot_gid;
-                              return (a.diag >> 3) < (b.diag >> 3);
+                              if ((a.diag >> 3) != (b.diag >> 3)) return (a.diag >> 3) < (b.diag >> 3);
+                              return a.diag < b.diag;
                           });
                 member_tasks.erase(
                     std::unique(member_tasks.begin(), member_tasks.end(),
@@ -860,12 +971,13 @@ void run_single_distributed_pass(const MpiGrid& grid,
                 continue;
             }
 
-            // Filter against per-rank `NegativePairCache` BEFORE pulling remote Pivot sequences!
+            // Filter against P-invariant `PerMemberNegCache` BEFORE pulling remote Pivot sequences!
             {
                 size_t wr = 0;
                 for (const auto& t : member_tasks) {
                     if (t.diag != align::kUnknownDiagHint &&
-                        neg_cache.contains(t.member_gid, t.pivot_gid, t.diag)) {
+                        neg_cache.contains(
+                            local_of(t.member_gid), store.canonical_ordinal(t.pivot_gid), t.diag)) {
                         continue;
                     }
                     member_tasks[wr++] = t;
@@ -923,9 +1035,14 @@ void run_single_distributed_pass(const MpiGrid& grid,
                 size_t task_idx;
                 int32_t diag;
             };
+            struct NegRecord {
+                size_t task_idx;
+                int32_t diag;
+            };
             std::vector<std::vector<DistUfEdge>> th_uf_edges(static_cast<size_t>(nthreads));
             std::vector<std::vector<VerifiedEdge64>> th_ver_edges(static_cast<size_t>(nthreads));
             std::vector<std::vector<SwPending>> th_sw_pend(static_cast<size_t>(nthreads));
+            std::vector<std::vector<NegRecord>> th_neg_recs(static_cast<size_t>(nthreads));
 
             uint64_t diag_acc = 0;
             uint64_t diag_rej = 0;
@@ -936,6 +1053,7 @@ void run_single_distributed_pass(const MpiGrid& grid,
                 auto& loc_uf = th_uf_edges[static_cast<size_t>(tid)];
                 auto& loc_ve = th_ver_edges[static_cast<size_t>(tid)];
                 auto& loc_sw = th_sw_pend[static_cast<size_t>(tid)];
+                auto& loc_ng = th_neg_recs[static_cast<size_t>(tid)];
                 ScratchArena m_arena(4ULL << 20);
 
                 #pragma omp for schedule(dynamic, 128)
@@ -966,7 +1084,7 @@ void run_single_distributed_pass(const MpiGrid& grid,
                         }
                     } else if (de.decision == align::DiagDecision::Reject) {
                         ++diag_rej;
-                        neg_cache.insert(t.member_gid, t.pivot_gid, d);
+                        loc_ng.push_back(NegRecord{k, d});
                     } else if (basin_prof.fast_mode) {
                         const auto fs = align::evaluate_fast_single_shift_splice(v_m, v_p, d, basin_prof, m_arena);
                         if (fs.passed) {
@@ -982,7 +1100,7 @@ void run_single_distributed_pass(const MpiGrid& grid,
                             }
                         } else {
                             ++diag_rej;
-                            neg_cache.insert(t.member_gid, t.pivot_gid, d);
+                            loc_ng.push_back(NegRecord{k, d});
                         }
                     } else {
                         loc_sw.push_back(SwPending{k, d});
@@ -990,7 +1108,28 @@ void run_single_distributed_pass(const MpiGrid& grid,
                 }
             }
 
-            // Flatten `SwPending` and run 32-way AVX-512 `align_banded_batch_views_simd` in 4,096-pair tiles!
+            // Deterministic post-OpenMP negative cache insertion sorted by `task_idx` (zero thread races!)
+            {
+                std::vector<NegRecord> all_ng;
+                size_t tot_ng = 0;
+                for (const auto& v : th_neg_recs) tot_ng += v.size();
+                all_ng.reserve(tot_ng);
+                for (auto& v : th_neg_recs) {
+                    all_ng.insert(all_ng.end(), v.begin(), v.end());
+                    std::vector<NegRecord>().swap(v);
+                }
+                std::sort(all_ng.begin(), all_ng.end(),
+                          [](const NegRecord& a, const NegRecord& b) noexcept {
+                              return a.task_idx < b.task_idx;
+                          });
+                for (const auto& nr : all_ng) {
+                    const auto& mt = member_tasks[nr.task_idx];
+                    neg_cache.insert(
+                        local_of(mt.member_gid), store.canonical_ordinal(mt.pivot_gid), nr.diag);
+                }
+            }
+
+            // Flatten `SwPending` sorted by `task_idx` and run 32-way AVX-512 `align_banded_batch_views_simd`!
             size_t tot_sw = 0;
             for (const auto& v : th_sw_pend) tot_sw += v.size();
             std::vector<SwPending> all_sw;
@@ -999,6 +1138,10 @@ void run_single_distributed_pass(const MpiGrid& grid,
                 all_sw.insert(all_sw.end(), v.begin(), v.end());
                 std::vector<SwPending>().swap(v);
             }
+            std::sort(all_sw.begin(), all_sw.end(),
+                      [](const SwPending& a, const SwPending& b) noexcept {
+                          return a.task_idx < b.task_idx;
+                      });
 
             uint64_t dp_rej = 0;
             constexpr size_t kSwTile = 4096;
@@ -1050,7 +1193,8 @@ void run_single_distributed_pass(const MpiGrid& grid,
                         }
                     } else {
                         ++dp_rej;
-                        neg_cache.insert(mt.member_gid, mt.pivot_gid, sp.diag);
+                        neg_cache.insert(
+                            local_of(mt.member_gid), store.canonical_ordinal(mt.pivot_gid), sp.diag);
                     }
                 }
             }
@@ -1058,12 +1202,23 @@ void run_single_distributed_pass(const MpiGrid& grid,
             for (auto& v : th_uf_edges) {
                 epoch_uf_edges.insert(epoch_uf_edges.end(), v.begin(), v.end());
             }
-            if (max_inherited_edges > 0) {
+            if (max_inherited_edges > 0 && inherited_edges.size() < max_inherited_edges) {
+                std::vector<VerifiedEdge64> ep_ve;
+                size_t tot_ve = 0;
+                for (const auto& v : th_ver_edges) tot_ve += v.size();
+                ep_ve.reserve(tot_ve);
                 for (auto& v : th_ver_edges) {
-                    if (inherited_edges.size() >= max_inherited_edges) break;
-                    const size_t take = std::min<size_t>(v.size(), max_inherited_edges - inherited_edges.size());
-                    inherited_edges.insert(inherited_edges.end(), v.begin(), v.begin() + static_cast<ptrdiff_t>(take));
+                    ep_ve.insert(ep_ve.end(), v.begin(), v.end());
+                    std::vector<VerifiedEdge64>().swap(v);
                 }
+                std::sort(ep_ve.begin(), ep_ve.end(),
+                          [](const VerifiedEdge64& a, const VerifiedEdge64& b) noexcept {
+                              if (a.u != b.u) return a.u < b.u;
+                              if (a.v != b.v) return a.v < b.v;
+                              return a.id_q15 > b.id_q15;
+                          });
+                const size_t take = std::min<size_t>(ep_ve.size(), max_inherited_edges - inherited_edges.size());
+                inherited_edges.insert(inherited_edges.end(), ep_ve.begin(), ep_ve.begin() + static_cast<ptrdiff_t>(take));
             }
 
             io_stats.lsh_ungapped_accepted += grid.allreduce_sum_u64(diag_acc);
@@ -1083,13 +1238,21 @@ void run_single_distributed_pass(const MpiGrid& grid,
             std::chrono::duration<double>(std::chrono::steady_clock::now() - t_uf0).count();
 
         rounds_done = r_end;
-        const double merge_ratio =
-            static_cast<double>(merged_roots) / static_cast<double>(std::max<uint64_t>(1ULL, global_active_n));
-        if (ep_idx >= 1 && merge_ratio < static_cast<double>(prof.early_stop_merge_ratio)) {
+        const double per_round_merge_ratio =
+            static_cast<double>(merged_roots) /
+            static_cast<double>(std::max<uint64_t>(1ULL, global_active_n * r_cnt));
+        if (per_round_merge_ratio < early_stop_tau) {
+            stalled_rounds += r_cnt;
+        } else {
+            stalled_rounds = 0;
+        }
+        (void)dp_yield_tau;
+        if (rounds_done >= min_rounds_before_stop && stalled_rounds >= req_stalled_streak) {
             early_stopped = true;
             break;
         }
     }
+    std::vector<PackedSketch>().swap(resident_sketches);
 
     if (is_final_target_pass) {
         io_stats.rounds_executed = rounds_done;
@@ -1745,8 +1908,15 @@ void run_single_distributed_pass(const MpiGrid& grid,
               [](const ShippedSeedEdge& a, const ShippedSeedEdge& b) noexcept {
                   if (a.basin_root != b.basin_root) return a.basin_root < b.basin_root;
                   if (a.u != b.u) return a.u < b.u;
-                  return a.v < b.v;
+                  if (a.v != b.v) return a.v < b.v;
+                  return a.id_q15 > b.id_q15;
               });
+    worker_seed_edges.erase(
+        std::unique(worker_seed_edges.begin(), worker_seed_edges.end(),
+                    [](const ShippedSeedEdge& a, const ShippedSeedEdge& b) noexcept {
+                        return a.basin_root == b.basin_root && a.u == b.u && a.v == b.v;
+                    }),
+        worker_seed_edges.end());
 
     struct WorkerBasinSpan {
         GlobalSeqId root;
@@ -2399,6 +2569,7 @@ void run_distributed_short_frag_absorption(const MpiGrid& grid,
     struct FragCandMsg {
         GlobalSeqId frag_gid;
         GlobalSeqId parent_gid;
+        uint32_t parent_len;
         int32_t diag;
     };
     #pragma pack(pop)
@@ -2538,7 +2709,10 @@ void run_distributed_short_frag_absorption(const MpiGrid& grid,
                           ref_posts.begin() + static_cast<ptrdiff_t>(j),
                           [](const MiniPostMsg& a, const MiniPostMsg& b_m) noexcept {
                               if (a.is_query_only != b_m.is_query_only) return a.is_query_only < b_m.is_query_only;
-                              return is_better_canonical_root(a.rep_gid, a.rep_len, b_m.rep_gid, b_m.rep_len);
+                              if (a.rep_gid != b_m.rep_gid) {
+                                  return is_better_canonical_root(a.rep_gid, a.rep_len, b_m.rep_gid, b_m.rep_len);
+                              }
+                              return a.pos16 < b_m.pos16;
                           });
                 size_t tgt_end = i;
                 while (tgt_end < j && ref_posts[tgt_end].is_query_only == 0u) ++tgt_end;
@@ -2557,7 +2731,7 @@ void run_distributed_short_frag_absorption(const MpiGrid& grid,
                             continue;
                         }
                         const int32_t diag = static_cast<int32_t>(q.pos16) - static_cast<int32_t>(p.pos16);
-                        out_fcands.push_back(FragCandMsg{q.rep_gid, p.rep_gid, diag});
+                        out_fcands.push_back(FragCandMsg{q.rep_gid, p.rep_gid, p.rep_len, diag});
                     }
                 }
             }
@@ -2573,12 +2747,15 @@ void run_distributed_short_frag_absorption(const MpiGrid& grid,
         recv_fcands, nthreads);
     std::vector<FragCandMsg>().swap(out_fcands);
 
-    // Deduplicate `(frag_gid, parent_gid, diag >> 4)` on home shard `shard_of(frag_gid)`
+    // Deduplicate `(frag_gid, parent_gid, diag >> 4)` ordered by canonical `(parent_len DESC, parent_gid ASC)`
     std::sort(recv_fcands.begin(), recv_fcands.end(),
               [](const FragCandMsg& a, const FragCandMsg& b) noexcept {
                   if (a.frag_gid != b.frag_gid) return a.frag_gid < b.frag_gid;
-                  if (a.parent_gid != b.parent_gid) return a.parent_gid < b.parent_gid;
-                  return (a.diag >> 4) < (b.diag >> 4);
+                  if (a.parent_gid != b.parent_gid) {
+                      return is_better_canonical_root(a.parent_gid, a.parent_len, b.parent_gid, b.parent_len);
+                  }
+                  if ((a.diag >> 4) != (b.diag >> 4)) return (a.diag >> 4) < (b.diag >> 4);
+                  return a.diag < b.diag;
               });
     recv_fcands.erase(
         std::unique(recv_fcands.begin(), recv_fcands.end(),
@@ -2924,7 +3101,10 @@ void run_distributed_rep_consolidation(const MpiGrid& grid,
             const size_t cnt = sspans[si].len;
             std::sort(beg, beg + cnt, [&](const SlideSeedMsg& a, const SlideSeedMsg& b) noexcept {
                 if (is_set_cover && a.weight != b.weight) return a.weight > b.weight;
-                return is_better_canonical_root(a.rep_gid, a.rep_len, b.rep_gid, b.rep_len);
+                if (a.rep_gid != b.rep_gid) {
+                    return is_better_canonical_root(a.rep_gid, a.rep_len, b.rep_gid, b.rep_len);
+                }
+                return a.pos16 < b.pos16;
             });
             const size_t max_hubs = std::min<size_t>(cnt, 8u);
             for (size_t hi = 0; hi < max_hubs; ++hi) {
@@ -2986,7 +3166,8 @@ void run_distributed_rep_consolidation(const MpiGrid& grid,
                       recv_h.begin() + static_cast<ptrdiff_t>(j),
                       [](const SlideCandHit& a, const SlideCandHit& b) noexcept {
                           if (a.hub_gid != b.hub_gid) return a.hub_gid < b.hub_gid;
-                          return (a.diag >> 4) < (b.diag >> 4);
+                          if ((a.diag >> 4) != (b.diag >> 4)) return (a.diag >> 4) < (b.diag >> 4);
+                          return a.diag < b.diag;
                       });
             std::vector<VoteCand> loc_v;
             size_t k = i;
@@ -2997,14 +3178,17 @@ void run_distributed_rep_consolidation(const MpiGrid& grid,
                 const uint16_t cnt = static_cast<uint16_t>(std::min<size_t>(65535u, e - k));
                 const uint32_t ml = store.length(local_of(recv_h[k].mem_gid));
                 if (cnt >= 2u || ml < 140u) {
-                    loc_v.push_back(VoteCand{recv_h[k].mem_gid, recv_h[k].hub_gid, recv_h[k].diag, cnt});
+                    const int32_t mid_d = (recv_h[k].diag + recv_h[e - 1].diag) / 2;
+                    loc_v.push_back(VoteCand{recv_h[k].mem_gid, recv_h[k].hub_gid, mid_d, cnt});
                 }
                 k = e;
             }
             if (loc_v.size() > 8u) {
                 std::partial_sort(loc_v.begin(), loc_v.begin() + 8, loc_v.end(),
                                   [](const VoteCand& a, const VoteCand& b) noexcept {
-                                      return (a.votes != b.votes) ? (a.votes > b.votes) : (a.hub_gid < b.hub_gid);
+                                      if (a.votes != b.votes) return a.votes > b.votes;
+                                      if (a.hub_gid != b.hub_gid) return a.hub_gid < b.hub_gid;
+                                      return a.diag < b.diag;
                                   });
                 loc_v.resize(8u);
             }
@@ -3112,7 +3296,15 @@ void run_distributed_rep_consolidation(const MpiGrid& grid,
                 const auto de = align::evaluate_anchor_diagonal(v_m, v_h, d, prof);
                 if (de.decision == align::DiagDecision::AcceptUngapped) {
                     const uint16_t q15 = pack_identity_q15(de.ungapped_identity);
-                    if (q15 > best_q15_vec[vi]) {
+                    if (q15 > best_q15_vec[vi] ||
+                        (q15 == best_q15_vec[vi] && best_hub_vec[vi] != kInvalidGlobalId &&
+                         is_better_canonical_root(
+                             hgid, lh, best_hub_vec[vi],
+                             static_cast<uint32_t>(
+                                 h_views[static_cast<size_t>(
+                                             std::lower_bound(unique_hubs.begin(), unique_hubs.end(), best_hub_vec[vi]) -
+                                             unique_hubs.begin())]
+                                     .size())))) {
                         best_q15_vec[vi] = q15;
                         best_hub_vec[vi] = hgid;
                     }
@@ -3133,11 +3325,17 @@ void run_distributed_rep_consolidation(const MpiGrid& grid,
         ptasks.insert(ptasks.end(), v.begin(), v.end());
         std::vector<PendSlideTask>().swap(v);
     }
+    std::sort(ptasks.begin(), ptasks.end(),
+              [](const PendSlideTask& a, const PendSlideTask& b) noexcept {
+                  if (a.vspan_idx != b.vspan_idx) return a.vspan_idx < b.vspan_idx;
+                  if (a.hub_slot != b.hub_slot) return a.hub_slot < b.hub_slot;
+                  return a.diag16 < b.diag16;
+              });
 
     if (!ptasks.empty()) {
         std::vector<AlignPairTask64> sw_tasks(ptasks.size());
         std::vector<AlignPairResult> sw_res(ptasks.size());
-        const uint16_t eff_bw = std::max<uint16_t>(48u, prof.band_width);
+        const uint16_t eff_bw = prof.band_width;
         #pragma omp parallel for schedule(static) num_threads(nthreads)
         for (size_t i = 0; i < ptasks.size(); ++i) {
             sw_tasks[i] = AlignPairTask64{
@@ -3158,9 +3356,19 @@ void run_distributed_rep_consolidation(const MpiGrid& grid,
             if (!sw_res[i].passed) continue;
             const uint32_t vi = ptasks[i].vspan_idx;
             const uint16_t q15 = pack_identity_q15(sw_res[i].identity);
-            if (q15 > best_q15_vec[vi]) {
+            const GlobalSeqId hgid = unique_hubs[ptasks[i].hub_slot];
+            if (q15 > best_q15_vec[vi] ||
+                (q15 == best_q15_vec[vi] && best_hub_vec[vi] != kInvalidGlobalId &&
+                 is_better_canonical_root(
+                     hgid, static_cast<uint32_t>(h_views[ptasks[i].hub_slot].size()),
+                     best_hub_vec[vi],
+                     static_cast<uint32_t>(
+                         h_views[static_cast<size_t>(
+                                     std::lower_bound(unique_hubs.begin(), unique_hubs.end(), best_hub_vec[vi]) -
+                                     unique_hubs.begin())]
+                             .size())))) {
                 best_q15_vec[vi] = q15;
-                best_hub_vec[vi] = unique_hubs[ptasks[i].hub_slot];
+                best_hub_vec[vi] = hgid;
             }
         }
     }
@@ -3192,6 +3400,768 @@ void run_distributed_rep_consolidation(const MpiGrid& grid,
     const double sc_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     io_stats.intra_basin_greedy_seconds += sc_sec;
     io_stats.final_cluster_seconds += sc_sec;
+}
+
+// Distributed L3-Resident Mega-Hub Small-Cluster Re-Homing (`< 1 MB` MPI_Bcast of top 4,096 MegaHubs,
+// 0 point-to-point network traffic during OpenMP scan, 100% P-invariant & orphan-free!):
+// Matches single-node `rehome_small_clusters_to_mega_hubs` (`pipeline.cpp:4225`)!
+void run_distributed_mega_hub_rehome(const MpiGrid& grid,
+                                     const DistSeqStore& store,
+                                     const SimilarityProfile& prof,
+                                     const DistPipelineOptions& opts,
+                                     std::vector<GlobalSeqId>& inout_rep_local,
+                                     PipelineStats& io_stats) {
+    if (prof.cluster_mode != ClusterMode::SetCover ||
+        prof.cov_mode == CoverageMode::TargetShort ||
+        prof.fast_mode ||
+        prof.similarity >= 0.82f) {
+        return;
+    }
+    const uint64_t global_n = store.global_num_sequences();
+    if (global_n < 1024ULL || global_n > 200000000ULL) return;
+    const bool centroids_only_mode = (global_n > 20000000ULL);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const int nthreads = static_cast<int>(std::max<size_t>(1, opts.base.threads));
+    const size_t local_n = inout_rep_local.size();
+    const uint16_t my_shard = store.my_shard_id();
+
+    constexpr uint32_t kMinHubSz = 16u;
+    const uint32_t size_ratio = (prof.similarity >= 0.62f) ? 4u : 6u;
+    constexpr size_t kMaxMegaHubs = 4096;
+    constexpr uint32_t kMaxSourceClusterSize = 96;
+
+    auto calc_req_hub_sz = [&](uint32_t csz) noexcept -> uint32_t {
+        if (csz == 1u) return kMinHubSz;
+        return std::max<uint32_t>(24u, csz * size_ratio);
+    };
+
+    // 1. Exact distributed cluster size census on `shard_of(rep_gid)`
+    std::vector<BasinCountMsg> c_msgs(local_n);
+    for (size_t i = 0; i < local_n; ++i) {
+        c_msgs[i] = BasinCountMsg{inout_rep_local[i], 1ULL};
+    }
+    std::sort(c_msgs.begin(), c_msgs.end(),
+              [](const BasinCountMsg& a, const BasinCountMsg& b) noexcept {
+                  return a.root_gid < b.root_gid;
+              });
+    {
+        size_t wr = 0, i = 0;
+        while (i < c_msgs.size()) {
+            BasinCountMsg acc = c_msgs[i];
+            size_t j = i + 1;
+            while (j < c_msgs.size() && c_msgs[j].root_gid == acc.root_gid) {
+                acc.count += c_msgs[j].count;
+                ++j;
+            }
+            c_msgs[wr++] = acc;
+            i = j;
+        }
+        c_msgs.resize(wr);
+    }
+
+    std::vector<BasinCountMsg> recv_cl;
+    grid.route_2d_pods(
+        c_msgs.data(), c_msgs.size(),
+        [](const BasinCountMsg& m) noexcept { return static_cast<int>(shard_of(m.root_gid)); },
+        recv_cl, nthreads);
+    std::sort(recv_cl.begin(), recv_cl.end(),
+              [](const BasinCountMsg& a, const BasinCountMsg& b) noexcept {
+                  return a.root_gid < b.root_gid;
+              });
+
+    struct MegaHubMeta {
+        GlobalSeqId rep_gid;
+        uint32_t sz;
+        uint32_t len;
+    };
+    std::vector<uint8_t> owned_rep_sz_clamped(local_n, 0u);
+    std::vector<MegaHubMeta> local_hubs;
+    {
+        size_t i = 0;
+        while (i < recv_cl.size()) {
+            const GlobalSeqId rgid = recv_cl[i].root_gid;
+            uint64_t sz = recv_cl[i].count;
+            size_t j = i + 1;
+            while (j < recv_cl.size() && recv_cl[j].root_gid == rgid) {
+                sz += recv_cl[j].count;
+                ++j;
+            }
+            const size_t lid = static_cast<size_t>(local_of(rgid));
+            if (lid < local_n && inout_rep_local[lid] == rgid) {
+                owned_rep_sz_clamped[lid] = static_cast<uint8_t>(std::min<uint64_t>(255ULL, sz));
+                if (sz >= kMinHubSz) {
+                    local_hubs.push_back(MegaHubMeta{
+                        rgid,
+                        static_cast<uint32_t>(std::min<uint64_t>(UINT32_MAX, sz)),
+                        store.length(lid)});
+                }
+            }
+            i = j;
+        }
+    }
+    std::vector<BasinCountMsg>().swap(recv_cl);
+
+    if (grid.allreduce_sum_u64(local_hubs.size()) == 0ULL) return;
+
+    // Keep at most `kMaxMegaHubs` per rank, gather on Rank 0, elect global top 4,096 by `(sz DESC, rep_gid ASC)`
+    std::sort(local_hubs.begin(), local_hubs.end(),
+              [](const MegaHubMeta& a, const MegaHubMeta& b) noexcept {
+                  return (a.sz != b.sz) ? (a.sz > b.sz) : (a.rep_gid < b.rep_gid);
+              });
+    if (local_hubs.size() > kMaxMegaHubs) local_hubs.resize(kMaxMegaHubs);
+
+    std::vector<MegaHubMeta> r0_hubs;
+    grid.route_2d_pods(
+        local_hubs.data(), local_hubs.size(),
+        [](const MegaHubMeta&) noexcept { return 0; },
+        r0_hubs);
+    std::vector<MegaHubMeta>().swap(local_hubs);
+
+    std::vector<MegaHubMeta> mega_hubs;
+    if (grid.rank() == 0) {
+        std::sort(r0_hubs.begin(), r0_hubs.end(),
+                  [](const MegaHubMeta& a, const MegaHubMeta& b) noexcept {
+                      return (a.sz != b.sz) ? (a.sz > b.sz) : (a.rep_gid < b.rep_gid);
+                  });
+        if (r0_hubs.size() > kMaxMegaHubs) r0_hubs.resize(kMaxMegaHubs);
+        mega_hubs.swap(r0_hubs);
+    }
+    uint32_t num_hubs_u32 = static_cast<uint32_t>(mega_hubs.size());
+    MPI_Bcast(&num_hubs_u32, 1, MPI_UINT32_T, 0, grid.comm());
+    if (num_hubs_u32 == 0u) return;
+    const size_t num_hubs = static_cast<size_t>(num_hubs_u32);
+    if (grid.rank() != 0) mega_hubs.resize(num_hubs);
+    MPI_Bcast(mega_hubs.data(),
+              static_cast<int>(num_hubs * sizeof(MegaHubMeta)), MPI_BYTE, 0, grid.comm());
+
+    std::array<uint16_t, kMaxSourceClusterSize + 1> end_hi_for_csz{};
+    for (uint32_t csz = 1; csz <= kMaxSourceClusterSize; ++csz) {
+        const uint32_t req_sz = calc_req_hub_sz(csz);
+        size_t hi = 0;
+        while (hi < num_hubs && mega_hubs[hi].sz >= req_sz) ++hi;
+        end_hi_for_csz[csz] = static_cast<uint16_t>(hi);
+    }
+    if (end_hi_for_csz[1] == 0) return;
+
+    // 2. Gather & MPI_Bcast the `<= 4,096` 5-bit hub sequences (`<= 900 KB` total across the supercomputer!)
+    #pragma pack(push, 1)
+    struct HubSeqHdr {
+        uint16_t hub_idx;
+        uint32_t rlen;
+        uint32_t packed_bytes;
+    };
+    #pragma pack(pop)
+    std::vector<uint64_t> hsend_cnt(static_cast<size_t>(grid.size()), 0ULL);
+    std::vector<uint8_t> hsend_buf;
+    {
+        uint64_t bytes = 0;
+        for (size_t hi = 0; hi < num_hubs; ++hi) {
+            if (shard_of(mega_hubs[hi].rep_gid) == my_shard) {
+                bytes += sizeof(HubSeqHdr) + DistSeqStore::packed_byte_length(mega_hubs[hi].len);
+            }
+        }
+        hsend_cnt[0] = bytes;
+        hsend_buf.resize(static_cast<size_t>(bytes));
+        uint64_t pos = 0;
+        for (size_t hi = 0; hi < num_hubs; ++hi) {
+            if (shard_of(mega_hubs[hi].rep_gid) != my_shard) continue;
+            uint32_t rl = 0;
+            const uint8_t* ptr = nullptr;
+            size_t pb = 0;
+            store.packed_slice(local_of(mega_hubs[hi].rep_gid), rl, ptr, pb);
+            const HubSeqHdr hdr{static_cast<uint16_t>(hi), rl, static_cast<uint32_t>(pb)};
+            std::memcpy(hsend_buf.data() + pos, &hdr, sizeof(hdr));
+            pos += sizeof(hdr);
+            if (pb > 0) {
+                std::memcpy(hsend_buf.data() + pos, ptr, pb);
+                pos += pb;
+            }
+        }
+    }
+    std::vector<uint8_t> hbcast_buf;
+    grid.route_2d_variable_bytes(hsend_cnt, hsend_buf.data(), hbcast_buf);
+    std::vector<uint8_t>().swap(hsend_buf);
+
+    uint64_t hbcast_bytes = hbcast_buf.size();
+    MPI_Bcast(&hbcast_bytes, 1, MPI_UINT64_T, 0, grid.comm());
+    if (hbcast_bytes == 0ULL) return;
+    if (grid.rank() != 0) hbcast_buf.resize(static_cast<size_t>(hbcast_bytes));
+    MPI_Bcast(hbcast_buf.data(), static_cast<int>(hbcast_bytes), MPI_BYTE, 0, grid.comm());
+
+    uint64_t tot_hchars = 0;
+    for (size_t hi = 0; hi < num_hubs; ++hi) tot_hchars += mega_hubs[hi].len + 128ULL;
+    ScratchArena hub_arena(static_cast<size_t>(tot_hchars + 65536ULL));
+    std::vector<std::string_view> hub_views(num_hubs);
+    {
+        size_t cur = 0;
+        while (cur < hbcast_buf.size()) {
+            HubSeqHdr hdr{};
+            std::memcpy(&hdr, hbcast_buf.data() + cur, sizeof(hdr));
+            cur += sizeof(hdr);
+            hub_views[hdr.hub_idx] =
+                DistSeqStore::unpack_into_arena(hbcast_buf.data() + cur, hdr.rlen, hub_arena);
+            cur += hdr.packed_bytes;
+        }
+    }
+    std::vector<uint8_t>().swap(hbcast_buf);
+
+    // 3. Resolve exact `local_seq_csz[lid]` (`min(255, cluster_size(inout_rep_local[lid]))`) for `global_n <= 20M`
+    std::vector<uint8_t> local_seq_csz(local_n, 0u);
+    if (centroids_only_mode) {
+        for (size_t lid = 0; lid < local_n; ++lid) {
+            if (inout_rep_local[lid] == store.local_to_global_id(lid) &&
+                owned_rep_sz_clamped[lid] == 1u) {
+                local_seq_csz[lid] = 1u;
+            }
+        }
+    } else {
+        std::vector<GlobalSeqId> rem_reps;
+        for (size_t lid = 0; lid < local_n; ++lid) {
+            const GlobalSeqId r = inout_rep_local[lid];
+            if (shard_of(r) != my_shard) rem_reps.push_back(r);
+        }
+        std::sort(rem_reps.begin(), rem_reps.end());
+        rem_reps.erase(std::unique(rem_reps.begin(), rem_reps.end()), rem_reps.end());
+
+        struct RepSzReq {
+            GlobalSeqId rgid;
+            uint32_t req_rank;
+            uint32_t pad;
+        };
+        struct RepSzResp {
+            GlobalSeqId rgid;
+            uint32_t dst_rank;
+            uint8_t csz;
+            uint8_t pad[3];
+        };
+        const uint32_t me = static_cast<uint32_t>(grid.rank());
+        std::vector<RepSzReq> sreqs(rem_reps.size());
+        for (size_t i = 0; i < rem_reps.size(); ++i) sreqs[i] = RepSzReq{rem_reps[i], me, 0u};
+        std::vector<RepSzReq> in_sreqs;
+        grid.route_2d_pods(
+            sreqs.data(), sreqs.size(),
+            [](const RepSzReq& q) noexcept { return static_cast<int>(shard_of(q.rgid)); },
+            in_sreqs);
+
+        std::vector<RepSzResp> out_sresps(in_sreqs.size());
+        for (size_t i = 0; i < in_sreqs.size(); ++i) {
+            const size_t rlid = static_cast<size_t>(local_of(in_sreqs[i].rgid));
+            const uint8_t szc = (rlid < local_n) ? owned_rep_sz_clamped[rlid] : 1u;
+            out_sresps[i] = RepSzResp{in_sreqs[i].rgid, in_sreqs[i].req_rank, szc, {0, 0, 0}};
+        }
+        std::vector<RepSzResp> recv_sresps;
+        grid.route_2d_pods(
+            out_sresps.data(), out_sresps.size(),
+            [](const RepSzResp& r) noexcept { return static_cast<int>(r.dst_rank); },
+            recv_sresps);
+        std::sort(recv_sresps.begin(), recv_sresps.end(),
+                  [](const RepSzResp& a, const RepSzResp& b) noexcept { return a.rgid < b.rgid; });
+
+        #pragma omp parallel for schedule(static) num_threads(nthreads)
+        for (size_t lid = 0; lid < local_n; ++lid) {
+            const GlobalSeqId r = inout_rep_local[lid];
+            if (shard_of(r) == my_shard) {
+                local_seq_csz[lid] = owned_rep_sz_clamped[static_cast<size_t>(local_of(r))];
+            } else {
+                const auto it = std::lower_bound(
+                    recv_sresps.begin(), recv_sresps.end(), r,
+                    [](const RepSzResp& x, GlobalSeqId val) noexcept { return x.rgid < val; });
+                local_seq_csz[lid] = (it != recv_sresps.end() && it->rgid == r) ? it->csz : 1u;
+            }
+        }
+    }
+
+    // 4. Build identical L1 length-eligibility table + 18 MiB L3 15-AA spaced-6-mer (`11010111`) index
+    constexpr uint32_t kLenCap = 8192;
+    std::array<uint32_t, kLenCap> max_hub_sz_at_len{};
+    uint32_t max_hub_sz_overflow = 0;
+    for (size_t h = 0; h < num_hubs; ++h) {
+        const uint32_t hl = mega_hubs[h].len;
+        const uint32_t hsz = mega_hubs[h].sz;
+        if (hl < 8u) continue;
+        uint32_t q_lo = 1u;
+        uint32_t q_hi = 1000000u;
+        if (prof.cov_mode == CoverageMode::Bidirectional && prof.coverage > 0.0f) {
+            q_lo = static_cast<uint32_t>(std::max<int64_t>(
+                1, static_cast<int64_t>(std::floor(static_cast<double>(hl) * prof.coverage)) - 1));
+            q_hi = static_cast<uint32_t>(std::min<int64_t>(
+                1000000, static_cast<int64_t>(std::ceil(static_cast<double>(hl) / prof.coverage)) + 1));
+        }
+        const uint32_t cap_hi = std::min<uint32_t>(q_hi, kLenCap - 1u);
+        for (uint32_t ql = std::min<uint32_t>(q_lo, kLenCap); ql <= cap_hi; ++ql) {
+            if (hsz > max_hub_sz_at_len[ql]) max_hub_sz_at_len[ql] = hsz;
+        }
+        if (q_hi >= kLenCap && hsz > max_hub_sz_overflow) max_hub_sz_overflow = hsz;
+    }
+
+    uint8_t lut15[256];
+    std::fill(std::begin(lut15), std::end(lut15), kInvalidResidue);
+    {
+        auto set15 = [&](char ch, uint8_t cls) noexcept {
+            const auto u = static_cast<unsigned char>(ch);
+            lut15[u] = cls;
+            lut15[u + ('a' - 'A')] = cls;
+        };
+        set15('A', 0); set15('C', 1);
+        set15('D', 2); set15('E', 2);
+        set15('F', 3); set15('Y', 3);
+        set15('G', 4); set15('H', 5);
+        set15('I', 6); set15('V', 6);
+        set15('L', 7); set15('M', 7);
+        set15('K', 8); set15('R', 8);
+        set15('N', 9); set15('Q', 10);
+        set15('P', 11); set15('S', 12);
+        set15('T', 13); set15('W', 14);
+    }
+    auto extract_spaced6 = [](uint32_t w) noexcept -> uint32_t {
+        return (w & 0xFFFu) | (((w >> 16) & 0xFu) << 12) | (((w >> 24) & 0xFFu) << 16);
+    };
+    auto valid_seed24 = [](uint32_t raw24) noexcept -> bool {
+        const uint32_t m =
+            (1u << (raw24 & 0xFu)) | (1u << ((raw24 >> 4) & 0xFu)) |
+            (1u << ((raw24 >> 8) & 0xFu)) | (1u << ((raw24 >> 12) & 0xFu)) |
+            (1u << ((raw24 >> 16) & 0xFu)) | (1u << ((raw24 >> 20) & 0xFu));
+        return __builtin_popcount(m) >= 3;
+    };
+    auto mix_key24 = [](uint32_t k24) noexcept -> uint32_t {
+        uint32_t x = k24 ^ (k24 >> 12);
+        x = (x * 0x1B873593u) & 0xFFFFFFu;
+        x ^= (x >> 13);
+        return x;
+    };
+
+    constexpr size_t kTableBuckets = 1ULL << 22;
+    constexpr uint32_t kEndPosting = 0x00FFFFFFu;
+    constexpr uint8_t kMaxBucketPostings = 64;
+    struct HubPosting {
+        uint16_t hub_idx;
+        uint16_t pos16;
+        uint32_t next_and_fp;
+    };
+
+    std::vector<uint64_t> present24(1ULL << 18, 0ULL);
+    std::vector<uint32_t> head22(kTableBuckets, kEndPosting);
+    std::vector<HubPosting> pool;
+    {
+        struct StagedSeed {
+            uint32_t mixed24;
+            uint16_t hub_idx;
+            uint16_t pos16;
+        };
+        std::vector<StagedSeed> staged;
+        staged.reserve(num_hubs * 240u);
+        std::vector<uint8_t> bucket_cnt(kTableBuckets, 0u);
+        for (size_t hi = 0; hi < num_hubs; ++hi) {
+            const std::string_view seq = hub_views[hi];
+            if (seq.size() < 8u) continue;
+            uint32_t rw15 = 0, run15 = 0;
+            uint32_t recent_m[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+            const size_t lim = std::min<size_t>(seq.size(), 65533u + 7u);
+            for (size_t p = 0; p < lim; ++p) {
+                const uint8_t c15 = lut15[static_cast<unsigned char>(seq[p])];
+                if (c15 == kInvalidResidue) { run15 = 0; rw15 = 0; continue; }
+                rw15 = (rw15 << 4) | c15;
+                if (++run15 < 8u) continue;
+                const uint16_t sp = static_cast<uint16_t>(p - 7u);
+                const uint32_t r0 = extract_spaced6(rw15);
+                if (!valid_seed24(r0)) continue;
+                const uint32_t m24 = mix_key24(r0);
+                if (m24 == recent_m[0] || m24 == recent_m[1] ||
+                    m24 == recent_m[2] || m24 == recent_m[3]) continue;
+                recent_m[sp & 3u] = m24;
+                const uint32_t b22 = m24 >> 2;
+                if (bucket_cnt[b22] < kMaxBucketPostings && staged.size() < (kEndPosting - 2u)) {
+                    ++bucket_cnt[b22];
+                    present24[m24 >> 6] |= (1ULL << (m24 & 63u));
+                    staged.push_back(StagedSeed{m24, static_cast<uint16_t>(hi), sp});
+                }
+            }
+        }
+        pool.resize(staged.size());
+        for (size_t idx = staged.size(); idx > 0; --idx) {
+            const auto& st = staged[idx - 1u];
+            const uint32_t b22 = st.mixed24 >> 2;
+            const uint32_t fp2 = st.mixed24 & 3u;
+            const uint32_t pidx = static_cast<uint32_t>(staged.size() - idx);
+            pool[pidx] = HubPosting{st.hub_idx, st.pos16, (fp2 << 24) | head22[b22]};
+            head22[b22] = pidx;
+        }
+    }
+    if (grid.allreduce_sum_u64(pool.size()) == 0ULL) return;
+
+    // 5. Embarrassingly parallel OpenMP scan over local shard `[0 .. local_n)` (0 MPI messages!)
+    struct RehomeWinner {
+        uint64_t lid;
+        GlobalSeqId new_rep;
+    };
+    std::vector<std::vector<RehomeWinner>> th_winners(static_cast<size_t>(nthreads));
+    constexpr size_t kScanChunk = 4096;
+    const size_t num_chunks = (local_n + kScanChunk - 1u) / kScanChunk;
+    const int32_t diag_tol = static_cast<int32_t>(prof.band_width);
+    const uint64_t* present_ptr = present24.data();
+    uint64_t local_dp = 0;
+
+    #pragma omp parallel num_threads(nthreads) reduction(+:local_dp)
+    {
+        struct HubHitSlot {
+            int16_t d0 = 0, min0 = 0, max0 = 0;
+            uint16_t hits0 = 0, last_q0 = 0;
+            int16_t d1 = 0, min1 = 0, max1 = 0;
+            uint16_t hits1 = 0, last_q1 = 0;
+            uint8_t touched = 0;
+            uint8_t len_ok = 0;
+        };
+        struct PendingDpItem {
+            uint16_t qi;
+            uint16_t hi;
+        };
+        struct QueryBest {
+            double score = -1.0;
+            uint16_t hi = UINT16_MAX;
+        };
+
+        const int tid = omp_get_thread_num();
+        auto& loc_w = th_winners[static_cast<size_t>(tid)];
+        ScratchArena scan_arena(2ULL << 20);
+        std::vector<uint64_t> cand_lids;
+        cand_lids.reserve(kScanChunk);
+        std::vector<uint16_t> cand_end_hi;
+        cand_end_hi.reserve(kScanChunk);
+        std::vector<std::string_view> cand_views;
+        cand_views.reserve(kScanChunk);
+
+        std::vector<HubHitSlot> hit_slots(num_hubs);
+        std::vector<uint16_t> touched_hubs;
+        touched_hubs.reserve(256);
+        std::vector<PendingDpItem> dp_items;
+        std::vector<AlignPairTask> dp_tasks;
+        std::vector<AlignPairResult> dp_res;
+        std::vector<QueryBest> q_best(kScanChunk);
+
+        auto probe_bucket = [&](uint32_t m24,
+                                uint16_t q_pos,
+                                uint32_t lu,
+                                GlobalSeqId orig_r,
+                                uint16_t end_hi) noexcept {
+            const uint32_t b22 = m24 >> 2;
+            const uint32_t fp2 = m24 & 3u;
+            uint32_t pidx = head22[b22];
+            while (pidx != kEndPosting) {
+                const HubPosting hp = pool[pidx];
+                if (hp.hub_idx >= end_hi) break;
+                pidx = hp.next_and_fp & kEndPosting;
+                if ((hp.next_and_fp >> 24) != fp2) continue;
+
+                auto& sl = hit_slots[hp.hub_idx];
+                if (!sl.touched) {
+                    sl.touched = 1;
+                    touched_hubs.push_back(hp.hub_idx);
+                    const auto& mh = mega_hubs[hp.hub_idx];
+                    sl.len_ok = (mh.rep_gid != orig_r &&
+                                 pass_length_gate(lu, mh.len, prof.coverage, prof.cov_mode))
+                                    ? 1u
+                                    : 0u;
+                }
+                if (!sl.len_ok) continue;
+
+                const int16_t d = static_cast<int16_t>(
+                    std::clamp<int32_t>(static_cast<int32_t>(q_pos) - static_cast<int32_t>(hp.pos16),
+                                        -32767, 32767));
+                if (sl.hits0 == 0) {
+                    sl.d0 = sl.min0 = sl.max0 = d;
+                    sl.hits0 = 1;
+                    sl.last_q0 = q_pos;
+                } else if (std::abs(static_cast<int32_t>(d) - static_cast<int32_t>(sl.d0)) <= diag_tol) {
+                    if (q_pos >= sl.last_q0 + 2u) {
+                        ++sl.hits0;
+                        sl.last_q0 = q_pos;
+                        if (d < sl.min0) sl.min0 = d;
+                        if (d > sl.max0) sl.max0 = d;
+                    }
+                } else if (sl.hits1 == 0) {
+                    sl.d1 = sl.min1 = sl.max1 = d;
+                    sl.hits1 = 1;
+                    sl.last_q1 = q_pos;
+                } else if (std::abs(static_cast<int32_t>(d) - static_cast<int32_t>(sl.d1)) <= diag_tol) {
+                    if (q_pos >= sl.last_q1 + 2u) {
+                        ++sl.hits1;
+                        sl.last_q1 = q_pos;
+                        if (d < sl.min1) sl.min1 = d;
+                        if (d > sl.max1) sl.max1 = d;
+                    }
+                } else if (sl.hits1 == 1) {
+                    sl.d1 = sl.min1 = sl.max1 = d;
+                    sl.last_q1 = q_pos;
+                }
+            }
+        };
+
+        #pragma omp for schedule(dynamic, 1)
+        for (size_t ci = 0; ci < num_chunks; ++ci) {
+            const size_t c0 = ci * kScanChunk;
+            const size_t c1 = std::min<size_t>(local_n, c0 + kScanChunk);
+
+            cand_lids.clear();
+            cand_end_hi.clear();
+            uint64_t tot_chars = 0;
+            for (size_t u = c0; u < c1; ++u) {
+                const uint8_t csz = local_seq_csz[u];
+                if (csz == 0u || csz > kMaxSourceClusterSize) continue;
+                const uint16_t end_hi = end_hi_for_csz[csz];
+                if (end_hi == 0u) continue;
+                const uint32_t lu = store.length(u);
+                if (lu < 11u) continue;
+                const uint32_t avail_sz = (lu < kLenCap) ? max_hub_sz_at_len[lu] : max_hub_sz_overflow;
+                if (avail_sz < calc_req_hub_sz(csz)) continue;
+                cand_lids.push_back(u);
+                cand_end_hi.push_back(end_hi);
+                tot_chars += lu + 128ULL;
+            }
+            const size_t n_cand = cand_lids.size();
+            if (n_cand == 0) continue;
+
+            scan_arena.reset();
+            scan_arena.ensure_capacity(static_cast<size_t>(tot_chars + 65536ULL));
+            cand_views.resize(n_cand);
+            for (size_t qi = 0; qi < n_cand; ++qi) {
+                cand_views[qi] = store.decode_local_into_arena(cand_lids[qi], scan_arena);
+            }
+
+            dp_items.clear();
+            dp_tasks.clear();
+
+            for (size_t qi = 0; qi < n_cand; ++qi) {
+                q_best[qi] = QueryBest{};
+                const std::string_view seq_u = cand_views[qi];
+                const uint32_t lu = static_cast<uint32_t>(seq_u.size());
+                if (lu < 8u) continue;
+
+                const GlobalSeqId orig_r = inout_rep_local[static_cast<size_t>(cand_lids[qi])];
+                const uint16_t end_hi = cand_end_hi[qi];
+                uint32_t rw15 = 0, run15 = 0;
+                const size_t lim = std::min<size_t>(seq_u.size(), 65533u + 7u);
+                const bool stride2 = (lu > 200u);
+
+                for (size_t p = 0; p < lim; ++p) {
+                    const uint8_t c15 = lut15[static_cast<unsigned char>(seq_u[p])];
+                    if (c15 == kInvalidResidue) { run15 = 0; rw15 = 0; continue; }
+                    rw15 = (rw15 << 4) | c15;
+                    if (++run15 < 8u) continue;
+                    if (stride2 && ((p & 1u) != 0u)) continue;
+                    const uint32_t m24 = mix_key24(extract_spaced6(rw15));
+                    if (((present_ptr[m24 >> 6] >> (m24 & 63u)) & 1ULL) == 0ULL) continue;
+                    probe_bucket(m24, static_cast<uint16_t>(p - 7u), lu, orig_r, end_hi);
+                }
+                if (touched_hubs.empty()) continue;
+
+                struct TopCand {
+                    uint16_t hits;
+                    uint16_t hi;
+                    int16_t mid_diag;
+                    uint16_t bw;
+                };
+                TopCand top4[4];
+                size_t n_top = 0;
+                for (uint16_t hi : touched_hubs) {
+                    auto& sl = hit_slots[hi];
+                    const bool use0 = (sl.hits0 >= sl.hits1);
+                    const uint16_t bh = use0 ? sl.hits0 : sl.hits1;
+                    if (bh >= 2u) {
+                        const int32_t mn = use0 ? sl.min0 : sl.min1;
+                        const int32_t mx = use0 ? sl.max0 : sl.max1;
+                        const int16_t mid_d = static_cast<int16_t>((mn + mx) / 2);
+                        const uint16_t bw = std::max<uint16_t>(
+                            prof.band_width,
+                            static_cast<uint16_t>(std::min<int32_t>(64, (mx - mn) + 16)));
+                        const TopCand tc{bh, hi, mid_d, bw};
+                        size_t ins = n_top;
+                        while (ins > 0 &&
+                               (tc.hits > top4[ins - 1u].hits ||
+                                (tc.hits == top4[ins - 1u].hits && tc.hi < top4[ins - 1u].hi))) {
+                            if (ins < 4u) top4[ins] = top4[ins - 1u];
+                            --ins;
+                        }
+                        if (ins < 4u) {
+                            top4[ins] = tc;
+                            if (n_top < 4u) ++n_top;
+                        }
+                    }
+                    sl = HubHitSlot{};
+                }
+                touched_hubs.clear();
+
+                for (size_t ti = 0; ti < n_top; ++ti) {
+                    const auto& tc = top4[ti];
+                    const auto de = align::evaluate_anchor_diagonal(seq_u, hub_views[tc.hi], tc.mid_diag, prof);
+                    if (de.decision == align::DiagDecision::Reject) continue;
+                    dp_items.push_back(PendingDpItem{static_cast<uint16_t>(qi), tc.hi});
+                    dp_tasks.push_back(AlignPairTask{0u, 0u, tc.mid_diag, tc.bw});
+                }
+            }
+
+            if (!dp_tasks.empty()) {
+                const size_t n_dp = dp_tasks.size();
+                dp_res.resize(n_dp);
+                align::align_banded_batch_views_simd(
+                    dp_tasks.data(), dp_res.data(), n_dp,
+                    [&](size_t di) noexcept {
+                        const auto& it = dp_items[di];
+                        return std::pair<std::string_view, std::string_view>{
+                            cand_views[it.qi], hub_views[it.hi]};
+                    },
+                    prof.similarity, prof.coverage, prof.cov_mode, FailSpanMode::None, 1);
+                local_dp += n_dp;
+
+                std::vector<size_t> retry_idx;
+                std::vector<AlignPairTask> retry_tasks;
+                for (size_t di = 0; di < n_dp; ++di) {
+                    if (!dp_res[di].passed && dp_tasks[di].band_width < 64u) {
+                        retry_idx.push_back(di);
+                        retry_tasks.push_back(AlignPairTask{0u, 0u, dp_tasks[di].diag_hint, 64u});
+                    }
+                }
+                if (!retry_tasks.empty()) {
+                    std::vector<AlignPairResult> retry_res(retry_tasks.size());
+                    align::align_banded_batch_views_simd(
+                        retry_tasks.data(), retry_res.data(), retry_tasks.size(),
+                        [&](size_t ri) noexcept {
+                            const auto& it = dp_items[retry_idx[ri]];
+                            return std::pair<std::string_view, std::string_view>{
+                                cand_views[it.qi], hub_views[it.hi]};
+                        },
+                        prof.similarity, prof.coverage, prof.cov_mode, FailSpanMode::None, 1);
+                    local_dp += retry_tasks.size();
+                    for (size_t ri = 0; ri < retry_tasks.size(); ++ri) {
+                        if (retry_res[ri].passed) dp_res[retry_idx[ri]] = retry_res[ri];
+                    }
+                }
+
+                for (size_t di = 0; di < n_dp; ++di) {
+                    if (!dp_res[di].passed) continue;
+                    const uint16_t qi = dp_items[di].qi;
+                    const uint16_t hi = dp_items[di].hi;
+                    const double margin = std::max(0.0, static_cast<double>(dp_res[di].identity - prof.similarity));
+                    const double sc = static_cast<double>(mega_hubs[hi].sz) * (0.55 + 1.5 * margin);
+                    auto& qb = q_best[qi];
+                    if (sc > qb.score || (sc == qb.score && hi < qb.hi)) {
+                        qb.score = sc;
+                        qb.hi = hi;
+                    }
+                }
+
+                for (size_t qi = 0; qi < n_cand; ++qi) {
+                    if (q_best[qi].hi != UINT16_MAX) {
+                        loc_w.push_back(RehomeWinner{
+                            cand_lids[qi], mega_hubs[q_best[qi].hi].rep_gid});
+                    }
+                }
+            }
+        }
+    }
+
+    size_t tot_w = 0;
+    for (const auto& v : th_winners) tot_w += v.size();
+    std::vector<RehomeWinner> local_winners;
+    local_winners.reserve(tot_w);
+    for (auto& v : th_winners) {
+        local_winners.insert(local_winners.end(), v.begin(), v.end());
+        std::vector<RehomeWinner>().swap(v);
+    }
+    std::sort(local_winners.begin(), local_winners.end(),
+              [](const RehomeWinner& a, const RehomeWinner& b) noexcept { return a.lid < b.lid; });
+
+    io_stats.greedy_banded_dp_calls += grid.allreduce_sum_u64(local_dp);
+    if (grid.allreduce_sum_u64(local_winners.size()) == 0ULL) return;
+
+    // 6. Distributed Orphan-Free 2-Pass Commit (100% 1-hop partition idempotency!)
+    std::vector<BasinCountMsg> moved_out_msgs;
+    std::vector<RehomeWinner> pending_multi_reps;
+    uint64_t local_committed = 0;
+
+    for (const auto& w : local_winners) {
+        const GlobalSeqId sgid = store.local_to_global_id(w.lid);
+        const GlobalSeqId orig_r = inout_rep_local[static_cast<size_t>(w.lid)];
+        if (orig_r == w.new_rep) continue;
+        if (orig_r != sgid) {
+            moved_out_msgs.push_back(BasinCountMsg{orig_r, 1ULL});
+            inout_rep_local[static_cast<size_t>(w.lid)] = w.new_rep;
+            ++local_committed;
+        } else if (centroids_only_mode || owned_rep_sz_clamped[static_cast<size_t>(w.lid)] == 1u) {
+            inout_rep_local[static_cast<size_t>(w.lid)] = w.new_rep;
+            ++local_committed;
+        } else if (owned_rep_sz_clamped[static_cast<size_t>(w.lid)] < kMinHubSz) {
+            // `csz < kMinHubSz (16)` guarantees `r` is NOT an indexed MegaHub (`has_incoming == 0`)
+            // and `w.new_rep` (`sz >= 16`) remains a root representative!
+            pending_multi_reps.push_back(w);
+        }
+    }
+
+    std::sort(moved_out_msgs.begin(), moved_out_msgs.end(),
+              [](const BasinCountMsg& a, const BasinCountMsg& b) noexcept {
+                  return a.root_gid < b.root_gid;
+              });
+    {
+        size_t wr = 0, i = 0;
+        while (i < moved_out_msgs.size()) {
+            BasinCountMsg acc = moved_out_msgs[i];
+            size_t j = i + 1;
+            while (j < moved_out_msgs.size() && moved_out_msgs[j].root_gid == acc.root_gid) {
+                acc.count += moved_out_msgs[j].count;
+                ++j;
+            }
+            moved_out_msgs[wr++] = acc;
+            i = j;
+        }
+        moved_out_msgs.resize(wr);
+    }
+
+    std::vector<BasinCountMsg> recv_moved;
+    grid.route_2d_pods(
+        moved_out_msgs.data(), moved_out_msgs.size(),
+        [](const BasinCountMsg& m) noexcept { return static_cast<int>(shard_of(m.root_gid)); },
+        recv_moved);
+    std::sort(recv_moved.begin(), recv_moved.end(),
+              [](const BasinCountMsg& a, const BasinCountMsg& b) noexcept {
+                  return a.root_gid < b.root_gid;
+              });
+
+    std::unordered_map<GlobalSeqId, uint64_t> moved_out_map;
+    {
+        size_t i = 0;
+        while (i < recv_moved.size()) {
+            uint64_t cnt = recv_moved[i].count;
+            size_t j = i + 1;
+            while (j < recv_moved.size() && recv_moved[j].root_gid == recv_moved[i].root_gid) {
+                cnt += recv_moved[j].count;
+                ++j;
+            }
+            moved_out_map[recv_moved[i].root_gid] = cnt;
+            i = j;
+        }
+    }
+
+    for (const auto& w : pending_multi_reps) {
+        const uint8_t csz = owned_rep_sz_clamped[static_cast<size_t>(w.lid)];
+        const GlobalSeqId rgid = store.local_to_global_id(w.lid);
+        const auto it = moved_out_map.find(rgid);
+        const uint64_t moved_cnt = (it != moved_out_map.end()) ? it->second : 0ULL;
+        if (moved_cnt == static_cast<uint64_t>(csz) - 1ULL) {
+            inout_rep_local[static_cast<size_t>(w.lid)] = w.new_rep;
+            ++local_committed;
+        }
+    }
+
+    const uint64_t global_committed = grid.allreduce_sum_u64(local_committed);
+    const double mh_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    io_stats.intra_basin_greedy_seconds += mh_sec;
+    io_stats.final_cluster_seconds += mh_sec;
+    if (opts.base.verbose && grid.rank() == 0) {
+        std::cerr << "  [MPI MegaHubRehome] Indexed " << num_hubs
+                  << " mega-hubs; re-homed " << global_committed
+                  << " small-cluster homologs in " << std::fixed << std::setprecision(3)
+                  << mh_sec << " s\n";
+    }
 }
 
 }  // namespace
@@ -3298,10 +4268,12 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
         const uint64_t global_active = grid.allreduce_sum_u64(active_lids.size());
 
         // Self-calibrate dataset Renyi collision entropy `H2` & continuous adaptive seed schedule across all ranks!
-        const double h2 = store.measure_global_renyi_h2(grid, pass_prof, &active_lids);
-        if (opts.base.kmer_weight_override == 0 && opts.base.alphabet_override == 0) {
+        // On Pass 0 (`p == 0`), pass `nullptr` so strided 4,096-seq sampling matches single-node bit-for-bit!
+        const double h2 = store.measure_global_renyi_h2(grid, pass_prof, (p == 0) ? nullptr : &active_lids);
+        if (!is_final || (opts.base.kmer_weight_override == 0 && opts.base.alphabet_override == 0)) {
             pass_prof.configure_adaptive_schedule(
-                global_active, h2, opts.base.enable_length_pos_keying);
+                (p == 0) ? stats.total_sequences : global_active,
+                h2, opts.base.enable_length_pos_keying);
         } else {
             pass_prof.apply_seed_override(opts.base.kmer_weight_override, opts.base.alphabet_override);
         }
@@ -3366,6 +4338,12 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
          target_prof.similarity < 0.62f &&
          stats.total_sequences <= 5000000ULL)) {
         run_distributed_rep_consolidation(grid, store, target_prof, opts, out_local_rep_of, stats);
+    }
+
+    // Distributed Mega-Hub Small-Cluster Re-Homing (`< 1 MB` MPI_Bcast of top 4,096 hubs, 0-comm scan)!
+    if (opts.base.enable_final_clustering &&
+        cluster_mode_runs_final(target_prof.cluster_mode)) {
+        run_distributed_mega_hub_rehome(grid, store, target_prof, opts, out_local_rep_of, stats);
     }
 
     // Distributed `--cov-mode 1` (`CoverageMode::TargetShort`) short-fragment containment absorption!

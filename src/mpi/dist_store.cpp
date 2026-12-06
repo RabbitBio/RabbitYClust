@@ -194,6 +194,15 @@ DistStoreStats DistSeqStore::open_or_ingest(const MpiGrid& grid,
     global_id_offset_ = grid.exscan_sum_u64(local_n_);
     global_residues_ = grid.allreduce_sum_u64(local_residues_);
 
+    std::vector<uint64_t> shard_counts(static_cast<size_t>(grid.size()), 0ULL);
+    MPI_Allgather(&local_n_, 1, MPI_UINT64_T,
+                  shard_counts.data(), 1, MPI_UINT64_T, grid.comm());
+    shard_global_offsets_.assign(static_cast<size_t>(grid.size()) + 1u, 0ULL);
+    for (int r = 0; r < grid.size(); ++r) {
+        shard_global_offsets_[static_cast<size_t>(r + 1)] =
+            shard_global_offsets_[static_cast<size_t>(r)] + shard_counts[static_cast<size_t>(r)];
+    }
+
     DistStoreStats st{};
     st.local_sequences = local_n_;
     st.global_sequences = global_n_;
@@ -886,24 +895,30 @@ double DistSeqStore::measure_global_renyi_h2(const MpiGrid& grid,
                                              const SimilarityProfile& prof,
                                              const std::vector<uint64_t>* active_local_ids) const {
     if (prof.alphabet_size <= 1) return 3.68;
-    const uint64_t n = active_local_ids ? active_local_ids->size() : local_n_;
-    const size_t target_local =
-        static_cast<size_t>(std::min<uint64_t>(n, std::max<uint64_t>(16ULL, 4096ULL / std::max(1, grid.size()))));
+    const uint64_t local_cnt = active_local_ids ? active_local_ids->size() : local_n_;
+    const uint64_t global_cnt = grid.allreduce_sum_u64(local_cnt);
+    if (global_cnt == 0ULL) return 3.68;
 
+    const uint64_t my_beg = grid.exscan_sum_u64(local_cnt);
+    const uint64_t my_end = my_beg + local_cnt;
+    const size_t sample_cnt = static_cast<size_t>(std::min<uint64_t>(global_cnt, 4096ULL));
+
+    // Exact P-invariant global strided indices `(k * global_cnt) / sample_cnt`, matching single-node bit-for-bit!
     uint64_t local_counts[32] = {};
-    if (target_local > 0) {
-        ScratchArena arena(1ULL << 20);
-        for (size_t k = 0; k < target_local; ++k) {
-            arena.reset();
-            const uint64_t idx = (static_cast<uint64_t>(k) * n) / static_cast<uint64_t>(target_local);
-            const uint64_t lid = active_local_ids ? (*active_local_ids)[static_cast<size_t>(idx)] : idx;
-            arena.ensure_capacity(static_cast<size_t>(length(lid)) + 256u);
-            const std::string_view sv = decode_local_into_arena(lid, arena);
-            for (char ch : sv) {
-                const uint8_t c = prof.alphabet_lut[static_cast<unsigned char>(ch)];
-                if (c < prof.alphabet_size && c < 32) {
-                    ++local_counts[c];
-                }
+    ScratchArena arena(1ULL << 20);
+    for (size_t k = 0; k < sample_cnt; ++k) {
+        const uint64_t g_idx =
+            (static_cast<uint64_t>(k) * global_cnt) / static_cast<uint64_t>(sample_cnt);
+        if (g_idx < my_beg || g_idx >= my_end) continue;
+        arena.reset();
+        const uint64_t rel = g_idx - my_beg;
+        const uint64_t lid = active_local_ids ? (*active_local_ids)[static_cast<size_t>(rel)] : rel;
+        arena.ensure_capacity(static_cast<size_t>(length(lid)) + 256u);
+        const std::string_view sv = decode_local_into_arena(lid, arena);
+        for (char ch : sv) {
+            const uint8_t c = prof.alphabet_lut[static_cast<unsigned char>(ch)];
+            if (c < prof.alphabet_size && c < 32) {
+                ++local_counts[c];
             }
         }
     }

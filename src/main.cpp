@@ -175,6 +175,7 @@ int main(int argc, char* argv[]) {
     bool ez_stream_sketch_rows = false;
     int ez_mpi_group_size = 0;
     uint32_t ez_mpi_mega_basin = 250000;
+    bool ez_mpi_round_sync = false;
     bool ez_sharded_output = false;
     bool ez_force_mpi = false;
     std::string ez_checkpoint_dir;
@@ -222,6 +223,7 @@ int main(int argc, char* argv[]) {
     sub_easy->add_flag("--stream-sketch-rows", ez_stream_sketch_rows, "Force 0 B/seq 8-lane radix-spill row-streaming sketch");
     sub_easy->add_option("--mpi-group-size", ez_mpi_group_size, "MPI 2D grid intra-group size hint (0 = auto sqrt(P))");
     sub_easy->add_option("--mpi-mega-basin", ez_mpi_mega_basin, "Basin size threshold for MPI Hub-Canopy stripping (default 250000)");
+    sub_easy->add_flag("--mpi-round-sync", ez_mpi_round_sync, "Synchronize MPI LSH per round for strict single-node LSH parity");
     sub_easy->add_flag("--sharded-output", ez_sharded_output, "Write sharded output directory instead of collective single MPI-IO file");
     sub_easy->add_option("--checkpoint-dir", ez_checkpoint_dir, "Directory for MPI cascade pass checkpoints");
     sub_easy->add_flag("--resume", ez_resume, "Resume MPI cascade from latest completed pass in --checkpoint-dir");
@@ -486,6 +488,7 @@ int main(int argc, char* argv[]) {
                                                      : yclust::OutputFormat::YClustMemberRep;
             dopts.mpi_group_size = ez_mpi_group_size;
             dopts.mega_basin_threshold = ez_mpi_mega_basin;
+            dopts.round_sync_lsh = ez_mpi_round_sync;
             dopts.keep_descriptions = ez_keep_desc;
             dopts.sharded_output = ez_sharded_output;
             dopts.checkpoint_dir = ez_checkpoint_dir;
