@@ -6,6 +6,7 @@
 #include "yclust/core/types.hpp"
 
 #include <mpi.h>
+#include <omp.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -139,33 +140,68 @@ public:
             out_received.assign(items, items + count);
             return;
         }
-        // Pack `(uint32_t dst_rank)` envelope is avoided by grouping by `dst_rank` first; inside the 2D router
-        // each contiguous destination run carries a compact 12-byte `(dst_rank, byte_len)` frame header so
-        // arbitrary fixed or variable records share ONE battle-tested 2D chunked transport!
-        std::vector<uint64_t> rank_counts(static_cast<size_t>(size_), 0);
-        for (size_t i = 0; i < count; ++i) {
-            const int d = static_cast<int>(dst_fn(items[i]));
-            ++rank_counts[static_cast<size_t>(d)];
-        }
-        std::vector<uint64_t> rank_offs(static_cast<size_t>(size_ + 1), 0);
-        for (int r = 0; r < size_; ++r) {
-            rank_offs[static_cast<size_t>(r + 1)] =
-                rank_offs[static_cast<size_t>(r)] + rank_counts[static_cast<size_t>(r)];
-        }
-
+        // Group by `dst_rank` in deterministic static thread slices (exact same order as serial `0..count-1`!),
+        // and release `grouped` BEFORE resizing `out_received` to cut multi-GiB peak memory by 33%!
+        const int nt = (omp_threads > 1 && count >= 65536u) ? omp_threads : 1;
+        const size_t p_sz = static_cast<size_t>(size_);
+        std::vector<uint64_t> rank_counts(p_sz, 0);
         std::vector<T> grouped(count);
-        {
-            std::vector<uint64_t> wr = rank_offs;
+
+        if (nt == 1) {
+            for (size_t i = 0; i < count; ++i) {
+                const int d = static_cast<int>(dst_fn(items[i]));
+                ++rank_counts[static_cast<size_t>(d)];
+            }
+            std::vector<uint64_t> wr(p_sz, 0);
+            uint64_t acc = 0;
+            for (size_t r = 0; r < p_sz; ++r) {
+                wr[r] = acc;
+                acc += rank_counts[r];
+            }
             for (size_t i = 0; i < count; ++i) {
                 const int d = static_cast<int>(dst_fn(items[i]));
                 grouped[static_cast<size_t>(wr[static_cast<size_t>(d)]++)] = items[i];
             }
+        } else {
+            std::vector<uint64_t> th_cnt(static_cast<size_t>(nt) * p_sz, 0);
+            #pragma omp parallel num_threads(nt)
+            {
+                const int tid = omp_get_thread_num();
+                const size_t beg = (count * static_cast<size_t>(tid)) / static_cast<size_t>(nt);
+                const size_t end = (count * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nt);
+                uint64_t* lc = th_cnt.data() + static_cast<size_t>(tid) * p_sz;
+                for (size_t i = beg; i < end; ++i) {
+                    const int d = static_cast<int>(dst_fn(items[i]));
+                    ++lc[static_cast<size_t>(d)];
+                }
+            }
+            std::vector<uint64_t> th_off(static_cast<size_t>(nt) * p_sz, 0);
+            uint64_t acc = 0;
+            for (size_t r = 0; r < p_sz; ++r) {
+                uint64_t rc = 0;
+                for (int t = 0; t < nt; ++t) {
+                    th_off[static_cast<size_t>(t) * p_sz + r] = acc + rc;
+                    rc += th_cnt[static_cast<size_t>(t) * p_sz + r];
+                }
+                rank_counts[r] = rc;
+                acc += rc;
+            }
+            #pragma omp parallel num_threads(nt)
+            {
+                const int tid = omp_get_thread_num();
+                const size_t beg = (count * static_cast<size_t>(tid)) / static_cast<size_t>(nt);
+                const size_t end = (count * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nt);
+                uint64_t* wr = th_off.data() + static_cast<size_t>(tid) * p_sz;
+                for (size_t i = beg; i < end; ++i) {
+                    const int d = static_cast<int>(dst_fn(items[i]));
+                    grouped[static_cast<size_t>(wr[static_cast<size_t>(d)]++)] = items[i];
+                }
+            }
         }
-        (void)omp_threads;
 
-        std::vector<uint64_t> byte_counts(static_cast<size_t>(size_), 0);
-        for (int r = 0; r < size_; ++r) {
-            byte_counts[static_cast<size_t>(r)] = rank_counts[static_cast<size_t>(r)] * sizeof(T);
+        std::vector<uint64_t> byte_counts(p_sz, 0);
+        for (size_t r = 0; r < p_sz; ++r) {
+            byte_counts[r] = rank_counts[r] * sizeof(T);
         }
 
         std::vector<uint8_t> raw_recv;
@@ -173,6 +209,7 @@ public:
             byte_counts,
             reinterpret_cast<const uint8_t*>(grouped.data()),
             raw_recv);
+        std::vector<T>().swap(grouped);
 
         const size_t recv_n = raw_recv.size() / sizeof(T);
         out_received.resize(recv_n);

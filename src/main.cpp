@@ -529,6 +529,12 @@ int main(int argc, char* argv[]) {
                           << "s, BoundaryCheck=" << stats.boundary_check_seconds << "s]\n"
                           << "MPI-IO Write Time    : " << stats.output_seconds << " s\n"
                           << "Total Wall Time      : " << wall_sec << " s\n"
+                          << "Alignment Telemetry  : Rounds=" << stats.rounds_executed
+                          << (stats.early_stopped ? " (early_stop)" : "")
+                          << " | LSH_diag_ok=" << stats.lsh_ungapped_accepted
+                          << ", LSH_diag_rej=" << stats.lsh_diag_rejected
+                          << ", LSH_SW=" << stats.lsh_banded_dp_calls
+                          << ", Greedy_SW=" << stats.greedy_banded_dp_calls << "\n"
                           << "======================================================================\n";
             }
             return 0;

@@ -1350,6 +1350,60 @@ void LocalGreedyClustererT<IdT>::prepare_basin_graph(
 }
 
 template <typename IdT>
+void LocalGreedyClustererT<IdT>::prepare_predecoded_basin_graph(
+    const IdT* sorted_ids,
+    const std::string_view* views,
+    size_t count,
+    const VerifiedEdgeT<IdT>* seed_edges,
+    size_t num_seed_edges,
+    uint32_t basin_wave_idx,
+    size_t threads,
+    const NegativePairCache* neg_cache,
+    GreedyClusterWorkspaceT<IdT>& ws,
+    BasinGraphStateT<IdT>& state,
+    std::vector<AlignPairTaskT<IdT>>& out_tasks,
+    std::vector<BasinGraphPendingRef>& out_refs) const {
+    state.resolved_fast = false;
+    state.needs_residual_pass = false;
+    state.slot_edges.clear();
+    state.fast_assignments.clear();
+    state.local_dp_calls = 0;
+
+    if (count == 0) {
+        state.resolved_fast = true;
+        return;
+    }
+    if (count == 1) {
+        state.fast_assignments.emplace_back(sorted_ids[0], sorted_ids[0]);
+        state.resolved_fast = true;
+        return;
+    }
+    if (try_resolve_star_from_predecoded(
+            sorted_ids, views, count, seed_edges, num_seed_edges, state.fast_assignments)) {
+        state.resolved_fast = true;
+        return;
+    }
+
+    state.ids.assign(sorted_ids, sorted_ids + count);
+    state.arena.reset();
+    size_t total_chars = 0;
+    for (size_t i = 0; i < count; ++i) total_chars += views[i].size() + 1u;
+    state.arena.ensure_capacity(total_chars + count * sizeof(std::string_view) + 16384u);
+    state.views = state.arena.template allocate<std::string_view>(count);
+    char* char_cur = state.arena.template allocate<char>(total_chars + 64u);
+    for (size_t i = 0; i < count; ++i) {
+        const size_t sl = views[i].size();
+        if (sl > 0) std::memcpy(char_cur, views[i].data(), sl);
+        char_cur[sl] = '\0';
+        state.views[i] = std::string_view(char_cur, sl);
+        char_cur += sl + 1u;
+    }
+
+    prepare_basin_graph_from_predecoded_state(
+        count, seed_edges, num_seed_edges, basin_wave_idx, threads, neg_cache, ws, state, out_tasks, out_refs);
+}
+
+template <typename IdT>
 void LocalGreedyClustererT<IdT>::prepare_basin_graph_from_predecoded_state(
     size_t count,
     const VerifiedEdgeT<IdT>* seed_edges,
@@ -2758,7 +2812,7 @@ GreedyClusterStats LocalGreedyClustererT<IdT>::cluster_predecoded_basin_graph_se
         return st;
     }
 
-    if (count <= 64) {
+    if (count <= kMicroGroupThreshold) {
         size_t total_chars = 0;
         for (size_t i = 0; i < count; ++i) total_chars += views[i].size();
         if (total_chars <= 65536) {

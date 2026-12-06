@@ -120,6 +120,10 @@ MpiGrid::MpiGrid(MPI_Comm comm, int group_size_hint) {
         const int target_g = static_cast<int>(
             std::lround(static_cast<double>(size_) / static_cast<double>(group_size_hint)));
         num_groups_ = std::clamp(target_g, 1, size_);
+    } else if (size_ <= 128) {
+        // Up to 128 MPI ranks, a single flat group (`1 x P`) achieves 1-hop zero-framing
+        // direct `MPI_Alltoallv`; above 128 ranks (`256 .. 20,000+`), switch to 2D `sqrt(P) x sqrt(P)`.
+        num_groups_ = 1;
     } else {
         num_groups_ = std::max(1, static_cast<int>(std::floor(std::sqrt(static_cast<double>(size_)))));
     }
@@ -313,6 +317,14 @@ void MpiGrid::route_2d_variable_bytes(const std::vector<uint64_t>& send_counts_p
         if (n > 0 && send_buf != nullptr) {
             std::memcpy(out_recv_buf.data(), send_buf, n);
         }
+        return;
+    }
+
+    // Zero-framing 1-hop direct shortcut when the grid is a single flat group (`num_groups_ == 1`):
+    // `col_comm_` rank `0 .. size_-1` == world rank `0 .. size_-1`, avoiding 4 intermediate buffer copies!
+    if (num_groups_ == 1 && rem_groups_ == 0) {
+        std::vector<uint64_t> recv_counts;
+        exchange_comm_bytes(col_comm_, send_counts_per_rank, send_buf, recv_counts, out_recv_buf);
         return;
     }
 
@@ -543,6 +555,165 @@ void MpiGrid::pull_5bit_sequences(const GlobalSeqId* sorted_unique_req_gids,
             local_lookup_fn(local_of(sorted_unique_req_gids[i]), rlen, ptr, b);
             if (b > 0) {
                 std::memcpy(out_batch.packed_bytes.data() + out_batch.byte_offsets[i], ptr, b);
+            }
+        }
+        return;
+    }
+
+    // Zero-sort 1-hop direct pull when `num_groups_ == 1 && rem_groups_ == 0` (`sorted_unique_req_gids`
+    // is ALREADY partitioned contiguously by `shard_of(gid)` = destination rank in `col_comm_`!):
+    if (num_groups_ == 1 && rem_groups_ == 0) {
+        std::vector<size_t> shard_beg(static_cast<size_t>(size_ + 1), 0u);
+        {
+            size_t cur = 0;
+            for (int r = 0; r < size_; ++r) {
+                shard_beg[static_cast<size_t>(r)] = cur;
+                while (cur < req_count && static_cast<int>(shard_of(sorted_unique_req_gids[cur])) == r) {
+                    ++cur;
+                }
+            }
+            shard_beg[static_cast<size_t>(size_)] = req_count;
+        }
+
+        std::vector<uint64_t> req_send_bytes(static_cast<size_t>(size_), 0ULL);
+        for (int r = 0; r < size_; ++r) {
+            if (r == rank_) continue;
+            req_send_bytes[static_cast<size_t>(r)] =
+                (shard_beg[static_cast<size_t>(r + 1)] - shard_beg[static_cast<size_t>(r)]) * sizeof(GlobalSeqId);
+        }
+        uint64_t tot_req_send = 0;
+        for (uint64_t c : req_send_bytes) tot_req_send += c;
+        std::vector<uint8_t> req_send_buf(static_cast<size_t>(tot_req_send));
+        {
+            uint64_t pos = 0;
+            for (int r = 0; r < size_; ++r) {
+                const uint64_t cb = req_send_bytes[static_cast<size_t>(r)];
+                if (cb == 0) continue;
+                std::memcpy(req_send_buf.data() + pos,
+                            sorted_unique_req_gids + shard_beg[static_cast<size_t>(r)],
+                            static_cast<size_t>(cb));
+                pos += cb;
+            }
+        }
+
+        std::vector<uint64_t> req_recv_bytes;
+        std::vector<uint8_t> req_recv_buf;
+        exchange_comm_bytes(col_comm_, req_send_bytes, req_send_buf.data(), req_recv_bytes, req_recv_buf);
+        std::vector<uint8_t>().swap(req_send_buf);
+
+        #pragma pack(push, 1)
+        struct DirectRespHdr {
+            uint32_t residue_len;
+            uint32_t packed_bytes;
+        };
+        #pragma pack(pop)
+
+        std::vector<uint64_t> resp_send_bytes(static_cast<size_t>(size_), 0ULL);
+        {
+            size_t off = 0;
+            for (int r = 0; r < size_; ++r) {
+                const size_t n_r = static_cast<size_t>(req_recv_bytes[static_cast<size_t>(r)]) / sizeof(GlobalSeqId);
+                uint64_t b_acc = 0;
+                for (size_t k = 0; k < n_r; ++k) {
+                    GlobalSeqId g = 0;
+                    std::memcpy(&g, req_recv_buf.data() + off + k * sizeof(GlobalSeqId), sizeof(GlobalSeqId));
+                    uint32_t rl = 0;
+                    const uint8_t* ptr = nullptr;
+                    size_t pb = 0;
+                    local_lookup_fn(local_of(g), rl, ptr, pb);
+                    b_acc += sizeof(DirectRespHdr) + pb;
+                }
+                resp_send_bytes[static_cast<size_t>(r)] = b_acc;
+                off += n_r * sizeof(GlobalSeqId);
+            }
+        }
+
+        uint64_t tot_resp_send = 0;
+        for (uint64_t c : resp_send_bytes) tot_resp_send += c;
+        std::vector<uint8_t> resp_send_buf(static_cast<size_t>(tot_resp_send));
+        {
+            size_t req_off = 0;
+            uint64_t wr_pos = 0;
+            for (int r = 0; r < size_; ++r) {
+                const size_t n_r = static_cast<size_t>(req_recv_bytes[static_cast<size_t>(r)]) / sizeof(GlobalSeqId);
+                for (size_t k = 0; k < n_r; ++k) {
+                    GlobalSeqId g = 0;
+                    std::memcpy(&g, req_recv_buf.data() + req_off + k * sizeof(GlobalSeqId), sizeof(GlobalSeqId));
+                    uint32_t rl = 0;
+                    const uint8_t* ptr = nullptr;
+                    size_t pb = 0;
+                    local_lookup_fn(local_of(g), rl, ptr, pb);
+                    const DirectRespHdr dh{rl, static_cast<uint32_t>(pb)};
+                    std::memcpy(resp_send_buf.data() + wr_pos, &dh, sizeof(dh));
+                    wr_pos += sizeof(dh);
+                    if (pb > 0) {
+                        std::memcpy(resp_send_buf.data() + wr_pos, ptr, pb);
+                        wr_pos += pb;
+                    }
+                }
+                req_off += n_r * sizeof(GlobalSeqId);
+            }
+        }
+        std::vector<uint8_t>().swap(req_recv_buf);
+
+        std::vector<uint64_t> resp_recv_bytes;
+        std::vector<uint8_t> resp_recv_buf;
+        exchange_comm_bytes(col_comm_, resp_send_bytes, resp_send_buf.data(), resp_recv_bytes, resp_recv_buf);
+        std::vector<uint8_t>().swap(resp_send_buf);
+
+        std::vector<size_t> rem_payload_offs(req_count, 0u);
+        uint64_t total_out = 0;
+        size_t rbuf_cur = 0;
+        for (int r = 0; r < size_; ++r) {
+            const size_t i0 = shard_beg[static_cast<size_t>(r)];
+            const size_t i1 = shard_beg[static_cast<size_t>(r + 1)];
+            if (r == rank_) {
+                for (size_t i = i0; i < i1; ++i) {
+                    uint32_t rl = 0;
+                    const uint8_t* ptr = nullptr;
+                    size_t pb = 0;
+                    local_lookup_fn(local_of(sorted_unique_req_gids[i]), rl, ptr, pb);
+                    out_batch.residue_lengths[i] = rl;
+                    out_batch.byte_offsets[i] = total_out;
+                    total_out += pb;
+                }
+            } else {
+                for (size_t i = i0; i < i1; ++i) {
+                    DirectRespHdr dh{};
+                    std::memcpy(&dh, resp_recv_buf.data() + rbuf_cur, sizeof(dh));
+                    rbuf_cur += sizeof(dh);
+                    out_batch.residue_lengths[i] = dh.residue_len;
+                    out_batch.byte_offsets[i] = total_out;
+                    rem_payload_offs[i] = rbuf_cur;
+                    total_out += dh.packed_bytes;
+                    rbuf_cur += dh.packed_bytes;
+                }
+            }
+        }
+        out_batch.byte_offsets[req_count] = total_out;
+        out_batch.packed_bytes.resize(static_cast<size_t>(total_out));
+
+        for (int r = 0; r < size_; ++r) {
+            const size_t i0 = shard_beg[static_cast<size_t>(r)];
+            const size_t i1 = shard_beg[static_cast<size_t>(r + 1)];
+            if (r == rank_) {
+                for (size_t i = i0; i < i1; ++i) {
+                    uint32_t rl = 0;
+                    const uint8_t* ptr = nullptr;
+                    size_t pb = 0;
+                    local_lookup_fn(local_of(sorted_unique_req_gids[i]), rl, ptr, pb);
+                    if (pb > 0) {
+                        std::memcpy(out_batch.packed_bytes.data() + out_batch.byte_offsets[i], ptr, pb);
+                    }
+                }
+            } else {
+                for (size_t i = i0; i < i1; ++i) {
+                    const size_t pb = static_cast<size_t>(out_batch.byte_offsets[i + 1] - out_batch.byte_offsets[i]);
+                    if (pb > 0) {
+                        std::memcpy(out_batch.packed_bytes.data() + out_batch.byte_offsets[i],
+                                    resp_recv_buf.data() + rem_payload_offs[i], pb);
+                    }
+                }
             }
         }
         return;

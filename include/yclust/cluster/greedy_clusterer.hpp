@@ -236,6 +236,19 @@ public:
                              std::vector<AlignPairTaskT<IdT>>& out_tasks,
                              std::vector<BasinGraphPendingRef>& out_refs) const;
 
+    void prepare_predecoded_basin_graph(const IdT* sorted_ids,
+                                        const std::string_view* views,
+                                        size_t count,
+                                        const VerifiedEdgeT<IdT>* seed_edges,
+                                        size_t num_seed_edges,
+                                        uint32_t basin_wave_idx,
+                                        size_t threads,
+                                        const NegativePairCache* neg_cache,
+                                        GreedyClusterWorkspaceT<IdT>& ws,
+                                        BasinGraphStateT<IdT>& state,
+                                        std::vector<AlignPairTaskT<IdT>>& out_tasks,
+                                        std::vector<BasinGraphPendingRef>& out_refs) const;
+
     GreedyClusterStats begin_basin_set_cover_collect_residual(
         uint32_t basin_wave_idx,
         size_t threads,

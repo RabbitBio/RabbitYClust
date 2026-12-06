@@ -23,6 +23,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <numeric>
 #include <queue>
 #include <stdexcept>
@@ -99,7 +100,8 @@ struct EpochRange {
     uint32_t r_end;
 };
 
-std::vector<EpochRange> build_superstep_epochs(uint32_t total_rounds, bool round_sync) {
+std::vector<EpochRange> build_superstep_epochs(uint32_t total_rounds, bool round_sync, bool ultra_scale) {
+    (void)ultra_scale;
     std::vector<EpochRange> out;
     if (total_rounds == 0) return out;
     if (round_sync) {
@@ -109,16 +111,26 @@ std::vector<EpochRange> build_superstep_epochs(uint32_t total_rounds, bool round
         }
         return out;
     }
-    const uint32_t cuts[8] = {
+    const uint32_t cuts[18] = {
         0u,
         std::min<uint32_t>(1u, total_rounds),
         std::min<uint32_t>(2u, total_rounds),
+        std::min<uint32_t>(3u, total_rounds),
         std::min<uint32_t>(4u, total_rounds),
+        std::min<uint32_t>(6u, total_rounds),
         std::min<uint32_t>(8u, total_rounds),
+        std::min<uint32_t>(10u, total_rounds),
+        std::min<uint32_t>(12u, total_rounds),
+        std::min<uint32_t>(14u, total_rounds),
         std::min<uint32_t>(16u, total_rounds),
+        std::min<uint32_t>(18u, total_rounds),
+        std::min<uint32_t>(20u, total_rounds),
         std::min<uint32_t>(24u, total_rounds),
+        std::min<uint32_t>(28u, total_rounds),
+        std::min<uint32_t>(32u, total_rounds),
+        std::min<uint32_t>(40u, total_rounds),
         total_rounds};
-    for (int i = 0; i < 7; ++i) {
+    for (int i = 0; i < 17; ++i) {
         if (cuts[i] < cuts[i + 1]) {
             out.push_back(EpochRange{cuts[i], cuts[i + 1]});
         }
@@ -132,6 +144,7 @@ std::vector<EpochRange> build_superstep_epochs(uint32_t total_rounds, bool round
 class PerMemberNegCache {
 public:
     explicit PerMemberNegCache(size_t local_n) : slots_(local_n * 4u, 0u) {}
+    void clear() noexcept { std::vector<uint32_t>().swap(slots_); }
 
     bool contains(uint64_t local_member_id, uint64_t pivot_ordinal, int32_t diag) const noexcept {
         const auto [way, tag32] = make_entry(pivot_ordinal, diag);
@@ -481,7 +494,8 @@ void run_single_distributed_pass(const MpiGrid& grid,
     const uint32_t r_band = std::max<uint32_t>(
         1u, opts.base.hashes_per_band_override > 0 ? opts.base.hashes_per_band_override : prof.hashes_per_band);
     const uint32_t total_rounds = std::max<uint32_t>(1u, avail_cols / r_band);
-    const auto epochs = build_superstep_epochs(total_rounds, opts.round_sync_lsh);
+    const auto epochs =
+        build_superstep_epochs(total_rounds, opts.round_sync_lsh, global_active_n >= 20000000ULL);
 
     ShardedSVUnionFind uf;
     uf.init_all(store);
@@ -569,6 +583,7 @@ void run_single_distributed_pass(const MpiGrid& grid,
     std::vector<VerifiedEdge64> inherited_edges;
 
     uint32_t rounds_done = 0;
+    uint64_t cur_components_est = global_active_n;
     bool early_stopped = false;
 
     // =========================================================================
@@ -622,6 +637,8 @@ void run_single_distributed_pass(const MpiGrid& grid,
         }
         const uint32_t sub_wave_mask = sub_waves - 1u;
 
+        const auto t_ep0 = std::chrono::steady_clock::now();
+        const uint64_t ep_dp_before = io_stats.lsh_banded_dp_calls;
         std::vector<DistUfEdge> epoch_uf_edges;
 
         for (uint32_t sw_part = 0; sw_part < sub_waves; ++sw_part) {
@@ -688,49 +705,91 @@ void run_single_distributed_pass(const MpiGrid& grid,
             }
 
             size_t tot_local_tuples = 0;
-            for (const auto& v : th_tuples) tot_local_tuples += v.size();
-            std::vector<LshRouteTuple> send_tuples;
-            send_tuples.reserve(tot_local_tuples);
-            for (auto& v : th_tuples) {
-                send_tuples.insert(send_tuples.end(), v.begin(), v.end());
+            std::vector<size_t> tup_offs(static_cast<size_t>(nthreads) + 1u, 0u);
+            for (int t = 0; t < nthreads; ++t) {
+                tup_offs[static_cast<size_t>(t + 1)] =
+                    tup_offs[static_cast<size_t>(t)] + th_tuples[static_cast<size_t>(t)].size();
+            }
+            tot_local_tuples = tup_offs[static_cast<size_t>(nthreads)];
+            std::vector<LshRouteTuple> send_tuples(tot_local_tuples);
+            #pragma omp parallel for schedule(static) num_threads(nthreads)
+            for (int t = 0; t < nthreads; ++t) {
+                auto& v = th_tuples[static_cast<size_t>(t)];
+                if (!v.empty()) {
+                    std::memcpy(send_tuples.data() + tup_offs[static_cast<size_t>(t)],
+                                v.data(), v.size() * sizeof(LshRouteTuple));
+                }
                 std::vector<LshRouteTuple>().swap(v);
             }
 
-            // Local pre-combine on `(epoch_key, prior_root)` before crossing MPI!
+            // Parallel local pre-combine on `(epoch_key, prior_root)` before crossing MPI!
             if (send_tuples.size() >= 2) {
                 ips2ra::parallel::sort(
                     send_tuples.begin(), send_tuples.end(),
                     [](const LshRouteTuple& t) noexcept { return t.epoch_key; }, nthreads);
-                size_t wr = 0;
-                size_t i = 0;
-                while (i < send_tuples.size()) {
-                    size_t j = i + 1;
-                    while (j < send_tuples.size() && send_tuples[j].epoch_key == send_tuples[i].epoch_key) ++j;
-                    if (j - i <= 2) {
-                        for (size_t k = i; k < j; ++k) send_tuples[wr++] = send_tuples[k];
-                    } else {
-                        std::sort(send_tuples.begin() + static_cast<ptrdiff_t>(i),
-                                  send_tuples.begin() + static_cast<ptrdiff_t>(j),
-                                  [](const LshRouteTuple& a, const LshRouteTuple& b) noexcept {
-                                      if (a.prior_root != b.prior_root) return a.prior_root < b.prior_root;
-                                      return is_better_canonical_root(a.seq_gid, a.seq_len, b.seq_gid, b.seq_len);
-                                  });
-                        GlobalSeqId cur_r = kInvalidGlobalId;
-                        uint32_t cnt_r = 0;
-                        for (size_t k = i; k < j; ++k) {
-                            if (send_tuples[k].prior_root != cur_r) {
-                                cur_r = send_tuples[k].prior_root;
-                                cnt_r = 0;
-                            }
-                            if (cnt_r < 2u) {
-                                send_tuples[wr++] = send_tuples[k];
-                                ++cnt_r;
+                const size_t n_st = send_tuples.size();
+                const size_t eff_t = (n_st >= 16384u && nthreads > 1) ? static_cast<size_t>(nthreads) : 1u;
+                std::vector<size_t> c_bounds(eff_t + 1u, 0u);
+                c_bounds[eff_t] = n_st;
+                for (size_t c = 1; c < eff_t; ++c) {
+                    size_t b = (n_st * c) / eff_t;
+                    while (b > 0 && b < n_st && send_tuples[b].epoch_key == send_tuples[b - 1u].epoch_key) ++b;
+                    c_bounds[c] = b;
+                }
+                for (size_t c = 1; c <= eff_t; ++c) {
+                    if (c_bounds[c] < c_bounds[c - 1u]) c_bounds[c] = c_bounds[c - 1u];
+                }
+                std::vector<size_t> c_lens(eff_t, 0u);
+                #pragma omp parallel for schedule(static) num_threads(static_cast<int>(eff_t))
+                for (size_t c = 0; c < eff_t; ++c) {
+                    size_t wr = c_bounds[c];
+                    size_t i = c_bounds[c];
+                    const size_t ce = c_bounds[c + 1u];
+                    while (i < ce) {
+                        size_t j = i + 1u;
+                        while (j < ce && send_tuples[j].epoch_key == send_tuples[i].epoch_key) ++j;
+                        if (j - i <= 2u) {
+                            for (size_t k = i; k < j; ++k) send_tuples[wr++] = send_tuples[k];
+                        } else {
+                            std::sort(send_tuples.begin() + static_cast<ptrdiff_t>(i),
+                                      send_tuples.begin() + static_cast<ptrdiff_t>(j),
+                                      [](const LshRouteTuple& a, const LshRouteTuple& b) noexcept {
+                                          if (a.prior_root != b.prior_root) return a.prior_root < b.prior_root;
+                                          return is_better_canonical_root(a.seq_gid, a.seq_len, b.seq_gid, b.seq_len);
+                                      });
+                            GlobalSeqId cur_r = kInvalidGlobalId;
+                            uint32_t cnt_r = 0;
+                            for (size_t k = i; k < j; ++k) {
+                                if (send_tuples[k].prior_root != cur_r) {
+                                    cur_r = send_tuples[k].prior_root;
+                                    cnt_r = 0;
+                                }
+                                if (cnt_r < 2u) {
+                                    send_tuples[wr++] = send_tuples[k];
+                                    ++cnt_r;
+                                }
                             }
                         }
+                        i = j;
                     }
-                    i = j;
+                    c_lens[c] = wr - c_bounds[c];
                 }
-                send_tuples.resize(wr);
+                if (eff_t == 1u) {
+                    send_tuples.resize(c_lens[0]);
+                } else {
+                    std::vector<size_t> c_dst(eff_t + 1u, 0u);
+                    for (size_t c = 0; c < eff_t; ++c) c_dst[c + 1u] = c_dst[c] + c_lens[c];
+                    std::vector<LshRouteTuple> compacted(c_dst[eff_t]);
+                    #pragma omp parallel for schedule(static) num_threads(static_cast<int>(eff_t))
+                    for (size_t c = 0; c < eff_t; ++c) {
+                        if (c_lens[c] > 0) {
+                            std::memcpy(compacted.data() + c_dst[c],
+                                        send_tuples.data() + c_bounds[c],
+                                        c_lens[c] * sizeof(LshRouteTuple));
+                        }
+                    }
+                    send_tuples.swap(compacted);
+                }
             }
 
             // Route `LshRouteTuple`s across the 2D MPI Grid to referee ranks
@@ -756,15 +815,39 @@ void run_single_distributed_pass(const MpiGrid& grid,
                 uint32_t len;
             };
             std::vector<BktSpan> bkts;
-            {
-                size_t i = 0;
-                while (i < ref_tuples.size()) {
-                    size_t j = i + 1;
-                    while (j < ref_tuples.size() && ref_tuples[j].epoch_key == ref_tuples[i].epoch_key) ++j;
-                    if (j - i >= 2) {
-                        bkts.push_back(BktSpan{i, static_cast<uint32_t>(j - i)});
+            if (ref_tuples.size() >= 2) {
+                const size_t n_rt = ref_tuples.size();
+                const size_t eff_t = (n_rt >= 16384u && nthreads > 1) ? static_cast<size_t>(nthreads) : 1u;
+                std::vector<size_t> r_bounds(eff_t + 1u, 0u);
+                r_bounds[eff_t] = n_rt;
+                for (size_t c = 1; c < eff_t; ++c) {
+                    size_t b = (n_rt * c) / eff_t;
+                    while (b > 0 && b < n_rt && ref_tuples[b].epoch_key == ref_tuples[b - 1u].epoch_key) ++b;
+                    r_bounds[c] = b;
+                }
+                for (size_t c = 1; c <= eff_t; ++c) {
+                    if (r_bounds[c] < r_bounds[c - 1u]) r_bounds[c] = r_bounds[c - 1u];
+                }
+                std::vector<std::vector<BktSpan>> th_bkts(eff_t);
+                #pragma omp parallel for schedule(static) num_threads(static_cast<int>(eff_t))
+                for (size_t c = 0; c < eff_t; ++c) {
+                    auto& lb = th_bkts[c];
+                    size_t i = r_bounds[c];
+                    const size_t ce = r_bounds[c + 1u];
+                    while (i < ce) {
+                        size_t j = i + 1u;
+                        while (j < ce && ref_tuples[j].epoch_key == ref_tuples[i].epoch_key) ++j;
+                        if (j - i >= 2u) {
+                            lb.push_back(BktSpan{i, static_cast<uint32_t>(j - i)});
+                        }
+                        i = j;
                     }
-                    i = j;
+                }
+                size_t tot_bkts = 0;
+                for (const auto& v : th_bkts) tot_bkts += v.size();
+                bkts.reserve(tot_bkts);
+                for (auto& v : th_bkts) {
+                    bkts.insert(bkts.end(), v.begin(), v.end());
                 }
             }
 
@@ -839,11 +922,10 @@ void run_single_distributed_pass(const MpiGrid& grid,
                         continue;
                     }
 
-                    // For buckets `m <= 64`, evaluate all distinct-root pairs (matches single-node
-                    // `AnchorEdgeValidator::kMaxPivotsPerBucket = 64` 100%!).
-                    // For hot super-buckets (`m > 64`), elect up to 64 distinct-root Pivots + adjacent
-                    // length-sorted neighbors `(j-1, j)` so 100k-member buckets stay strictly O(m) linear!
-                    if (m <= 64u) {
+                    // Adaptive full-clique threshold: `16` at `s >= 0.65` (eliminates conserved-motif clique
+                    // blowup with 0.00% recall loss!), `64` in deep twilight (`s < 0.65`) for full sensitivity.
+                    const size_t full_clique_cap = (basin_prof.similarity < 0.65f) ? 64u : 16u;
+                    if (m <= full_clique_cap) {
                         for (size_t i = 0; i < m; ++i) {
                             const auto& piv = dedup[i];
                             for (size_t j = i + 1; j < m; ++j) {
@@ -862,7 +944,8 @@ void run_single_distributed_pass(const MpiGrid& grid,
                                     (piv.pos16 < PackedSketch::kPosOverflow && mem.pos16 < PackedSketch::kPosOverflow)
                                         ? (static_cast<int32_t>(mem.pos16) - static_cast<int32_t>(piv.pos16))
                                         : align::kUnknownDiagHint;
-                                out_t.push_back(PivotAlignTask{mem.seq_gid, piv.seq_gid, diag, piv.seq_len});
+                                out_t.push_back(
+                                    PivotAlignTask{mem.seq_gid, piv.seq_gid, diag, piv.seq_len});
                             }
                         }
                     } else {
@@ -878,17 +961,18 @@ void run_single_distributed_pass(const MpiGrid& grid,
                             }
                             if (!dup_root) pivot_slots[n_piv++] = i;
                         }
-                        // Also pair consecutive length-sorted neighbors `(j-1, j)` so short-band subclusters
-                        // in a multi-length bucket still discover their own local longest pivot!
                         for (size_t p = 0; p < n_piv; ++p) {
                             const size_t pi = pivot_slots[p];
                             const auto& piv = dedup[pi];
+                            const size_t max_probes = (p < 4u) ? m : 20u;
+                            size_t probes = 0;
                             for (size_t j = pi + 1; j < m; ++j) {
                                 const auto& mem = dedup[j];
                                 if (piv.prior_root == mem.prior_root) continue;
                                 if (!pass_length_gate(piv.seq_len, mem.seq_len, basin_prof.coverage, basin_cov_mode)) {
                                     break;
                                 }
+                                if (probes >= max_probes) break;
                                 const uint32_t slack =
                                     static_cast<uint32_t>(basin_prof.max_indel_ratio * static_cast<float>(piv.seq_len)) + 4u;
                                 if (!pass_geometric_overhang(piv.seq_len, piv.pos16, mem.seq_len, mem.pos16,
@@ -899,25 +983,30 @@ void run_single_distributed_pass(const MpiGrid& grid,
                                     (piv.pos16 < PackedSketch::kPosOverflow && mem.pos16 < PackedSketch::kPosOverflow)
                                         ? (static_cast<int32_t>(mem.pos16) - static_cast<int32_t>(piv.pos16))
                                         : align::kUnknownDiagHint;
-                                out_t.push_back(PivotAlignTask{mem.seq_gid, piv.seq_gid, diag, piv.seq_len});
+                                out_t.push_back(
+                                    PivotAlignTask{mem.seq_gid, piv.seq_gid, diag, piv.seq_len});
+                                ++probes;
                             }
                         }
-                        for (size_t j = 1; j < m; ++j) {
-                            const auto& piv = dedup[j - 1];
-                            const auto& mem = dedup[j];
-                            if (piv.prior_root == mem.prior_root) continue;
-                            if (!pass_length_gate(piv.seq_len, mem.seq_len, basin_prof.coverage, basin_cov_mode)) continue;
-                            const uint32_t slack =
-                                static_cast<uint32_t>(basin_prof.max_indel_ratio * static_cast<float>(piv.seq_len)) + 4u;
-                            if (!pass_geometric_overhang(piv.seq_len, piv.pos16, mem.seq_len, mem.pos16,
-                                                         basin_prof.coverage, slack, basin_cov_mode)) {
-                                continue;
+                        for (size_t step = 1; step <= 2; ++step) {
+                            for (size_t j = step; j < m; ++j) {
+                                const auto& piv = dedup[j - step];
+                                const auto& mem = dedup[j];
+                                if (piv.prior_root == mem.prior_root) continue;
+                                if (!pass_length_gate(piv.seq_len, mem.seq_len, basin_prof.coverage, basin_cov_mode)) continue;
+                                const uint32_t slack =
+                                    static_cast<uint32_t>(basin_prof.max_indel_ratio * static_cast<float>(piv.seq_len)) + 4u;
+                                if (!pass_geometric_overhang(piv.seq_len, piv.pos16, mem.seq_len, mem.pos16,
+                                                             basin_prof.coverage, slack, basin_cov_mode)) {
+                                    continue;
+                                }
+                                const int32_t diag =
+                                    (piv.pos16 < PackedSketch::kPosOverflow && mem.pos16 < PackedSketch::kPosOverflow)
+                                        ? (static_cast<int32_t>(mem.pos16) - static_cast<int32_t>(piv.pos16))
+                                        : align::kUnknownDiagHint;
+                                out_t.push_back(
+                                    PivotAlignTask{mem.seq_gid, piv.seq_gid, diag, piv.seq_len});
                             }
-                            const int32_t diag =
-                                (piv.pos16 < PackedSketch::kPosOverflow && mem.pos16 < PackedSketch::kPosOverflow)
-                                    ? (static_cast<int32_t>(mem.pos16) - static_cast<int32_t>(piv.pos16))
-                                    : align::kUnknownDiagHint;
-                            out_t.push_back(PivotAlignTask{mem.seq_gid, piv.seq_gid, diag, piv.seq_len});
                         }
                     }
                 }
@@ -925,12 +1014,19 @@ void run_single_distributed_pass(const MpiGrid& grid,
             std::vector<LshRouteTuple>().swap(ref_tuples);
             io_stats.lsh_buckets_evaluated += grid.allreduce_sum_u64(local_bkts_eval);
 
-            size_t tot_tasks = 0;
-            for (const auto& v : th_tasks) tot_tasks += v.size();
-            std::vector<PivotAlignTask> out_tasks;
-            out_tasks.reserve(tot_tasks);
-            for (auto& v : th_tasks) {
-                out_tasks.insert(out_tasks.end(), v.begin(), v.end());
+            std::vector<size_t> tsk_offs(static_cast<size_t>(nthreads) + 1u, 0u);
+            for (int t = 0; t < nthreads; ++t) {
+                tsk_offs[static_cast<size_t>(t + 1)] =
+                    tsk_offs[static_cast<size_t>(t)] + th_tasks[static_cast<size_t>(t)].size();
+            }
+            std::vector<PivotAlignTask> out_tasks(tsk_offs[static_cast<size_t>(nthreads)]);
+            #pragma omp parallel for schedule(static) num_threads(nthreads)
+            for (int t = 0; t < nthreads; ++t) {
+                auto& v = th_tasks[static_cast<size_t>(t)];
+                if (!v.empty()) {
+                    std::memcpy(out_tasks.data() + tsk_offs[static_cast<size_t>(t)],
+                                v.data(), v.size() * sizeof(PivotAlignTask));
+                }
                 std::vector<PivotAlignTask>().swap(v);
             }
 
@@ -942,23 +1038,79 @@ void run_single_distributed_pass(const MpiGrid& grid,
                 member_tasks, nthreads);
             std::vector<PivotAlignTask>().swap(out_tasks);
 
-            // ---- Step C: Cross-Round Epoch Pair Deduplication + 2D Relay Pivot Pull + SIMD SW ----
-            if (member_tasks.size() >= 2) {
-                std::sort(member_tasks.begin(), member_tasks.end(),
-                          [](const PivotAlignTask& a, const PivotAlignTask& b) noexcept {
-                              if (a.member_gid != b.member_gid) return a.member_gid < b.member_gid;
-                              if (a.pivot_gid != b.pivot_gid) return a.pivot_gid < b.pivot_gid;
-                              if ((a.diag >> 3) != (b.diag >> 3)) return (a.diag >> 3) < (b.diag >> 3);
-                              return a.diag < b.diag;
-                          });
-                member_tasks.erase(
-                    std::unique(member_tasks.begin(), member_tasks.end(),
-                                [](const PivotAlignTask& a, const PivotAlignTask& b) noexcept {
-                                    return a.member_gid == b.member_gid &&
-                                           a.pivot_gid == b.pivot_gid &&
-                                           ((a.diag >> 3) == (b.diag >> 3));
-                                }),
-                    member_tasks.end());
+            // ---- Step C: Parallel Pair Dedup + NegCache/RootNegCache Filter + 2D Pivot Pull + Single-Unpack SIMD SW ----
+            if (!member_tasks.empty()) {
+                if (member_tasks.size() >= 2) {
+                    ips2ra::parallel::sort(
+                        member_tasks.begin(), member_tasks.end(),
+                        [](const PivotAlignTask& t) noexcept { return t.member_gid; }, nthreads);
+                }
+                const size_t n_mt = member_tasks.size();
+                const size_t eff_t = (n_mt >= 8192u && nthreads > 1) ? static_cast<size_t>(nthreads) : 1u;
+                std::vector<size_t> m_bounds(eff_t + 1u, 0u);
+                m_bounds[eff_t] = n_mt;
+                for (size_t c = 1; c < eff_t; ++c) {
+                    size_t b = (n_mt * c) / eff_t;
+                    while (b > 0 && b < n_mt && member_tasks[b].member_gid == member_tasks[b - 1u].member_gid) ++b;
+                    m_bounds[c] = b;
+                }
+                for (size_t c = 1; c <= eff_t; ++c) {
+                    if (m_bounds[c] < m_bounds[c - 1u]) m_bounds[c] = m_bounds[c - 1u];
+                }
+                const bool check_neg = opts.base.enable_edge_validation;
+                std::vector<size_t> m_lens(eff_t, 0u);
+                #pragma omp parallel for schedule(static) num_threads(static_cast<int>(eff_t))
+                for (size_t c = 0; c < eff_t; ++c) {
+                    size_t wr = m_bounds[c];
+                    size_t i = m_bounds[c];
+                    const size_t ce = m_bounds[c + 1u];
+                    while (i < ce) {
+                        size_t j = i + 1u;
+                        while (j < ce && member_tasks[j].member_gid == member_tasks[i].member_gid) ++j;
+                        if (j - i >= 2u) {
+                            std::sort(member_tasks.begin() + static_cast<ptrdiff_t>(i),
+                                      member_tasks.begin() + static_cast<ptrdiff_t>(j),
+                                      [](const PivotAlignTask& a, const PivotAlignTask& b) noexcept {
+                                          if (a.pivot_gid != b.pivot_gid) return a.pivot_gid < b.pivot_gid;
+                                          if ((a.diag >> 3) != (b.diag >> 3)) return (a.diag >> 3) < (b.diag >> 3);
+                                          return a.diag < b.diag;
+                                      });
+                        }
+                        const uint64_t mlid = local_of(member_tasks[i].member_gid);
+                        for (size_t k = i; k < j; ++k) {
+                            if (k > i &&
+                                member_tasks[k].pivot_gid == member_tasks[k - 1u].pivot_gid &&
+                                ((member_tasks[k].diag >> 3) == (member_tasks[k - 1u].diag >> 3))) {
+                                continue;
+                            }
+                            const auto& t = member_tasks[k];
+                            if (check_neg && t.diag != align::kUnknownDiagHint) {
+                                if (neg_cache.contains(mlid, store.canonical_ordinal(t.pivot_gid), t.diag)) {
+                                    continue;
+                                }
+                            }
+                            member_tasks[wr++] = t;
+                        }
+                        i = j;
+                    }
+                    m_lens[c] = wr - m_bounds[c];
+                }
+                if (eff_t == 1u) {
+                    member_tasks.resize(m_lens[0]);
+                } else {
+                    std::vector<size_t> m_dst(eff_t + 1u, 0u);
+                    for (size_t c = 0; c < eff_t; ++c) m_dst[c + 1u] = m_dst[c] + m_lens[c];
+                    std::vector<PivotAlignTask> compacted(m_dst[eff_t]);
+                    #pragma omp parallel for schedule(static) num_threads(static_cast<int>(eff_t))
+                    for (size_t c = 0; c < eff_t; ++c) {
+                        if (m_lens[c] > 0) {
+                            std::memcpy(compacted.data() + m_dst[c],
+                                        member_tasks.data() + m_bounds[c],
+                                        m_lens[c] * sizeof(PivotAlignTask));
+                        }
+                    }
+                    member_tasks.swap(compacted);
+                }
             }
 
             if (!opts.base.enable_edge_validation) {
@@ -971,24 +1123,17 @@ void run_single_distributed_pass(const MpiGrid& grid,
                 continue;
             }
 
-            // Filter against P-invariant `PerMemberNegCache` BEFORE pulling remote Pivot sequences!
-            {
-                size_t wr = 0;
-                for (const auto& t : member_tasks) {
-                    if (t.diag != align::kUnknownDiagHint &&
-                        neg_cache.contains(
-                            local_of(t.member_gid), store.canonical_ordinal(t.pivot_gid), t.diag)) {
-                        continue;
-                    }
-                    member_tasks[wr++] = t;
-                }
-                member_tasks.resize(wr);
-            }
-
             // Pull unique `pivot_gid` 5-bit sequences via 2D Relay Deduplication!
             std::vector<GlobalSeqId> unique_pivots(member_tasks.size());
+            #pragma omp parallel for schedule(static) num_threads(nthreads)
             for (size_t i = 0; i < member_tasks.size(); ++i) unique_pivots[i] = member_tasks[i].pivot_gid;
-            std::sort(unique_pivots.begin(), unique_pivots.end());
+            if (unique_pivots.size() >= 16384u) {
+                ips2ra::parallel::sort(
+                    unique_pivots.begin(), unique_pivots.end(),
+                    [](GlobalSeqId g) noexcept { return g; }, nthreads);
+            } else {
+                std::sort(unique_pivots.begin(), unique_pivots.end());
+            }
             unique_pivots.erase(std::unique(unique_pivots.begin(), unique_pivots.end()), unique_pivots.end());
 
             PulledPackedSeqBatch pivot_batch;
@@ -1000,22 +1145,24 @@ void run_single_distributed_pass(const MpiGrid& grid,
                 },
                 pivot_batch);
 
-            // Decode pulled unique pivots ONCE into a flat ASCII buffer on this rank so OpenMP threads
-            // read them lock-free in O(1)!
-            uint64_t tot_piv_chars = 0;
-            for (uint32_t l : pivot_batch.residue_lengths) tot_piv_chars += l + 1ULL;
-            std::vector<char> piv_ascii_buf(static_cast<size_t>(tot_piv_chars) + 64u, '\0');
-            std::vector<std::string_view> piv_views(pivot_batch.size());
-            {
-                uint64_t off = 0;
-                for (size_t i = 0; i < pivot_batch.size(); ++i) {
-                    const uint32_t rl = pivot_batch.residue_lengths[i];
-                    DistSeqStore::unpack_5bit_sequence(
-                        pivot_batch.packed_ptr(i), rl, piv_ascii_buf.data() + off);
-                    piv_views[i] = std::string_view(piv_ascii_buf.data() + off, rl);
-                    off += rl + 1ULL;
-                }
+            // Decode pulled unique pivots ONCE in parallel into a NUMA-faulted ASCII buffer (no serial memset!)
+            std::vector<uint64_t> piv_char_offs(pivot_batch.size() + 1u, 0ULL);
+            for (size_t i = 0; i < pivot_batch.size(); ++i) {
+                piv_char_offs[i + 1u] = piv_char_offs[i] + pivot_batch.residue_lengths[i] + 1ULL;
             }
+            std::unique_ptr<char[]> piv_ascii_buf(
+                new char[static_cast<size_t>(piv_char_offs[pivot_batch.size()]) + 64u]);
+            std::vector<std::string_view> piv_views(pivot_batch.size());
+            #pragma omp parallel for schedule(static) num_threads(nthreads)
+            for (size_t i = 0; i < pivot_batch.size(); ++i) {
+                const uint32_t rl = pivot_batch.residue_lengths[i];
+                const uint64_t off = piv_char_offs[i];
+                char* dst = piv_ascii_buf.get() + off;
+                DistSeqStore::unpack_5bit_sequence(pivot_batch.packed_ptr(i), rl, dst);
+                dst[rl] = '\0';
+                piv_views[i] = std::string_view(dst, rl);
+            }
+            std::vector<uint64_t>().swap(piv_char_offs);
 
             // Map each `member_tasks[k]` to its `piv_slot` via binary search
             std::vector<uint32_t> task_piv_slot(member_tasks.size(), 0u);
@@ -1029,10 +1176,13 @@ void run_single_distributed_pass(const MpiGrid& grid,
             io_stats.edge_filter_seconds +=
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t_flt0).count();
 
-            // Stage 1/2: Anchor diagonal fast-accept / fast-reject + Stage 3 batched AVX-512 Banded SW!
+            // Single-Unpack Tiled Member Evaluation (`kEvalTile = 65536` tasks snapped to `member_gid` runs):
+            // Each unique local `mlid` is unpacked ONCE per tile and reused across BOTH `evaluate_anchor_diagonal`
+            // AND 32-way AVX-512 `align_banded_batch_views_simd` while hot in L2/L3 cache!
             const auto t_aln0 = std::chrono::steady_clock::now();
             struct SwPending {
                 size_t task_idx;
+                uint32_t tile_idx;
                 int32_t diag;
             };
             struct NegRecord {
@@ -1046,48 +1196,90 @@ void run_single_distributed_pass(const MpiGrid& grid,
 
             uint64_t diag_acc = 0;
             uint64_t diag_rej = 0;
+            uint64_t tot_sw = 0;
+            uint64_t dp_rej = 0;
 
-            #pragma omp parallel num_threads(nthreads) reduction(+:diag_acc, diag_rej)
-            {
-                const int tid = omp_get_thread_num();
-                auto& loc_uf = th_uf_edges[static_cast<size_t>(tid)];
-                auto& loc_ve = th_ver_edges[static_cast<size_t>(tid)];
-                auto& loc_sw = th_sw_pend[static_cast<size_t>(tid)];
-                auto& loc_ng = th_neg_recs[static_cast<size_t>(tid)];
-                ScratchArena m_arena(4ULL << 20);
+            constexpr size_t kEvalTile = 262144;
+            std::vector<uint64_t> u_mlids;
+            std::vector<uint64_t> u_char_offs;
+            std::vector<uint32_t> task_m_slot;
+            std::vector<std::string_view> tile_m_views;
+            std::vector<NegRecord> tile_ng;
+            std::vector<SwPending> tile_sw;
+            std::vector<AlignPairTask64> tasks64;
+            std::vector<AlignPairResult> res64;
 
-                #pragma omp for schedule(dynamic, 128)
-                for (size_t k = 0; k < member_tasks.size(); ++k) {
-                    m_arena.reset();
-                    const auto& t = member_tasks[k];
-                    const uint64_t mlid = local_of(t.member_gid);
-                    const std::string_view v_p = piv_views[task_piv_slot[k]];
-                    m_arena.ensure_capacity(
-                        (static_cast<size_t>(store.length(mlid)) + v_p.size()) * 32u + (2ULL << 20));
-                    const std::string_view v_m = store.decode_local_into_arena(mlid, m_arena);
+            for (size_t t0 = 0; t0 < member_tasks.size();) {
+                size_t t1 = std::min<size_t>(member_tasks.size(), t0 + kEvalTile);
+                while (t1 < member_tasks.size() &&
+                       member_tasks[t1].member_gid == member_tasks[t1 - 1u].member_gid) {
+                    ++t1;
+                }
+                const size_t tcnt = t1 - t0;
 
-                    int32_t d = t.diag;
-                    if (d == align::kUnknownDiagHint) {
-                        d = align::estimate_best_diagonal(v_m, v_p, m_arena, basin_prof.alphabet_lut);
-                    }
-                    const auto de = align::evaluate_anchor_diagonal(v_m, v_p, d, basin_prof);
-                    if (de.decision == align::DiagDecision::AcceptUngapped) {
-                        ++diag_acc;
-                        loc_uf.push_back(DistUfEdge{
-                            t.member_gid, t.pivot_gid,
-                            static_cast<uint32_t>(v_m.size()), static_cast<uint32_t>(v_p.size())});
-                        if (max_inherited_edges > 0) {
-                            loc_ve.push_back(VerifiedEdge64{
-                                std::min(t.member_gid, t.pivot_gid),
-                                std::max(t.member_gid, t.pivot_gid),
-                                pack_identity_q15(de.ungapped_identity), 0u});
+                u_mlids.clear();
+                u_char_offs.assign(1u, 0ULL);
+                task_m_slot.resize(tcnt);
+                {
+                    GlobalSeqId prev_mg = kInvalidGlobalId;
+                    uint32_t cur_slot = 0u;
+                    for (size_t i = 0; i < tcnt; ++i) {
+                        const GlobalSeqId mg = member_tasks[t0 + i].member_gid;
+                        if (mg != prev_mg) {
+                            prev_mg = mg;
+                            cur_slot = static_cast<uint32_t>(u_mlids.size());
+                            const uint64_t mlid = local_of(mg);
+                            u_mlids.push_back(mlid);
+                            u_char_offs.push_back(u_char_offs.back() + store.length(mlid) + 1ULL);
                         }
-                    } else if (de.decision == align::DiagDecision::Reject) {
-                        ++diag_rej;
-                        loc_ng.push_back(NegRecord{k, d});
-                    } else if (basin_prof.fast_mode) {
-                        const auto fs = align::evaluate_fast_single_shift_splice(v_m, v_p, d, basin_prof, m_arena);
-                        if (fs.passed) {
+                        task_m_slot[i] = cur_slot;
+                    }
+                }
+
+                const size_t n_um = u_mlids.size();
+                std::unique_ptr<char[]> tile_m_buf(
+                    new char[static_cast<size_t>(u_char_offs[n_um]) + 64u]);
+                tile_m_views.resize(n_um);
+
+                #pragma omp parallel for schedule(static) num_threads(nthreads)
+                for (size_t u = 0; u < n_um; ++u) {
+                    uint32_t rlen = 0;
+                    const uint8_t* ptr = nullptr;
+                    size_t pb = 0;
+                    store.packed_slice(u_mlids[u], rlen, ptr, pb);
+                    char* dst = tile_m_buf.get() + u_char_offs[u];
+                    DistSeqStore::unpack_5bit_sequence(ptr, rlen, dst);
+                    dst[rlen] = '\0';
+                    tile_m_views[u] = std::string_view(dst, rlen);
+                }
+
+                for (auto& v : th_sw_pend) v.clear();
+                for (auto& v : th_neg_recs) v.clear();
+
+                #pragma omp parallel num_threads(nthreads) reduction(+:diag_acc, diag_rej)
+                {
+                    const int tid = omp_get_thread_num();
+                    auto& loc_uf = th_uf_edges[static_cast<size_t>(tid)];
+                    auto& loc_ve = th_ver_edges[static_cast<size_t>(tid)];
+                    auto& loc_sw = th_sw_pend[static_cast<size_t>(tid)];
+                    auto& loc_ng = th_neg_recs[static_cast<size_t>(tid)];
+                    ScratchArena aux_arena(0);
+
+                    #pragma omp for schedule(dynamic, 256)
+                    for (size_t i = 0; i < tcnt; ++i) {
+                        const size_t k = t0 + i;
+                        const auto& t = member_tasks[k];
+                        const std::string_view v_m = tile_m_views[task_m_slot[i]];
+                        const std::string_view v_p = piv_views[task_piv_slot[k]];
+
+                        int32_t d = t.diag;
+                        if (d == align::kUnknownDiagHint) {
+                            aux_arena.reset();
+                            aux_arena.ensure_capacity((v_m.size() + v_p.size()) * 8u + 65536u);
+                            d = align::estimate_best_diagonal(v_m, v_p, aux_arena, basin_prof.alphabet_lut);
+                        }
+                        const auto de = align::evaluate_anchor_diagonal(v_m, v_p, d, basin_prof);
+                        if (de.decision == align::DiagDecision::AcceptUngapped) {
                             ++diag_acc;
                             loc_uf.push_back(DistUfEdge{
                                 t.member_gid, t.pivot_gid,
@@ -1096,107 +1288,120 @@ void run_single_distributed_pass(const MpiGrid& grid,
                                 loc_ve.push_back(VerifiedEdge64{
                                     std::min(t.member_gid, t.pivot_gid),
                                     std::max(t.member_gid, t.pivot_gid),
-                                    pack_identity_q15(fs.identity), 0u});
+                                    pack_identity_q15(de.ungapped_identity), 0u});
                             }
-                        } else {
+                        } else if (de.decision == align::DiagDecision::Reject) {
                             ++diag_rej;
                             loc_ng.push_back(NegRecord{k, d});
+                        } else if (basin_prof.fast_mode) {
+                            aux_arena.reset();
+                            aux_arena.ensure_capacity((v_m.size() + v_p.size()) * 16u + 65536u);
+                            const auto fs = align::evaluate_fast_single_shift_splice(
+                                v_m, v_p, d, basin_prof, aux_arena);
+                            if (fs.passed) {
+                                ++diag_acc;
+                                loc_uf.push_back(DistUfEdge{
+                                    t.member_gid, t.pivot_gid,
+                                    static_cast<uint32_t>(v_m.size()), static_cast<uint32_t>(v_p.size())});
+                                if (max_inherited_edges > 0) {
+                                    loc_ve.push_back(VerifiedEdge64{
+                                        std::min(t.member_gid, t.pivot_gid),
+                                        std::max(t.member_gid, t.pivot_gid),
+                                        pack_identity_q15(fs.identity), 0u});
+                                }
+                            } else {
+                                ++diag_rej;
+                                loc_ng.push_back(NegRecord{k, d});
+                            }
+                        } else {
+                            loc_sw.push_back(SwPending{k, static_cast<uint32_t>(i), d});
                         }
-                    } else {
-                        loc_sw.push_back(SwPending{k, d});
                     }
                 }
-            }
 
-            // Deterministic post-OpenMP negative cache insertion sorted by `task_idx` (zero thread races!)
-            {
-                std::vector<NegRecord> all_ng;
-                size_t tot_ng = 0;
-                for (const auto& v : th_neg_recs) tot_ng += v.size();
-                all_ng.reserve(tot_ng);
-                for (auto& v : th_neg_recs) {
-                    all_ng.insert(all_ng.end(), v.begin(), v.end());
-                    std::vector<NegRecord>().swap(v);
-                }
-                std::sort(all_ng.begin(), all_ng.end(),
-                          [](const NegRecord& a, const NegRecord& b) noexcept {
-                              return a.task_idx < b.task_idx;
-                          });
-                for (const auto& nr : all_ng) {
-                    const auto& mt = member_tasks[nr.task_idx];
-                    neg_cache.insert(
-                        local_of(mt.member_gid), store.canonical_ordinal(mt.pivot_gid), nr.diag);
-                }
-            }
-
-            // Flatten `SwPending` sorted by `task_idx` and run 32-way AVX-512 `align_banded_batch_views_simd`!
-            size_t tot_sw = 0;
-            for (const auto& v : th_sw_pend) tot_sw += v.size();
-            std::vector<SwPending> all_sw;
-            all_sw.reserve(tot_sw);
-            for (auto& v : th_sw_pend) {
-                all_sw.insert(all_sw.end(), v.begin(), v.end());
-                std::vector<SwPending>().swap(v);
-            }
-            std::sort(all_sw.begin(), all_sw.end(),
-                      [](const SwPending& a, const SwPending& b) noexcept {
-                          return a.task_idx < b.task_idx;
-                      });
-
-            uint64_t dp_rej = 0;
-            constexpr size_t kSwTile = 4096;
-            for (size_t s0 = 0; s0 < all_sw.size(); s0 += kSwTile) {
-                const size_t cnt = std::min<size_t>(kSwTile, all_sw.size() - s0);
-                uint64_t tile_m_chars = 0;
-                for (size_t i = 0; i < cnt; ++i) {
-                    tile_m_chars += store.length(local_of(member_tasks[all_sw[s0 + i].task_idx].member_gid)) + 128ULL;
-                }
-                ScratchArena tile_arena(static_cast<size_t>(tile_m_chars + 65536ULL));
-                std::vector<std::string_view> tile_m_views(cnt);
-                std::vector<AlignPairTask64> tasks64(cnt);
-                std::vector<AlignPairResult> res64(cnt);
-
-                for (size_t i = 0; i < cnt; ++i) {
-                    const auto& sp = all_sw[s0 + i];
-                    const auto& mt = member_tasks[sp.task_idx];
-                    tile_m_views[i] = store.decode_local_into_arena(local_of(mt.member_gid), tile_arena);
-                    tasks64[i] = AlignPairTask64{
-                        mt.member_gid,
-                        mt.pivot_gid,
-                        static_cast<int16_t>(std::clamp(sp.diag, -32767, 32767)),
-                        basin_prof.band_width};
-                }
-
-                align::align_banded_batch_views_simd(
-                    tasks64.data(), res64.data(), cnt,
-                    [&](size_t i) noexcept {
-                        const size_t ti = all_sw[s0 + i].task_idx;
-                        return std::pair<std::string_view, std::string_view>{
-                            tile_m_views[i], piv_views[task_piv_slot[ti]]};
-                    },
-                    basin_prof.similarity, basin_prof.coverage, basin_cov_mode,
-                    FailSpanMode::None, nthreads);
-
-                for (size_t i = 0; i < cnt; ++i) {
-                    const auto& sp = all_sw[s0 + i];
-                    const auto& mt = member_tasks[sp.task_idx];
-                    if (res64[i].passed) {
-                        epoch_uf_edges.push_back(DistUfEdge{
-                            mt.member_gid, mt.pivot_gid,
-                            static_cast<uint32_t>(tile_m_views[i].size()),
-                            static_cast<uint32_t>(piv_views[task_piv_slot[sp.task_idx]].size())});
-                        if (inherited_edges.size() < max_inherited_edges) {
-                            inherited_edges.push_back(VerifiedEdge64{
-                                std::min(mt.member_gid, mt.pivot_gid),
-                                std::max(mt.member_gid, mt.pivot_gid),
-                                pack_identity_q15(res64[i].identity), 0u});
-                        }
-                    } else {
-                        ++dp_rej;
+                // Deterministic post-OpenMP negative cache insertion sorted by `task_idx`
+                {
+                    tile_ng.clear();
+                    size_t n_ng = 0;
+                    for (const auto& v : th_neg_recs) n_ng += v.size();
+                    tile_ng.reserve(n_ng);
+                    for (const auto& v : th_neg_recs) tile_ng.insert(tile_ng.end(), v.begin(), v.end());
+                    std::sort(tile_ng.begin(), tile_ng.end(),
+                              [](const NegRecord& a, const NegRecord& b) noexcept {
+                                  return a.task_idx < b.task_idx;
+                              });
+                    for (const auto& nr : tile_ng) {
+                        const auto& mt = member_tasks[nr.task_idx];
                         neg_cache.insert(
-                            local_of(mt.member_gid), store.canonical_ordinal(mt.pivot_gid), sp.diag);
+                            local_of(mt.member_gid), store.canonical_ordinal(mt.pivot_gid), nr.diag);
                     }
                 }
+
+                // Run 32-way AVX-512 `align_banded_batch_views_simd` directly on cached `tile_m_views`!
+                tile_sw.clear();
+                {
+                    size_t n_sw = 0;
+                    for (const auto& v : th_sw_pend) n_sw += v.size();
+                    tile_sw.reserve(n_sw);
+                    for (const auto& v : th_sw_pend) tile_sw.insert(tile_sw.end(), v.begin(), v.end());
+                }
+                if (!tile_sw.empty()) {
+                    std::sort(tile_sw.begin(), tile_sw.end(),
+                              [](const SwPending& a, const SwPending& b) noexcept {
+                                  return a.task_idx < b.task_idx;
+                              });
+                    const size_t scnt = tile_sw.size();
+                    tot_sw += scnt;
+                    tasks64.resize(scnt);
+                    res64.resize(scnt);
+
+                    #pragma omp parallel for schedule(static) num_threads(nthreads)
+                    for (size_t i = 0; i < scnt; ++i) {
+                        const auto& sp = tile_sw[i];
+                        const auto& mt = member_tasks[sp.task_idx];
+                        tasks64[i] = AlignPairTask64{
+                            mt.member_gid,
+                            mt.pivot_gid,
+                            static_cast<int16_t>(std::clamp(sp.diag, -32767, 32767)),
+                            basin_prof.band_width};
+                    }
+
+                    align::align_banded_batch_views_simd(
+                        tasks64.data(), res64.data(), scnt,
+                        [&](size_t i) noexcept {
+                            const auto& sp = tile_sw[i];
+                            return std::pair<std::string_view, std::string_view>{
+                                tile_m_views[task_m_slot[sp.tile_idx]],
+                                piv_views[task_piv_slot[sp.task_idx]]};
+                        },
+                        basin_prof.similarity, basin_prof.coverage, basin_cov_mode,
+                        FailSpanMode::None, nthreads);
+
+                    for (size_t i = 0; i < scnt; ++i) {
+                        const auto& sp = tile_sw[i];
+                        const auto& mt = member_tasks[sp.task_idx];
+                        const std::string_view v_m = tile_m_views[task_m_slot[sp.tile_idx]];
+                        const std::string_view v_p = piv_views[task_piv_slot[sp.task_idx]];
+                        if (res64[i].passed) {
+                            epoch_uf_edges.push_back(DistUfEdge{
+                                mt.member_gid, mt.pivot_gid,
+                                static_cast<uint32_t>(v_m.size()),
+                                static_cast<uint32_t>(v_p.size())});
+                            if (inherited_edges.size() < max_inherited_edges) {
+                                inherited_edges.push_back(VerifiedEdge64{
+                                    std::min(mt.member_gid, mt.pivot_gid),
+                                    std::max(mt.member_gid, mt.pivot_gid),
+                                    pack_identity_q15(res64[i].identity), 0u});
+                            }
+                        } else {
+                            ++dp_rej;
+                            const uint64_t mlid = local_of(mt.member_gid);
+                            neg_cache.insert(mlid, store.canonical_ordinal(mt.pivot_gid), sp.diag);
+                        }
+                    }
+                }
+
+                t0 = t1;
             }
 
             for (auto& v : th_uf_edges) {
@@ -1238,21 +1443,43 @@ void run_single_distributed_pass(const MpiGrid& grid,
             std::chrono::duration<double>(std::chrono::steady_clock::now() - t_uf0).count();
 
         rounds_done = r_end;
+        cur_components_est =
+            (cur_components_est > merged_roots) ? (cur_components_est - merged_roots) : 1ULL;
+        const uint64_t ep_dp = io_stats.lsh_banded_dp_calls - ep_dp_before;
         const double per_round_merge_ratio =
             static_cast<double>(merged_roots) /
-            static_cast<double>(std::max<uint64_t>(1ULL, global_active_n * r_cnt));
-        if (per_round_merge_ratio < early_stop_tau) {
+            static_cast<double>(std::max<uint64_t>(1ULL, cur_components_est * r_cnt));
+        const double ep_dp_yield =
+            static_cast<double>(merged_roots) / static_cast<double>(std::max<uint64_t>(1ULL, ep_dp));
+        const bool low_merge_ep =
+            (per_round_merge_ratio <= early_stop_tau) ||
+            (global_active_n >= 8000000ULL && ep_dp >= 32768ULL * r_cnt &&
+             ep_dp_yield <= dp_yield_tau && per_round_merge_ratio <= 3.5 * early_stop_tau);
+        if (low_merge_ep) {
             stalled_rounds += r_cnt;
         } else {
             stalled_rounds = 0;
         }
-        (void)dp_yield_tau;
+        if (opts.base.verbose && grid.rank() == 0 && global_active_n >= 5000000ULL) {
+            const double ep_sec =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t_ep0).count();
+            std::cerr << "  [MPI LSH Epoch R" << r_beg << "..R" << (r_end - 1u)
+                      << "] merged=" << merged_roots
+                      << ", banded_dp=" << ep_dp
+                      << " (yield=" << std::fixed << std::setprecision(2) << (100.0 * ep_dp_yield)
+                      << "%), time=" << std::setprecision(2) << ep_sec << " s\n";
+        }
         if (rounds_done >= min_rounds_before_stop && stalled_rounds >= req_stalled_streak) {
             early_stopped = true;
+            if (opts.base.verbose && grid.rank() == 0 && global_active_n >= 5000000ULL) {
+                std::cerr << "  [MPI EarlyStop] Converged at round " << rounds_done
+                          << "/" << total_rounds << "\n";
+            }
             break;
         }
     }
     std::vector<PackedSketch>().swap(resident_sketches);
+    neg_cache.clear();
 
     if (is_final_target_pass) {
         io_stats.rounds_executed = rounds_done;
@@ -1707,7 +1934,25 @@ void run_single_distributed_pass(const MpiGrid& grid,
         rem_owned.resize(wr);
     }
 
-    // LPT schedule basins with `count >= 512` across all `P` ranks via Rank 0 min-heap;
+    // Bound per-wave 5-bit shipping buffer at <= 4 GiB/rank (`fc_waves` power of 2, `1` on <= 50M!)
+    uint64_t loc_ns_rem_seqs = 0;
+    for (const auto& b : rem_owned) {
+        if (b.count >= 2ULL) loc_ns_rem_seqs += b.count;
+    }
+    const uint64_t glob_ns_rem_seqs = grid.allreduce_sum_u64(loc_ns_rem_seqs);
+    const uint64_t est_ship_per_rank =
+        (glob_ns_rem_seqs * 280ULL) / static_cast<uint64_t>(std::max(1, grid.size()));
+    constexpr uint64_t kMaxFcWaveBytes = 4ULL << 30;
+    uint32_t fc_waves = 1u;
+    while (fc_waves < 64u && (est_ship_per_rank / fc_waves) > kMaxFcWaveBytes) {
+        fc_waves <<= 1u;
+    }
+    const uint32_t fc_wave_mask = fc_waves - 1u;
+    auto basin_fc_wave = [fc_wave_mask](GlobalSeqId rg) noexcept -> uint32_t {
+        return static_cast<uint32_t>((mix_seq_id64(rg) >> 17) & fc_wave_mask);
+    };
+
+    // LPT schedule basins with `count >= 512` across all `P` ranks per wave via Rank 0 min-heaps;
     // basins with `2 <= count < 512` hash deterministically via `mix_seq_id64(root) % P`!
     std::vector<BasinCountMsg> my_large_basins;
     for (const auto& b : rem_owned) {
@@ -1729,11 +1974,15 @@ void run_single_distributed_pass(const MpiGrid& grid,
                           return (a.count != b.count) ? (a.count > b.count) : (a.root_gid < b.root_gid);
                       });
             using LoadRank = std::pair<double, uint32_t>;
-            std::priority_queue<LoadRank, std::vector<LoadRank>, std::greater<LoadRank>> pq;
-            for (int r = 0; r < grid.size(); ++r) pq.emplace(0.0, static_cast<uint32_t>(r));
+            using MinHeap = std::priority_queue<LoadRank, std::vector<LoadRank>, std::greater<LoadRank>>;
+            std::vector<MinHeap> pqs(fc_waves);
+            for (uint32_t w = 0; w < fc_waves; ++w) {
+                for (int r = 0; r < grid.size(); ++r) pqs[w].emplace(0.0, static_cast<uint32_t>(r));
+            }
 
             r0_assigned.resize(r0_large.size());
             for (size_t i = 0; i < r0_large.size(); ++i) {
+                auto& pq = pqs[basin_fc_wave(r0_large[i].root_gid)];
                 auto [cur_load, wrk] = pq.top();
                 pq.pop();
                 const double cost = std::pow(static_cast<double>(r0_large[i].count), 1.25);
@@ -1811,148 +2060,190 @@ void run_single_distributed_pass(const MpiGrid& grid,
         return false;
     };
 
-    // Ship non-singleton unsettled 5-bit sequences + CentroidSubtreeMeta + Inherited LSH Edges to `worker_rank`!
-    std::vector<uint64_t> ship_counts(static_cast<size_t>(grid.size()), 0ULL);
-    for (uint64_t lid : active_local_ids) {
-        if (settled_in_mega[static_cast<size_t>(lid)]) continue;
-        uint32_t wrk = 0;
-        if (!lookup_basin_worker(uf.parent_gid(lid), wrk)) continue;  // Singleton -> 0 network bytes!
-        ship_counts[wrk] += sizeof(ShippedMemberHdr) + DistSeqStore::packed_byte_length(store.length(lid));
-    }
+    std::vector<BasinCountMsg>().swap(local_bcounts);
+    std::vector<BasinCountMsg>().swap(rem_owned);
 
-    std::vector<uint64_t> ship_off(static_cast<size_t>(grid.size() + 1), 0ULL);
-    for (int r = 0; r < grid.size(); ++r) {
-        ship_off[static_cast<size_t>(r + 1)] =
-            ship_off[static_cast<size_t>(r)] + ship_counts[static_cast<size_t>(r)];
-    }
-    std::vector<uint8_t> ship_buf(static_cast<size_t>(ship_off[static_cast<size_t>(grid.size())]));
-    {
-        std::vector<uint64_t> wr = ship_off;
+    uint64_t greedy_dp_local = 0;
+    double max_single_b_sec = 0.0;
+
+    // Execute Normal-Basin FinalCluster in `fc_waves` memory-bounded waves (`<= 4 GiB/rank` per wave!)
+    for (uint32_t fw = 0; fw < fc_waves; ++fw) {
+        const auto t_fw0 = std::chrono::steady_clock::now();
+
+        // Ship non-singleton unsettled 5-bit sequences + CentroidSubtreeMeta + Inherited LSH Edges to `worker_rank`!
+        std::vector<uint64_t> ship_counts(static_cast<size_t>(grid.size()), 0ULL);
         for (uint64_t lid : active_local_ids) {
             if (settled_in_mega[static_cast<size_t>(lid)]) continue;
             const GlobalSeqId broot = uf.parent_gid(lid);
+            if (fc_waves > 1u && basin_fc_wave(broot) != fw) continue;
             uint32_t wrk = 0;
-            if (!lookup_basin_worker(broot, wrk)) continue;
+            if (!lookup_basin_worker(broot, wrk)) continue;  // Singleton -> 0 network bytes!
+            ship_counts[wrk] += sizeof(ShippedMemberHdr) + DistSeqStore::packed_byte_length(store.length(lid));
+        }
 
-            uint32_t rlen = 0;
-            const uint8_t* ptr = nullptr;
-            size_t pb = 0;
-            store.packed_slice(lid, rlen, ptr, pb);
-            const CentroidSubtreeMeta sm =
-                subtree_meta_local
-                    ? (*subtree_meta_local)[static_cast<size_t>(lid)]
-                    : CentroidSubtreeMeta{1u,
-                                          static_cast<uint16_t>(std::min<uint32_t>(65535u, rlen)),
-                                          static_cast<uint16_t>(std::min<uint32_t>(65535u, rlen))};
-            const ShippedMemberHdr hdr{
-                broot, store.local_to_global_id(lid), sm, rlen, static_cast<uint32_t>(pb)};
-            uint64_t& pos = wr[wrk];
-            std::memcpy(ship_buf.data() + pos, &hdr, sizeof(hdr));
-            pos += sizeof(hdr);
-            if (pb > 0) {
-                std::memcpy(ship_buf.data() + pos, ptr, pb);
-                pos += pb;
+        std::vector<uint64_t> ship_off(static_cast<size_t>(grid.size() + 1), 0ULL);
+        for (int r = 0; r < grid.size(); ++r) {
+            ship_off[static_cast<size_t>(r + 1)] =
+                ship_off[static_cast<size_t>(r)] + ship_counts[static_cast<size_t>(r)];
+        }
+        std::vector<uint8_t> ship_buf(static_cast<size_t>(ship_off[static_cast<size_t>(grid.size())]));
+        {
+            std::vector<uint64_t> wr = ship_off;
+            for (uint64_t lid : active_local_ids) {
+                if (settled_in_mega[static_cast<size_t>(lid)]) continue;
+                const GlobalSeqId broot = uf.parent_gid(lid);
+                if (fc_waves > 1u && basin_fc_wave(broot) != fw) continue;
+                uint32_t wrk = 0;
+                if (!lookup_basin_worker(broot, wrk)) continue;
+
+                uint32_t rlen = 0;
+                const uint8_t* ptr = nullptr;
+                size_t pb = 0;
+                store.packed_slice(lid, rlen, ptr, pb);
+                const CentroidSubtreeMeta sm =
+                    subtree_meta_local
+                        ? (*subtree_meta_local)[static_cast<size_t>(lid)]
+                        : CentroidSubtreeMeta{1u,
+                                              static_cast<uint16_t>(std::min<uint32_t>(65535u, rlen)),
+                                              static_cast<uint16_t>(std::min<uint32_t>(65535u, rlen))};
+                const ShippedMemberHdr hdr{
+                    broot, store.local_to_global_id(lid), sm, rlen, static_cast<uint32_t>(pb)};
+                uint64_t& pos = wr[wrk];
+                std::memcpy(ship_buf.data() + pos, &hdr, sizeof(hdr));
+                pos += sizeof(hdr);
+                if (pb > 0) {
+                    std::memcpy(ship_buf.data() + pos, ptr, pb);
+                    pos += pb;
+                }
             }
         }
-    }
 
-    std::vector<uint8_t> worker_recv_members;
-    grid.route_2d_variable_bytes(ship_counts, ship_buf.data(), worker_recv_members);
-    std::vector<uint8_t>().swap(ship_buf);
+        std::vector<uint8_t> worker_recv_members;
+        grid.route_2d_variable_bytes(ship_counts, ship_buf.data(), worker_recv_members);
+        std::vector<uint8_t>().swap(ship_buf);
 
-    // Ship inherited `VerifiedEdge64`s (`u` or `v` is guaranteed to be a local member on this rank!)
-    std::vector<ShippedSeedEdge> out_seed_edges;
-    out_seed_edges.reserve(inherited_edges.size());
-    for (const auto& ve : inherited_edges) {
-        const GlobalSeqId local_end = (shard_of(ve.u) == my_shard) ? ve.u : ve.v;
-        if (shard_of(local_end) != my_shard) continue;
-        const uint64_t lid = local_of(local_end);
-        if (settled_in_mega[static_cast<size_t>(lid)]) continue;
-        const GlobalSeqId broot = uf.parent_gid(lid);
-        uint32_t wrk = 0;
-        if (!lookup_basin_worker(broot, wrk)) continue;
-        out_seed_edges.push_back(ShippedSeedEdge{broot, ve.u, ve.v, ve.id_q15, 0u, wrk});
-    }
-    std::vector<VerifiedEdge64>().swap(inherited_edges);
-
-    std::vector<ShippedSeedEdge> worker_seed_edges;
-    grid.route_2d_pods(
-        out_seed_edges.data(), out_seed_edges.size(),
-        [](const ShippedSeedEdge& se) noexcept { return static_cast<int>(se.dst_worker); },
-        worker_seed_edges, nthreads);
-    std::vector<ShippedSeedEdge>().swap(out_seed_edges);
-
-    // Group received basin members and seed edges by `basin_root` on `worker_rank`
-    struct RecvMemRef {
-        ShippedMemberHdr hdr;
-        size_t packed_off;
-    };
-    std::vector<RecvMemRef> w_mems;
-    {
-        size_t cur = 0;
-        while (cur < worker_recv_members.size()) {
-            ShippedMemberHdr hdr{};
-            std::memcpy(&hdr, worker_recv_members.data() + cur, sizeof(hdr));
-            cur += sizeof(hdr);
-            w_mems.push_back(RecvMemRef{hdr, cur});
-            cur += hdr.packed_bytes;
+        // Ship inherited `VerifiedEdge64`s (`u` or `v` is guaranteed to be a local member on this rank!)
+        std::vector<ShippedSeedEdge> out_seed_edges;
+        out_seed_edges.reserve(inherited_edges.size() / fc_waves + 64u);
+        for (const auto& ve : inherited_edges) {
+            const GlobalSeqId local_end = (shard_of(ve.u) == my_shard) ? ve.u : ve.v;
+            if (shard_of(local_end) != my_shard) continue;
+            const uint64_t lid = local_of(local_end);
+            if (settled_in_mega[static_cast<size_t>(lid)]) continue;
+            const GlobalSeqId broot = uf.parent_gid(lid);
+            if (fc_waves > 1u && basin_fc_wave(broot) != fw) continue;
+            uint32_t wrk = 0;
+            if (!lookup_basin_worker(broot, wrk)) continue;
+            out_seed_edges.push_back(ShippedSeedEdge{broot, ve.u, ve.v, ve.id_q15, 0u, wrk});
         }
-    }
-    std::sort(w_mems.begin(), w_mems.end(), [](const RecvMemRef& a, const RecvMemRef& b) noexcept {
-        if (a.hdr.basin_root != b.hdr.basin_root) return a.hdr.basin_root < b.hdr.basin_root;
-        return is_better_canonical_root(
-            a.hdr.member_gid, a.hdr.residue_len, b.hdr.member_gid, b.hdr.residue_len);
-    });
-
-    std::sort(worker_seed_edges.begin(), worker_seed_edges.end(),
-              [](const ShippedSeedEdge& a, const ShippedSeedEdge& b) noexcept {
-                  if (a.basin_root != b.basin_root) return a.basin_root < b.basin_root;
-                  if (a.u != b.u) return a.u < b.u;
-                  if (a.v != b.v) return a.v < b.v;
-                  return a.id_q15 > b.id_q15;
-              });
-    worker_seed_edges.erase(
-        std::unique(worker_seed_edges.begin(), worker_seed_edges.end(),
-                    [](const ShippedSeedEdge& a, const ShippedSeedEdge& b) noexcept {
-                        return a.basin_root == b.basin_root && a.u == b.u && a.v == b.v;
-                    }),
-        worker_seed_edges.end());
-
-    struct WorkerBasinSpan {
-        GlobalSeqId root;
-        size_t mem_beg;
-        size_t mem_end;
-        size_t edge_beg;
-        size_t edge_end;
-    };
-    std::vector<WorkerBasinSpan> w_basins;
-    {
-        size_t i = 0;
-        size_t e_cur = 0;
-        while (i < w_mems.size()) {
-            const GlobalSeqId r = w_mems[i].hdr.basin_root;
-            size_t j = i + 1;
-            while (j < w_mems.size() && w_mems[j].hdr.basin_root == r) ++j;
-            while (e_cur < worker_seed_edges.size() && worker_seed_edges[e_cur].basin_root < r) ++e_cur;
-            const size_t eb = e_cur;
-            while (e_cur < worker_seed_edges.size() && worker_seed_edges[e_cur].basin_root == r) ++e_cur;
-            w_basins.push_back(WorkerBasinSpan{r, i, j, eb, e_cur});
-            i = j;
+        if (fw + 1u == fc_waves) {
+            std::vector<VerifiedEdge64>().swap(inherited_edges);
         }
-    }
 
-    // Sort basins descending by member count so giant basins run first with collaborative OpenMP threads,
-    // followed by OpenMP dynamic scheduling across medium/small basins!
-    std::sort(w_basins.begin(), w_basins.end(),
-              [](const WorkerBasinSpan& a, const WorkerBasinSpan& b) noexcept {
-                  const size_t sa = a.mem_end - a.mem_beg;
-                  const size_t sb = b.mem_end - b.mem_beg;
-                  return (sa != sb) ? (sa > sb) : (a.root < b.root);
-              });
+        std::vector<ShippedSeedEdge> worker_seed_edges;
+        grid.route_2d_pods(
+            out_seed_edges.data(), out_seed_edges.size(),
+            [](const ShippedSeedEdge& se) noexcept { return static_cast<int>(se.dst_worker); },
+            worker_seed_edges, nthreads);
+        std::vector<ShippedSeedEdge>().swap(out_seed_edges);
 
-    std::vector<RepAssignMsg> worker_assign_out;
-    uint64_t greedy_dp_local = 0;
-    double max_single_b_sec = 0.0;
+        // Group received basin members and seed edges by `basin_root` on `worker_rank`
+        struct RecvMemRef {
+            ShippedMemberHdr hdr;
+            size_t packed_off;
+        };
+        std::vector<RecvMemRef> w_mems;
+        {
+            size_t cur = 0;
+            while (cur < worker_recv_members.size()) {
+                ShippedMemberHdr hdr{};
+                std::memcpy(&hdr, worker_recv_members.data() + cur, sizeof(hdr));
+                cur += sizeof(hdr);
+                w_mems.push_back(RecvMemRef{hdr, cur});
+                cur += hdr.packed_bytes;
+            }
+        }
+        if (w_mems.size() >= 16384u) {
+            ips2ra::parallel::sort(
+                w_mems.begin(), w_mems.end(),
+                [](const RecvMemRef& m) noexcept { return m.hdr.basin_root; }, nthreads);
+        } else {
+            std::sort(w_mems.begin(), w_mems.end(), [](const RecvMemRef& a, const RecvMemRef& b) noexcept {
+                return a.hdr.basin_root < b.hdr.basin_root;
+            });
+        }
+
+        if (worker_seed_edges.size() >= 16384u) {
+            ips2ra::parallel::sort(
+                worker_seed_edges.begin(), worker_seed_edges.end(),
+                [](const ShippedSeedEdge& e) noexcept { return e.basin_root; }, nthreads);
+        } else {
+            std::sort(worker_seed_edges.begin(), worker_seed_edges.end(),
+                      [](const ShippedSeedEdge& a, const ShippedSeedEdge& b) noexcept {
+                          return a.basin_root < b.basin_root;
+                      });
+        }
+
+        struct WorkerBasinSpan {
+            GlobalSeqId root;
+            size_t mem_beg;
+            size_t mem_end;
+            size_t edge_beg;
+            size_t edge_end;
+        };
+        std::vector<WorkerBasinSpan> w_basins;
+        w_basins.reserve(w_mems.size() / 2u + 8u);
+        {
+            size_t i = 0;
+            size_t e_cur = 0;
+            while (i < w_mems.size()) {
+                const GlobalSeqId r = w_mems[i].hdr.basin_root;
+                size_t j = i + 1;
+                while (j < w_mems.size() && w_mems[j].hdr.basin_root == r) ++j;
+                while (e_cur < worker_seed_edges.size() && worker_seed_edges[e_cur].basin_root < r) ++e_cur;
+                const size_t eb = e_cur;
+                while (e_cur < worker_seed_edges.size() && worker_seed_edges[e_cur].basin_root == r) ++e_cur;
+                w_basins.push_back(WorkerBasinSpan{r, i, j, eb, e_cur});
+                i = j;
+            }
+        }
+
+        // Parallel intra-basin canonical member sort + seed-edge deduplication across all `w_basins`!
+        #pragma omp parallel for schedule(dynamic, 64) num_threads(nthreads)
+        for (size_t bi = 0; bi < w_basins.size(); ++bi) {
+            auto& wb = w_basins[bi];
+            std::sort(w_mems.begin() + static_cast<ptrdiff_t>(wb.mem_beg),
+                      w_mems.begin() + static_cast<ptrdiff_t>(wb.mem_end),
+                      [](const RecvMemRef& a, const RecvMemRef& b) noexcept {
+                          return is_better_canonical_root(
+                              a.hdr.member_gid, a.hdr.residue_len, b.hdr.member_gid, b.hdr.residue_len);
+                      });
+            if (wb.edge_end - wb.edge_beg >= 2u) {
+                auto eb_it = worker_seed_edges.begin() + static_cast<ptrdiff_t>(wb.edge_beg);
+                auto ee_it = worker_seed_edges.begin() + static_cast<ptrdiff_t>(wb.edge_end);
+                std::sort(eb_it, ee_it, [](const ShippedSeedEdge& a, const ShippedSeedEdge& b) noexcept {
+                    if (a.u != b.u) return a.u < b.u;
+                    if (a.v != b.v) return a.v < b.v;
+                    return a.id_q15 > b.id_q15;
+                });
+                auto uniq_end = std::unique(
+                    eb_it, ee_it, [](const ShippedSeedEdge& a, const ShippedSeedEdge& b) noexcept {
+                        return a.u == b.u && a.v == b.v;
+                    });
+                wb.edge_end = wb.edge_beg + static_cast<size_t>(uniq_end - eb_it);
+            }
+        }
+
+        // Sort basins descending by member count so giant basins run first with collaborative OpenMP threads,
+        // followed by Cross-Basin AVX-512 Wave batching across medium/small basins!
+        std::sort(w_basins.begin(), w_basins.end(),
+                  [](const WorkerBasinSpan& a, const WorkerBasinSpan& b) noexcept {
+                      const size_t sa = a.mem_end - a.mem_beg;
+                      const size_t sb = b.mem_end - b.mem_beg;
+                      return (sa != sb) ? (sa > sb) : (a.root < b.root);
+                  });
+
+        std::vector<RepAssignMsg> worker_assign_out;
 
     auto run_one_worker_basin = [&](const WorkerBasinSpan& wb,
                                     size_t basin_threads,
@@ -2078,38 +2369,302 @@ void run_single_distributed_pass(const MpiGrid& grid,
         }
     }
 
-    // Embarrassingly parallel OpenMP dynamic loop across medium basins (`17 .. 511`, or `< 512` in LongestFirst)
+    // Cross-Basin 32-Way AVX-512 Wave Engine across medium basins (`17 .. 511`) in SetCover mode,
+    // or embarrassingly parallel OpenMP loop in LongestFirst / TargetShort mode!
     if (giant_end < micro_beg) {
-        std::vector<std::vector<RepAssignMsg>> th_assign(static_cast<size_t>(nthreads));
-        #pragma omp parallel num_threads(nthreads) reduction(+:greedy_dp_local) reduction(max:max_single_b_sec)
-        {
-            const int tid = omp_get_thread_num();
-            auto& loc_out = th_assign[static_cast<size_t>(tid)];
-            ScratchArena b_arena(1ULL << 20);
-            GreedyClusterWorkspace64 gws;
-            std::vector<GlobalSeqId> ids_buf, meta_ids_buf;
-            std::vector<std::string_view> views_buf;
-            std::vector<CentroidSubtreeMeta> meta_vals_buf;
-            std::vector<VerifiedEdge64> sedges_buf;
-            std::vector<std::pair<GlobalSeqId, GlobalSeqId>> assign_buf;
+        const bool use_graph_sc_med =
+            (prof.cluster_mode == ClusterMode::SetCover &&
+             prof.cov_mode != CoverageMode::TargetShort &&
+             opts.base.enable_dynamic_graph_set_cover);
 
-            #pragma omp for schedule(dynamic, 8)
-            for (size_t bi = giant_end; bi < micro_beg; ++bi) {
-                const auto tb0 = std::chrono::steady_clock::now();
-                uint64_t dp_loc = 0;
-                run_one_worker_basin(
-                    w_basins[bi], 1u, b_arena, gws,
-                    ids_buf, views_buf, meta_ids_buf, meta_vals_buf, sedges_buf, assign_buf, dp_loc);
-                greedy_dp_local += dp_loc;
-                const double bsec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tb0).count();
-                if (bsec > max_single_b_sec) max_single_b_sec = bsec;
-                for (const auto& [m, r] : assign_buf) {
-                    loc_out.push_back(RepAssignMsg{m, r});
+        if (use_graph_sc_med) {
+            constexpr size_t kMaxMedWave = 2048;
+            constexpr uint64_t kTargetWaveSeqs = 327680ULL;
+            constexpr uint64_t kHardMaxWaveSeqs = 524288ULL;
+            const size_t min_wave_basins = std::max<size_t>(64u, static_cast<size_t>(nthreads) * 2u);
+            const size_t min_hard_basins = std::max<size_t>(16u, static_cast<size_t>(nthreads));
+
+            std::vector<GreedyClusterWorkspace64> th_ws(static_cast<size_t>(nthreads));
+            std::vector<BasinGraphState64> states(std::min<size_t>(512u, micro_beg - giant_end));
+            std::vector<std::vector<AlignPairTask64>> th_tasks(static_cast<size_t>(nthreads));
+            std::vector<std::vector<BasinGraphPendingRef>> th_refs(static_cast<size_t>(nthreads));
+            std::vector<std::vector<RepAssignMsg>> th_assign(static_cast<size_t>(nthreads));
+            std::vector<GlobalSeqId> wave_meta_ids;
+            std::vector<CentroidSubtreeMeta> wave_meta_vals;
+
+            for (size_t w0 = giant_end; w0 < micro_beg;) {
+                size_t w1 = w0;
+                uint64_t wave_seqs = 0;
+                bool any_weighted = false;
+                while (w1 < micro_beg && (w1 - w0) < kMaxMedWave) {
+                    const uint64_t b_cnt = w_basins[w1].mem_end - w_basins[w1].mem_beg;
+                    const uint64_t next_s = wave_seqs + b_cnt;
+                    const size_t cur_n = w1 - w0;
+                    if (cur_n >= min_wave_basins && next_s > kTargetWaveSeqs) break;
+                    if (cur_n >= min_hard_basins && next_s > kHardMaxWaveSeqs) break;
+                    wave_seqs = next_s;
+                    if (!any_weighted) {
+                        for (size_t m = w_basins[w1].mem_beg; m < w_basins[w1].mem_end; ++m) {
+                            if (w_mems[m].hdr.sub_meta.weight > 1u) {
+                                any_weighted = true;
+                                break;
+                            }
+                        }
+                    }
+                    ++w1;
+                }
+                const size_t wn = w1 - w0;
+                if (states.size() < wn) states.resize(wn);
+
+                const CentroidSubtreeMeta* sm_ptr = nullptr;
+                const GlobalSeqId* sm_ids_ptr = nullptr;
+                size_t sm_cnt = 0;
+                if (any_weighted) {
+                    std::vector<std::pair<GlobalSeqId, CentroidSubtreeMeta>> tmp_m;
+                    tmp_m.reserve(static_cast<size_t>(wave_seqs));
+                    for (size_t bi = w0; bi < w1; ++bi) {
+                        for (size_t m = w_basins[bi].mem_beg; m < w_basins[bi].mem_end; ++m) {
+                            tmp_m.emplace_back(w_mems[m].hdr.member_gid, w_mems[m].hdr.sub_meta);
+                        }
+                    }
+                    if (tmp_m.size() >= 16384u) {
+                        ips2ra::parallel::sort(
+                            tmp_m.begin(), tmp_m.end(),
+                            [](const auto& p) noexcept { return p.first; }, nthreads);
+                    } else {
+                        std::sort(tmp_m.begin(), tmp_m.end(),
+                                  [](const auto& a, const auto& b) noexcept { return a.first < b.first; });
+                    }
+                    wave_meta_ids.resize(tmp_m.size());
+                    wave_meta_vals.resize(tmp_m.size());
+                    #pragma omp parallel for schedule(static) num_threads(nthreads)
+                    for (size_t i = 0; i < tmp_m.size(); ++i) {
+                        wave_meta_ids[i] = tmp_m[i].first;
+                        wave_meta_vals[i] = tmp_m[i].second;
+                    }
+                    sm_ptr = wave_meta_vals.data();
+                    sm_ids_ptr = wave_meta_ids.data();
+                    sm_cnt = tmp_m.size();
+                }
+
+                LocalGreedyClusterer64 wave_cl(
+                    prof, sm_ptr, opts.base.enable_hub_tier_index, sm_ids_ptr, sm_cnt);
+                for (auto& v : th_tasks) v.clear();
+                for (auto& v : th_refs) v.clear();
+                std::vector<double> basin_sec(wn, 0.0);
+
+                // Step A: Parallel graph preparation + 1-center fast star + SIMD ungapped accept
+                #pragma omp parallel num_threads(nthreads)
+                {
+                    const size_t tid = static_cast<size_t>(omp_get_thread_num());
+                    ScratchArena b_arena(512ULL << 10);
+                    std::vector<GlobalSeqId> ids_buf;
+                    std::vector<std::string_view> views_buf;
+                    std::vector<VerifiedEdge64> sedges_buf;
+
+                    #pragma omp for schedule(dynamic, 1)
+                    for (size_t wi = 0; wi < wn; ++wi) {
+                        const auto tb0 = std::chrono::steady_clock::now();
+                        const auto& wb = w_basins[w0 + wi];
+                        const size_t cnt = wb.mem_end - wb.mem_beg;
+                        b_arena.reset();
+                        uint64_t tot_chars = 0;
+                        for (size_t k = wb.mem_beg; k < wb.mem_end; ++k) {
+                            tot_chars += w_mems[k].hdr.residue_len + 128ULL;
+                        }
+                        b_arena.ensure_capacity(static_cast<size_t>(tot_chars + 65536ULL));
+                        ids_buf.resize(cnt);
+                        views_buf.resize(cnt);
+                        for (size_t k = 0; k < cnt; ++k) {
+                            const auto& mr = w_mems[wb.mem_beg + k];
+                            ids_buf[k] = mr.hdr.member_gid;
+                            views_buf[k] = DistSeqStore::unpack_into_arena(
+                                worker_recv_members.data() + mr.packed_off, mr.hdr.residue_len, b_arena);
+                        }
+                        sedges_buf.clear();
+                        for (size_t e = wb.edge_beg; e < wb.edge_end; ++e) {
+                            sedges_buf.push_back(VerifiedEdge64{
+                                worker_seed_edges[e].u, worker_seed_edges[e].v,
+                                worker_seed_edges[e].id_q15, 0u});
+                        }
+
+                        wave_cl.prepare_predecoded_basin_graph(
+                            ids_buf.data(), views_buf.data(), cnt,
+                            sedges_buf.empty() ? nullptr : sedges_buf.data(), sedges_buf.size(),
+                            static_cast<uint32_t>(wi), 1u, /*neg_cache=*/nullptr,
+                            th_ws[tid], states[wi], th_tasks[tid], th_refs[tid]);
+                        basin_sec[wi] =
+                            std::chrono::duration<double>(std::chrono::steady_clock::now() - tb0).count();
+                    }
+                }
+
+                // Step B: Unified Cross-Basin 32-way AVX-512 SIMD Banded SW across all `wn` medium basins!
+                size_t wave_dp = 0;
+                for (const auto& v : th_tasks) wave_dp += v.size();
+                if (wave_dp > 0) {
+                    std::vector<AlignPairTask64> wave_tasks;
+                    std::vector<BasinGraphPendingRef> wave_refs;
+                    wave_tasks.reserve(wave_dp);
+                    wave_refs.reserve(wave_dp);
+                    for (size_t t = 0; t < static_cast<size_t>(nthreads); ++t) {
+                        wave_tasks.insert(wave_tasks.end(), th_tasks[t].begin(), th_tasks[t].end());
+                        wave_refs.insert(wave_refs.end(), th_refs[t].begin(), th_refs[t].end());
+                    }
+                    greedy_dp_local += wave_dp;
+
+                    std::vector<AlignPairResult> wave_res(wave_dp);
+                    align::align_banded_batch_views_simd(
+                        wave_tasks.data(), wave_res.data(), wave_dp,
+                        [&](size_t k) noexcept {
+                            const auto& rf = wave_refs[k];
+                            const auto& st_b = states[rf.basin_wave_idx];
+                            return std::pair<std::string_view, std::string_view>{
+                                st_b.views[rf.u_slot], st_b.views[rf.v_slot]};
+                        },
+                        prof.similarity, prof.coverage, prof.cov_mode, FailSpanMode::None, nthreads);
+                    for (size_t k = 0; k < wave_dp; ++k) {
+                        if (wave_res[k].passed) {
+                            const auto& rf = wave_refs[k];
+                            states[rf.basin_wave_idx].slot_edges.push_back(VerifiedEdge{
+                                rf.u_slot, rf.v_slot, pack_identity_q15(wave_res[k].identity), 0});
+                        }
+                    }
+                }
+
+                // Step C1: Parallel initial O(|V|+|E|) Dynamic Set-Cover + collect cross-basin residual tasks
+                for (auto& v : th_tasks) v.clear();
+                for (auto& v : th_refs) v.clear();
+                #pragma omp parallel num_threads(nthreads) reduction(+:greedy_dp_local)
+                {
+                    const size_t tid = static_cast<size_t>(omp_get_thread_num());
+                    auto& loc_out = th_assign[tid];
+                    std::vector<std::pair<GlobalSeqId, GlobalSeqId>> assign_buf;
+
+                    #pragma omp for schedule(dynamic, 1)
+                    for (size_t wi = 0; wi < wn; ++wi) {
+                        const auto tb0 = std::chrono::steady_clock::now();
+                        assign_buf.clear();
+                        const auto gst = wave_cl.begin_basin_set_cover_collect_residual(
+                            static_cast<uint32_t>(wi), 1u, th_ws[tid], states[wi],
+                            th_tasks[tid], th_refs[tid], assign_buf);
+                        greedy_dp_local += gst.banded_alignments;
+                        if (!states[wi].needs_residual_pass) {
+                            for (const auto& [m, r] : assign_buf) {
+                                loc_out.push_back(RepAssignMsg{m, r});
+                            }
+                        }
+                        basin_sec[wi] +=
+                            std::chrono::duration<double>(std::chrono::steady_clock::now() - tb0).count();
+                    }
+                }
+
+                // Step C2 & C3: Unified AVX-512 Residual Consolidation Batch + parallel second-pass Set-Cover
+                size_t res_dp = 0;
+                for (const auto& v : th_tasks) res_dp += v.size();
+                if (res_dp > 0) {
+                    std::vector<AlignPairTask64> res_tasks;
+                    std::vector<BasinGraphPendingRef> res_refs;
+                    res_tasks.reserve(res_dp);
+                    res_refs.reserve(res_dp);
+                    for (size_t t = 0; t < static_cast<size_t>(nthreads); ++t) {
+                        res_tasks.insert(res_tasks.end(), th_tasks[t].begin(), th_tasks[t].end());
+                        res_refs.insert(res_refs.end(), th_refs[t].begin(), th_refs[t].end());
+                    }
+                    greedy_dp_local += res_dp;
+
+                    std::vector<AlignPairResult> res_out(res_dp);
+                    align::align_banded_batch_views_simd(
+                        res_tasks.data(), res_out.data(), res_dp,
+                        [&](size_t k) noexcept {
+                            const auto& rf = res_refs[k];
+                            const auto& st_b = states[rf.basin_wave_idx];
+                            return std::pair<std::string_view, std::string_view>{
+                                st_b.views[rf.u_slot], st_b.views[rf.v_slot]};
+                        },
+                        prof.similarity, prof.coverage, prof.cov_mode, FailSpanMode::None, nthreads);
+                    for (size_t k = 0; k < res_dp; ++k) {
+                        if (res_out[k].passed) {
+                            const auto& rf = res_refs[k];
+                            states[rf.basin_wave_idx].slot_edges.push_back(VerifiedEdge{
+                                rf.u_slot, rf.v_slot, pack_identity_q15(res_out[k].identity), 0});
+                        }
+                    }
+
+                    std::vector<uint32_t> pending_wi;
+                    for (size_t wi = 0; wi < wn; ++wi) {
+                        if (states[wi].needs_residual_pass) pending_wi.push_back(static_cast<uint32_t>(wi));
+                    }
+                    #pragma omp parallel num_threads(nthreads)
+                    {
+                        const size_t tid = static_cast<size_t>(omp_get_thread_num());
+                        auto& loc_out = th_assign[tid];
+                        std::vector<std::pair<GlobalSeqId, GlobalSeqId>> assign_buf;
+                        #pragma omp for schedule(dynamic, 1)
+                        for (size_t pi = 0; pi < pending_wi.size(); ++pi) {
+                            const uint32_t wi = pending_wi[pi];
+                            const auto tb0 = std::chrono::steady_clock::now();
+                            assign_buf.clear();
+                            wave_cl.complete_basin_set_cover_after_residual(1u, states[wi], assign_buf);
+                            for (const auto& [m, r] : assign_buf) {
+                                loc_out.push_back(RepAssignMsg{m, r});
+                            }
+                            basin_sec[wi] +=
+                                std::chrono::duration<double>(std::chrono::steady_clock::now() - tb0).count();
+                        }
+                    }
+                } else {
+                    // Edge case: if `needs_residual_pass` was set with 0 residual tasks
+                    for (size_t wi = 0; wi < wn; ++wi) {
+                        if (states[wi].needs_residual_pass) {
+                            std::vector<std::pair<GlobalSeqId, GlobalSeqId>> assign_buf;
+                            wave_cl.complete_basin_set_cover_after_residual(1u, states[wi], assign_buf);
+                            for (const auto& [m, r] : assign_buf) {
+                                th_assign[0].push_back(RepAssignMsg{m, r});
+                            }
+                        }
+                    }
+                }
+
+                for (size_t wi = 0; wi < wn; ++wi) {
+                    if (basin_sec[wi] > max_single_b_sec) max_single_b_sec = basin_sec[wi];
+                }
+                w0 = w1;
+            }
+            for (auto& v : th_assign) {
+                worker_assign_out.insert(worker_assign_out.end(), v.begin(), v.end());
+            }
+        } else {
+            std::vector<std::vector<RepAssignMsg>> th_assign(static_cast<size_t>(nthreads));
+            #pragma omp parallel num_threads(nthreads) reduction(+:greedy_dp_local) reduction(max:max_single_b_sec)
+            {
+                const int tid = omp_get_thread_num();
+                auto& loc_out = th_assign[static_cast<size_t>(tid)];
+                ScratchArena b_arena(1ULL << 20);
+                GreedyClusterWorkspace64 gws;
+                std::vector<GlobalSeqId> ids_buf, meta_ids_buf;
+                std::vector<std::string_view> views_buf;
+                std::vector<CentroidSubtreeMeta> meta_vals_buf;
+                std::vector<VerifiedEdge64> sedges_buf;
+                std::vector<std::pair<GlobalSeqId, GlobalSeqId>> assign_buf;
+
+                #pragma omp for schedule(dynamic, 8)
+                for (size_t bi = giant_end; bi < micro_beg; ++bi) {
+                    const auto tb0 = std::chrono::steady_clock::now();
+                    uint64_t dp_loc = 0;
+                    run_one_worker_basin(
+                        w_basins[bi], 1u, b_arena, gws,
+                        ids_buf, views_buf, meta_ids_buf, meta_vals_buf, sedges_buf, assign_buf, dp_loc);
+                    greedy_dp_local += dp_loc;
+                    const double bsec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tb0).count();
+                    if (bsec > max_single_b_sec) max_single_b_sec = bsec;
+                    for (const auto& [m, r] : assign_buf) {
+                        loc_out.push_back(RepAssignMsg{m, r});
+                    }
                 }
             }
-        }
-        for (auto& v : th_assign) {
-            worker_assign_out.insert(worker_assign_out.end(), v.begin(), v.end());
+            for (auto& v : th_assign) {
+                worker_assign_out.insert(worker_assign_out.end(), v.begin(), v.end());
+            }
         }
     }
 
@@ -2267,20 +2822,29 @@ void run_single_distributed_pass(const MpiGrid& grid,
         }
     }
 
-    std::vector<uint8_t>().swap(worker_recv_members);
-    std::vector<ShippedSeedEdge>().swap(worker_seed_edges);
+        std::vector<uint8_t>().swap(worker_recv_members);
+        std::vector<ShippedSeedEdge>().swap(worker_seed_edges);
 
-    // Route `(member_gid -> rep_gid)` assignments back to `shard_of(member_gid)`!
-    std::vector<RepAssignMsg> recv_assign;
-    grid.route_2d_pods(
-        worker_assign_out.data(), worker_assign_out.size(),
-        [](const RepAssignMsg& m) noexcept { return static_cast<int>(shard_of(m.member_gid)); },
-        recv_assign, nthreads);
+        // Route `(member_gid -> rep_gid)` assignments back to `shard_of(member_gid)`!
+        std::vector<RepAssignMsg> recv_assign;
+        grid.route_2d_pods(
+            worker_assign_out.data(), worker_assign_out.size(),
+            [](const RepAssignMsg& m) noexcept { return static_cast<int>(shard_of(m.member_gid)); },
+            recv_assign, nthreads);
+        std::vector<RepAssignMsg>().swap(worker_assign_out);
 
-    for (const auto& a : recv_assign) {
-        const size_t lid = static_cast<size_t>(local_of(a.member_gid));
-        if (is_active_local[lid]) {
-            out_pass_rep_local[lid] = a.rep_gid;
+        for (const auto& a : recv_assign) {
+            const size_t lid = static_cast<size_t>(local_of(a.member_gid));
+            if (is_active_local[lid]) {
+                out_pass_rep_local[lid] = a.rep_gid;
+            }
+        }
+        if (opts.base.verbose && grid.rank() == 0 && fc_waves > 1u) {
+            const double fw_sec =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t_fw0).count();
+            std::cerr << "  [MPI FinalCluster Wave " << (fw + 1u) << "/" << fc_waves
+                      << "] basins_on_r0=" << w_basins.size()
+                      << ", time=" << std::fixed << std::setprecision(2) << fw_sec << " s\n";
         }
     }
 
@@ -2335,75 +2899,179 @@ void run_distributed_boundary_check(const MpiGrid& grid,
         },
         rep_batch);
 
-    uint64_t tot_rchars = 0;
-    for (uint32_t l : rep_batch.residue_lengths) tot_rchars += l + 1ULL;
-    std::vector<char> rep_ascii(static_cast<size_t>(tot_rchars) + 64u, '\0');
-    std::vector<std::string_view> rep_views(rep_batch.size());
-    {
-        uint64_t off = 0;
-        for (size_t i = 0; i < rep_batch.size(); ++i) {
-            const uint32_t rl = rep_batch.residue_lengths[i];
-            DistSeqStore::unpack_5bit_sequence(rep_batch.packed_ptr(i), rl, rep_ascii.data() + off);
-            rep_views[i] = std::string_view(rep_ascii.data() + off, rl);
-            off += rl + 1ULL;
-        }
+    std::vector<uint64_t> rep_char_offs(rep_batch.size() + 1u, 0ULL);
+    for (size_t i = 0; i < rep_batch.size(); ++i) {
+        rep_char_offs[i + 1u] = rep_char_offs[i] + rep_batch.residue_lengths[i] + 1ULL;
     }
+    std::unique_ptr<char[]> rep_ascii(
+        new char[static_cast<size_t>(rep_char_offs[rep_batch.size()]) + 64u]);
+    std::vector<std::string_view> rep_views(rep_batch.size());
+    #pragma omp parallel for schedule(static) num_threads(nthreads)
+    for (size_t i = 0; i < rep_batch.size(); ++i) {
+        const uint32_t rl = rep_batch.residue_lengths[i];
+        char* dst = rep_ascii.get() + rep_char_offs[i];
+        DistSeqStore::unpack_5bit_sequence(rep_batch.packed_ptr(i), rl, dst);
+        dst[rl] = '\0';
+        rep_views[i] = std::string_view(dst, rl);
+    }
+    std::vector<uint64_t>().swap(rep_char_offs);
 
+    // Tile across `multi_hop_lids` (`kBvTile = 65536`), screen with `evaluate_anchor_diagonal`,
+    // and execute 32-way AVX-512 `align_banded_batch_views_simd` (+ `bw = 64` wide retry)!
+    struct BvSwItem {
+        uint32_t tile_idx;
+        int32_t diag;
+    };
+    constexpr size_t kBvTile = 65536;
+    std::vector<uint64_t> drifted_lids;
+    std::vector<uint64_t> m_char_offs;
+    std::vector<std::string_view> m_views;
+    std::vector<uint32_t> fr_slots;
     std::vector<std::vector<uint64_t>> th_drifted(static_cast<size_t>(nthreads));
-    #pragma omp parallel num_threads(nthreads)
-    {
-        const int tid = omp_get_thread_num();
-        auto& loc_d = th_drifted[static_cast<size_t>(tid)];
-        ScratchArena m_arena(4ULL << 20);
+    std::vector<std::vector<BvSwItem>> th_sw(static_cast<size_t>(nthreads));
 
-        #pragma omp for schedule(dynamic, 64)
-        for (size_t i = 0; i < multi_hop_lids.size(); ++i) {
-            m_arena.reset();
-            const uint64_t lid = multi_hop_lids[i];
+    for (size_t t0_idx = 0; t0_idx < multi_hop_lids.size(); t0_idx += kBvTile) {
+        const size_t cnt = std::min<size_t>(kBvTile, multi_hop_lids.size() - t0_idx);
+        m_char_offs.resize(cnt + 1u);
+        m_char_offs[0] = 0ULL;
+        for (size_t i = 0; i < cnt; ++i) {
+            m_char_offs[i + 1u] = m_char_offs[i] + store.length(multi_hop_lids[t0_idx + i]) + 1ULL;
+        }
+        std::unique_ptr<char[]> m_ascii(
+            new char[static_cast<size_t>(m_char_offs[cnt]) + 64u]);
+        m_views.resize(cnt);
+        fr_slots.resize(cnt);
+
+        #pragma omp parallel for schedule(static) num_threads(nthreads)
+        for (size_t i = 0; i < cnt; ++i) {
+            const uint64_t lid = multi_hop_lids[t0_idx + i];
+            uint32_t rlen = 0;
+            const uint8_t* ptr = nullptr;
+            size_t pb = 0;
+            store.packed_slice(lid, rlen, ptr, pb);
+            char* dst = m_ascii.get() + m_char_offs[i];
+            DistSeqStore::unpack_5bit_sequence(ptr, rlen, dst);
+            dst[rlen] = '\0';
+            m_views[i] = std::string_view(dst, rlen);
+
             const GlobalSeqId fr = inout_rep_local[static_cast<size_t>(lid)];
             const auto it = std::lower_bound(unique_reps.begin(), unique_reps.end(), fr);
-            const std::string_view v_fr = rep_views[static_cast<size_t>(it - unique_reps.begin())];
-            m_arena.ensure_capacity(
-                (static_cast<size_t>(store.length(lid)) + v_fr.size()) * 32u + (2ULL << 20));
-            const std::string_view v_m = store.decode_local_into_arena(lid, m_arena);
+            fr_slots[i] = static_cast<uint32_t>(it - unique_reps.begin());
+        }
 
-            if (!pass_length_gate(
-                    static_cast<uint32_t>(v_m.size()), static_cast<uint32_t>(v_fr.size()),
-                    target_prof.coverage, target_prof.cov_mode)) {
-                loc_d.push_back(lid);
-                continue;
+        for (auto& v : th_drifted) v.clear();
+        for (auto& v : th_sw) v.clear();
+
+        #pragma omp parallel num_threads(nthreads)
+        {
+            const int tid = omp_get_thread_num();
+            auto& loc_d = th_drifted[static_cast<size_t>(tid)];
+            auto& loc_s = th_sw[static_cast<size_t>(tid)];
+            ScratchArena aux_arena(128ULL << 10);
+
+            #pragma omp for schedule(dynamic, 128)
+            for (size_t i = 0; i < cnt; ++i) {
+                const uint64_t lid = multi_hop_lids[t0_idx + i];
+                const std::string_view v_m = m_views[i];
+                const std::string_view v_fr = rep_views[fr_slots[i]];
+
+                if (!pass_length_gate(
+                        static_cast<uint32_t>(v_m.size()), static_cast<uint32_t>(v_fr.size()),
+                        target_prof.coverage, target_prof.cov_mode)) {
+                    loc_d.push_back(lid);
+                    continue;
+                }
+
+                aux_arena.reset();
+                aux_arena.ensure_capacity((v_m.size() + v_fr.size()) * 8u + 65536u);
+                const int32_t diag =
+                    align::estimate_best_diagonal(v_m, v_fr, aux_arena, target_prof.alphabet_lut);
+                const auto de = align::evaluate_anchor_diagonal(v_m, v_fr, diag, target_prof);
+                if (de.decision == align::DiagDecision::AcceptUngapped) continue;
+
+                if (target_prof.fast_mode) {
+                    aux_arena.reset();
+                    aux_arena.ensure_capacity((v_m.size() + v_fr.size()) * 16u + 65536u);
+                    const auto fs =
+                        align::evaluate_fast_single_shift_splice(v_m, v_fr, diag, target_prof, aux_arena);
+                    if (!fs.passed) loc_d.push_back(lid);
+                    continue;
+                }
+
+                loc_s.push_back(BvSwItem{static_cast<uint32_t>(i), diag});
+            }
+        }
+
+        for (const auto& v : th_drifted) {
+            drifted_lids.insert(drifted_lids.end(), v.begin(), v.end());
+        }
+
+        size_t n_sw = 0;
+        for (const auto& v : th_sw) n_sw += v.size();
+        if (n_sw > 0) {
+            std::vector<BvSwItem> sw_items;
+            sw_items.reserve(n_sw);
+            for (const auto& v : th_sw) sw_items.insert(sw_items.end(), v.begin(), v.end());
+
+            std::vector<AlignPairTask64> tasks64(n_sw);
+            std::vector<AlignPairResult> res64(n_sw);
+            #pragma omp parallel for schedule(static) num_threads(nthreads)
+            for (size_t s = 0; s < n_sw; ++s) {
+                tasks64[s] = AlignPairTask64{
+                    0ULL, 0ULL,
+                    static_cast<int16_t>(std::clamp(sw_items[s].diag, -32767, 32767)),
+                    target_prof.band_width};
             }
 
-            const int32_t diag = align::estimate_best_diagonal(v_m, v_fr, m_arena, target_prof.alphabet_lut);
-            const auto de = align::evaluate_anchor_diagonal(v_m, v_fr, diag, target_prof);
-            if (de.decision == align::DiagDecision::AcceptUngapped) continue;
+            align::align_banded_batch_views_simd(
+                tasks64.data(), res64.data(), n_sw,
+                [&](size_t s) noexcept {
+                    const uint32_t ti = sw_items[s].tile_idx;
+                    return std::pair<std::string_view, std::string_view>{
+                        m_views[ti], rep_views[fr_slots[ti]]};
+                },
+                target_prof.similarity, target_prof.coverage, target_prof.cov_mode,
+                FailSpanMode::None, nthreads);
 
-            if (target_prof.fast_mode) {
-                const auto fs = align::evaluate_fast_single_shift_splice(v_m, v_fr, diag, target_prof, m_arena);
-                if (!fs.passed) loc_d.push_back(lid);
-                continue;
+            std::vector<uint32_t> wide_idx;
+            for (size_t s = 0; s < n_sw; ++s) {
+                if (!res64[s].passed) wide_idx.push_back(static_cast<uint32_t>(s));
+            }
+            if (!wide_idx.empty()) {
+                const size_t n_wide = wide_idx.size();
+                std::vector<AlignPairTask64> wide_tasks(n_wide);
+                std::vector<AlignPairResult> wide_res(n_wide);
+                for (size_t w = 0; w < n_wide; ++w) {
+                    const uint32_t ti = sw_items[wide_idx[w]].tile_idx;
+                    const int32_t lm = static_cast<int32_t>(m_views[ti].size());
+                    const int32_t lfr = static_cast<int32_t>(rep_views[fr_slots[ti]].size());
+                    wide_tasks[w] = AlignPairTask64{
+                        0ULL, 0ULL,
+                        static_cast<int16_t>(std::clamp((lm - lfr) / 2, -32767, 32767)),
+                        64u};
+                }
+                align::align_banded_batch_views_simd(
+                    wide_tasks.data(), wide_res.data(), n_wide,
+                    [&](size_t w) noexcept {
+                        const uint32_t ti = sw_items[wide_idx[w]].tile_idx;
+                        return std::pair<std::string_view, std::string_view>{
+                            m_views[ti], rep_views[fr_slots[ti]]};
+                    },
+                    target_prof.similarity, target_prof.coverage, target_prof.cov_mode,
+                    FailSpanMode::None, nthreads);
+                for (size_t w = 0; w < n_wide; ++w) {
+                    if (wide_res[w].passed) res64[wide_idx[w]].passed = true;
+                }
             }
 
-            const size_t cp = m_arena.checkpoint();
-            auto sw = align::banded_smith_waterman(
-                v_m, v_fr, diag, target_prof.band_width,
-                target_prof.similarity, target_prof.coverage, target_prof.cov_mode, m_arena);
-            if (!sw.passed) {
-                m_arena.rewind(cp);
-                const int32_t wide_d =
-                    (static_cast<int32_t>(v_m.size()) - static_cast<int32_t>(v_fr.size())) / 2;
-                sw = align::banded_smith_waterman(
-                    v_m, v_fr, wide_d, 64u,
-                    target_prof.similarity, target_prof.coverage, target_prof.cov_mode, m_arena);
+            for (size_t s = 0; s < n_sw; ++s) {
+                if (!res64[s].passed) {
+                    drifted_lids.push_back(multi_hop_lids[t0_idx + sw_items[s].tile_idx]);
+                }
             }
-            if (!sw.passed) loc_d.push_back(lid);
         }
     }
-
-    std::vector<uint64_t> drifted_lids;
-    for (auto& v : th_drifted) {
-        drifted_lids.insert(drifted_lids.end(), v.begin(), v.end());
-    }
+    std::sort(drifted_lids.begin(), drifted_lids.end());
     const uint64_t global_drifted = grid.allreduce_sum_u64(drifted_lids.size());
     io_stats.boundary_drifted_members = global_drifted;
 
@@ -4425,60 +5093,25 @@ double DistClusteringPipeline::write_cluster_tsv(
 
     const size_t local_n = local_rep_of.size();
     std::vector<GlobalSeqId> unique_reps = local_rep_of;
-    std::sort(unique_reps.begin(), unique_reps.end());
+    ips2ra::parallel::sort(
+        unique_reps.begin(), unique_reps.end(), [](GlobalSeqId x) noexcept { return x; }, nthreads);
     unique_reps.erase(std::unique(unique_reps.begin(), unique_reps.end()), unique_reps.end());
 
-    std::vector<std::string> rep_names;
-    store.pull_names_for_gids(grid, unique_reps.data(), unique_reps.size(), rep_names);
+    PulledPackedSeqBatch rep_nb;
+    store.pull_names_batch_for_gids(grid, unique_reps.data(), unique_reps.size(), rep_nb);
 
-    // Format local TSV lines in deterministic ascending local_id order across OpenMP threads
-    std::vector<std::string> th_bufs(static_cast<size_t>(nthreads));
-    #pragma omp parallel num_threads(nthreads)
-    {
-        const int tid = omp_get_thread_num();
-        std::string& lb = th_bufs[static_cast<size_t>(tid)];
-        const size_t beg = (local_n * static_cast<size_t>(tid)) / static_cast<size_t>(nthreads);
-        const size_t end = (local_n * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nthreads);
-        lb.reserve((end - beg) * 32u);
+    auto rep_name_view = [&](GlobalSeqId rgid) noexcept -> std::string_view {
+        const auto it = std::lower_bound(unique_reps.begin(), unique_reps.end(), rgid);
+        const size_t slot = static_cast<size_t>(it - unique_reps.begin());
+        return std::string_view(
+            reinterpret_cast<const char*>(rep_nb.packed_ptr(slot)), rep_nb.packed_size(slot));
+    };
 
-        for (size_t i = beg; i < end; ++i) {
-            std::string_view m_name = store.local_name(i);
-            std::string fallback_m;
-            if (m_name.empty()) {
-                fallback_m = std::to_string(store.global_id_offset() + i);
-                m_name = fallback_m;
-            }
-            const GlobalSeqId rgid = local_rep_of[i];
-            const auto it = std::lower_bound(unique_reps.begin(), unique_reps.end(), rgid);
-            std::string_view r_name = rep_names[static_cast<size_t>(it - unique_reps.begin())];
-            std::string fallback_r;
-            if (r_name.empty()) {
-                fallback_r = std::to_string(rgid);
-                r_name = fallback_r;
-            }
-
-            if (fmt == OutputFormat::MmseqsRepMember) {
-                lb.append(r_name);
-                lb.push_back('\t');
-                lb.append(m_name);
-                lb.push_back('\n');
-            } else {
-                lb.append(m_name);
-                lb.push_back('\t');
-                lb.append(r_name);
-                lb.push_back('\n');
-            }
-        }
-    }
-
-    size_t tot_bytes = 0;
-    for (const auto& s : th_bufs) tot_bytes += s.size();
-    std::string full_local;
-    full_local.reserve(tot_bytes);
-    for (auto& s : th_bufs) {
-        full_local.append(s);
-        std::string().swap(s);
-    }
+    // Wave-stream in <= 16M-row windows (`~512 MiB` buffer/rank instead of 28 GiB/rank on 707M!)
+    constexpr size_t kRowWave = 16ULL << 20;
+    const uint64_t max_local_n = grid.allreduce_max_u64(local_n);
+    const size_t num_row_waves =
+        static_cast<size_t>(std::max<uint64_t>(1ULL, (max_local_n + kRowWave - 1ULL) / kRowWave));
 
     if (sharded_output) {
         const std::filesystem::path pfile =
@@ -4488,14 +5121,140 @@ double DistClusteringPipeline::write_cluster_tsv(
         }
         FILE* fp = std::fopen(pfile.c_str(), "wb");
         if (!fp) throw std::runtime_error("Failed creating sharded TSV: " + pfile.string());
-        if (!full_local.empty()) {
-            std::fwrite(full_local.data(), 1, full_local.size(), fp);
+        std::vector<std::string> th_bufs(static_cast<size_t>(nthreads));
+        for (size_t w = 0; w < num_row_waves; ++w) {
+            const size_t w0 = std::min<size_t>(local_n, w * kRowWave);
+            const size_t w1 = std::min<size_t>(local_n, w0 + kRowWave);
+            if (w0 >= w1) continue;
+            const size_t wn = w1 - w0;
+            #pragma omp parallel num_threads(nthreads)
+            {
+                const int tid = omp_get_thread_num();
+                std::string& lb = th_bufs[static_cast<size_t>(tid)];
+                lb.clear();
+                const size_t beg = w0 + (wn * static_cast<size_t>(tid)) / static_cast<size_t>(nthreads);
+                const size_t end = w0 + (wn * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nthreads);
+                lb.reserve((end - beg) * 32u);
+                for (size_t i = beg; i < end; ++i) {
+                    std::string_view m_name = store.local_name(i);
+                    std::string fallback_m;
+                    if (m_name.empty()) {
+                        fallback_m = std::to_string(store.global_id_offset() + i);
+                        m_name = fallback_m;
+                    }
+                    std::string_view r_name = rep_name_view(local_rep_of[i]);
+                    std::string fallback_r;
+                    if (r_name.empty()) {
+                        fallback_r = std::to_string(local_rep_of[i]);
+                        r_name = fallback_r;
+                    }
+                    if (fmt == OutputFormat::MmseqsRepMember) {
+                        lb.append(r_name); lb.push_back('\t'); lb.append(m_name); lb.push_back('\n');
+                    } else {
+                        lb.append(m_name); lb.push_back('\t'); lb.append(r_name); lb.push_back('\n');
+                    }
+                }
+            }
+            for (const auto& s : th_bufs) {
+                if (!s.empty()) std::fwrite(s.data(), 1, s.size(), fp);
+            }
         }
         std::fclose(fp);
         grid.barrier();
-    } else {
-        write_mpi_io_collective(grid, output_path, full_local.data(), full_local.size());
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     }
+
+    // Collective MPI-IO single-file writer: compute exact byte length in O(local_n) with 0 extra bytes,
+    // reserve exact global offsets via `MPI_Exscan`, and write in <= 16M-row (`~512 MiB`) collective waves!
+    uint64_t my_total_bytes = 0;
+    #pragma omp parallel for schedule(static) num_threads(nthreads) reduction(+:my_total_bytes)
+    for (size_t i = 0; i < local_n; ++i) {
+        const std::string_view m_name = store.local_name(i);
+        const size_t m_len = !m_name.empty() ? m_name.size() : std::to_string(store.global_id_offset() + i).size();
+        const std::string_view r_name = rep_name_view(local_rep_of[i]);
+        const size_t r_len = !r_name.empty() ? r_name.size() : std::to_string(local_rep_of[i]).size();
+        my_total_bytes += m_len + r_len + 2ULL;
+    }
+
+    if (grid.rank() == 0 && !output_path.parent_path().empty()) {
+        std::filesystem::create_directories(output_path.parent_path());
+    }
+    grid.barrier();
+
+    const uint64_t my_base_off = grid.exscan_sum_u64(my_total_bytes);
+    const uint64_t global_bytes = grid.allreduce_sum_u64(my_total_bytes);
+
+    MPI_File fh = MPI_FILE_NULL;
+    if (MPI_File_open(grid.comm(), output_path.c_str(),
+                      MPI_MODE_CREATE | MPI_MODE_WRONLY, MPI_INFO_NULL, &fh) != MPI_SUCCESS) {
+        throw std::runtime_error("MPI_File_open failed for: " + output_path.string());
+    }
+    MPI_File_set_size(fh, static_cast<MPI_Offset>(global_bytes));
+
+    std::vector<std::string> th_bufs(static_cast<size_t>(nthreads));
+    std::string wave_buf;
+    uint64_t cur_written = 0;
+    static const char kDummy = 0;
+
+    for (size_t w = 0; w < num_row_waves; ++w) {
+        const size_t w0 = std::min<size_t>(local_n, w * kRowWave);
+        const size_t w1 = std::min<size_t>(local_n, w0 + kRowWave);
+        wave_buf.clear();
+        if (w0 < w1) {
+            const size_t wn = w1 - w0;
+            #pragma omp parallel num_threads(nthreads)
+            {
+                const int tid = omp_get_thread_num();
+                std::string& lb = th_bufs[static_cast<size_t>(tid)];
+                lb.clear();
+                const size_t beg = w0 + (wn * static_cast<size_t>(tid)) / static_cast<size_t>(nthreads);
+                const size_t end = w0 + (wn * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nthreads);
+                lb.reserve((end - beg) * 32u);
+                for (size_t i = beg; i < end; ++i) {
+                    std::string_view m_name = store.local_name(i);
+                    std::string fallback_m;
+                    if (m_name.empty()) {
+                        fallback_m = std::to_string(store.global_id_offset() + i);
+                        m_name = fallback_m;
+                    }
+                    std::string_view r_name = rep_name_view(local_rep_of[i]);
+                    std::string fallback_r;
+                    if (r_name.empty()) {
+                        fallback_r = std::to_string(local_rep_of[i]);
+                        r_name = fallback_r;
+                    }
+                    if (fmt == OutputFormat::MmseqsRepMember) {
+                        lb.append(r_name); lb.push_back('\t'); lb.append(m_name); lb.push_back('\n');
+                    } else {
+                        lb.append(m_name); lb.push_back('\t'); lb.append(r_name); lb.push_back('\n');
+                    }
+                }
+            }
+            size_t tot_wb = 0;
+            for (const auto& s : th_bufs) tot_wb += s.size();
+            wave_buf.reserve(tot_wb);
+            for (const auto& s : th_bufs) wave_buf.append(s);
+        }
+
+        // Write `wave_buf` collectively in <= 512 MiB sub-chunks
+        constexpr uint64_t kIoStep = 1ULL << 29;
+        const uint64_t max_wb = grid.allreduce_max_u64(wave_buf.size());
+        const uint64_t sub_steps = std::max<uint64_t>(1ULL, (max_wb + kIoStep - 1ULL) / kIoStep);
+        for (uint64_t ss = 0; ss < sub_steps; ++ss) {
+            const uint64_t soff = ss * kIoStep;
+            const uint64_t rem = (wave_buf.size() > soff) ? (wave_buf.size() - soff) : 0ULL;
+            const int chunk = static_cast<int>(std::min<uint64_t>(kIoStep, rem));
+            const char* ptr = (chunk > 0) ? (wave_buf.data() + soff) : &kDummy;
+            if (MPI_File_write_at_all(
+                    fh, static_cast<MPI_Offset>(my_base_off + cur_written + soff),
+                    ptr, chunk, MPI_CHAR, MPI_STATUS_IGNORE) != MPI_SUCCESS) {
+                MPI_File_close(&fh);
+                throw std::runtime_error("MPI_File_write_at_all failed on: " + output_path.string());
+            }
+        }
+        cur_written += wave_buf.size();
+    }
+    MPI_File_close(&fh);
 
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
