@@ -1,6 +1,6 @@
 # RabbitYClust v2.0
 
-**RabbitYClust** is an ultra-scalable, alignment-verified protein sequence clustering engine designed to scale smoothly from million-sequence benchmarks (`1M`) through full NCBI NR (`707M+`) up to tens of billions (`10B–30B`) of metagenomic proteins on a single shared-memory node.
+**RabbitYClust** is an ultra-scalable, alignment-verified protein sequence clustering engine designed to scale smoothly from million-sequence benchmarks (`1M`) through full NCBI NR (`707M+`) and `10B–30B` single-node runs up to **supercomputer-scale (`20,000`-node, `100B–1T` sequence)** distributed MPI execution.
 
 Unlike heuristic-only prefilter pipelines that sacrifice cluster purity or split homologous families at twilight identity (`50%`), RabbitYClust combines **Renyi collision-entropy adaptive spaced-seed MinHash sketching**, **percolation-controlled wave LSH**, **64-way/32-way AVX-512 (and optional Multi-GPU CUDA) affine-gap banded Smith-Waterman validation**, and **intra-basin Dynamic Sparse-Graph Set-Cover** to maintain **>99.3% Exact-SW cluster purity** alongside high homologous recall across `s = 0.50–0.99`.
 
@@ -10,7 +10,7 @@ Unlike heuristic-only prefilter pipelines that sacrifice cluster purity or split
 
 - **Self-Contained 5-Bit Protein Store (`RabbitAAStore`)**: Embedded `thirdparty/RabbitAAStore` packs amino acids into `5 bits/residue` (`~0.625 B/aa`) with zero-disk `.fa.gz` streaming ingestion, SIMD batch decoding, memory-bounded `pread` streaming, and wave-streamed non-redundant representative FASTA export (`--rep-fasta`)—no external CD-HIT or sequence library installation required.
 - **Native Protein Sequence & Fragment Deduplication**: Supports both full-length near-identical dereplication (`-s 0.99..1.00 --cov 0.95 --cov-mode 0 --fast`) and substring/ORF fragment containment deduplication (`--cov-mode 1 --cluster-mode 2`) via a post-LSH sliding-window containment-minimizer pass that absorbs truncated fragments into full-length parent proteins without multi-domain chimeric bridging.
-- **Collision-Entropy Adaptive Spaced-Seed Sketching**: Samples dataset Renyi collision entropy $H_2$ online to select contiguous 20-AA seeds (`k = 8..12`) at high identity and 8-pattern complementary 15-AA BLOSUM62 spaced seeds (`w = 5..12`) in the twilight zone, accelerated by `BMI2 PEXT` and `AVX-512` / `AVX2` rolling KHF MinHash lanes with 2D length/anchor keying.
+- **Collision-Entropy Adaptive Spaced-Seed Sketching**: Samples dataset Renyi collision entropy $H_2$ online to select contiguous 20-AA seeds (`k = 8..12`) at high identity and 8-pattern complementary 15-AA BLOSUM62 spaced seeds (`w = 5..14`) in the twilight zone, accelerated by `BMI2 PEXT` and `AVX-512` / `AVX2` rolling KHF MinHash lanes with 2D length/anchor keying.
 - **Percolation-Controlled Alignment Verification**: Prevents chimeric and multi-domain hub snowballs *during* LSH grouping via 64-way `AVX-512BW` ungapped diagonal filtering and 32-way `AVX-512` (or CUDA Multi-GPU) affine-gap Gotoh banded Smith-Waterman verification, paired with multi-stage geometric dimensionality reduction (`Pass 1 -> Pass 2 -> Pass 3`) for `s < 0.75`.
 - **Three Clustering Semantics**:
   - `--cluster-mode 0` (**Dynamic Graph Set-Cover**, default): Maximizes homologous family consolidation while strictly enforcing pairwise alignment thresholds between every member and its representative.
@@ -20,6 +20,10 @@ Unlike heuristic-only prefilter pipelines that sacrifice cluster purity or split
   - **Runtime Dual-Width IDs**: Zero-overhead `32-bit` (`uint32_t`) execution below `4.29B` sequences, automatically promoting to `64-bit` (`uint64_t`) above `4,294,967,294` sequences (or via `--force-64bit`).
   - **`0 B/seq` Paged Radix-Spill Sketching**: Automatically activates 8-lane MSB radix-partitioned disk spill (`--stream-sketch-rows`) when in-memory row buffers would exceed `--memory-limit`, keeping sketch RAM flat regardless of sequence count.
   - **Bounded Memory Lifecycle**: `--memory-limit` strictly bounds sequence preload, MSB radix sort partitions, LSH verified-edge inheritance, compact basin maps, and wave-streamed TSV output.
+- **20,000-Node Supercomputer MPI Distributed Engine (`-DYCLUST_ENABLE_MPI=ON`)**:
+  - **2D Topology-Aware Grid Collectives (`MpiGrid`)**: Replaces flat `MPI_Alltoallv(MPI_COMM_WORLD)` ($O(P^2)$ queue pairs) with bounded $\approx \sqrt{P} \times \sqrt{P}$ `col_comm` + `row_comm` sub-communicators (supporting arbitrary/prime rank counts $P$ and automatic `> 1 GiB` chunking against 32-bit MPI count overflow).
+  - **Block-Epoch Member-Stationary LSH & 2D Relay Pivot Pull**: Batches LSH rounds into `<= 4` coarse supersteps, prunes singletons and geometric overhangs on `32 B` metadata with zero sequence movement, and keeps member sequences 100% stationary in local 5-bit RAM (`~1.1 GB/node` at `100B / 20,000` nodes) while pulling deduplicated 5-bit pivots via intra-group relays.
+  - **Two-Regime Distributed `FinalCluster` + Collective `MPI-IO` + Checkpointing**: Combines `MPI_Bcast` Hub-Canopy parallel stripping for mega-basins (`--mpi-mega-basin`) with LPT bin-packed Sparse-Graph Dynamic Set-Cover for normal basins, collective `MPI_File_write_at_all` single-file or `--sharded-output` export, and per-cascade `--checkpoint-dir` / `--resume` fault tolerance.
 
 ---
 
@@ -32,6 +36,7 @@ Unlike heuristic-only prefilter pipelines that sacrifice cluster purity or split
 - **Compiler**: `C++17` compiler (`GCC >= 8.5` or `Clang >= 10`)
 - **System Libraries**: `OpenMP`, `Intel TBB` (`tbb-devel` / `libtbb-dev`), `zlib` (`zlib-devel` / `zlib1g-dev`)
 - **Optional GPU Backend**: `CUDA Toolkit >= 11.4` (only when `-DYCLUST_ENABLE_CUDA=ON`)
+- **Optional Supercomputer Distributed Backend**: Any MPI-3 implementation such as `OpenMPI`, `MPICH`, `Cray MPICH`, or `Intel MPI` (only when `-DYCLUST_ENABLE_MPI=ON`)
 
 All third-party C++ dependencies (`RabbitAAStore`, `ips2ra`, `CLI11`, `kseq.h`) are Vendored inside `thirdparty/`.
 
@@ -56,6 +61,17 @@ cmake -B build_cuda \
   -DYCLUST_ENABLE_CUDA=ON
 
 cmake --build build_cuda -j $(nproc)
+```
+
+### Build with Multi-Node / Supercomputer MPI Backend
+
+```bash
+cmake -B build_mpi \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DYCLUST_ENABLE_MPI=ON
+
+cmake --build build_mpi -j $(nproc)
+ctest --test-dir build_mpi --output-on-failure -V
 ```
 
 > **Tip**: Pass `-DYCLUST_CUDA_PORTABLE=ON` to build a multi-architecture CUDA fatbinary (`SM 70..90`) or `-DYCLUST_MARCH_NATIVE=OFF` when cross-packaging portable CPU binaries.
@@ -143,6 +159,27 @@ When clustering billions of sequences on bounded-RAM nodes, point `--tmp-dir` to
   -t 128
 ```
 
+### 5. Distributed Multi-Node & Supercomputer MPI Clustering (`1B–100B+`)
+
+When built with `-DYCLUST_ENABLE_MPI=ON`, `yclust` automatically activates the 2D-Grid Member-Stationary distributed engine whenever launched with `mpirun` / `srun` (`world_size > 1`). Note: pass `--bind-to none` (OpenMPI) or `--cpu-bind=none` / socket binding (Slurm `srun`) so each rank's `-t` OpenMP threads span its assigned CPU cores cleanly:
+
+```bash
+# Direct parallel byte-range FASTA ingestion across MPI ranks (0 temporary files on Lustre/GPFS!)
+mpirun --bind-to none -np 64 ./build_mpi/yclust easy-cluster \
+  -i metaclust_100b.fasta \
+  -o metaclust_100b_s50.tsv \
+  --rep-fasta metaclust_100b_reps.fasta \
+  -s 0.50 --cov 0.80 \
+  --checkpoint-dir /lustre/scratch/yclust_ckpt \
+  -t 64
+
+# Optional: Prebuild an MDS-safe hierarchical sharded 5-bit database (.dist_aastore) once
+mpirun --bind-to none -np 64 ./build_mpi/yclust makedb \
+  -i metaclust_100b.fasta \
+  -o metaclust_100b.dist_aastore \
+  -t 64 --overwrite
+```
+
 ---
 
 ## Command-Line Reference
@@ -177,13 +214,18 @@ When clustering billions of sequences on bounded-RAM nodes, point `--tmp-dir` to
 | `--fast` | `false` | Linear `O(L)` ungapped + single-shift splice validator for `s >= 0.85` (bypasses banded SW DP). |
 | `--gpu` | `false` | Enable CUDA Multi-GPU batch banded Smith-Waterman validation (requires `-DYCLUST_ENABLE_CUDA=ON`). |
 | `--min-len INT` | `11` | Minimum protein length to sketch (`< min-len` sequences remain singletons). |
-| `-k, --kmer-weight INT` | `0` (auto) | Manual k-mer / spaced-seed weight override in `[5, 12]`. |
+| `-k, --kmer-weight INT` | `0` (auto) | Manual k-mer / spaced-seed weight override in `[5, 14]`. |
 | `--alphabet-size INT` | `0` (auto) | Manual reduced alphabet override (`12`, `15`, or `20`). |
 | `-m, --num-hashes INT` | `0` (auto) | Manual LSH round / hash column override. |
 | `--radix-bits INT` | `0` (auto) | Manual MSB radix partition bits (`2^b` partitions; auto-scales up to `11` bits = `2,048` partitions). |
 | `-b, --blacklist PATH` | None | Optional high-frequency seed blacklist file. |
 | `--stream-sketch-rows` | `false` | Force `0 B/seq` 8-lane paged radix-spill sketching regardless of sequence count. |
 | `--force-64bit` | `false` | Force `64-bit` (`SeqId64`) engine even when `N < 4.29B` (for ultra-scale parity testing). |
+| `--mpi-group-size INT` | `0` (auto) | Intra-group size hint for 2D MPI grid collectives (`0` = automatic $\lfloor\sqrt{P}\rfloor$). |
+| `--mpi-mega-basin INT` | `250000` | Basin size threshold above which MPI switches to parallel `MPI_Bcast` Hub-Canopy stripping. |
+| `--sharded-output` | `false` | Write hierarchical sharded `group_XXXX/part_YYYYYY` outputs instead of single collective `MPI-IO` file. |
+| `--checkpoint-dir PATH` | None | Save cascade pass checkpoints (with intra-group buddy-rank mirror) after each pass. |
+| `--resume` | `false` | Resume distributed cascade from the latest valid pass in `--checkpoint-dir`. |
 | `--no-progress` | `false` | Disable interactive terminal progress bars. |
 
 ---

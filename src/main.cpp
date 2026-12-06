@@ -9,6 +9,12 @@
 #include "yclust/store/seq_provider.hpp"
 #include "yclust/store/sketch_store.hpp"
 
+#ifdef YCLUST_HAS_MPI
+#include "yclust/mpi/dist_pipeline.hpp"
+#include "yclust/mpi/dist_store.hpp"
+#include "yclust/mpi/mpi_grid.hpp"
+#endif
+
 #include <chrono>
 #include <filesystem>
 #include <iomanip>
@@ -18,6 +24,10 @@
 #include <vector>
 
 int main(int argc, char* argv[]) {
+#ifdef YCLUST_HAS_MPI
+    yclust::mpi::MpiSession mpi_session(&argc, &argv);
+#endif
+
     CLI::App app{"RabbitYClust v2.0.0 — Ultra-scalable high-sensitivity protein clustering"};
     app.require_subcommand(1);
 
@@ -30,14 +40,16 @@ int main(int argc, char* argv[]) {
     bool makedb_overwrite = false;
     bool makedb_no_desc = true;
     bool makedb_keep_desc = false;
+    bool makedb_sharded = false;
 
     auto* sub_makedb = app.add_subcommand("makedb", "Build compact 5-bit RabbitAAStore database from FASTA or FASTA.gz");
     sub_makedb->add_option("-i,--input", makedb_in, "Input FASTA or gzip-compressed FASTA.gz file")->required();
-    sub_makedb->add_option("-o,--output", makedb_out, "Output .aastore directory path")->required();
+    sub_makedb->add_option("-o,--output", makedb_out, "Output .aastore or .dist_aastore directory path")->required();
     sub_makedb->add_option("-t,--threads", makedb_threads, "Number of threads");
     sub_makedb->add_flag("--overwrite", makedb_overwrite, "Overwrite existing database directory");
     sub_makedb->add_flag("--no-descriptions", makedb_no_desc, "Omit FASTA header descriptions (default: true)");
     sub_makedb->add_flag("--keep-descriptions", makedb_keep_desc, "Store FASTA header descriptions for --rep-fasta");
+    sub_makedb->add_flag("--sharded-db", makedb_sharded, "Build MPI-sharded .dist_aastore directory across MPI ranks");
 
     // ---- Subcommand: info (Inspect .aastore DB & compiled SIMD/Profile capabilities) ----
     std::string info_db;
@@ -161,6 +173,12 @@ int main(int argc, char* argv[]) {
     bool ez_no_boundary_check = false;
     bool ez_force_64bit = false;
     bool ez_stream_sketch_rows = false;
+    int ez_mpi_group_size = 0;
+    uint32_t ez_mpi_mega_basin = 250000;
+    bool ez_sharded_output = false;
+    bool ez_force_mpi = false;
+    std::string ez_checkpoint_dir;
+    bool ez_resume = false;
 
     auto* sub_easy = app.add_subcommand("easy-cluster", "End-to-end FASTA/FASTA.gz/.aastore -> sketch -> cluster/dedup pipeline");
     sub_easy->add_option("-i,--input", ez_in, "Input FASTA / FASTA.gz file OR prebuilt .aastore directory")->required();
@@ -176,7 +194,7 @@ int main(int argc, char* argv[]) {
         "Clustering mode: 0=set-cover (default), 1=connected-component (fast coarse single-linkage, non-pairwise), 2=longest-first")
         ->check(CLI::IsMember({0, 1, 2}));
     sub_easy->add_option("--min-len", ez_min_len, "Minimum sequence length (default 11)");
-    sub_easy->add_option("-k,--kmer-weight", ez_kmer_weight, "Override k-mer / spaced-seed weight 5..12 (0 = auto)");
+    sub_easy->add_option("-k,--kmer-weight", ez_kmer_weight, "Override k-mer / spaced-seed weight 5..14 (0 = auto)");
     sub_easy->add_option("--alphabet-size", ez_alphabet_size, "Override alphabet classes: 12, 15, or 20 (0 = auto)");
     sub_easy->add_option("-m,--num-hashes", ez_m_override, "Override hash count M (0 = profile auto)");
     sub_easy->add_option("-r,--band-size", ez_r_override, "Hashes per band R (default 1)");
@@ -202,10 +220,39 @@ int main(int argc, char* argv[]) {
     sub_easy->add_flag("--no-boundary-check", ez_no_boundary_check, "Ablation: disable multi-hop cascade boundary re-homing");
     sub_easy->add_flag("--force-64bit", ez_force_64bit, "Force 64-bit SeqId64 execution engine even when sequence count < 4.29B");
     sub_easy->add_flag("--stream-sketch-rows", ez_stream_sketch_rows, "Force 0 B/seq 8-lane radix-spill row-streaming sketch");
+    sub_easy->add_option("--mpi-group-size", ez_mpi_group_size, "MPI 2D grid intra-group size hint (0 = auto sqrt(P))");
+    sub_easy->add_option("--mpi-mega-basin", ez_mpi_mega_basin, "Basin size threshold for MPI Hub-Canopy stripping (default 250000)");
+    sub_easy->add_flag("--sharded-output", ez_sharded_output, "Write sharded output directory instead of collective single MPI-IO file");
+    sub_easy->add_option("--checkpoint-dir", ez_checkpoint_dir, "Directory for MPI cascade pass checkpoints");
+    sub_easy->add_flag("--resume", ez_resume, "Resume MPI cascade from latest completed pass in --checkpoint-dir");
+    sub_easy->add_flag("--force-mpi", ez_force_mpi, "Force MPI distributed engine even when world_size == 1");
 
     CLI11_PARSE(app, argc, argv);
 
     if (*sub_makedb) {
+#ifdef YCLUST_HAS_MPI
+        const bool out_has_dist_ext =
+            makedb_out.size() >= 13 &&
+            makedb_out.compare(makedb_out.size() - 13, 13, ".dist_aastore") == 0;
+        if (makedb_sharded || out_has_dist_ext || mpi_session.world_size() > 1) {
+            yclust::mpi::MpiGrid grid(MPI_COMM_WORLD);
+            yclust::mpi::DistIngestOptions dopts{};
+            dopts.threads = makedb_threads;
+            dopts.keep_descriptions = makedb_keep_desc || !makedb_no_desc;
+            dopts.load_names = true;
+            const auto st = yclust::mpi::DistSeqStore::build_dist_aastore(
+                grid, makedb_in, makedb_out, makedb_overwrite, dopts);
+            if (grid.rank() == 0) {
+                std::cerr << "[MPI makedb] Built sharded .dist_aastore (" << grid.size()
+                          << " shards): " << makedb_out << "\n"
+                          << "  Sequences    : " << st.global_sequences << "\n"
+                          << "  Total AAs    : " << st.global_residues << "\n"
+                          << "  Elapsed time : " << std::fixed << std::setprecision(3)
+                          << st.ingest_seconds << " s\n";
+            }
+            return 0;
+        }
+#endif
         const auto t0 = std::chrono::steady_clock::now();
         aastore::BuildOptions opts{};
         opts.threads = makedb_threads;
@@ -384,6 +431,105 @@ int main(int argc, char* argv[]) {
         const auto mode = yclust::parse_coverage_mode(ez_cov_mode);
         const auto cl_mode = yclust::parse_cluster_mode(ez_cluster_mode);
         const auto t_wall0 = std::chrono::steady_clock::now();
+
+#ifdef YCLUST_HAS_MPI
+        const bool in_is_dist_db =
+            fs::is_directory(ez_in) && fs::exists(fs::path(ez_in) / "manifest.txt");
+        if (mpi_session.world_size() > 1 || ez_force_mpi || in_is_dist_db || ez_sharded_output) {
+            yclust::mpi::MpiGrid grid(MPI_COMM_WORLD, ez_mpi_group_size);
+            yclust::mpi::DistIngestOptions ing_opts{};
+            ing_opts.threads = ez_threads;
+            ing_opts.keep_descriptions = ez_keep_desc;
+            ing_opts.load_names = true;
+            ing_opts.verbose = !ez_no_progress;
+
+            yclust::mpi::DistSeqStore store;
+            const auto ing_st = store.open_or_ingest(grid, ez_in, ing_opts);
+            if (grid.rank() == 0) {
+                std::cerr << "[MPI easy-cluster] Ingested " << ing_st.global_sequences
+                          << " sequences (" << ing_st.global_residues << " aa) across "
+                          << grid.size() << " MPI ranks (" << grid.num_groups() << "x"
+                          << grid.min_lanes() << " 2D grid) in "
+                          << std::fixed << std::setprecision(3) << ing_st.ingest_seconds << " s\n";
+            }
+
+            yclust::mpi::DistPipelineOptions dopts{};
+            dopts.base.similarity = ez_sim;
+            dopts.base.coverage = ez_cov;
+            dopts.base.cov_mode = mode;
+            dopts.base.cluster_mode = cl_mode;
+            dopts.base.min_seq_len = ez_min_len;
+            dopts.base.kmer_weight_override = static_cast<uint8_t>(ez_kmer_weight);
+            dopts.base.alphabet_override = static_cast<uint8_t>(ez_alphabet_size);
+            dopts.base.max_rounds_override = ez_m_override;
+            dopts.base.hashes_per_band_override = ez_r_override;
+            dopts.base.radix_bits = ez_radix_bits;
+            dopts.base.threads = ez_threads;
+            dopts.base.memory_limit_bytes =
+                static_cast<uint64_t>(std::max(0.0, ez_mem_gib) * 1024.0 * 1024.0 * 1024.0);
+            dopts.base.enable_edge_validation = !ez_no_edge_val;
+            dopts.base.enable_final_clustering = !ez_no_final;
+            dopts.base.allow_micro_core_cascade = !ez_no_cascade;
+            dopts.base.enable_rep_consolidation = ez_consolidate_reps;
+            dopts.base.fast_mode = ez_fast;
+            dopts.base.use_gpu = ez_use_gpu;
+            dopts.base.verbose = (grid.rank() == 0);
+            dopts.base.show_progress = !ez_no_progress && (grid.rank() == 0);
+            dopts.base.enable_lsh_edge_inheritance = !ez_no_edge_inherit;
+            dopts.base.enable_dynamic_graph_set_cover = !ez_no_dyn_setcover;
+            dopts.base.enable_root_neg_cache = !ez_no_root_neg;
+            dopts.base.enable_length_pos_keying = !ez_no_2d_key;
+            dopts.base.enable_hub_tier_index = !ez_no_hub_tiers;
+            dopts.base.enable_boundary_check = !ez_no_boundary_check;
+            dopts.base.blacklist_path = ez_blacklist;
+            dopts.base.output_format = ez_mmseqs_fmt ? yclust::OutputFormat::MmseqsRepMember
+                                                     : yclust::OutputFormat::YClustMemberRep;
+            dopts.mpi_group_size = ez_mpi_group_size;
+            dopts.mega_basin_threshold = ez_mpi_mega_basin;
+            dopts.keep_descriptions = ez_keep_desc;
+            dopts.sharded_output = ez_sharded_output;
+            dopts.checkpoint_dir = ez_checkpoint_dir;
+            dopts.resume = ez_resume;
+
+            std::vector<yclust::GlobalSeqId> local_rep_of;
+            auto stats = yclust::mpi::DistClusteringPipeline::run_end_to_end(
+                grid, store, dopts, local_rep_of);
+            stats.output_seconds = 0.0;
+            if (!ez_out.empty()) {
+                stats.output_seconds += yclust::mpi::DistClusteringPipeline::write_cluster_tsv(
+                    grid, store, local_rep_of, ez_out, dopts.base.output_format,
+                    ez_threads, ez_sharded_output);
+            }
+            if (!ez_rep_fasta.empty()) {
+                stats.output_seconds += yclust::mpi::DistClusteringPipeline::write_rep_fasta(
+                    grid, store, local_rep_of, ez_rep_fasta, ez_threads,
+                    ez_keep_desc, ez_sharded_output);
+            }
+
+            const double wall_sec =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t_wall0).count();
+            if (grid.rank() == 0) {
+                std::cerr << "============= RabbitYClust v2 MPI Summary (" << grid.size() << " ranks) =============\n"
+                          << "Total Sequences      : " << stats.total_sequences << " (64-bit GlobalSeqId)\n"
+                          << "Total Clusters       : " << stats.total_clusters << " (singletons: "
+                          << stats.singleton_clusters << ", max_size: " << stats.largest_cluster_size << ")\n"
+                          << "SIMD Sketch Time     : " << std::fixed << std::setprecision(3) << stats.sketch_seconds << " s\n"
+                          << "LSH Superstep Time   : " << (stats.lsh_sort_scan_seconds + stats.edge_filter_seconds +
+                                                           stats.edge_align_seconds + stats.grouping_seconds)
+                          << " s [Sort/Route=" << stats.lsh_sort_scan_seconds
+                          << "s, Pull/Filter=" << stats.edge_filter_seconds
+                          << "s, BandedSW=" << stats.edge_align_seconds
+                          << "s, SV-UF=" << stats.grouping_seconds << "s]\n"
+                          << "Final Cluster Time   : " << stats.final_cluster_seconds
+                          << " s [BasinGreedy=" << stats.intra_basin_greedy_seconds
+                          << "s, BoundaryCheck=" << stats.boundary_check_seconds << "s]\n"
+                          << "MPI-IO Write Time    : " << stats.output_seconds << " s\n"
+                          << "Total Wall Time      : " << wall_sec << " s\n"
+                          << "======================================================================\n";
+            }
+            return 0;
+        }
+#endif
         const bool input_is_db = fs::is_directory(ez_in);
         fs::path db_path = ez_in;
         bool created_temp_db = false;

@@ -1,0 +1,494 @@
+#include "aastore/store.hpp"
+#include "yclust/align/exact_sw.hpp"
+#include "yclust/core/profile.hpp"
+#include "yclust/engine/pipeline.hpp"
+#include "yclust/mpi/dist_pipeline.hpp"
+#include "yclust/mpi/dist_store.hpp"
+#include "yclust/mpi/mpi_grid.hpp"
+#include "yclust/mpi/sharded_uf.hpp"
+#include "yclust/store/seq_provider.hpp"
+
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <numeric>
+#include <random>
+#include <set>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#define YCLUST_MPI_REQUIRE(cond)                                                            \
+    do {                                                                                    \
+        if (!(cond)) {                                                                      \
+            std::cerr << "[MPI FAIL rank=" << world_rank_dbg << "] " << __FILE__ << ":"     \
+                      << __LINE__ << ": " #cond << "\n";                                    \
+            MPI_Abort(MPI_COMM_WORLD, 1);                                                   \
+        }                                                                                   \
+    } while (0)
+
+namespace {
+
+int world_rank_dbg = 0;
+
+std::string random_protein(size_t len, std::mt19937_64& rng) {
+    constexpr const char* kAA = "ACDEFGHIKLMNPQRSTVWY";
+    std::string s(len, 'A');
+    for (size_t i = 0; i < len; ++i) s[i] = kAA[rng() % 20];
+    return s;
+}
+
+std::string evolve_homolog(const std::string& ancestor, double mut_prob, std::mt19937_64& rng) {
+    constexpr const char* kGroups[] = {"ILVM", "DE", "KR", "FY", "ST", "NQ", "AG"};
+    std::string out = ancestor;
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    for (size_t i = 0; i < out.size(); ++i) {
+        if (u(rng) < mut_prob) {
+            bool replaced = false;
+            for (const char* g : kGroups) {
+                std::string_view gv(g);
+                if (gv.find(out[i]) != std::string_view::npos && gv.size() > 1) {
+                    char next_c = gv[rng() % gv.size()];
+                    if (next_c == out[i]) next_c = gv[(gv.find(out[i]) + 1) % gv.size()];
+                    out[i] = next_c;
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) {
+                constexpr const char* kAA = "ACDEFGHIKLMNPQRSTVWY";
+                out[i] = kAA[rng() % 20];
+            }
+        }
+    }
+    return out;
+}
+
+// Parse TSV `<member>\t<rep>` on Rank 0 and audit 100% of pairs with Exact Smith-Waterman!
+void audit_tsv_exact_sw_on_rank0(const std::filesystem::path& tsv_path,
+                                 const std::unordered_map<std::string, std::string>& name_to_seq,
+                                 float min_sim,
+                                 float min_cov,
+                                 yclust::CoverageMode cov_mode,
+                                 size_t& out_num_clusters,
+                                 size_t& out_total_rows) {
+    std::ifstream ifs(tsv_path);
+    YCLUST_MPI_REQUIRE(static_cast<bool>(ifs));
+
+    std::unordered_map<std::string, std::string> mem_to_rep;
+    std::set<std::string> reps;
+    std::string m, r;
+    while (ifs >> m >> r) {
+        YCLUST_MPI_REQUIRE(name_to_seq.count(m) > 0);
+        YCLUST_MPI_REQUIRE(name_to_seq.count(r) > 0);
+        YCLUST_MPI_REQUIRE(mem_to_rep.emplace(m, r).second);  // No duplicate member rows!
+        reps.insert(r);
+    }
+    out_total_rows = mem_to_rep.size();
+    out_num_clusters = reps.size();
+    YCLUST_MPI_REQUIRE(out_total_rows == name_to_seq.size());
+
+    // Partition idempotency: every chosen representative MUST map to itself!
+    for (const auto& rep_name : reps) {
+        YCLUST_MPI_REQUIRE(mem_to_rep[rep_name] == rep_name);
+    }
+
+    // Exact full-matrix Gotoh Smith-Waterman purity check on all non-singleton pairs!
+    yclust::ScratchArena sw_arena(2ULL << 20);
+    for (const auto& [mem_name, rep_name] : mem_to_rep) {
+        if (mem_name == rep_name) continue;
+        sw_arena.reset();
+        const std::string& q = name_to_seq.at(mem_name);
+        const std::string& t = name_to_seq.at(rep_name);
+        const auto sw = yclust::align::exact_smith_waterman(
+            q, t, min_sim - 1e-3f, min_cov - 1e-4f, cov_mode, sw_arena);
+        YCLUST_MPI_REQUIRE(sw.passed);
+    }
+}
+
+void test_ultra_scale_seed_schedule() {
+    auto p50 = yclust::SimilarityProfile::from_similarity(0.50f, 0.80f);
+    // At 707M, weight stays <= 10; at 100B..1T low-entropy metagenome, weight smoothly scales to 13..14!
+    p50.configure_adaptive_schedule(707000000ULL, 3.85, true);
+    YCLUST_MPI_REQUIRE(p50.seed_weight >= 8 && p50.seed_weight <= 11);
+
+    auto p1t = yclust::SimilarityProfile::from_similarity(0.50f, 0.80f);
+    p1t.configure_adaptive_schedule(1000000000000ULL, 3.20, true);
+    YCLUST_MPI_REQUIRE(p1t.seed_weight >= 13 && p1t.seed_weight <= 14);
+    YCLUST_MPI_REQUIRE(p1t.seed_span == 16);
+    YCLUST_MPI_REQUIRE(p1t.seed_plan.bits_per_slot == 4);
+}
+
+void test_2d_grid_and_sharded_sv_uf() {
+    // Force ragged 2D grid (`group_size_hint = 2`) so even P = 3 exercises ragged tail-lane Hop 3!
+    yclust::mpi::MpiGrid grid(MPI_COMM_WORLD, 2);
+
+    struct TestMsg {
+        int src;
+        int dst;
+        uint64_t payload;
+    };
+    std::vector<TestMsg> out;
+    for (int dst = 0; dst < grid.size(); ++dst) {
+        for (int k = 0; k < 17; ++k) {
+            out.push_back(TestMsg{
+                grid.rank(), dst,
+                (static_cast<uint64_t>(grid.rank()) << 32) | (static_cast<uint64_t>(dst) << 16) | k});
+        }
+    }
+    std::vector<TestMsg> recv;
+    grid.route_2d_pods(
+        out.data(), out.size(),
+        [](const TestMsg& m) noexcept { return m.dst; },
+        recv);
+    YCLUST_MPI_REQUIRE(recv.size() == static_cast<size_t>(grid.size()) * 17u);
+    for (const auto& m : recv) {
+        YCLUST_MPI_REQUIRE(m.dst == grid.rank());
+    }
+
+    // Verify ShardedSVUnionFind against exact sequential connected components on a tricky multi-hop graph!
+    namespace fs = std::filesystem;
+    const fs::path tmp_fa =
+        fs::temp_directory_path() / ("yclust_mpi_uf_np" + std::to_string(grid.size()) + ".fa");
+    std::vector<std::string> seqs(120);
+    {
+        std::mt19937_64 rng(12345);
+        for (size_t i = 0; i < seqs.size(); ++i) {
+            seqs[i] = random_protein(100 + (i * 7) % 90, rng);
+        }
+        if (grid.rank() == 0) {
+            std::ofstream ofs(tmp_fa);
+            for (size_t i = 0; i < seqs.size(); ++i) {
+                ofs << ">u_" << i << "\n" << seqs[i] << "\n";
+            }
+        }
+    }
+    grid.barrier();
+
+    yclust::mpi::DistSeqStore store;
+    store.open_or_ingest(grid, tmp_fa, {2, false, true, false});
+    YCLUST_MPI_REQUIRE(store.global_num_sequences() == 120ULL);
+
+    // Also test 2D relay-deduplicated 5-bit pull across all 120 sequences from every rank!
+    struct GidIdx {
+        uint64_t global_ord;
+        yclust::GlobalSeqId gid;
+    };
+    struct RoutedGidIdx {
+        int dst;
+        uint32_t pad;
+        uint64_t global_ord;
+        yclust::GlobalSeqId gid;
+    };
+    std::vector<GidIdx> my_gids(store.local_num_sequences());
+    for (size_t i = 0; i < my_gids.size(); ++i) {
+        my_gids[i] = GidIdx{store.global_id_offset() + i, store.local_to_global_id(i)};
+    }
+    std::vector<GidIdx> all_gids;
+    std::vector<RoutedGidIdx> bcast_items;
+    for (int r = 0; r < grid.size(); ++r) {
+        for (const auto& gi : my_gids) {
+            bcast_items.push_back(RoutedGidIdx{r, 0u, gi.global_ord, gi.gid});
+        }
+    }
+    std::vector<RoutedGidIdx> recv_gi;
+    grid.route_2d_pods(
+        bcast_items.data(), bcast_items.size(),
+        [](const RoutedGidIdx& p) noexcept { return p.dst; },
+        recv_gi);
+    all_gids.resize(recv_gi.size());
+    for (size_t i = 0; i < recv_gi.size(); ++i) {
+        all_gids[i] = GidIdx{recv_gi[i].global_ord, recv_gi[i].gid};
+    }
+    std::sort(all_gids.begin(), all_gids.end(),
+              [](const GidIdx& a, const GidIdx& b) noexcept { return a.global_ord < b.global_ord; });
+    YCLUST_MPI_REQUIRE(all_gids.size() == 120u);
+
+    std::vector<yclust::GlobalSeqId> req_sorted(120);
+    for (size_t i = 0; i < 120; ++i) req_sorted[i] = all_gids[i].gid;
+    std::sort(req_sorted.begin(), req_sorted.end());
+
+    yclust::mpi::PulledPackedSeqBatch pbatch;
+    grid.pull_5bit_sequences(
+        req_sorted.data(), req_sorted.size(),
+        [&](uint64_t lid, uint32_t& rlen, const uint8_t*& ptr, size_t& bytes) {
+            store.packed_slice(lid, rlen, ptr, bytes);
+        },
+        pbatch);
+    yclust::ScratchArena u_arena(65536);
+    for (size_t i = 0; i < 120; ++i) {
+        u_arena.reset();
+        const auto sv = yclust::mpi::DistSeqStore::unpack_into_arena(
+            pbatch.packed_ptr(i), pbatch.residue_lengths[i], u_arena);
+        // Find global_ord for `req_sorted[i]`
+        for (const auto& gi : all_gids) {
+            if (gi.gid == req_sorted[i]) {
+                YCLUST_MPI_REQUIRE(sv == seqs[gi.global_ord]);
+                break;
+            }
+        }
+    }
+
+    // Build deterministic random multi-hop graph edges distributed across ranks
+    std::vector<std::pair<size_t, size_t>> raw_edges = {
+        {0, 47}, {47, 93}, {93, 12}, {12, 118}, {5, 66}, {66, 31}, {31, 105},
+        {2, 19}, {19, 88}, {88, 47}, {70, 71}, {71, 72}, {72, 73}, {73, 74}};
+    std::vector<yclust::mpi::DistUfEdge> my_uf_edges;
+    for (size_t e = 0; e < raw_edges.size(); ++e) {
+        if (static_cast<int>(e % static_cast<size_t>(grid.size())) == grid.rank()) {
+            const size_t a = raw_edges[e].first;
+            const size_t b = raw_edges[e].second;
+            my_uf_edges.push_back(yclust::mpi::DistUfEdge{
+                all_gids[a].gid, all_gids[b].gid,
+                static_cast<uint32_t>(seqs[a].size()),
+                static_cast<uint32_t>(seqs[b].size())});
+        }
+    }
+
+    yclust::mpi::ShardedSVUnionFind duf;
+    duf.init_all(store);
+    duf.apply_edges_and_flatten(grid, my_uf_edges, 2);
+
+    // Sequential reference connected components with identical `is_better_canonical_root`
+    std::vector<size_t> seq_cc(120);
+    std::iota(seq_cc.begin(), seq_cc.end(), 0u);
+    auto find_seq = [&](size_t x) {
+        while (seq_cc[x] != x) x = seq_cc[x];
+        return x;
+    };
+    for (const auto& [a, b] : raw_edges) {
+        size_t ra = find_seq(a);
+        size_t rb = find_seq(b);
+        if (ra != rb) {
+            if (yclust::mpi::is_better_canonical_root(
+                    all_gids[ra].gid, static_cast<uint32_t>(seqs[ra].size()),
+                    all_gids[rb].gid, static_cast<uint32_t>(seqs[rb].size()))) {
+                seq_cc[rb] = ra;
+            } else {
+                seq_cc[ra] = rb;
+            }
+        }
+    }
+    for (size_t i = 0; i < store.local_num_sequences(); ++i) {
+        const size_t gord = static_cast<size_t>(store.global_id_offset() + i);
+        const yclust::GlobalSeqId expected_root = all_gids[find_seq(gord)].gid;
+        YCLUST_MPI_REQUIRE(duf.parent_gid(i) == expected_root);
+    }
+
+    grid.barrier();
+    if (grid.rank() == 0) fs::remove_all(tmp_fa);
+}
+
+void test_end_to_end_modes_cascade_megabasin_shortfrag_and_ckpt() {
+    yclust::mpi::MpiGrid grid(MPI_COMM_WORLD, 2);
+    namespace fs = std::filesystem;
+    const fs::path work_dir =
+        fs::temp_directory_path() / ("yclust_mpi_e2e_np" + std::to_string(grid.size()));
+    if (grid.rank() == 0) {
+        fs::remove_all(work_dir);
+        fs::create_directories(work_dir);
+    }
+    grid.barrier();
+
+    const fs::path fa_path = work_dir / "input.fa";
+    const fs::path aastore_dir = work_dir / "input.aastore";
+    const fs::path dist_db_dir = work_dir / "input.dist_aastore";
+
+    std::unordered_map<std::string, std::string> name_to_seq;
+    {
+        std::mt19937_64 rng(90210);
+        std::vector<std::pair<std::string, std::string>> records;
+
+        // 12 superfamilies x (2 subfamilies x 8 copies = 16) = 192 homologs + 16 singletons = 208 sequences,
+        // PLUS 12 short exact/96% contained fragments (for `--cov-mode 1` cross-rank absorption)!
+        for (int fam = 0; fam < 12; ++fam) {
+            const std::string anc = random_protein(250 + (fam % 4) * 12, rng);
+            const std::string sub1 = evolve_homolog(anc, 0.19, rng);
+            const std::string sub2 = evolve_homolog(anc, 0.21, rng);
+            for (int c = 0; c < 8; ++c) {
+                records.emplace_back("fam" + std::to_string(fam) + "_a_" + std::to_string(c),
+                                     evolve_homolog(sub1, 0.03, rng));
+            }
+            for (int c = 0; c < 8; ++c) {
+                records.emplace_back("fam" + std::to_string(fam) + "_b_" + std::to_string(c),
+                                     evolve_homolog(sub2, 0.03, rng));
+            }
+            // Add a 95-aa contained fragment from the middle of `sub1`
+            records.emplace_back("frag_" + std::to_string(fam),
+                                 evolve_homolog(sub1.substr(60, 95), 0.02, rng));
+        }
+        for (int s = 0; s < 16; ++s) {
+            records.emplace_back("sing_" + std::to_string(s), random_protein(210 + s * 4, rng));
+        }
+
+        for (const auto& [nm, sq] : records) name_to_seq[nm] = sq;
+        if (grid.rank() == 0) {
+            {
+                std::ofstream ofs(fa_path);
+                for (const auto& [nm, sq] : records) {
+                    ofs << ">" << nm << " synthetic_desc_" << nm << "\n" << sq << "\n";
+                }
+            }
+            aastore::BuildOptions bopts{};
+            bopts.threads = 2;
+            bopts.overwrite = true;
+            bopts.write_names = true;
+            bopts.write_descriptions = true;
+            yclust::build_aastore_from_fasta(fa_path, aastore_dir, bopts);
+        }
+    }
+    grid.barrier();
+
+    // Build `.dist_aastore` across MPI ranks
+    yclust::mpi::DistSeqStore::build_dist_aastore(
+        grid, fa_path, dist_db_dir, true, {2, true, true, false});
+
+    // 1. Test `s = 0.90` SetCover (Mode 0) directly from uncompressed FASTA + MPI-IO TSV + `--rep-fasta`
+    {
+        yclust::mpi::DistSeqStore store_fa;
+        store_fa.open_or_ingest(grid, fa_path, {2, true, true, false});
+        YCLUST_MPI_REQUIRE(store_fa.global_num_sequences() == name_to_seq.size());
+
+        yclust::mpi::DistPipelineOptions dopts{};
+        dopts.base.similarity = 0.90f;
+        dopts.base.coverage = 0.80f;
+        dopts.base.cluster_mode = yclust::ClusterMode::SetCover;
+        dopts.base.threads = 2;
+        dopts.base.verbose = false;
+        dopts.keep_descriptions = true;
+
+        std::vector<yclust::GlobalSeqId> rep90;
+        const auto st90 = yclust::mpi::DistClusteringPipeline::run_end_to_end(grid, store_fa, dopts, rep90);
+        // Expected: 24 subfamilies + 12 short frags (blocked at cov_mode=0!) + 16 singletons = ~52 clusters
+        YCLUST_MPI_REQUIRE(st90.total_clusters >= 48 && st90.total_clusters <= 56);
+
+        const fs::path tsv90 = work_dir / "out90.tsv";
+        const fs::path repfa90 = work_dir / "rep90.fa";
+        yclust::mpi::DistClusteringPipeline::write_cluster_tsv(
+            grid, store_fa, rep90, tsv90, yclust::OutputFormat::YClustMemberRep, 2, false);
+        yclust::mpi::DistClusteringPipeline::write_rep_fasta(
+            grid, store_fa, rep90, repfa90, 2, true, false);
+        grid.barrier();
+
+        if (grid.rank() == 0) {
+            size_t ncl = 0, nrows = 0;
+            audit_tsv_exact_sw_on_rank0(
+                tsv90, name_to_seq, 0.90f, 0.80f, yclust::CoverageMode::Bidirectional, ncl, nrows);
+            YCLUST_MPI_REQUIRE(ncl == st90.total_clusters);
+
+            // Check `--rep-fasta` has exact `ncl` headers and preserved descriptions
+            std::ifstream ffa(repfa90);
+            size_t header_cnt = 0;
+            std::string line;
+            while (std::getline(ffa, line)) {
+                if (!line.empty() && line[0] == '>') {
+                    ++header_cnt;
+                    YCLUST_MPI_REQUIRE(line.find("synthetic_desc_") != std::string::npos);
+                }
+            }
+            YCLUST_MPI_REQUIRE(header_cnt == ncl);
+        }
+    }
+
+    // 2. Test `s = 0.50` Multi-Pass Cascade + Forced Mega-Basin Hub-Canopy (`mega_basin_threshold = 12`)
+    //    + Checkpoint/Resume from `.dist_aastore`!
+    {
+        yclust::mpi::DistSeqStore store_dist;
+        store_dist.open_or_ingest(grid, dist_db_dir, {2, false, true, false});
+
+        const fs::path ckpt_dir = work_dir / "ckpt50";
+        yclust::mpi::DistPipelineOptions dopts{};
+        dopts.base.similarity = 0.50f;
+        dopts.base.coverage = 0.80f;
+        dopts.base.cluster_mode = yclust::ClusterMode::SetCover;
+        dopts.base.threads = 2;
+        dopts.base.verbose = false;
+        dopts.mega_basin_threshold = 12;  // Forces 16-member superfamilies through Hub-Canopy Bcast!
+        dopts.checkpoint_dir = ckpt_dir.string();
+
+        std::vector<yclust::GlobalSeqId> rep50;
+        const auto st50 = yclust::mpi::DistClusteringPipeline::run_end_to_end(grid, store_dist, dopts, rep50);
+        const fs::path tsv50 = work_dir / "out50.tsv";
+        yclust::mpi::DistClusteringPipeline::write_cluster_tsv(
+            grid, store_dist, rep50, tsv50, yclust::OutputFormat::YClustMemberRep, 2, false);
+        grid.barrier();
+
+        if (grid.rank() == 0) {
+            size_t ncl = 0, nrows = 0;
+            audit_tsv_exact_sw_on_rank0(
+                tsv50, name_to_seq, 0.50f, 0.80f, yclust::CoverageMode::Bidirectional, ncl, nrows);
+            // 12 superfamilies collapse from 24 subfamilies -> ~12-16 clusters + 12 frags + 16 singletons = ~40-44
+            YCLUST_MPI_REQUIRE(ncl >= 38 && ncl <= 48);
+        }
+
+        // Delete `pass_1` checkpoint so `--resume` resumes specifically from `pass_0` (0.92 micro-core)!
+        grid.barrier();
+        if (grid.rank() == 0) {
+            fs::remove_all(ckpt_dir / "pass_1");
+        }
+        grid.barrier();
+
+        dopts.resume = true;
+        std::vector<yclust::GlobalSeqId> rep50_resumed;
+        const auto st50_res =
+            yclust::mpi::DistClusteringPipeline::run_end_to_end(grid, store_dist, dopts, rep50_resumed);
+        YCLUST_MPI_REQUIRE(st50_res.total_clusters == st50.total_clusters);
+        YCLUST_MPI_REQUIRE(rep50_resumed == rep50);
+    }
+
+    // 3. Test `--cov-mode 1` (`TargetShort`) + `--cluster-mode 2` (`LongestFirst`) from `.aastore` slice:
+    //    All 12 short 95-aa fragments MUST be absorbed into their full-length 250-aa parent families!
+    {
+        yclust::mpi::DistSeqStore store_aa;
+        store_aa.open_or_ingest(grid, aastore_dir, {2, false, true, false});
+
+        yclust::mpi::DistPipelineOptions dopts{};
+        dopts.base.similarity = 0.90f;
+        dopts.base.coverage = 0.80f;
+        dopts.base.cov_mode = yclust::CoverageMode::TargetShort;
+        dopts.base.cluster_mode = yclust::ClusterMode::LongestFirst;
+        dopts.base.threads = 2;
+        dopts.base.verbose = false;
+
+        std::vector<yclust::GlobalSeqId> rep_short;
+        const auto st_short =
+            yclust::mpi::DistClusteringPipeline::run_end_to_end(grid, store_aa, dopts, rep_short);
+        const fs::path tsv_short = work_dir / "out_short.tsv";
+        yclust::mpi::DistClusteringPipeline::write_cluster_tsv(
+            grid, store_aa, rep_short, tsv_short, yclust::OutputFormat::YClustMemberRep, 2, false);
+        grid.barrier();
+
+        if (grid.rank() == 0) {
+            size_t ncl = 0, nrows = 0;
+            audit_tsv_exact_sw_on_rank0(
+                tsv_short, name_to_seq, 0.90f, 0.80f, yclust::CoverageMode::TargetShort, ncl, nrows);
+            // Notice: the 12 `frag_*` sequences are now absorbed into the 24 subfamilies (~40 clusters instead of ~52)!
+            YCLUST_MPI_REQUIRE(st_short.total_clusters <= 43);
+        }
+    }
+
+    grid.barrier();
+    if (grid.rank() == 0) {
+        fs::remove_all(work_dir);
+    }
+}
+
+}  // namespace
+
+int main(int argc, char* argv[]) {
+    yclust::mpi::MpiSession session(&argc, &argv);
+    world_rank_dbg = session.world_rank();
+
+    test_ultra_scale_seed_schedule();
+    test_2d_grid_and_sharded_sv_uf();
+    test_end_to_end_modes_cascade_megabasin_shortfrag_and_ckpt();
+
+    if (session.world_rank() == 0) {
+        std::cout << "[PASS] Stage4 MPI Distributed Tests passed on "
+                  << session.world_size() << " ranks!\n";
+    }
+    return 0;
+}

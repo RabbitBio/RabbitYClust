@@ -1,0 +1,1016 @@
+#include "yclust/mpi/dist_store.hpp"
+
+#ifdef YCLUST_HAS_MPI
+
+#include "aastore/store.hpp"
+
+#include <fcntl.h>
+#include <omp.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <zlib.h>
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+#include <stdexcept>
+
+namespace yclust::mpi {
+
+namespace {
+
+constexpr uint64_t kShardBinaryMagic = 0x5943445348443031ULL;  // "YCDSHD01"
+
+// Build compile-time 256-entry ASCII -> 5-bit LUT ('A'..'Z' -> 0..25, '*' -> 26, default 'X' = 23)
+constexpr std::array<uint8_t, 256> make_ascii_to_5bit() noexcept {
+    std::array<uint8_t, 256> t{};
+    for (size_t i = 0; i < 256; ++i) t[i] = 23u;  // 'X' - 'A' = 23
+    for (uint8_t c = 0; c < 26; ++c) {
+        t[static_cast<size_t>('A' + c)] = c;
+        t[static_cast<size_t>('a' + c)] = c;
+    }
+    t[static_cast<size_t>('*')] = 26u;
+    return t;
+}
+
+constexpr std::array<char, 32> make_5bit_to_ascii() noexcept {
+    std::array<char, 32> t{};
+    for (size_t i = 0; i < 32; ++i) t[i] = 'X';
+    for (uint8_t c = 0; c < 26; ++c) t[c] = static_cast<char>('A' + c);
+    t[26] = '*';
+    return t;
+}
+
+alignas(64) constexpr auto kAsciiTo5Bit = make_ascii_to_5bit();
+alignas(64) constexpr auto k5BitToAscii = make_5bit_to_ascii();
+
+bool has_gzip_ext(const std::filesystem::path& p) {
+    const std::string s = p.filename().string();
+    return s.size() >= 3 && s.compare(s.size() - 3, 3, ".gz") == 0;
+}
+
+void pread_exact(int fd, void* dst, size_t len, uint64_t off) {
+    uint8_t* p = static_cast<uint8_t*>(dst);
+    size_t rem = len;
+    uint64_t cur = off;
+    while (rem > 0) {
+        const ssize_t r = ::pread(fd, p, std::min<size_t>(rem, 1ULL << 29), static_cast<off_t>(cur));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            throw std::runtime_error(std::string("pread failed: ") + std::strerror(errno));
+        }
+        if (r == 0) break;
+        p += r;
+        rem -= static_cast<size_t>(r);
+        cur += static_cast<uint64_t>(r);
+    }
+}
+
+void write_exact_fp(FILE* fp, const void* src, size_t bytes, const std::string& path_str) {
+    if (bytes == 0) return;
+    if (std::fwrite(src, 1, bytes, fp) != bytes) {
+        throw std::runtime_error("Failed writing shard file: " + path_str);
+    }
+}
+
+void read_exact_fp(FILE* fp, void* dst, size_t bytes, const std::string& path_str) {
+    if (bytes == 0) return;
+    if (std::fread(dst, 1, bytes, fp) != bytes) {
+        throw std::runtime_error("Unexpected EOF reading shard file: " + path_str);
+    }
+}
+
+std::string shard_rel_path(int shard_idx) {
+    const int grp = shard_idx / 256;
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), "group_%04d/shard_%06d.bin", grp, shard_idx);
+    return std::string(buf);
+}
+
+}  // namespace
+
+void DistSeqStore::pack_5bit_sequence(std::string_view ascii_seq, uint8_t* out_packed) noexcept {
+    const size_t n = ascii_seq.size();
+    const char* s = ascii_seq.data();
+    size_t i = 0;
+    size_t o = 0;
+    while (i + 8 <= n) {
+        const uint64_t w =
+            static_cast<uint64_t>(kAsciiTo5Bit[static_cast<unsigned char>(s[i + 0])]) |
+            (static_cast<uint64_t>(kAsciiTo5Bit[static_cast<unsigned char>(s[i + 1])]) << 5) |
+            (static_cast<uint64_t>(kAsciiTo5Bit[static_cast<unsigned char>(s[i + 2])]) << 10) |
+            (static_cast<uint64_t>(kAsciiTo5Bit[static_cast<unsigned char>(s[i + 3])]) << 15) |
+            (static_cast<uint64_t>(kAsciiTo5Bit[static_cast<unsigned char>(s[i + 4])]) << 20) |
+            (static_cast<uint64_t>(kAsciiTo5Bit[static_cast<unsigned char>(s[i + 5])]) << 25) |
+            (static_cast<uint64_t>(kAsciiTo5Bit[static_cast<unsigned char>(s[i + 6])]) << 30) |
+            (static_cast<uint64_t>(kAsciiTo5Bit[static_cast<unsigned char>(s[i + 7])]) << 35);
+        const uint32_t lo32 = static_cast<uint32_t>(w);
+        std::memcpy(out_packed + o, &lo32, 4);
+        out_packed[o + 4] = static_cast<uint8_t>(w >> 32);
+        i += 8;
+        o += 5;
+    }
+    if (i < n) {
+        uint64_t w = 0;
+        const size_t rem = n - i;
+        for (size_t k = 0; k < rem; ++k) {
+            w |= (static_cast<uint64_t>(kAsciiTo5Bit[static_cast<unsigned char>(s[i + k])]) << (k * 5u));
+        }
+        const size_t rem_bytes = (rem * 5u + 7u) >> 3u;
+        for (size_t b = 0; b < rem_bytes; ++b) {
+            out_packed[o + b] = static_cast<uint8_t>((w >> (b * 8u)) & 0xFFu);
+        }
+    }
+}
+
+void DistSeqStore::unpack_5bit_sequence(const uint8_t* packed_ptr,
+                                        uint32_t residue_len,
+                                        char* out_ascii) noexcept {
+    uint32_t i = 0;
+    size_t o = 0;
+    while (i + 8u <= residue_len) {
+        uint32_t lo32 = 0;
+        std::memcpy(&lo32, packed_ptr + o, 4);
+        const uint64_t w = static_cast<uint64_t>(lo32) | (static_cast<uint64_t>(packed_ptr[o + 4]) << 32);
+        out_ascii[i + 0] = k5BitToAscii[(w >> 0) & 31u];
+        out_ascii[i + 1] = k5BitToAscii[(w >> 5) & 31u];
+        out_ascii[i + 2] = k5BitToAscii[(w >> 10) & 31u];
+        out_ascii[i + 3] = k5BitToAscii[(w >> 15) & 31u];
+        out_ascii[i + 4] = k5BitToAscii[(w >> 20) & 31u];
+        out_ascii[i + 5] = k5BitToAscii[(w >> 25) & 31u];
+        out_ascii[i + 6] = k5BitToAscii[(w >> 30) & 31u];
+        out_ascii[i + 7] = k5BitToAscii[(w >> 35) & 31u];
+        i += 8u;
+        o += 5u;
+    }
+    if (i < residue_len) {
+        const uint32_t rem = residue_len - i;
+        const size_t rem_bytes = (static_cast<size_t>(rem) * 5u + 7u) >> 3u;
+        uint64_t w = 0;
+        for (size_t b = 0; b < rem_bytes; ++b) {
+            w |= (static_cast<uint64_t>(packed_ptr[o + b]) << (b * 8u));
+        }
+        for (uint32_t k = 0; k < rem; ++k) {
+            out_ascii[i + k] = k5BitToAscii[(w >> (k * 5u)) & 31u];
+        }
+    }
+}
+
+uint32_t DistSeqStore::lookup_overflow_length(uint64_t local_id) const noexcept {
+    const auto it = overflow_lengths_.find(local_id);
+    return (it != overflow_lengths_.end()) ? it->second : 0u;
+}
+
+DistStoreStats DistSeqStore::open_or_ingest(const MpiGrid& grid,
+                                            const std::filesystem::path& input_path,
+                                            const DistIngestOptions& opts) {
+    const auto t0 = std::chrono::steady_clock::now();
+    shard_id_ = static_cast<uint16_t>(grid.rank());
+
+    if (!std::filesystem::exists(input_path)) {
+        throw std::runtime_error("Input path does not exist: " + input_path.string());
+    }
+
+    if (std::filesystem::is_directory(input_path)) {
+        if (std::filesystem::exists(input_path / "manifest.txt")) {
+            ingest_from_dist_aastore(grid, input_path, opts);
+        } else {
+            ingest_from_aastore_slice(grid, input_path, opts);
+        }
+    } else if (has_gzip_ext(input_path)) {
+        ingest_from_gzip_fasta(grid, input_path, opts);
+    } else {
+        ingest_from_fasta_parallel(grid, input_path, opts);
+    }
+
+    global_n_ = grid.allreduce_sum_u64(local_n_);
+    global_id_offset_ = grid.exscan_sum_u64(local_n_);
+    global_residues_ = grid.allreduce_sum_u64(local_residues_);
+
+    DistStoreStats st{};
+    st.local_sequences = local_n_;
+    st.global_sequences = global_n_;
+    st.local_residues = local_residues_;
+    st.global_residues = global_residues_;
+    st.local_packed_bytes = local_packed_bytes();
+    st.ingest_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return st;
+}
+
+void DistSeqStore::ingest_from_aastore_slice(const MpiGrid& grid,
+                                             const std::filesystem::path& aastore_dir,
+                                             const DistIngestOptions& opts) {
+    aastore::Store store(aastore_dir);
+    const uint64_t tot = store.size();
+    const uint64_t r = static_cast<uint64_t>(grid.rank());
+    const uint64_t p = static_cast<uint64_t>(grid.size());
+    const uint64_t s0 = (r * tot) / p;
+    const uint64_t s1 = ((r + 1ULL) * tot) / p;
+
+    backing_aastore_path_ = aastore_dir;
+    backing_slice_begin_ = s0;
+    backing_slice_end_ = s1;
+    local_n_ = s1 - s0;
+
+    seq_byte_offsets_.assign(static_cast<size_t>(local_n_) + 1u, 0ULL);
+    compact_lengths_.assign(static_cast<size_t>(local_n_), 0u);
+    overflow_lengths_.clear();
+    local_residues_ = 0;
+
+    // Pass 1: Read lengths from AAStore compact index to allocate exact 5-bit byte buffer once!
+    uint64_t total_packed = 0;
+    for (uint64_t i = 0; i < local_n_; ++i) {
+        const uint32_t len = static_cast<uint32_t>(store.sequence_length(s0 + i));
+        local_residues_ += len;
+        if (len >= kLengthOverflowSentinel) {
+            compact_lengths_[static_cast<size_t>(i)] = kLengthOverflowSentinel;
+            overflow_lengths_[i] = len;
+        } else {
+            compact_lengths_[static_cast<size_t>(i)] = static_cast<uint16_t>(len);
+        }
+        seq_byte_offsets_[static_cast<size_t>(i)] = total_packed;
+        total_packed += packed_byte_length(len);
+    }
+    seq_byte_offsets_[static_cast<size_t>(local_n_)] = total_packed;
+    packed_data_.assign(static_cast<size_t>(total_packed) + 16u, 0u);
+
+    // Pass 2: Sequential chunked decode + 5-bit pack across OpenMP threads (0 random I/O!)
+    constexpr uint64_t kSliceStep = 65536;
+    const int nthreads = static_cast<int>(std::max<size_t>(1, opts.threads));
+    aastore::ReadOptions ro{};
+    ro.threads = std::max<size_t>(1, opts.threads);
+    ro.input_sorted = true;
+
+    for (uint64_t off = 0; off < local_n_; off += kSliceStep) {
+        const uint64_t end = std::min<uint64_t>(local_n_, off + kSliceStep);
+        const aastore::Batch batch = store.sequential_get(s0 + off, s0 + end, ro);
+        const size_t cnt = batch.size();
+        #pragma omp parallel for schedule(static) num_threads(nthreads)
+        for (size_t k = 0; k < cnt; ++k) {
+            const uint64_t lid = off + k;
+            pack_5bit_sequence(batch.view(k), packed_data_.data() + seq_byte_offsets_[static_cast<size_t>(lid)]);
+        }
+    }
+}
+
+void DistSeqStore::ingest_from_fasta_parallel(const MpiGrid& grid,
+                                              const std::filesystem::path& fasta_path,
+                                              const DistIngestOptions& opts) {
+    struct stat st{};
+    if (::stat(fasta_path.c_str(), &st) != 0) {
+        throw std::runtime_error("stat failed on FASTA file: " + fasta_path.string());
+    }
+    const uint64_t file_size = static_cast<uint64_t>(st.st_size);
+    const int fd = ::open(fasta_path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        throw std::runtime_error("open failed on FASTA file: " + fasta_path.string());
+    }
+
+    const uint64_t r = static_cast<uint64_t>(grid.rank());
+    const uint64_t p = static_cast<uint64_t>(grid.size());
+    const uint64_t win_beg = (r * file_size) / p;
+    const uint64_t win_end = ((r + 1ULL) * file_size) / p;
+
+    // Find exact byte offset of the first FASTA record `>` whose `>` lies in `[win_beg, win_end)`
+    // and is either at byte 0 or immediately preceded by `\n`.
+    auto find_first_record_from = [&](uint64_t search_start, uint64_t limit_exclusive) -> uint64_t {
+        if (search_start >= file_size) return file_size;
+        uint64_t cur = (search_start > 0) ? (search_start - 1ULL) : 0ULL;
+        char prev = (search_start == 0) ? '\n' : '\0';
+        std::vector<char> scan_buf(1ULL << 20);
+        while (cur < file_size) {
+            const size_t to_read = static_cast<size_t>(std::min<uint64_t>(scan_buf.size(), file_size - cur));
+            pread_exact(fd, scan_buf.data(), to_read, cur);
+            for (size_t i = 0; i < to_read; ++i) {
+                const uint64_t abs_pos = cur + i;
+                const char ch = scan_buf[i];
+                if (abs_pos >= search_start) {
+                    if (abs_pos >= limit_exclusive) return file_size;
+                    if (ch == '>' && prev == '\n') {
+                        return abs_pos;
+                    }
+                }
+                prev = ch;
+            }
+            if (cur + to_read > limit_exclusive) return file_size;
+            cur += to_read;
+        }
+        return file_size;
+    };
+
+    const uint64_t rec_begin = (win_beg < win_end) ? find_first_record_from(win_beg, win_end) : file_size;
+    uint64_t rec_end = file_size;
+    if (rec_begin < file_size && win_end < file_size) {
+        // Scan forward from `win_end` to find the first `\n>` at `>= win_end` (end of our last owned record)
+        uint64_t cur = (win_end > 0) ? (win_end - 1ULL) : 0ULL;
+        char prev = (win_end == 0) ? '\n' : '\0';
+        std::vector<char> scan_buf(1ULL << 20);
+        while (cur < file_size) {
+            const size_t to_read = static_cast<size_t>(std::min<uint64_t>(scan_buf.size(), file_size - cur));
+            pread_exact(fd, scan_buf.data(), to_read, cur);
+            bool found = false;
+            for (size_t i = 0; i < to_read; ++i) {
+                const uint64_t abs_pos = cur + i;
+                const char ch = scan_buf[i];
+                if (abs_pos >= win_end && ch == '>' && prev == '\n') {
+                    rec_end = abs_pos;
+                    found = true;
+                    break;
+                }
+                prev = ch;
+            }
+            if (found) break;
+            cur += to_read;
+        }
+    }
+
+    seq_byte_offsets_.clear();
+    seq_byte_offsets_.push_back(0ULL);
+    packed_data_.clear();
+    compact_lengths_.clear();
+    overflow_lengths_.clear();
+    name_offsets_.clear();
+    name_chars_.clear();
+    desc_offsets_.clear();
+    desc_chars_.clear();
+    if (opts.load_names) name_offsets_.push_back(0ULL);
+    if (opts.keep_descriptions) desc_offsets_.push_back(0ULL);
+    local_n_ = 0;
+    local_residues_ = 0;
+
+    if (rec_begin >= rec_end || rec_begin >= file_size) {
+        ::close(fd);
+        packed_data_.resize(16u, 0u);
+        return;
+    }
+
+    const uint64_t slice_bytes = rec_end - rec_begin;
+    // Stream in 64 MiB windows aligned on `\n>` boundaries so peak temporary read buffer is <= 64 MiB!
+    constexpr uint64_t kStreamWin = 64ULL << 20;
+    packed_data_.reserve(static_cast<size_t>((slice_bytes * 5ULL) / 8ULL + 4096ULL));
+    if (opts.load_names) name_chars_.reserve(static_cast<size_t>(slice_bytes / 16ULL + 1024ULL));
+
+    std::string carry;
+    std::vector<char> chunk_buf(static_cast<size_t>(std::min<uint64_t>(kStreamWin, slice_bytes)));
+    std::string seq_clean;
+    seq_clean.reserve(4096);
+
+    auto emit_record = [&](std::string_view rec_text) {
+        if (rec_text.empty() || rec_text[0] != '>') return;
+        const size_t nl = rec_text.find('\n');
+        std::string_view hdr = (nl == std::string_view::npos) ? rec_text.substr(1) : rec_text.substr(1, nl - 1);
+        if (!hdr.empty() && hdr.back() == '\r') hdr.remove_suffix(1);
+
+        size_t sp = 0;
+        while (sp < hdr.size() && hdr[sp] != ' ' && hdr[sp] != '\t') ++sp;
+        const std::string_view name = hdr.substr(0, sp);
+        std::string_view desc{};
+        if (sp < hdr.size()) {
+            size_t ds = sp + 1;
+            while (ds < hdr.size() && (hdr[ds] == ' ' || hdr[ds] == '\t')) ++ds;
+            desc = hdr.substr(ds);
+        }
+
+        seq_clean.clear();
+        if (nl != std::string_view::npos) {
+            const std::string_view body = rec_text.substr(nl + 1);
+            for (char ch : body) {
+                const unsigned char uc = static_cast<unsigned char>(ch);
+                if (uc > 32u) seq_clean.push_back(ch);
+            }
+        }
+
+        const uint32_t len = static_cast<uint32_t>(seq_clean.size());
+        const uint64_t lid = local_n_++;
+        local_residues_ += len;
+        if (len >= kLengthOverflowSentinel) {
+            compact_lengths_.push_back(kLengthOverflowSentinel);
+            overflow_lengths_[lid] = len;
+        } else {
+            compact_lengths_.push_back(static_cast<uint16_t>(len));
+        }
+
+        const size_t pb = packed_byte_length(len);
+        const uint64_t old_off = seq_byte_offsets_.back();
+        packed_data_.resize(static_cast<size_t>(old_off) + pb);
+        if (pb > 0) {
+            pack_5bit_sequence(seq_clean, packed_data_.data() + old_off);
+        }
+        seq_byte_offsets_.push_back(old_off + pb);
+
+        if (opts.load_names) {
+            name_chars_.insert(name_chars_.end(), name.begin(), name.end());
+            name_offsets_.push_back(name_chars_.size());
+        }
+        if (opts.keep_descriptions) {
+            desc_chars_.insert(desc_chars_.end(), desc.begin(), desc.end());
+            desc_offsets_.push_back(desc_chars_.size());
+        }
+    };
+
+    uint64_t cur = rec_begin;
+    while (cur < rec_end) {
+        const size_t rd = static_cast<size_t>(std::min<uint64_t>(chunk_buf.size(), rec_end - cur));
+        pread_exact(fd, chunk_buf.data(), rd, cur);
+        cur += rd;
+
+        carry.append(chunk_buf.data(), rd);
+        const bool is_last = (cur >= rec_end);
+
+        size_t pos = 0;
+        while (pos < carry.size()) {
+            size_t next_rec = std::string::npos;
+            size_t search_p = pos + 1;
+            while (search_p < carry.size()) {
+                const size_t nl_p = carry.find('\n', search_p);
+                if (nl_p == std::string::npos || nl_p + 1 >= carry.size()) break;
+                if (carry[nl_p + 1] == '>') {
+                    next_rec = nl_p + 1;
+                    break;
+                }
+                search_p = nl_p + 1;
+            }
+            if (next_rec != std::string::npos) {
+                emit_record(std::string_view(carry.data() + pos, next_rec - pos));
+                pos = next_rec;
+            } else if (is_last) {
+                emit_record(std::string_view(carry.data() + pos, carry.size() - pos));
+                pos = carry.size();
+            } else {
+                break;
+            }
+        }
+        if (pos > 0) {
+            carry.erase(0, pos);
+        }
+    }
+
+    ::close(fd);
+    packed_data_.resize(packed_data_.size() + 16u, 0u);
+}
+
+void DistSeqStore::ingest_from_gzip_fasta(const MpiGrid& grid,
+                                          const std::filesystem::path& gz_path,
+                                          const DistIngestOptions& opts) {
+    // Stream decompressed FASTA blocks from Rank 0 and distribute records across ranks cleanly.
+    seq_byte_offsets_.clear();
+    seq_byte_offsets_.push_back(0ULL);
+    packed_data_.clear();
+    compact_lengths_.clear();
+    overflow_lengths_.clear();
+    name_offsets_.clear();
+    name_chars_.clear();
+    desc_offsets_.clear();
+    desc_chars_.clear();
+    if (opts.load_names) name_offsets_.push_back(0ULL);
+    if (opts.keep_descriptions) desc_offsets_.push_back(0ULL);
+    local_n_ = 0;
+    local_residues_ = 0;
+
+    gzFile gz = nullptr;
+    if (grid.rank() == 0) {
+        gz = gzopen(gz_path.c_str(), "rb");
+        if (!gz) {
+            throw std::runtime_error("Failed to open gzip FASTA: " + gz_path.string());
+        }
+        if (gzdirect(gz) != 0) {
+            gzclose(gz);
+            throw std::runtime_error("Invalid or uncompressed .gz stream: " + gz_path.string());
+        }
+        gzbuffer(gz, 1u << 20);
+    }
+
+    std::string carry;
+    std::vector<char> rbuf(4ULL << 20);
+    std::string seq_clean;
+    uint64_t wave_idx = 0;
+
+    auto append_raw_records = [&](std::string_view text) {
+        size_t pos = 0;
+        while (pos < text.size()) {
+            if (text[pos] != '>') {
+                const size_t gt = text.find('>', pos);
+                if (gt == std::string_view::npos) break;
+                pos = gt;
+            }
+            size_t next_rec = std::string_view::npos;
+            size_t sp = pos + 1;
+            while (sp < text.size()) {
+                const size_t nl = text.find('\n', sp);
+                if (nl == std::string_view::npos || nl + 1 >= text.size()) break;
+                if (text[nl + 1] == '>') {
+                    next_rec = nl + 1;
+                    break;
+                }
+                sp = nl + 1;
+            }
+            const size_t end_p = (next_rec == std::string_view::npos) ? text.size() : next_rec;
+            const std::string_view rec = text.substr(pos, end_p - pos);
+            pos = end_p;
+
+            const size_t nl = rec.find('\n');
+            std::string_view hdr = (nl == std::string_view::npos) ? rec.substr(1) : rec.substr(1, nl - 1);
+            if (!hdr.empty() && hdr.back() == '\r') hdr.remove_suffix(1);
+            size_t hsp = 0;
+            while (hsp < hdr.size() && hdr[hsp] != ' ' && hdr[hsp] != '\t') ++hsp;
+            const std::string_view name = hdr.substr(0, hsp);
+            std::string_view desc{};
+            if (hsp < hdr.size()) {
+                size_t ds = hsp + 1;
+                while (ds < hdr.size() && (hdr[ds] == ' ' || hdr[ds] == '\t')) ++ds;
+                desc = hdr.substr(ds);
+            }
+
+            seq_clean.clear();
+            if (nl != std::string_view::npos) {
+                for (char ch : rec.substr(nl + 1)) {
+                    if (static_cast<unsigned char>(ch) > 32u) seq_clean.push_back(ch);
+                }
+            }
+            const uint32_t len = static_cast<uint32_t>(seq_clean.size());
+            const uint64_t lid = local_n_++;
+            local_residues_ += len;
+            if (len >= kLengthOverflowSentinel) {
+                compact_lengths_.push_back(kLengthOverflowSentinel);
+                overflow_lengths_[lid] = len;
+            } else {
+                compact_lengths_.push_back(static_cast<uint16_t>(len));
+            }
+            const size_t pb = packed_byte_length(len);
+            const uint64_t old_off = seq_byte_offsets_.back();
+            packed_data_.resize(static_cast<size_t>(old_off) + pb);
+            if (pb > 0) pack_5bit_sequence(seq_clean, packed_data_.data() + old_off);
+            seq_byte_offsets_.push_back(old_off + pb);
+
+            if (opts.load_names) {
+                name_chars_.insert(name_chars_.end(), name.begin(), name.end());
+                name_offsets_.push_back(name_chars_.size());
+            }
+            if (opts.keep_descriptions) {
+                desc_chars_.insert(desc_chars_.end(), desc.begin(), desc.end());
+                desc_offsets_.push_back(desc_chars_.size());
+            }
+        }
+    };
+
+    while (true) {
+        std::vector<uint64_t> send_counts(static_cast<size_t>(grid.size()), 0ULL);
+        std::string payload;
+        uint64_t eof_flag = 0;
+
+        if (grid.rank() == 0) {
+            while (carry.size() < (8ULL << 20)) {
+                const int nread = gzread(gz, rbuf.data(), static_cast<unsigned int>(rbuf.size()));
+                if (nread < 0) {
+                    int gz_err = Z_OK;
+                    const char* msg = gzerror(gz, &gz_err);
+                    gzclose(gz);
+                    throw std::runtime_error(std::string("Corrupt gzip stream: ") + (msg ? msg : ""));
+                }
+                if (nread == 0) {
+                    eof_flag = 1;
+                    break;
+                }
+                carry.append(rbuf.data(), static_cast<size_t>(nread));
+            }
+
+            size_t cut = carry.size();
+            if (!eof_flag) {
+                // Cut at the last `\n>` boundary
+                cut = 0;
+                for (size_t k = carry.size(); k >= 2; --k) {
+                    if (carry[k - 1] == '>' && carry[k - 2] == '\n') {
+                        cut = k - 1;
+                        break;
+                    }
+                }
+            }
+            if (cut > 0) {
+                const int dst = static_cast<int>(wave_idx % static_cast<uint64_t>(grid.size()));
+                payload.assign(carry.data(), cut);
+                send_counts[static_cast<size_t>(dst)] = payload.size();
+                carry.erase(0, cut);
+                ++wave_idx;
+            }
+        }
+
+        std::vector<uint8_t> recv_bytes;
+        grid.route_2d_variable_bytes(
+            send_counts, reinterpret_cast<const uint8_t*>(payload.data()), recv_bytes);
+        if (!recv_bytes.empty()) {
+            append_raw_records(std::string_view(reinterpret_cast<const char*>(recv_bytes.data()), recv_bytes.size()));
+        }
+
+        const uint64_t done = grid.allreduce_max_u64((grid.rank() == 0 && eof_flag && carry.empty()) ? 1ULL : 0ULL);
+        if (done != 0ULL) break;
+    }
+
+    if (grid.rank() == 0 && gz != nullptr) {
+        if (gzclose(gz) != Z_OK) {
+            throw std::runtime_error("Corrupt or truncated gzip trailer in: " + gz_path.string());
+        }
+    }
+    packed_data_.resize(packed_data_.size() + 16u, 0u);
+}
+
+void DistSeqStore::write_shard_binary(const std::filesystem::path& shard_file, bool write_descriptions) const {
+    if (!shard_file.parent_path().empty()) {
+        std::filesystem::create_directories(shard_file.parent_path());
+    }
+    const std::string pstr = shard_file.string();
+    FILE* fp = std::fopen(pstr.c_str(), "wb");
+    if (!fp) {
+        throw std::runtime_error("Failed to create shard file: " + pstr);
+    }
+    std::vector<char> iobuf(8ULL << 20);
+    std::setvbuf(fp, iobuf.data(), _IOFBF, iobuf.size());
+
+    const uint64_t magic = kShardBinaryMagic;
+    const uint64_t packed_sz = local_packed_bytes();
+    const uint64_t ov_cnt = overflow_lengths_.size();
+    const uint64_t has_names_flag = name_offsets_.empty() ? 0ULL : 1ULL;
+    const uint64_t has_descs_flag = (write_descriptions && !desc_offsets_.empty()) ? 1ULL : 0ULL;
+    const uint64_t name_chars_sz = has_names_flag ? name_chars_.size() : 0ULL;
+    const uint64_t desc_chars_sz = has_descs_flag ? desc_chars_.size() : 0ULL;
+
+    write_exact_fp(fp, &magic, sizeof(magic), pstr);
+    write_exact_fp(fp, &local_n_, sizeof(local_n_), pstr);
+    write_exact_fp(fp, &local_residues_, sizeof(local_residues_), pstr);
+    write_exact_fp(fp, &packed_sz, sizeof(packed_sz), pstr);
+    write_exact_fp(fp, &ov_cnt, sizeof(ov_cnt), pstr);
+    write_exact_fp(fp, &has_names_flag, sizeof(has_names_flag), pstr);
+    write_exact_fp(fp, &name_chars_sz, sizeof(name_chars_sz), pstr);
+    write_exact_fp(fp, &has_descs_flag, sizeof(has_descs_flag), pstr);
+    write_exact_fp(fp, &desc_chars_sz, sizeof(desc_chars_sz), pstr);
+
+    write_exact_fp(fp, seq_byte_offsets_.data(), (static_cast<size_t>(local_n_) + 1u) * sizeof(uint64_t), pstr);
+    write_exact_fp(fp, compact_lengths_.data(), static_cast<size_t>(local_n_) * sizeof(uint16_t), pstr);
+    for (const auto& [lid, full_len] : overflow_lengths_) {
+        write_exact_fp(fp, &lid, sizeof(uint64_t), pstr);
+        write_exact_fp(fp, &full_len, sizeof(uint32_t), pstr);
+    }
+    write_exact_fp(fp, packed_data_.data(), static_cast<size_t>(packed_sz), pstr);
+
+    if (has_names_flag) {
+        write_exact_fp(fp, name_offsets_.data(), (static_cast<size_t>(local_n_) + 1u) * sizeof(uint64_t), pstr);
+        write_exact_fp(fp, name_chars_.data(), static_cast<size_t>(name_chars_sz), pstr);
+    }
+    if (has_descs_flag) {
+        write_exact_fp(fp, desc_offsets_.data(), (static_cast<size_t>(local_n_) + 1u) * sizeof(uint64_t), pstr);
+        write_exact_fp(fp, desc_chars_.data(), static_cast<size_t>(desc_chars_sz), pstr);
+    }
+    std::fclose(fp);
+}
+
+void DistSeqStore::read_shard_binary(const std::filesystem::path& shard_file, bool read_headers) {
+    const std::string pstr = shard_file.string();
+    FILE* fp = std::fopen(pstr.c_str(), "rb");
+    if (!fp) {
+        throw std::runtime_error("Failed to open shard file: " + pstr);
+    }
+    uint64_t magic = 0, packed_sz = 0, ov_cnt = 0;
+    uint64_t has_names_flag = 0, name_chars_sz = 0, has_descs_flag = 0, desc_chars_sz = 0;
+    read_exact_fp(fp, &magic, sizeof(magic), pstr);
+    if (magic != kShardBinaryMagic) {
+        std::fclose(fp);
+        throw std::runtime_error("Invalid .dist_aastore shard magic in: " + pstr);
+    }
+    read_exact_fp(fp, &local_n_, sizeof(local_n_), pstr);
+    read_exact_fp(fp, &local_residues_, sizeof(local_residues_), pstr);
+    read_exact_fp(fp, &packed_sz, sizeof(packed_sz), pstr);
+    read_exact_fp(fp, &ov_cnt, sizeof(ov_cnt), pstr);
+    read_exact_fp(fp, &has_names_flag, sizeof(has_names_flag), pstr);
+    read_exact_fp(fp, &name_chars_sz, sizeof(name_chars_sz), pstr);
+    read_exact_fp(fp, &has_descs_flag, sizeof(has_descs_flag), pstr);
+    read_exact_fp(fp, &desc_chars_sz, sizeof(desc_chars_sz), pstr);
+
+    seq_byte_offsets_.resize(static_cast<size_t>(local_n_) + 1u);
+    compact_lengths_.resize(static_cast<size_t>(local_n_));
+    overflow_lengths_.clear();
+    read_exact_fp(fp, seq_byte_offsets_.data(), seq_byte_offsets_.size() * sizeof(uint64_t), pstr);
+    read_exact_fp(fp, compact_lengths_.data(), compact_lengths_.size() * sizeof(uint16_t), pstr);
+    for (uint64_t k = 0; k < ov_cnt; ++k) {
+        uint64_t lid = 0;
+        uint32_t fl = 0;
+        read_exact_fp(fp, &lid, sizeof(uint64_t), pstr);
+        read_exact_fp(fp, &fl, sizeof(uint32_t), pstr);
+        overflow_lengths_[lid] = fl;
+    }
+
+    packed_data_.assign(static_cast<size_t>(packed_sz) + 16u, 0u);
+    read_exact_fp(fp, packed_data_.data(), static_cast<size_t>(packed_sz), pstr);
+
+    name_offsets_.clear();
+    name_chars_.clear();
+    desc_offsets_.clear();
+    desc_chars_.clear();
+    if (read_headers && has_names_flag) {
+        name_offsets_.resize(static_cast<size_t>(local_n_) + 1u);
+        name_chars_.resize(static_cast<size_t>(name_chars_sz));
+        read_exact_fp(fp, name_offsets_.data(), name_offsets_.size() * sizeof(uint64_t), pstr);
+        read_exact_fp(fp, name_chars_.data(), name_chars_.size(), pstr);
+        if (has_descs_flag) {
+            desc_offsets_.resize(static_cast<size_t>(local_n_) + 1u);
+            desc_chars_.resize(static_cast<size_t>(desc_chars_sz));
+            read_exact_fp(fp, desc_offsets_.data(), desc_offsets_.size() * sizeof(uint64_t), pstr);
+            read_exact_fp(fp, desc_chars_.data(), desc_chars_.size(), pstr);
+        }
+    }
+    std::fclose(fp);
+    backing_shard_file_ = shard_file;
+}
+
+void DistSeqStore::ingest_from_dist_aastore(const MpiGrid& grid,
+                                            const std::filesystem::path& dist_dir,
+                                            const DistIngestOptions& opts) {
+    struct ShardMeta {
+        uint64_t count;
+        std::string rel_path;
+    };
+    std::vector<ShardMeta> metas;
+    {
+        std::ifstream ifs(dist_dir / "manifest.txt");
+        if (!ifs) {
+            throw std::runtime_error("Cannot open manifest.txt in: " + dist_dir.string());
+        }
+        std::string tag;
+        while (ifs >> tag) {
+            if (tag == "shard") {
+                int idx = 0;
+                uint64_t cnt = 0;
+                std::string rel;
+                ifs >> idx >> cnt >> rel;
+                (void)idx;
+                metas.push_back(ShardMeta{cnt, rel});
+            } else {
+                std::string rest;
+                std::getline(ifs, rest);
+            }
+        }
+    }
+    if (metas.empty()) {
+        throw std::runtime_error("Empty shard manifest in: " + dist_dir.string());
+    }
+
+    // 1:1 Direct Shard Fast Path (`grid.size() == saved_shards`)
+    if (static_cast<int>(metas.size()) == grid.size()) {
+        read_shard_binary(dist_dir / metas[static_cast<size_t>(grid.rank())].rel_path,
+                          opts.load_names || opts.keep_descriptions);
+        return;
+    }
+
+    // Arbitrary-P Re-Sharding Path (`grid.size() != saved_shards`): slice `[g0, g1)` across shard files!
+    uint64_t tot_seqs = 0;
+    for (const auto& m : metas) tot_seqs += m.count;
+    const uint64_t g0 = (static_cast<uint64_t>(grid.rank()) * tot_seqs) / static_cast<uint64_t>(grid.size());
+    const uint64_t g1 = (static_cast<uint64_t>(grid.rank() + 1) * tot_seqs) / static_cast<uint64_t>(grid.size());
+
+    seq_byte_offsets_.assign(1, 0ULL);
+    packed_data_.clear();
+    compact_lengths_.clear();
+    overflow_lengths_.clear();
+    name_offsets_.clear();
+    name_chars_.clear();
+    desc_offsets_.clear();
+    desc_chars_.clear();
+    if (opts.load_names) name_offsets_.push_back(0ULL);
+    if (opts.keep_descriptions) desc_offsets_.push_back(0ULL);
+    local_n_ = 0;
+    local_residues_ = 0;
+
+    uint64_t cur_base = 0;
+    for (const auto& m : metas) {
+        const uint64_t s_beg = cur_base;
+        const uint64_t s_end = cur_base + m.count;
+        cur_base = s_end;
+        if (s_end <= g0 || s_beg >= g1) continue;
+
+        DistSeqStore tmp;
+        tmp.read_shard_binary(dist_dir / m.rel_path, opts.load_names || opts.keep_descriptions);
+        const uint64_t take0 = (g0 > s_beg) ? (g0 - s_beg) : 0ULL;
+        const uint64_t take1 = std::min<uint64_t>(m.count, g1 - s_beg);
+        for (uint64_t i = take0; i < take1; ++i) {
+            uint32_t rlen = 0;
+            const uint8_t* ptr = nullptr;
+            size_t b = 0;
+            tmp.packed_slice(i, rlen, ptr, b);
+            const uint64_t lid = local_n_++;
+            local_residues_ += rlen;
+            if (rlen >= kLengthOverflowSentinel) {
+                compact_lengths_.push_back(kLengthOverflowSentinel);
+                overflow_lengths_[lid] = rlen;
+            } else {
+                compact_lengths_.push_back(static_cast<uint16_t>(rlen));
+            }
+            const uint64_t old_off = seq_byte_offsets_.back();
+            packed_data_.resize(static_cast<size_t>(old_off) + b);
+            if (b > 0) std::memcpy(packed_data_.data() + old_off, ptr, b);
+            seq_byte_offsets_.push_back(old_off + b);
+
+            if (opts.load_names) {
+                const std::string_view nm = tmp.local_name(i);
+                name_chars_.insert(name_chars_.end(), nm.begin(), nm.end());
+                name_offsets_.push_back(name_chars_.size());
+            }
+            if (opts.keep_descriptions) {
+                const std::string_view dv = tmp.local_description(i);
+                desc_chars_.insert(desc_chars_.end(), dv.begin(), dv.end());
+                desc_offsets_.push_back(desc_chars_.size());
+            }
+        }
+    }
+    packed_data_.resize(packed_data_.size() + 16u, 0u);
+}
+
+DistStoreStats DistSeqStore::build_dist_aastore(const MpiGrid& grid,
+                                                const std::filesystem::path& fasta_input,
+                                                const std::filesystem::path& dist_out_dir,
+                                                bool overwrite,
+                                                const DistIngestOptions& opts) {
+    const auto t0 = std::chrono::steady_clock::now();
+    if (grid.rank() == 0) {
+        if (std::filesystem::exists(dist_out_dir)) {
+            if (!overwrite) {
+                throw std::runtime_error("Output .dist_aastore already exists (pass --overwrite): " +
+                                         dist_out_dir.string());
+            }
+            std::filesystem::remove_all(dist_out_dir);
+        }
+        std::filesystem::create_directories(dist_out_dir);
+        const int num_grps = (grid.size() + 255) / 256;
+        for (int g = 0; g < num_grps; ++g) {
+            char gbuf[64];
+            std::snprintf(gbuf, sizeof(gbuf), "group_%04d", g);
+            std::filesystem::create_directories(dist_out_dir / gbuf);
+        }
+    }
+    grid.barrier();
+
+    DistIngestOptions build_opts = opts;
+    build_opts.load_names = true;
+    DistSeqStore shard;
+    DistStoreStats st = shard.open_or_ingest(grid, fasta_input, build_opts);
+
+    const std::string rel = shard_rel_path(grid.rank());
+    shard.write_shard_binary(dist_out_dir / rel, opts.keep_descriptions);
+
+    // Gather per-shard sequence counts onto Rank 0 to write `manifest.txt`
+    std::vector<uint64_t> all_counts(grid.rank() == 0 ? static_cast<size_t>(grid.size()) : 1u, 0ULL);
+    MPI_Gather(&st.local_sequences, 1, MPI_UINT64_T,
+               all_counts.data(), 1, MPI_UINT64_T, 0, grid.comm());
+
+    if (grid.rank() == 0) {
+        std::ofstream ofs(dist_out_dir / "manifest.txt");
+        ofs << "magic YCLUST_DIST_AASTORE_V1\n"
+            << "num_shards " << grid.size() << "\n"
+            << "total_sequences " << st.global_sequences << "\n"
+            << "total_residues " << st.global_residues << "\n";
+        for (int r = 0; r < grid.size(); ++r) {
+            ofs << "shard " << r << " " << all_counts[static_cast<size_t>(r)]
+                << " " << shard_rel_path(r) << "\n";
+        }
+    }
+    grid.barrier();
+    st.ingest_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return st;
+}
+
+double DistSeqStore::measure_global_renyi_h2(const MpiGrid& grid,
+                                             const SimilarityProfile& prof,
+                                             const std::vector<uint64_t>* active_local_ids) const {
+    if (prof.alphabet_size <= 1) return 3.68;
+    const uint64_t n = active_local_ids ? active_local_ids->size() : local_n_;
+    const size_t target_local =
+        static_cast<size_t>(std::min<uint64_t>(n, std::max<uint64_t>(16ULL, 4096ULL / std::max(1, grid.size()))));
+
+    uint64_t local_counts[32] = {};
+    if (target_local > 0) {
+        ScratchArena arena(1ULL << 20);
+        for (size_t k = 0; k < target_local; ++k) {
+            arena.reset();
+            const uint64_t idx = (static_cast<uint64_t>(k) * n) / static_cast<uint64_t>(target_local);
+            const uint64_t lid = active_local_ids ? (*active_local_ids)[static_cast<size_t>(idx)] : idx;
+            arena.ensure_capacity(static_cast<size_t>(length(lid)) + 256u);
+            const std::string_view sv = decode_local_into_arena(lid, arena);
+            for (char ch : sv) {
+                const uint8_t c = prof.alphabet_lut[static_cast<unsigned char>(ch)];
+                if (c < prof.alphabet_size && c < 32) {
+                    ++local_counts[c];
+                }
+            }
+        }
+    }
+
+    uint64_t global_counts[32] = {};
+    grid.allreduce_sum_u64_array(local_counts, global_counts, 32);
+
+    uint64_t total_valid = 0;
+    for (uint8_t c = 0; c < prof.alphabet_size; ++c) total_valid += global_counts[c];
+    if (total_valid == 0) return 3.68;
+
+    double sum_sq = 0.0;
+    const double inv = 1.0 / static_cast<double>(total_valid);
+    for (uint8_t c = 0; c < prof.alphabet_size; ++c) {
+        const double p = static_cast<double>(global_counts[c]) * inv;
+        sum_sq += p * p;
+    }
+    return (sum_sq > 0.0) ? -std::log2(sum_sq) : 3.68;
+}
+
+void DistSeqStore::ensure_local_headers_loaded(size_t threads, bool need_descriptions) {
+    if (!name_offsets_.empty() && (!need_descriptions || !desc_offsets_.empty() ||
+                                   (backing_aastore_path_.empty() && backing_shard_file_.empty()))) {
+        return;
+    }
+    if (!backing_shard_file_.empty()) {
+        read_shard_binary(backing_shard_file_, true);
+        return;
+    }
+    if (!backing_aastore_path_.empty()) {
+        aastore::Store store(backing_aastore_path_);
+        const bool has_nm = store.has_names();
+        const bool has_ds = need_descriptions && store.has_descriptions();
+
+        name_offsets_.assign(1, 0ULL);
+        name_chars_.clear();
+        desc_offsets_.clear();
+        desc_chars_.clear();
+        if (has_ds) desc_offsets_.push_back(0ULL);
+
+        aastore::RecordFields fields = aastore::RecordFields::None;
+        if (has_nm) fields = fields | aastore::RecordFields::Name;
+        if (has_ds) fields = fields | aastore::RecordFields::Description;
+
+        aastore::ReadOptions ro{};
+        ro.threads = std::max<size_t>(1, threads);
+        ro.input_sorted = true;
+
+        constexpr uint64_t kStep = 65536;
+        std::vector<aastore::SequenceId> ids;
+        for (uint64_t off = backing_slice_begin_; off < backing_slice_end_; off += kStep) {
+            const uint64_t end = std::min<uint64_t>(backing_slice_end_, off + kStep);
+            ids.resize(static_cast<size_t>(end - off));
+            for (size_t k = 0; k < ids.size(); ++k) ids[k] = off + k;
+
+            if (has_nm || has_ds) {
+                const aastore::RecordBatch rb = store.batch_get_records(ids, fields, ro);
+                for (size_t k = 0; k < ids.size(); ++k) {
+                    if (has_nm) {
+                        const std::string_view nv = rb.name_view(k);
+                        name_chars_.insert(name_chars_.end(), nv.begin(), nv.end());
+                    } else {
+                        const std::string s = std::to_string(ids[k]);
+                        name_chars_.insert(name_chars_.end(), s.begin(), s.end());
+                    }
+                    name_offsets_.push_back(name_chars_.size());
+
+                    if (has_ds) {
+                        const std::string_view dv = rb.description_view(k);
+                        desc_chars_.insert(desc_chars_.end(), dv.begin(), dv.end());
+                        desc_offsets_.push_back(desc_chars_.size());
+                    }
+                }
+            } else {
+                for (size_t k = 0; k < ids.size(); ++k) {
+                    const std::string s = std::to_string(ids[k]);
+                    name_chars_.insert(name_chars_.end(), s.begin(), s.end());
+                    name_offsets_.push_back(name_chars_.size());
+                }
+            }
+        }
+    }
+}
+
+void DistSeqStore::pull_names_for_gids(const MpiGrid& grid,
+                                       const GlobalSeqId* sorted_unique_gids,
+                                       size_t count,
+                                       std::vector<std::string>& out_names) const {
+    // Reuse `MpiGrid::pull_5bit_sequences` 2D relay-deduplicated transport directly on raw name bytes!
+    PulledPackedSeqBatch nb;
+    grid.pull_5bit_sequences(
+        sorted_unique_gids,
+        count,
+        [&](uint64_t lid, uint32_t& out_len, const uint8_t*& out_ptr, size_t& out_bytes) {
+            const std::string_view sv = local_name(lid);
+            out_len = static_cast<uint32_t>(sv.size());
+            out_ptr = reinterpret_cast<const uint8_t*>(sv.data());
+            out_bytes = sv.size();
+        },
+        nb);
+
+    out_names.resize(count);
+    for (size_t i = 0; i < count; ++i) {
+        out_names[i].assign(reinterpret_cast<const char*>(nb.packed_ptr(i)), nb.packed_size(i));
+    }
+}
+
+}  // namespace yclust::mpi
+
+#endif  // YCLUST_HAS_MPI

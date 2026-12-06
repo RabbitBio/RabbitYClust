@@ -92,6 +92,14 @@ set(YCLUST_CORE_SOURCES
 if(YCLUST_ENABLE_CUDA)
     list(APPEND YCLUST_CORE_SOURCES src/align/cuda_aligner.cu)
 endif()
+if(YCLUST_ENABLE_MPI)
+    list(APPEND YCLUST_CORE_SOURCES
+        src/mpi/mpi_grid.cpp
+        src/mpi/dist_store.cpp
+        src/mpi/sharded_uf.cpp
+        src/mpi/dist_pipeline.cpp
+    )
+endif()
 
 add_library(yclust_core STATIC ${YCLUST_CORE_SOURCES})
 target_include_directories(yclust_core
@@ -168,4 +176,17 @@ if(YCLUST_BUILD_TESTS)
     add_executable(test_stage3 tests/test_stage3.cpp)
     target_link_libraries(test_stage3 PRIVATE yclust_core)
     add_test(NAME Stage3EndToEndPipelineTest COMMAND test_stage3)
+
+    if(YCLUST_ENABLE_MPI)
+        add_executable(test_mpi_distributed tests/test_mpi_distributed.cpp)
+        target_link_libraries(test_mpi_distributed PRIVATE yclust_core)
+        add_test(
+            NAME Stage4MpiDistributedRank4Test
+            COMMAND ${MPIEXEC_EXECUTABLE} --oversubscribe --bind-to none -np 4 $<TARGET_FILE:test_mpi_distributed>
+        )
+        add_test(
+            NAME Stage4MpiDistributedPrimeRank3Test
+            COMMAND ${MPIEXEC_EXECUTABLE} --oversubscribe --bind-to none -np 3 $<TARGET_FILE:test_mpi_distributed>
+        )
+    endif()
 endif()

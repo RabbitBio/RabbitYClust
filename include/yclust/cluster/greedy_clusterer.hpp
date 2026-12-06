@@ -166,7 +166,20 @@ public:
                           const IdT* subtree_sorted_ids = nullptr,
                           size_t subtree_sorted_cnt = 0)
         : profile_(profile),
-          provider_(provider),
+          provider_(&provider),
+          subtree_meta_(subtree_meta),
+          subtree_sorted_ids_(subtree_sorted_ids),
+          subtree_sorted_cnt_(subtree_sorted_cnt),
+          enable_hub_tiers_(enable_hub_tiers) {}
+
+    // Provider-free constructor for distributed / in-memory predecoded basin clustering!
+    explicit LocalGreedyClustererT(const SimilarityProfile& profile,
+                                   const CentroidSubtreeMeta* subtree_meta = nullptr,
+                                   bool enable_hub_tiers = true,
+                                   const IdT* subtree_sorted_ids = nullptr,
+                                   size_t subtree_sorted_cnt = 0)
+        : profile_(profile),
+          provider_(nullptr),
           subtree_meta_(subtree_meta),
           subtree_sorted_ids_(subtree_sorted_ids),
           subtree_sorted_cnt_(subtree_sorted_cnt),
@@ -174,6 +187,14 @@ public:
 
     bool try_resolve_star_from_seed_edges(
         const IdT* member_ids,
+        size_t count,
+        const VerifiedEdgeT<IdT>* seed_edges,
+        size_t num_seed_edges,
+        std::vector<std::pair<IdT, IdT>>& out_assignments) const;
+
+    bool try_resolve_star_from_predecoded(
+        const IdT* member_ids,
+        const std::string_view* views,
         size_t count,
         const VerifiedEdgeT<IdT>* seed_edges,
         size_t num_seed_edges,
@@ -234,6 +255,27 @@ public:
         IBatchAligner* batch_aligner,
         GreedyClusterWorkspaceT<IdT>& ws,
         BasinGraphStateT<IdT>& state,
+        std::vector<std::pair<IdT, IdT>>& out_assignments) const;
+
+    GreedyClusterStats cluster_predecoded_parallel(const IdT* sorted_ids,
+                                                   const std::string_view* views,
+                                                   size_t count,
+                                                   size_t threads,
+                                                   GreedyClusterWorkspaceT<IdT>& ws,
+                                                   std::vector<std::pair<IdT, IdT>>& out_assignments,
+                                                   const VerifiedEdgeT<IdT>* seed_edges = nullptr,
+                                                   size_t num_seed_edges = 0,
+                                                   const NegativePairCache* neg_cache = nullptr) const;
+
+    GreedyClusterStats cluster_predecoded_basin_graph_set_cover(
+        const IdT* sorted_ids,
+        const std::string_view* views,
+        size_t count,
+        const VerifiedEdgeT<IdT>* seed_edges,
+        size_t num_seed_edges,
+        size_t threads,
+        const NegativePairCache* neg_cache,
+        GreedyClusterWorkspaceT<IdT>& ws,
         std::vector<std::pair<IdT, IdT>>& out_assignments) const;
 
     GreedyClusterStats cluster_basin_graph_set_cover(
@@ -328,8 +370,20 @@ private:
                                        std::vector<std::pair<IdT, IdT>>& out_assignments,
                                        ProgressBar* progress = nullptr) const;
 
+    void prepare_basin_graph_from_predecoded_state(
+        size_t count,
+        const VerifiedEdgeT<IdT>* seed_edges,
+        size_t num_seed_edges,
+        uint32_t basin_wave_idx,
+        size_t threads,
+        const NegativePairCache* neg_cache,
+        GreedyClusterWorkspaceT<IdT>& ws,
+        BasinGraphStateT<IdT>& state,
+        std::vector<AlignPairTaskT<IdT>>& out_tasks,
+        std::vector<BasinGraphPendingRef>& out_refs) const;
+
     SimilarityProfile profile_;
-    const SeqProvider& provider_;
+    const SeqProvider* provider_ = nullptr;
     const CentroidSubtreeMeta* subtree_meta_ = nullptr;
     const IdT* subtree_sorted_ids_ = nullptr;
     size_t subtree_sorted_cnt_ = 0;

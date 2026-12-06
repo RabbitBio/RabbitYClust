@@ -226,7 +226,7 @@ SimilarityProfile SimilarityProfile::from_similarity(float similarity,
 namespace {
 
 // Overlap-complexity-minimized 8-pattern complementary spaced seed tables for 12/15-class alphabets
-// across weights 5..12 (`span <= 16`, compatible with `uint16_t` masks and single-cycle BMI2 `_pext_u64`).
+// across weights 5..14 (`span <= 16`, 4-bit slots fit 16*4=64 bits in a single BMI2 `_pext_u64`).
 inline const uint16_t* spaced_seed_table_8(uint8_t w, uint8_t& out_span) noexcept {
     static constexpr uint16_t kS5[8] = {
         0b00110111u, 0b01101011u, 0b01011011u, 0b01110101u,
@@ -255,8 +255,16 @@ inline const uint16_t* spaced_seed_table_8(uint8_t w, uint8_t& out_span) noexcep
     static constexpr uint16_t kS12[8] = {
         0b1111010110110111u, 0b1110111010110111u, 0b1101110111010111u, 0b1111101001110111u,
         0b1101011110110111u, 0b1011110110101111u, 0b1110110111100111u, 0b1111001110111011u};
+    // Ultra-scale (100B..1T) 13-of-16 complementary spaced seeds (3 staggered don't-cares, 64-bit 4-bit window)
+    static constexpr uint16_t kS13[8] = {
+        0b1111011011101111u, 0b1110111101011111u, 0b1101110111101111u, 0b1111101011110111u,
+        0b1011111011011111u, 0b1110110111110111u, 0b1111011110111011u, 0b1101111011101111u};
+    // Ultra-scale (100B..1T) 14-of-16 complementary spaced seeds (2 staggered don't-cares, 64-bit 4-bit window)
+    static constexpr uint16_t kS14[8] = {
+        0b1111101111011111u, 0b1110111110111111u, 0b1101111101111111u, 0b1111011101111111u,
+        0b1011111110111111u, 0b1111110111101111u, 0b1111011111110111u, 0b1101111111011111u};
 
-    switch (std::clamp<uint8_t>(w, 5u, 12u)) {
+    switch (std::clamp<uint8_t>(w, 5u, 14u)) {
         case 5:  out_span = 7;  return kS5;
         case 6:  out_span = 9;  return kS6;
         case 7:  out_span = 11; return kS7;
@@ -264,7 +272,9 @@ inline const uint16_t* spaced_seed_table_8(uint8_t w, uint8_t& out_span) noexcep
         case 9:  out_span = 12; return kS9;
         case 10: out_span = 14; return kS10;
         case 11: out_span = 15; return kS11;
-        default: out_span = 16; return kS12;
+        case 12: out_span = 16; return kS12;
+        case 13: out_span = 16; return kS13;
+        default: out_span = 16; return kS14;
     }
 }
 
@@ -282,9 +292,10 @@ void SimilarityProfile::apply_seed_override(uint8_t weight_override, uint8_t alp
         alphabet_size = 12;
     }
 
+    const uint8_t max_w = (alphabet_size == 20) ? uint8_t{12} : uint8_t{14};
     const uint8_t w = (weight_override > 0)
-                          ? std::clamp<uint8_t>(weight_override, 5u, 12u)
-                          : seed_weight;
+                          ? std::clamp<uint8_t>(weight_override, 5u, max_w)
+                          : std::clamp<uint8_t>(seed_weight, 5u, max_w);
     seed_weight = w;
 
     if (alphabet_size == 20) {
@@ -376,14 +387,14 @@ void SimilarityProfile::configure_adaptive_schedule(uint64_t active_sequences,
 
     const double h2_eff = 0.92 * h2;
     const double t_sim = std::clamp((static_cast<double>(similarity) - 0.50) / 0.22, 0.0, 1.0);
-    const double w_cont = std::clamp((log2_n + 5.32 + 0.32 * t_sim - len_bits) / h2_eff, 6.0, 12.0);
+    const double w_cont = std::clamp((log2_n + 5.32 + 0.32 * t_sim - len_bits) / h2_eff, 6.0, 14.0);
     const uint8_t w_lo = static_cast<uint8_t>(std::floor(w_cont));
     const double frac = w_cont - static_cast<double>(w_lo);
 
-    if (w_lo >= 12u || frac < 0.24) {
-        apply_seed_override(std::min<uint8_t>(12u, w_lo), 15);
+    if (w_lo >= 14u || frac < 0.24) {
+        apply_seed_override(std::min<uint8_t>(14u, w_lo), 15);
     } else if (frac > 0.76) {
-        apply_seed_override(std::min<uint8_t>(12u, static_cast<uint8_t>(w_lo + 1u)), 15);
+        apply_seed_override(std::min<uint8_t>(14u, static_cast<uint8_t>(w_lo + 1u)), 15);
     } else {
         // Transition interval `[w_lo + 0.24, w_lo + 0.78]`: interleave 4 complementary patterns of `w* = w_lo + 1`
         // (even blocks `0,2,4,6`) and 4 complementary patterns of `w* - 1 = w_lo` (odd blocks `1,3,5,7`) so any

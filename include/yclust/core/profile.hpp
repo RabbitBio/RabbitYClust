@@ -64,7 +64,8 @@ struct SimilarityProfile {
                                              CoverageMode mode = CoverageMode::Bidirectional,
                                              ClusterMode cl_mode = ClusterMode::SetCover);
 
-    // Optional experimental override for k-mer / spaced-seed weight (5..12) and alphabet size (12, 15, 20)
+    // Optional experimental override for k-mer / spaced-seed weight (5..14 for 12/15-AA, 5..12 for 20-AA)
+    // and alphabet size (12, 15, 20)
     void apply_seed_override(uint8_t weight_override, uint8_t alphabet_override = 0);
 
     // Closed-form dataset-adaptive seed weight & coarse-to-fine multi-weight schedule configurator

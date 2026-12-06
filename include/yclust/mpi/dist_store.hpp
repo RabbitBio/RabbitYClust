@@ -1,0 +1,193 @@
+#pragma once
+
+#ifdef YCLUST_HAS_MPI
+
+#include "yclust/core/arena.hpp"
+#include "yclust/core/profile.hpp"
+#include "yclust/core/types.hpp"
+#include "yclust/mpi/mpi_grid.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace yclust::mpi {
+
+struct DistIngestOptions {
+    size_t threads = 8;
+    bool keep_descriptions = false;
+    bool load_names = true;
+    bool verbose = true;
+};
+
+struct DistStoreStats {
+    uint64_t local_sequences = 0;
+    uint64_t global_sequences = 0;
+    uint64_t local_residues = 0;
+    uint64_t global_residues = 0;
+    uint64_t local_packed_bytes = 0;
+    double ingest_seconds = 0.0;
+};
+
+// Sharded in-RAM 5-bit protein sequence store (`0.625 B/aa` + `10 B/seq` metadata = ~1.1 GB/node at 100B / 20k nodes!).
+// Eliminates random Lustre/GPFS pread IOPS completely during LSH and FinalCluster, while supporting:
+// 1. Direct parallel byte-range ingestion from uncompressed FASTA (0 temporary files on shared FS!),
+// 2. Streaming `.fa.gz` ingestion,
+// 3. Parallel slice ingestion from an existing `.aastore` database,
+// 4. Sharded `.dist_aastore` hierarchical container build & reload (<= 256 files/subdir, MDS-safe at 20,000 nodes).
+class DistSeqStore {
+public:
+    DistSeqStore() = default;
+
+    // Lossless 5-bit amino-acid codec ('A'..'Z' -> 0..25, '*' -> 26; 8 residues -> 5 bytes).
+    static constexpr size_t packed_byte_length(uint32_t residue_len) noexcept {
+        return (static_cast<size_t>(residue_len) * 5u + 7u) >> 3u;
+    }
+
+    static void pack_5bit_sequence(std::string_view ascii_seq, uint8_t* out_packed) noexcept;
+    static void unpack_5bit_sequence(const uint8_t* packed_ptr,
+                                     uint32_t residue_len,
+                                     char* out_ascii) noexcept;
+
+    static std::string_view unpack_into_arena(const uint8_t* packed_ptr,
+                                              uint32_t residue_len,
+                                              ScratchArena& arena) {
+        char* dst = arena.allocate<char>(static_cast<size_t>(residue_len) + 1u);
+        unpack_5bit_sequence(packed_ptr, residue_len, dst);
+        dst[residue_len] = '\0';
+        return std::string_view(dst, residue_len);
+    }
+
+    // Ingest local shard `[0 .. local_n)` on `grid` from FASTA, FASTA.gz, `.aastore`, or `.dist_aastore`.
+    DistStoreStats open_or_ingest(const MpiGrid& grid,
+                                  const std::filesystem::path& input_path,
+                                  const DistIngestOptions& opts = {});
+
+    // Build a sharded `.dist_aastore` directory on disk (`group_XXXX/shard_YYYYYY.bin` + `manifest.txt`).
+    static DistStoreStats build_dist_aastore(const MpiGrid& grid,
+                                             const std::filesystem::path& fasta_input,
+                                             const std::filesystem::path& dist_out_dir,
+                                             bool overwrite,
+                                             const DistIngestOptions& opts = {});
+
+    uint16_t my_shard_id() const noexcept { return shard_id_; }
+    uint64_t local_num_sequences() const noexcept { return local_n_; }
+    uint64_t global_num_sequences() const noexcept { return global_n_; }
+    uint64_t global_id_offset() const noexcept { return global_id_offset_; }
+    uint64_t local_residues() const noexcept { return local_residues_; }
+    uint64_t global_residues() const noexcept { return global_residues_; }
+    uint64_t local_packed_bytes() const noexcept {
+        return packed_data_.size() > 16 ? (packed_data_.size() - 16) : 0;
+    }
+
+    GlobalSeqId local_to_global_id(uint64_t local_id) const noexcept {
+        return make_global_id(shard_id_, local_id);
+    }
+
+    uint32_t length(uint64_t local_id) const noexcept {
+        const uint16_t v = compact_lengths_[static_cast<size_t>(local_id)];
+        return (v != kLengthOverflowSentinel) ? static_cast<uint32_t>(v) : lookup_overflow_length(local_id);
+    }
+
+    uint16_t compact_length(uint64_t local_id) const noexcept {
+        return compact_lengths_[static_cast<size_t>(local_id)];
+    }
+
+    void packed_slice(uint64_t local_id,
+                      uint32_t& out_residue_len,
+                      const uint8_t*& out_ptr,
+                      size_t& out_bytes) const noexcept {
+        out_residue_len = length(local_id);
+        const uint64_t b0 = seq_byte_offsets_[static_cast<size_t>(local_id)];
+        const uint64_t b1 = seq_byte_offsets_[static_cast<size_t>(local_id) + 1u];
+        out_ptr = packed_data_.data() + b0;
+        out_bytes = static_cast<size_t>(b1 - b0);
+    }
+
+    std::string_view decode_local_into_arena(uint64_t local_id, ScratchArena& arena) const {
+        uint32_t rlen = 0;
+        const uint8_t* ptr = nullptr;
+        size_t b = 0;
+        packed_slice(local_id, rlen, ptr, b);
+        return unpack_into_arena(ptr, rlen, arena);
+    }
+
+    // Sample global dataset Renyi collision entropy H2 = -log2(sum_c p_c^2) across all MPI ranks!
+    double measure_global_renyi_h2(const MpiGrid& grid,
+                                   const SimilarityProfile& prof,
+                                   const std::vector<uint64_t>* active_local_ids = nullptr) const;
+
+    // Ensure local sequence names (and optional descriptions) are loaded for output writing.
+    void ensure_local_headers_loaded(size_t threads, bool need_descriptions);
+
+    std::string_view local_name(uint64_t local_id) const noexcept {
+        if (name_offsets_.empty()) return {};
+        const uint64_t a = name_offsets_[static_cast<size_t>(local_id)];
+        const uint64_t b = name_offsets_[static_cast<size_t>(local_id) + 1u];
+        return std::string_view(name_chars_.data() + a, static_cast<size_t>(b - a));
+    }
+
+    std::string_view local_description(uint64_t local_id) const noexcept {
+        if (desc_offsets_.empty()) return {};
+        const uint64_t a = desc_offsets_[static_cast<size_t>(local_id)];
+        const uint64_t b = desc_offsets_[static_cast<size_t>(local_id) + 1u];
+        return std::string_view(desc_chars_.data() + a, static_cast<size_t>(b - a));
+    }
+
+    bool has_descriptions() const noexcept { return !desc_offsets_.empty(); }
+
+    // Pull sequence header names for a sorted unique list of `GlobalSeqId`s across the 2D MPI grid.
+    void pull_names_for_gids(const MpiGrid& grid,
+                             const GlobalSeqId* sorted_unique_gids,
+                             size_t count,
+                             std::vector<std::string>& out_names) const;
+
+private:
+    uint32_t lookup_overflow_length(uint64_t local_id) const noexcept;
+
+    void ingest_from_aastore_slice(const MpiGrid& grid,
+                                   const std::filesystem::path& aastore_dir,
+                                   const DistIngestOptions& opts);
+    void ingest_from_dist_aastore(const MpiGrid& grid,
+                                  const std::filesystem::path& dist_dir,
+                                  const DistIngestOptions& opts);
+    void ingest_from_fasta_parallel(const MpiGrid& grid,
+                                    const std::filesystem::path& fasta_path,
+                                    const DistIngestOptions& opts);
+    void ingest_from_gzip_fasta(const MpiGrid& grid,
+                                const std::filesystem::path& gz_path,
+                                const DistIngestOptions& opts);
+
+    void write_shard_binary(const std::filesystem::path& shard_file, bool write_descriptions) const;
+    void read_shard_binary(const std::filesystem::path& shard_file, bool read_headers);
+
+    uint16_t shard_id_ = 0;
+    uint64_t local_n_ = 0;
+    uint64_t global_n_ = 0;
+    uint64_t global_id_offset_ = 0;
+    uint64_t local_residues_ = 0;
+    uint64_t global_residues_ = 0;
+
+    std::vector<uint64_t> seq_byte_offsets_;  // local_n_ + 1
+    std::vector<uint8_t> packed_data_;        // +16 zero padding bytes for safe 64-bit word loads
+    std::vector<uint16_t> compact_lengths_;
+    std::unordered_map<uint64_t, uint32_t> overflow_lengths_;
+
+    std::vector<uint64_t> name_offsets_;
+    std::vector<char> name_chars_;
+    std::vector<uint64_t> desc_offsets_;
+    std::vector<char> desc_chars_;
+
+    std::filesystem::path backing_aastore_path_;
+    uint64_t backing_slice_begin_ = 0;
+    uint64_t backing_slice_end_ = 0;
+    std::filesystem::path backing_shard_file_;
+};
+
+}  // namespace yclust::mpi
+
+#endif  // YCLUST_HAS_MPI

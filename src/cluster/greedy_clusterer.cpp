@@ -248,8 +248,27 @@ bool LocalGreedyClustererT<IdT>::try_resolve_star_from_seed_edges(
     const VerifiedEdgeT<IdT>* seed_edges,
     size_t num_seed_edges,
     std::vector<std::pair<IdT, IdT>>& out_assignments) const {
+    return try_resolve_star_from_predecoded(
+        member_ids, nullptr, count, seed_edges, num_seed_edges, out_assignments);
+}
+
+template <typename IdT>
+bool LocalGreedyClustererT<IdT>::try_resolve_star_from_predecoded(
+    const IdT* member_ids,
+    const std::string_view* views,
+    size_t count,
+    const VerifiedEdgeT<IdT>* seed_edges,
+    size_t num_seed_edges,
+    std::vector<std::pair<IdT, IdT>>& out_assignments) const {
     if (count < 2 || seed_edges == nullptr || num_seed_edges < count - 1) return false;
     if (count > 4096) return false;  // Keep stack/map tiny; giant basins run full centrality graph
+    if (views == nullptr && provider_ == nullptr) return false;
+
+    auto len_at = [&](size_t slot) noexcept -> uint32_t {
+        return (views != nullptr)
+                   ? static_cast<uint32_t>(views[slot].size())
+                   : provider_->length(member_ids[slot]);
+    };
 
     const bool use_set_cover = (profile_.cluster_mode == ClusterMode::SetCover &&
                                 profile_.cov_mode != CoverageMode::TargetShort);
@@ -268,8 +287,8 @@ bool LocalGreedyClustererT<IdT>::try_resolve_star_from_seed_edges(
         }
         if (!connected) return false;
 
-        const uint32_t la = provider_.length(a);
-        const uint32_t lb = provider_.length(b);
+        const uint32_t la = len_at(0);
+        const uint32_t lb = len_at(1);
         const bool a_cov_b = pass_length_gate(lb, la, profile_.coverage, profile_.cov_mode);
         const bool b_cov_a = pass_length_gate(la, lb, profile_.coverage, profile_.cov_mode);
         if (!a_cov_b && !b_cov_a) return false;
@@ -325,7 +344,7 @@ bool LocalGreedyClustererT<IdT>::try_resolve_star_from_seed_edges(
     std::vector<uint32_t> lens(count);
     uint32_t longest_slot = 0;
     for (size_t i = 0; i < count; ++i) {
-        lens[i] = provider_.length(member_ids[i]);
+        lens[i] = len_at(i);
         if (i > 0) {
             if (lens[i] > lens[longest_slot] ||
                 (lens[i] == lens[longest_slot] && member_ids[i] < member_ids[longest_slot])) {
@@ -423,21 +442,21 @@ GreedyClusterStats LocalGreedyClustererT<IdT>::cluster_group(
 
     ws.sorted_ids.assign(member_ids, member_ids + count);
     std::sort(ws.sorted_ids.begin(), ws.sorted_ids.end(), [&](IdT a, IdT b) {
-        const uint32_t la = provider_.length(a);
-        const uint32_t lb = provider_.length(b);
+        const uint32_t la = provider_->length(a);
+        const uint32_t lb = provider_->length(b);
         return (la != lb) ? (la > lb) : (a < b);
     });
 
     ws.arena.reset();
     size_t total_chars = 0;
     for (size_t i = 0; i < count; ++i) {
-        total_chars += provider_.length(ws.sorted_ids[i]);
+        total_chars += provider_->length(ws.sorted_ids[i]);
     }
     ws.arena.ensure_capacity(total_chars + count * sizeof(char*) + count * sizeof(std::string_view) +
                              (8ULL * 1024 * 1024));
 
     std::string_view* views = ws.arena.template allocate<std::string_view>(count);
-    provider_.fetch_into_arena(
+    provider_->fetch_into_arena(
         ws.sorted_ids.data(), count, ws.arena, views, ws.aastore_id_scratch, /*input_sorted=*/false);
 
     st.groups_clustered = 1;
@@ -1313,18 +1332,38 @@ void LocalGreedyClustererT<IdT>::prepare_basin_graph(
     const int nthreads = static_cast<int>(std::max<size_t>(1, threads));
 
     // 1. Sort strictly by descending sequence length (tie-broken by ascending SeqId, 64-bit clean)
-    sort_ids_desc_length(provider_, member_ids, count, state.ids, nthreads, 1024);
+    sort_ids_desc_length(*provider_, member_ids, count, state.ids, nthreads, 1024);
 
     // 2. Decode basin sequences into `state.arena` and order slots by consensus k-mer centrality!
     state.arena.reset();
     size_t total_chars = 0;
-    for (size_t i = 0; i < count; ++i) total_chars += provider_.length(state.ids[i]);
+    for (size_t i = 0; i < count; ++i) total_chars += provider_->length(state.ids[i]);
     state.arena.ensure_capacity(
         total_chars + count * (sizeof(char*) + sizeof(std::string_view)) + 4096);
     state.views = state.arena.template allocate<std::string_view>(count);
-    provider_.fetch_into_arena(
+    provider_->fetch_into_arena(
         state.ids.data(), count, state.arena, state.views, ws.aastore_id_scratch,
         /*input_sorted=*/false, (nthreads > 1 && count >= 1024) ? static_cast<size_t>(nthreads) : size_t{1});
+
+    prepare_basin_graph_from_predecoded_state(
+        count, seed_edges, num_seed_edges, basin_wave_idx, threads, neg_cache, ws, state, out_tasks, out_refs);
+}
+
+template <typename IdT>
+void LocalGreedyClustererT<IdT>::prepare_basin_graph_from_predecoded_state(
+    size_t count,
+    const VerifiedEdgeT<IdT>* seed_edges,
+    size_t num_seed_edges,
+    uint32_t basin_wave_idx,
+    size_t threads,
+    const NegativePairCache* neg_cache,
+    GreedyClusterWorkspaceT<IdT>& ws,
+    BasinGraphStateT<IdT>& state,
+    std::vector<AlignPairTaskT<IdT>>& out_tasks,
+    std::vector<BasinGraphPendingRef>& out_refs) const {
+    const int nthreads = static_cast<int>(std::max<size_t>(1, threads));
+    size_t total_chars = 0;
+    for (size_t i = 0; i < count; ++i) total_chars += state.views[i].size();
 
     reorder_by_centrality(state.ids.data(), state.views, count, nthreads, ws);
 
@@ -2691,6 +2730,119 @@ GreedyClusterStats LocalGreedyClustererT<IdT>::cluster_basin_graph_set_cover(
 }
 
 template <typename IdT>
+GreedyClusterStats LocalGreedyClustererT<IdT>::cluster_predecoded_basin_graph_set_cover(
+    const IdT* sorted_ids,
+    const std::string_view* views,
+    size_t count,
+    const VerifiedEdgeT<IdT>* seed_edges,
+    size_t num_seed_edges,
+    size_t threads,
+    const NegativePairCache* neg_cache,
+    GreedyClusterWorkspaceT<IdT>& ws,
+    std::vector<std::pair<IdT, IdT>>& out_assignments) const {
+    GreedyClusterStats st{};
+    if (count == 0) return st;
+    if (count == 1) {
+        out_assignments.emplace_back(sorted_ids[0], sorted_ids[0]);
+        st.groups_clustered = 1;
+        st.sequences_clustered = 1;
+        st.output_clusters = 1;
+        return st;
+    }
+
+    if (try_resolve_star_from_predecoded(
+            sorted_ids, views, count, seed_edges, num_seed_edges, out_assignments)) {
+        st.groups_clustered = 1;
+        st.sequences_clustered = count;
+        st.output_clusters = 1;
+        return st;
+    }
+
+    if (count <= 64) {
+        size_t total_chars = 0;
+        for (size_t i = 0; i < count; ++i) total_chars += views[i].size();
+        if (total_chars <= 65536) {
+            return cluster_predecoded(
+                sorted_ids, views, count, ws, out_assignments, seed_edges, num_seed_edges, neg_cache);
+        }
+    }
+
+    BasinGraphStateT<IdT> state;
+    state.ids.assign(sorted_ids, sorted_ids + count);
+    state.arena.reset();
+    state.arena.ensure_capacity(count * sizeof(std::string_view) + 4096);
+    state.views = state.arena.template allocate<std::string_view>(count);
+    for (size_t i = 0; i < count; ++i) state.views[i] = views[i];
+
+    std::vector<AlignPairTaskT<IdT>> tasks;
+    std::vector<BasinGraphPendingRef> refs;
+    prepare_basin_graph_from_predecoded_state(
+        count, seed_edges, num_seed_edges, 0, threads, neg_cache, ws, state, tasks, refs);
+
+    if (!state.resolved_fast && !tasks.empty()) {
+        state.local_dp_calls += tasks.size();
+        const int nthreads = static_cast<int>(std::max<size_t>(1, threads));
+        std::vector<AlignPairResult> res(tasks.size());
+        align::align_banded_batch_views_simd(
+            tasks.data(), res.data(), tasks.size(),
+            [&](size_t k) noexcept {
+                return std::pair<std::string_view, std::string_view>{
+                    state.views[refs[k].u_slot], state.views[refs[k].v_slot]};
+            },
+            profile_.similarity, profile_.coverage, profile_.cov_mode, FailSpanMode::None, nthreads);
+        for (size_t k = 0; k < tasks.size(); ++k) {
+            if (res[k].passed) {
+                state.slot_edges.push_back(VerifiedEdge{
+                    refs[k].u_slot, refs[k].v_slot, pack_identity_q15(res[k].identity), 0});
+            }
+        }
+    }
+
+    return finalize_basin_graph_set_cover(threads, /*batch_aligner=*/nullptr, ws, state, out_assignments);
+}
+
+template <typename IdT>
+GreedyClusterStats LocalGreedyClustererT<IdT>::cluster_predecoded_parallel(
+    const IdT* sorted_ids,
+    const std::string_view* views,
+    size_t count,
+    size_t threads,
+    GreedyClusterWorkspaceT<IdT>& ws,
+    std::vector<std::pair<IdT, IdT>>& out_assignments,
+    const VerifiedEdgeT<IdT>* seed_edges,
+    size_t num_seed_edges,
+    const NegativePairCache* neg_cache) const {
+    if (try_resolve_star_from_predecoded(
+            sorted_ids, views, count, seed_edges, num_seed_edges, out_assignments)) {
+        GreedyClusterStats st{};
+        st.groups_clustered = 1;
+        st.sequences_clustered = count;
+        st.output_clusters = 1;
+        return st;
+    }
+    if (count < 256 || threads <= 1 || profile_.fast_mode) {
+        return cluster_predecoded(
+            sorted_ids, views, count, ws, out_assignments, seed_edges, num_seed_edges, neg_cache);
+    }
+    GreedyClusterStats st{};
+    st.groups_clustered = 1;
+    st.sequences_clustered = count;
+    const int nthreads = static_cast<int>(threads);
+    const bool is_set_cover = (profile_.cluster_mode == ClusterMode::SetCover &&
+                               profile_.cov_mode != CoverageMode::TargetShort);
+    if (is_set_cover) {
+        ws.sorted_ids.assign(sorted_ids, sorted_ids + count);
+        ws.reordered_views.assign(views, views + count);
+        reorder_by_centrality(ws.sorted_ids.data(), ws.reordered_views.data(), count, nthreads, ws);
+        cluster_predecoded_simd_tiled(
+            ws.sorted_ids.data(), ws.reordered_views.data(), count, threads, ws, st, out_assignments);
+    } else {
+        cluster_predecoded_simd_tiled(sorted_ids, views, count, threads, ws, st, out_assignments);
+    }
+    return st;
+}
+
+template <typename IdT>
 void LocalGreedyClustererT<IdT>::cluster_macro_group(
     const IdT* sorted_ids,
     const std::string_view* views,
@@ -3043,17 +3195,17 @@ GreedyClusterStats LocalGreedyClustererT<IdT>::cluster_group_parallel(
     st.sequences_clustered = count;
     const int nthreads = static_cast<int>(threads);
 
-    sort_ids_desc_length(provider_, member_ids, count, ws.sorted_ids, nthreads, 4096);
+    sort_ids_desc_length(*provider_, member_ids, count, ws.sorted_ids, nthreads, 4096);
 
     ws.arena.reset();
     size_t total_chars = 0;
     for (size_t i = 0; i < count; ++i) {
-        total_chars += provider_.length(ws.sorted_ids[i]);
+        total_chars += provider_->length(ws.sorted_ids[i]);
     }
     ws.arena.ensure_capacity(total_chars + count * sizeof(char*) + count * sizeof(std::string_view) +
                              (4ULL * 1024 * 1024));
     std::string_view* views = ws.arena.template allocate<std::string_view>(count);
-    provider_.fetch_into_arena(
+    provider_->fetch_into_arena(
         ws.sorted_ids.data(), count, ws.arena, views, ws.aastore_id_scratch, /*input_sorted=*/false, threads);
 
     const bool is_set_cover = (profile_.cluster_mode == ClusterMode::SetCover &&

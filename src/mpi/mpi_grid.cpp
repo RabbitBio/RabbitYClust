@@ -1,0 +1,810 @@
+#include "yclust/mpi/mpi_grid.hpp"
+
+#ifdef YCLUST_HAS_MPI
+
+#include <cmath>
+#include <numeric>
+
+namespace yclust::mpi {
+
+namespace {
+
+constexpr uint64_t kMaxSingleAlltoallBytes = 1ULL << 30;  // 1 GiB safe ceiling (< INT32_MAX = 2 GiB)
+constexpr size_t   kP2PChunkBytes          = 1ULL << 29;  // 512 MiB slice for multi-GiB point-to-point fallback
+
+#pragma pack(push, 1)
+struct RoutedFrameHeader {
+    uint32_t dst_rank;
+    uint64_t payload_bytes;
+};
+
+struct PackedSeqFrameHeader {
+    GlobalSeqId gid;
+    uint32_t residue_len;
+    uint32_t packed_bytes;
+};
+
+struct PullOwnerReq {
+    GlobalSeqId gid;
+    uint32_t relay_world_rank;
+    uint32_t pad;
+};
+#pragma pack(pop)
+
+static_assert(sizeof(RoutedFrameHeader) == 12, "RoutedFrameHeader must be 12 bytes");
+static_assert(sizeof(PackedSeqFrameHeader) == 16, "PackedSeqFrameHeader must be 16 bytes");
+static_assert(sizeof(PullOwnerReq) == 16, "PullOwnerReq must be 16 bytes");
+
+void sendrecv_large_bytes(MPI_Comm comm,
+                          int my_rank,
+                          int send_peer,
+                          const uint8_t* send_ptr,
+                          uint64_t send_bytes,
+                          int recv_peer,
+                          uint8_t* recv_ptr,
+                          uint64_t recv_bytes) {
+    (void)my_rank;
+    uint64_t s_off = 0;
+    uint64_t r_off = 0;
+    int tag = 3100;
+    while (s_off < send_bytes || r_off < recv_bytes) {
+        MPI_Request reqs[2];
+        int nreq = 0;
+        if (r_off < recv_bytes && recv_peer != MPI_PROC_NULL) {
+            const int chunk = static_cast<int>(std::min<uint64_t>(kP2PChunkBytes, recv_bytes - r_off));
+            MPI_Irecv(recv_ptr + r_off, chunk, MPI_BYTE, recv_peer, tag, comm, &reqs[nreq++]);
+            r_off += static_cast<uint64_t>(chunk);
+        }
+        if (s_off < send_bytes && send_peer != MPI_PROC_NULL) {
+            const int chunk = static_cast<int>(std::min<uint64_t>(kP2PChunkBytes, send_bytes - s_off));
+            MPI_Isend(send_ptr + s_off, chunk, MPI_BYTE, send_peer, tag, comm, &reqs[nreq++]);
+            s_off += static_cast<uint64_t>(chunk);
+        }
+        if (nreq > 0) {
+            MPI_Waitall(nreq, reqs, MPI_STATUSES_IGNORE);
+        }
+        ++tag;
+    }
+}
+
+}  // namespace
+
+MpiSession::MpiSession(int* argc, char*** argv) {
+    int initialized = 0;
+    MPI_Initialized(&initialized);
+    if (!initialized) {
+        MPI_Init_thread(argc, argv, MPI_THREAD_FUNNELED, &provided_);
+        owns_init_ = true;
+    } else {
+        MPI_Query_thread(&provided_);
+        owns_init_ = false;
+    }
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank_);
+    MPI_Comm_size(MPI_COMM_WORLD, &size_);
+    if (size_ > 65535) {
+        throw std::runtime_error(
+            "RabbitYClust GlobalSeqId 16-bit shard header supports up to 65,535 MPI ranks (requested " +
+            std::to_string(size_) + ")");
+    }
+}
+
+MpiSession::~MpiSession() {
+    if (owns_init_) {
+        int finalized = 0;
+        MPI_Finalized(&finalized);
+        if (!finalized) {
+            MPI_Finalize();
+        }
+    }
+}
+
+MpiGrid::MpiGrid(MPI_Comm comm, int group_size_hint) {
+    MPI_Comm_dup(comm, &base_comm_);
+    MPI_Comm_rank(base_comm_, &rank_);
+    MPI_Comm_size(base_comm_, &size_);
+
+    if (size_ <= 1) {
+        num_groups_ = 1;
+        min_lanes_ = 1;
+        rem_groups_ = 0;
+        my_grp_ = 0;
+        my_lane_ = 0;
+        my_grp_size_ = 1;
+        MPI_Comm_dup(base_comm_, &col_comm_);
+        MPI_Comm_dup(base_comm_, &row_comm_);
+        return;
+    }
+
+    if (group_size_hint > 0) {
+        const int target_g = static_cast<int>(
+            std::lround(static_cast<double>(size_) / static_cast<double>(group_size_hint)));
+        num_groups_ = std::clamp(target_g, 1, size_);
+    } else {
+        num_groups_ = std::max(1, static_cast<int>(std::floor(std::sqrt(static_cast<double>(size_)))));
+    }
+
+    min_lanes_ = size_ / num_groups_;
+    rem_groups_ = size_ % num_groups_;
+
+    const GridCoord me = rank_to_coord(rank_);
+    my_grp_ = me.grp;
+    my_lane_ = me.lane;
+    my_grp_size_ = (my_grp_ < rem_groups_) ? (min_lanes_ + 1) : min_lanes_;
+
+    MPI_Comm_split(base_comm_, my_grp_, my_lane_, &col_comm_);
+    if (my_lane_ < min_lanes_) {
+        MPI_Comm_split(base_comm_, my_lane_, my_grp_, &row_comm_);
+    } else {
+        MPI_Comm_split(base_comm_, MPI_UNDEFINED, 0, &row_comm_);
+    }
+}
+
+MpiGrid::~MpiGrid() {
+    int finalized = 0;
+    MPI_Finalized(&finalized);
+    if (!finalized) {
+        if (row_comm_ != MPI_COMM_NULL) MPI_Comm_free(&row_comm_);
+        if (col_comm_ != MPI_COMM_NULL) MPI_Comm_free(&col_comm_);
+        if (base_comm_ != MPI_COMM_NULL) MPI_Comm_free(&base_comm_);
+    }
+}
+
+void MpiGrid::barrier() const {
+    MPI_Barrier(base_comm_);
+}
+
+uint64_t MpiGrid::allreduce_sum_u64(uint64_t val) const {
+    uint64_t out = 0;
+    MPI_Allreduce(&val, &out, 1, MPI_UINT64_T, MPI_SUM, base_comm_);
+    return out;
+}
+
+uint64_t MpiGrid::allreduce_max_u64(uint64_t val) const {
+    uint64_t out = 0;
+    MPI_Allreduce(&val, &out, 1, MPI_UINT64_T, MPI_MAX, base_comm_);
+    return out;
+}
+
+double MpiGrid::allreduce_max_f64(double val) const {
+    double out = 0.0;
+    MPI_Allreduce(&val, &out, 1, MPI_DOUBLE, MPI_MAX, base_comm_);
+    return out;
+}
+
+void MpiGrid::allreduce_sum_u64_array(const uint64_t* send_vals,
+                                      uint64_t* recv_vals,
+                                      size_t count) const {
+    if (count == 0) return;
+    MPI_Allreduce(send_vals, recv_vals, static_cast<int>(count), MPI_UINT64_T, MPI_SUM, base_comm_);
+}
+
+uint64_t MpiGrid::exscan_sum_u64(uint64_t val) const {
+    if (size_ <= 1) return 0ULL;
+    uint64_t prefix = 0ULL;
+    MPI_Exscan(&val, &prefix, 1, MPI_UINT64_T, MPI_SUM, base_comm_);
+    return (rank_ == 0) ? 0ULL : prefix;
+}
+
+void MpiGrid::exchange_comm_bytes(MPI_Comm sub_comm,
+                                  const std::vector<uint64_t>& send_counts,
+                                  const uint8_t* send_buf,
+                                  std::vector<uint64_t>& out_recv_counts,
+                                  std::vector<uint8_t>& out_recv_buf) {
+    int csize = 1;
+    int crank = 0;
+    MPI_Comm_size(sub_comm, &csize);
+    MPI_Comm_rank(sub_comm, &crank);
+
+    out_recv_counts.assign(static_cast<size_t>(csize), 0ULL);
+    MPI_Alltoall(send_counts.data(), 1, MPI_UINT64_T,
+                 out_recv_counts.data(), 1, MPI_UINT64_T, sub_comm);
+
+    uint64_t total_send = 0;
+    uint64_t total_recv = 0;
+    for (int i = 0; i < csize; ++i) {
+        total_send += send_counts[static_cast<size_t>(i)];
+        total_recv += out_recv_counts[static_cast<size_t>(i)];
+    }
+    const uint64_t local_max = std::max(total_send, total_recv);
+    uint64_t global_max = 0;
+    MPI_Allreduce(&local_max, &global_max, 1, MPI_UINT64_T, MPI_MAX, sub_comm);
+
+    out_recv_buf.resize(static_cast<size_t>(total_recv));
+    if (global_max == 0) return;
+
+    if (global_max <= kMaxSingleAlltoallBytes) {
+        std::vector<int> sc(static_cast<size_t>(csize));
+        std::vector<int> sd(static_cast<size_t>(csize));
+        std::vector<int> rc(static_cast<size_t>(csize));
+        std::vector<int> rd(static_cast<size_t>(csize));
+        int s_acc = 0;
+        int r_acc = 0;
+        for (int i = 0; i < csize; ++i) {
+            sc[static_cast<size_t>(i)] = static_cast<int>(send_counts[static_cast<size_t>(i)]);
+            sd[static_cast<size_t>(i)] = s_acc;
+            s_acc += sc[static_cast<size_t>(i)];
+
+            rc[static_cast<size_t>(i)] = static_cast<int>(out_recv_counts[static_cast<size_t>(i)]);
+            rd[static_cast<size_t>(i)] = r_acc;
+            r_acc += rc[static_cast<size_t>(i)];
+        }
+        static const uint8_t kDummy = 0;
+        MPI_Alltoallv(
+            send_buf ? send_buf : &kDummy, sc.data(), sd.data(), MPI_BYTE,
+            out_recv_buf.empty() ? nullptr : out_recv_buf.data(), rc.data(), rd.data(), MPI_BYTE,
+            sub_comm);
+        return;
+    }
+
+    // Large (> 1 GiB) 64-bit safe chunked non-blocking exchange over bounded sub_comm (size <= ~160)
+    std::vector<uint64_t> s_disp(static_cast<size_t>(csize), 0);
+    std::vector<uint64_t> r_disp(static_cast<size_t>(csize), 0);
+    for (int i = 1; i < csize; ++i) {
+        s_disp[static_cast<size_t>(i)] =
+            s_disp[static_cast<size_t>(i - 1)] + send_counts[static_cast<size_t>(i - 1)];
+        r_disp[static_cast<size_t>(i)] =
+            r_disp[static_cast<size_t>(i - 1)] + out_recv_counts[static_cast<size_t>(i - 1)];
+    }
+
+    // Copy self-traffic directly without touching NIC
+    if (send_counts[static_cast<size_t>(crank)] > 0) {
+        std::memcpy(out_recv_buf.data() + r_disp[static_cast<size_t>(crank)],
+                    send_buf + s_disp[static_cast<size_t>(crank)],
+                    static_cast<size_t>(send_counts[static_cast<size_t>(crank)]));
+    }
+
+    std::vector<uint64_t> s_rem = send_counts;
+    std::vector<uint64_t> r_rem = out_recv_counts;
+    s_rem[static_cast<size_t>(crank)] = 0;
+    r_rem[static_cast<size_t>(crank)] = 0;
+
+    std::vector<MPI_Request> reqs;
+    reqs.reserve(static_cast<size_t>(csize) * 2);
+    int wave_tag = 4200;
+    while (true) {
+        reqs.clear();
+        for (int p = 0; p < csize; ++p) {
+            const size_t sp = static_cast<size_t>(p);
+            if (r_rem[sp] > 0) {
+                const int chunk = static_cast<int>(std::min<uint64_t>(kP2PChunkBytes, r_rem[sp]));
+                MPI_Request req;
+                MPI_Irecv(out_recv_buf.data() + r_disp[sp], chunk, MPI_BYTE, p, wave_tag, sub_comm, &req);
+                reqs.push_back(req);
+                r_disp[sp] += static_cast<uint64_t>(chunk);
+                r_rem[sp] -= static_cast<uint64_t>(chunk);
+            }
+            if (s_rem[sp] > 0) {
+                const int chunk = static_cast<int>(std::min<uint64_t>(kP2PChunkBytes, s_rem[sp]));
+                MPI_Request req;
+                MPI_Isend(send_buf + s_disp[sp], chunk, MPI_BYTE, p, wave_tag, sub_comm, &req);
+                reqs.push_back(req);
+                s_disp[sp] += static_cast<uint64_t>(chunk);
+                s_rem[sp] -= static_cast<uint64_t>(chunk);
+            }
+        }
+        uint64_t any_left_local = reqs.empty() ? 0ULL : 1ULL;
+        if (!reqs.empty()) {
+            MPI_Waitall(static_cast<int>(reqs.size()), reqs.data(), MPI_STATUSES_IGNORE);
+            any_left_local = 0ULL;
+            for (int p = 0; p < csize; ++p) {
+                if (s_rem[static_cast<size_t>(p)] > 0 || r_rem[static_cast<size_t>(p)] > 0) {
+                    any_left_local = 1ULL;
+                    break;
+                }
+            }
+        }
+        uint64_t any_left_global = 0ULL;
+        MPI_Allreduce(&any_left_local, &any_left_global, 1, MPI_UINT64_T, MPI_MAX, sub_comm);
+        if (any_left_global == 0ULL) break;
+        ++wave_tag;
+    }
+}
+
+void MpiGrid::route_2d_variable_bytes(const std::vector<uint64_t>& send_counts_per_rank,
+                                      const uint8_t* send_buf,
+                                      std::vector<uint8_t>& out_recv_buf) const {
+    if (static_cast<int>(send_counts_per_rank.size()) != size_) {
+        throw std::invalid_argument("route_2d_variable_bytes: send_counts_per_rank size mismatch");
+    }
+    if (size_ <= 1) {
+        const size_t n = static_cast<size_t>(send_counts_per_rank[0]);
+        out_recv_buf.resize(n);
+        if (n > 0 && send_buf != nullptr) {
+            std::memcpy(out_recv_buf.data(), send_buf, n);
+        }
+        return;
+    }
+
+    // Prefix offsets into caller's contiguous `send_buf`
+    std::vector<uint64_t> src_rank_off(static_cast<size_t>(size_ + 1), 0);
+    for (int r = 0; r < size_; ++r) {
+        src_rank_off[static_cast<size_t>(r + 1)] =
+            src_rank_off[static_cast<size_t>(r)] + send_counts_per_rank[static_cast<size_t>(r)];
+    }
+
+    // ---- Hop 1: Intra-group `col_comm_` exchange to `inter_lane` ----
+    // Each non-empty destination `dst_rank` is framed with a 12-byte `RoutedFrameHeader{dst_rank, bytes}`.
+    std::vector<uint64_t> col_send_counts(static_cast<size_t>(my_grp_size_), 0);
+    for (int r = 0; r < size_; ++r) {
+        const uint64_t b = send_counts_per_rank[static_cast<size_t>(r)];
+        if (b == 0) continue;
+        const GridCoord dc = rank_to_coord(r);
+        // Fast shortcut: if `dc.grp == my_grp_`, send directly to `dc.lane` in Hop 1 and skip Hop 2/3!
+        const int target_col_lane = (dc.grp == my_grp_) ? dc.lane : relay_lane_for_coord(dc);
+        col_send_counts[static_cast<size_t>(target_col_lane)] += sizeof(RoutedFrameHeader) + b;
+    }
+
+    std::vector<uint64_t> col_send_off(static_cast<size_t>(my_grp_size_ + 1), 0);
+    for (int l = 0; l < my_grp_size_; ++l) {
+        col_send_off[static_cast<size_t>(l + 1)] =
+            col_send_off[static_cast<size_t>(l)] + col_send_counts[static_cast<size_t>(l)];
+    }
+
+    std::vector<uint8_t> col_send_buf(static_cast<size_t>(col_send_off[static_cast<size_t>(my_grp_size_)]));
+    {
+        std::vector<uint64_t> wr = col_send_off;
+        for (int r = 0; r < size_; ++r) {
+            const uint64_t b = send_counts_per_rank[static_cast<size_t>(r)];
+            if (b == 0) continue;
+            const GridCoord dc = rank_to_coord(r);
+            const int target_col_lane = (dc.grp == my_grp_) ? dc.lane : relay_lane_for_coord(dc);
+            uint64_t& pos = wr[static_cast<size_t>(target_col_lane)];
+            const RoutedFrameHeader hdr{static_cast<uint32_t>(r), b};
+            std::memcpy(col_send_buf.data() + pos, &hdr, sizeof(hdr));
+            pos += sizeof(hdr);
+            std::memcpy(col_send_buf.data() + pos, send_buf + src_rank_off[static_cast<size_t>(r)], static_cast<size_t>(b));
+            pos += b;
+        }
+    }
+
+    std::vector<uint64_t> col_recv_counts;
+    std::vector<uint8_t> hop1_recv;
+    exchange_comm_bytes(col_comm_, col_send_counts, col_send_buf.data(), col_recv_counts, hop1_recv);
+    std::vector<uint8_t>().swap(col_send_buf);
+
+    // Separate frames already at `rank_` (intra-group direct hits) vs frames needing `row_comm_` Hop 2
+    uint64_t local_final_bytes = 0;
+    std::vector<uint64_t> row_send_counts(static_cast<size_t>(num_groups_), 0);
+    {
+        size_t cur = 0;
+        while (cur < hop1_recv.size()) {
+            RoutedFrameHeader hdr{};
+            std::memcpy(&hdr, hop1_recv.data() + cur, sizeof(hdr));
+            cur += sizeof(hdr);
+            if (static_cast<int>(hdr.dst_rank) == rank_) {
+                local_final_bytes += hdr.payload_bytes;
+            } else {
+                const GridCoord dc = rank_to_coord(static_cast<int>(hdr.dst_rank));
+                row_send_counts[static_cast<size_t>(dc.grp)] += sizeof(RoutedFrameHeader) + hdr.payload_bytes;
+            }
+            cur += static_cast<size_t>(hdr.payload_bytes);
+        }
+    }
+
+    // ---- Hop 2: Inter-group `row_comm_` exchange (active on lanes `0 .. min_lanes_ - 1`) ----
+    std::vector<uint8_t> hop2_recv;
+    if (row_comm_ != MPI_COMM_NULL) {
+        std::vector<uint64_t> row_send_off(static_cast<size_t>(num_groups_ + 1), 0);
+        for (int g = 0; g < num_groups_; ++g) {
+            row_send_off[static_cast<size_t>(g + 1)] =
+                row_send_off[static_cast<size_t>(g)] + row_send_counts[static_cast<size_t>(g)];
+        }
+        std::vector<uint8_t> row_send_buf(static_cast<size_t>(row_send_off[static_cast<size_t>(num_groups_)]));
+        {
+            std::vector<uint64_t> wr = row_send_off;
+            size_t cur = 0;
+            while (cur < hop1_recv.size()) {
+                RoutedFrameHeader hdr{};
+                std::memcpy(&hdr, hop1_recv.data() + cur, sizeof(hdr));
+                const size_t frame_len = sizeof(hdr) + static_cast<size_t>(hdr.payload_bytes);
+                if (static_cast<int>(hdr.dst_rank) != rank_) {
+                    const GridCoord dc = rank_to_coord(static_cast<int>(hdr.dst_rank));
+                    uint64_t& pos = wr[static_cast<size_t>(dc.grp)];
+                    std::memcpy(row_send_buf.data() + pos, hop1_recv.data() + cur, frame_len);
+                    pos += frame_len;
+                }
+                cur += frame_len;
+            }
+        }
+        std::vector<uint64_t> row_recv_counts;
+        exchange_comm_bytes(row_comm_, row_send_counts, row_send_buf.data(), row_recv_counts, hop2_recv);
+    }
+
+    // ---- Hop 3: Ragged tail-lane handoff (ONLY active inside groups `my_grp_ < rem_groups_`) ----
+    // Inside group `g < rem_groups_`, lane `via_lane = g % min_lanes_` holds any inter-group frames
+    // destined for tail lane `min_lanes_` (`coord_to_rank(g, min_lanes_)`).
+    std::vector<uint8_t> tail_recv_payload;
+    if (my_grp_ < rem_groups_) {
+        const int via_lane = my_grp_ % min_lanes_;
+        const int tail_lane = min_lanes_;
+        if (my_lane_ == via_lane) {
+            uint64_t tail_bytes = 0;
+            size_t cur = 0;
+            while (cur < hop2_recv.size()) {
+                RoutedFrameHeader hdr{};
+                std::memcpy(&hdr, hop2_recv.data() + cur, sizeof(hdr));
+                cur += sizeof(hdr);
+                if (static_cast<int>(hdr.dst_rank) == rank_) {
+                    local_final_bytes += hdr.payload_bytes;
+                } else {
+                    tail_bytes += hdr.payload_bytes;
+                }
+                cur += static_cast<size_t>(hdr.payload_bytes);
+            }
+            std::vector<uint8_t> tail_send_payload(static_cast<size_t>(tail_bytes));
+            uint64_t t_wr = 0;
+            cur = 0;
+            while (cur < hop2_recv.size()) {
+                RoutedFrameHeader hdr{};
+                std::memcpy(&hdr, hop2_recv.data() + cur, sizeof(hdr));
+                cur += sizeof(hdr);
+                if (static_cast<int>(hdr.dst_rank) != rank_) {
+                    std::memcpy(tail_send_payload.data() + t_wr,
+                                hop2_recv.data() + cur,
+                                static_cast<size_t>(hdr.payload_bytes));
+                    t_wr += hdr.payload_bytes;
+                }
+                cur += static_cast<size_t>(hdr.payload_bytes);
+            }
+            MPI_Send(&tail_bytes, 1, MPI_UINT64_T, tail_lane, 3099, col_comm_);
+            if (tail_bytes > 0) {
+                sendrecv_large_bytes(col_comm_, my_lane_,
+                                     tail_lane, tail_send_payload.data(), tail_bytes,
+                                     MPI_PROC_NULL, nullptr, 0);
+            }
+        } else if (my_lane_ == tail_lane) {
+            uint64_t tail_bytes = 0;
+            MPI_Recv(&tail_bytes, 1, MPI_UINT64_T, via_lane, 3099, col_comm_, MPI_STATUS_IGNORE);
+            tail_recv_payload.resize(static_cast<size_t>(tail_bytes));
+            if (tail_bytes > 0) {
+                sendrecv_large_bytes(col_comm_, my_lane_,
+                                     MPI_PROC_NULL, nullptr, 0,
+                                     via_lane, tail_recv_payload.data(), tail_bytes);
+            }
+            local_final_bytes += tail_bytes;
+        } else {
+            size_t cur = 0;
+            while (cur < hop2_recv.size()) {
+                RoutedFrameHeader hdr{};
+                std::memcpy(&hdr, hop2_recv.data() + cur, sizeof(hdr));
+                cur += sizeof(hdr);
+                if (static_cast<int>(hdr.dst_rank) == rank_) {
+                    local_final_bytes += hdr.payload_bytes;
+                }
+                cur += static_cast<size_t>(hdr.payload_bytes);
+            }
+        }
+    } else {
+        size_t cur = 0;
+        while (cur < hop2_recv.size()) {
+            RoutedFrameHeader hdr{};
+            std::memcpy(&hdr, hop2_recv.data() + cur, sizeof(hdr));
+            cur += sizeof(hdr);
+            if (static_cast<int>(hdr.dst_rank) == rank_) {
+                local_final_bytes += hdr.payload_bytes;
+            }
+            cur += static_cast<size_t>(hdr.payload_bytes);
+        }
+    }
+
+    // Assemble final received payload bytes for `rank_`
+    out_recv_buf.resize(static_cast<size_t>(local_final_bytes));
+    uint64_t out_wr = 0;
+    auto append_matching_frames = [&](const std::vector<uint8_t>& buf) {
+        size_t cur = 0;
+        while (cur < buf.size()) {
+            RoutedFrameHeader hdr{};
+            std::memcpy(&hdr, buf.data() + cur, sizeof(hdr));
+            cur += sizeof(hdr);
+            if (static_cast<int>(hdr.dst_rank) == rank_ && hdr.payload_bytes > 0) {
+                std::memcpy(out_recv_buf.data() + out_wr,
+                            buf.data() + cur,
+                            static_cast<size_t>(hdr.payload_bytes));
+                out_wr += hdr.payload_bytes;
+            }
+            cur += static_cast<size_t>(hdr.payload_bytes);
+        }
+    };
+    append_matching_frames(hop1_recv);
+    append_matching_frames(hop2_recv);
+    if (!tail_recv_payload.empty()) {
+        std::memcpy(out_recv_buf.data() + out_wr, tail_recv_payload.data(), tail_recv_payload.size());
+        out_wr += tail_recv_payload.size();
+    }
+}
+
+void MpiGrid::pull_5bit_sequences(const GlobalSeqId* sorted_unique_req_gids,
+                                  size_t req_count,
+                                  const LocalPackedLookupFn& local_lookup_fn,
+                                  PulledPackedSeqBatch& out_batch) const {
+    out_batch.gids.assign(sorted_unique_req_gids, sorted_unique_req_gids + req_count);
+    out_batch.residue_lengths.assign(req_count, 0u);
+    out_batch.byte_offsets.assign(req_count + 1, 0ULL);
+    out_batch.packed_bytes.clear();
+
+    if (size_ <= 1) {
+        uint64_t total_b = 0;
+        for (size_t i = 0; i < req_count; ++i) {
+            uint32_t rlen = 0;
+            const uint8_t* ptr = nullptr;
+            size_t b = 0;
+            local_lookup_fn(local_of(sorted_unique_req_gids[i]), rlen, ptr, b);
+            out_batch.residue_lengths[i] = rlen;
+            out_batch.byte_offsets[i] = total_b;
+            total_b += b;
+        }
+        out_batch.byte_offsets[req_count] = total_b;
+        out_batch.packed_bytes.resize(static_cast<size_t>(total_b));
+        for (size_t i = 0; i < req_count; ++i) {
+            uint32_t rlen = 0;
+            const uint8_t* ptr = nullptr;
+            size_t b = 0;
+            local_lookup_fn(local_of(sorted_unique_req_gids[i]), rlen, ptr, b);
+            if (b > 0) {
+                std::memcpy(out_batch.packed_bytes.data() + out_batch.byte_offsets[i], ptr, b);
+            }
+        }
+        return;
+    }
+
+    // ---- Stage 1: Partition remote `req_gids` to intra-group `col_comm_` relay lanes `0 .. min_lanes_-1` ----
+    std::vector<uint64_t> s1_send_counts(static_cast<size_t>(my_grp_size_), 0);
+    for (size_t i = 0; i < req_count; ++i) {
+        const GlobalSeqId gid = sorted_unique_req_gids[i];
+        if (static_cast<int>(shard_of(gid)) == rank_) continue;  // 0-byte local fast path!
+        const int rl = static_cast<int>(mix_seq_id64(gid) % static_cast<uint64_t>(min_lanes_));
+        s1_send_counts[static_cast<size_t>(rl)] += sizeof(GlobalSeqId);
+    }
+
+    std::vector<uint64_t> s1_send_off(static_cast<size_t>(my_grp_size_ + 1), 0);
+    for (int l = 0; l < my_grp_size_; ++l) {
+        s1_send_off[static_cast<size_t>(l + 1)] =
+            s1_send_off[static_cast<size_t>(l)] + s1_send_counts[static_cast<size_t>(l)];
+    }
+    std::vector<uint8_t> s1_send_buf(static_cast<size_t>(s1_send_off[static_cast<size_t>(my_grp_size_)]));
+    {
+        std::vector<uint64_t> wr = s1_send_off;
+        for (size_t i = 0; i < req_count; ++i) {
+            const GlobalSeqId gid = sorted_unique_req_gids[i];
+            if (static_cast<int>(shard_of(gid)) == rank_) continue;
+            const int rl = static_cast<int>(mix_seq_id64(gid) % static_cast<uint64_t>(min_lanes_));
+            uint64_t& pos = wr[static_cast<size_t>(rl)];
+            std::memcpy(s1_send_buf.data() + pos, &gid, sizeof(GlobalSeqId));
+            pos += sizeof(GlobalSeqId);
+        }
+    }
+
+    std::vector<uint64_t> s1_recv_counts;
+    std::vector<uint8_t> s1_recv_buf;
+    exchange_comm_bytes(col_comm_, s1_send_counts, s1_send_buf.data(), s1_recv_counts, s1_recv_buf);
+    std::vector<uint8_t>().swap(s1_send_buf);
+
+    // Relay lane deduplicates identical `GlobalSeqId`s across all `my_grp_size_` ranks in its group!
+    struct RelaySub {
+        GlobalSeqId gid;
+        uint32_t req_col_lane;
+    };
+    const size_t total_subs = s1_recv_buf.size() / sizeof(GlobalSeqId);
+    std::vector<RelaySub> subs(total_subs);
+    {
+        size_t idx = 0;
+        size_t byte_cur = 0;
+        for (int l = 0; l < my_grp_size_; ++l) {
+            const size_t cnt = static_cast<size_t>(s1_recv_counts[static_cast<size_t>(l)]) / sizeof(GlobalSeqId);
+            for (size_t k = 0; k < cnt; ++k) {
+                GlobalSeqId gid = 0;
+                std::memcpy(&gid, s1_recv_buf.data() + byte_cur, sizeof(GlobalSeqId));
+                byte_cur += sizeof(GlobalSeqId);
+                subs[idx++] = RelaySub{gid, static_cast<uint32_t>(l)};
+            }
+        }
+    }
+    std::vector<uint8_t>().swap(s1_recv_buf);
+
+    std::sort(subs.begin(), subs.end(), [](const RelaySub& a, const RelaySub& b) noexcept {
+        return (a.gid != b.gid) ? (a.gid < b.gid) : (a.req_col_lane < b.req_col_lane);
+    });
+
+    std::vector<PullOwnerReq> unique_owner_reqs;
+    std::vector<size_t> unique_sub_runs;  // CSR offsets into `subs`
+    unique_owner_reqs.reserve(subs.size());
+    unique_sub_runs.reserve(subs.size() + 1);
+    {
+        size_t i = 0;
+        while (i < subs.size()) {
+            unique_sub_runs.push_back(i);
+            const GlobalSeqId g = subs[i].gid;
+            unique_owner_reqs.push_back(PullOwnerReq{g, static_cast<uint32_t>(rank_), 0u});
+            size_t j = i + 1;
+            while (j < subs.size() && subs[j].gid == g) ++j;
+            i = j;
+        }
+        unique_sub_runs.push_back(subs.size());
+    }
+
+    // ---- Stage 2: 2D Grid Request -> Owner Lookup -> 2D Grid Packed 5-bit Response ----
+    std::vector<PullOwnerReq> incoming_owner_reqs;
+    route_2d_pods(
+        unique_owner_reqs.data(),
+        unique_owner_reqs.size(),
+        [](const PullOwnerReq& req) noexcept { return static_cast<int>(shard_of(req.gid)); },
+        incoming_owner_reqs);
+
+    // Owner ranks package 5-bit slices addressed back to `req.relay_world_rank`
+    std::sort(incoming_owner_reqs.begin(), incoming_owner_reqs.end(),
+              [](const PullOwnerReq& a, const PullOwnerReq& b) noexcept {
+                  return (a.relay_world_rank != b.relay_world_rank)
+                             ? (a.relay_world_rank < b.relay_world_rank)
+                             : (a.gid < b.gid);
+              });
+
+    std::vector<uint64_t> owner_resp_counts(static_cast<size_t>(size_), 0);
+    for (const auto& req : incoming_owner_reqs) {
+        uint32_t rlen = 0;
+        const uint8_t* ptr = nullptr;
+        size_t b = 0;
+        local_lookup_fn(local_of(req.gid), rlen, ptr, b);
+        owner_resp_counts[req.relay_world_rank] += sizeof(PackedSeqFrameHeader) + b;
+    }
+
+    uint64_t total_owner_resp_bytes = 0;
+    for (uint64_t c : owner_resp_counts) total_owner_resp_bytes += c;
+    std::vector<uint8_t> owner_resp_buf(static_cast<size_t>(total_owner_resp_bytes));
+    {
+        uint64_t pos = 0;
+        for (const auto& req : incoming_owner_reqs) {
+            uint32_t rlen = 0;
+            const uint8_t* ptr = nullptr;
+            size_t b = 0;
+            local_lookup_fn(local_of(req.gid), rlen, ptr, b);
+            const PackedSeqFrameHeader fhdr{req.gid, rlen, static_cast<uint32_t>(b)};
+            std::memcpy(owner_resp_buf.data() + pos, &fhdr, sizeof(fhdr));
+            pos += sizeof(fhdr);
+            if (b > 0) {
+                std::memcpy(owner_resp_buf.data() + pos, ptr, b);
+                pos += b;
+            }
+        }
+    }
+    std::vector<PullOwnerReq>().swap(incoming_owner_reqs);
+
+    std::vector<uint8_t> relay_resp_raw;
+    route_2d_variable_bytes(owner_resp_counts, owner_resp_buf.data(), relay_resp_raw);
+    std::vector<uint8_t>().swap(owner_resp_buf);
+
+    // Index received frames on the relay lane by `gid` so we fan them out inside `col_comm_`
+    struct FrameRef {
+        GlobalSeqId gid;
+        size_t frame_offset;
+        size_t frame_total_bytes;
+    };
+    std::vector<FrameRef> relay_frames;
+    relay_frames.reserve(unique_owner_reqs.size());
+    {
+        size_t cur = 0;
+        while (cur < relay_resp_raw.size()) {
+            PackedSeqFrameHeader fhdr{};
+            std::memcpy(&fhdr, relay_resp_raw.data() + cur, sizeof(fhdr));
+            const size_t flen = sizeof(fhdr) + fhdr.packed_bytes;
+            relay_frames.push_back(FrameRef{fhdr.gid, cur, flen});
+            cur += flen;
+        }
+    }
+    std::sort(relay_frames.begin(), relay_frames.end(),
+              [](const FrameRef& a, const FrameRef& b) noexcept { return a.gid < b.gid; });
+
+    // ---- Stage 3: Intra-group `col_comm_` Fan-Out from Relay Lane to Requesting Lanes ----
+    std::vector<uint64_t> s3_send_counts(static_cast<size_t>(my_grp_size_), 0);
+    for (size_t u = 0; u < unique_owner_reqs.size(); ++u) {
+        const GlobalSeqId g = unique_owner_reqs[u].gid;
+        const auto it = std::lower_bound(
+            relay_frames.begin(), relay_frames.end(), g,
+            [](const FrameRef& f, GlobalSeqId val) noexcept { return f.gid < val; });
+        if (it == relay_frames.end() || it->gid != g) continue;
+        for (size_t si = unique_sub_runs[u]; si < unique_sub_runs[u + 1]; ++si) {
+            s3_send_counts[subs[si].req_col_lane] += it->frame_total_bytes;
+        }
+    }
+
+    std::vector<uint64_t> s3_send_off(static_cast<size_t>(my_grp_size_ + 1), 0);
+    for (int l = 0; l < my_grp_size_; ++l) {
+        s3_send_off[static_cast<size_t>(l + 1)] =
+            s3_send_off[static_cast<size_t>(l)] + s3_send_counts[static_cast<size_t>(l)];
+    }
+    std::vector<uint8_t> s3_send_buf(static_cast<size_t>(s3_send_off[static_cast<size_t>(my_grp_size_)]));
+    {
+        std::vector<uint64_t> wr = s3_send_off;
+        for (size_t u = 0; u < unique_owner_reqs.size(); ++u) {
+            const GlobalSeqId g = unique_owner_reqs[u].gid;
+            const auto it = std::lower_bound(
+                relay_frames.begin(), relay_frames.end(), g,
+                [](const FrameRef& f, GlobalSeqId val) noexcept { return f.gid < val; });
+            if (it == relay_frames.end() || it->gid != g) continue;
+            for (size_t si = unique_sub_runs[u]; si < unique_sub_runs[u + 1]; ++si) {
+                uint64_t& pos = wr[subs[si].req_col_lane];
+                std::memcpy(s3_send_buf.data() + pos,
+                            relay_resp_raw.data() + it->frame_offset,
+                            it->frame_total_bytes);
+                pos += it->frame_total_bytes;
+            }
+        }
+    }
+    std::vector<uint8_t>().swap(relay_resp_raw);
+
+    std::vector<uint64_t> s3_recv_counts;
+    std::vector<uint8_t> s3_recv_buf;
+    exchange_comm_bytes(col_comm_, s3_send_counts, s3_send_buf.data(), s3_recv_counts, s3_recv_buf);
+    std::vector<uint8_t>().swap(s3_send_buf);
+
+    // Index remotely pulled frames by `gid` and merge with 0-byte local hits into `out_batch`!
+    struct PulledView {
+        GlobalSeqId gid;
+        uint32_t residue_len;
+        uint32_t byte_len;
+        size_t payload_offset;
+    };
+    std::vector<PulledView> pulled_views;
+    pulled_views.reserve(req_count);
+    {
+        size_t cur = 0;
+        while (cur < s3_recv_buf.size()) {
+            PackedSeqFrameHeader fhdr{};
+            std::memcpy(&fhdr, s3_recv_buf.data() + cur, sizeof(fhdr));
+            cur += sizeof(fhdr);
+            pulled_views.push_back(PulledView{fhdr.gid, fhdr.residue_len, fhdr.packed_bytes, cur});
+            cur += fhdr.packed_bytes;
+        }
+    }
+    std::sort(pulled_views.begin(), pulled_views.end(),
+              [](const PulledView& a, const PulledView& b) noexcept { return a.gid < b.gid; });
+
+    uint64_t total_out_bytes = 0;
+    size_t pv_cursor = 0;
+    for (size_t i = 0; i < req_count; ++i) {
+        const GlobalSeqId gid = sorted_unique_req_gids[i];
+        out_batch.byte_offsets[i] = total_out_bytes;
+        if (static_cast<int>(shard_of(gid)) == rank_) {
+            uint32_t rlen = 0;
+            const uint8_t* ptr = nullptr;
+            size_t b = 0;
+            local_lookup_fn(local_of(gid), rlen, ptr, b);
+            out_batch.residue_lengths[i] = rlen;
+            total_out_bytes += b;
+        } else {
+            while (pv_cursor < pulled_views.size() && pulled_views[pv_cursor].gid < gid) ++pv_cursor;
+            if (pv_cursor < pulled_views.size() && pulled_views[pv_cursor].gid == gid) {
+                out_batch.residue_lengths[i] = pulled_views[pv_cursor].residue_len;
+                total_out_bytes += pulled_views[pv_cursor].byte_len;
+            }
+        }
+    }
+    out_batch.byte_offsets[req_count] = total_out_bytes;
+    out_batch.packed_bytes.resize(static_cast<size_t>(total_out_bytes));
+
+    pv_cursor = 0;
+    for (size_t i = 0; i < req_count; ++i) {
+        const GlobalSeqId gid = sorted_unique_req_gids[i];
+        const uint64_t dst_off = out_batch.byte_offsets[i];
+        if (static_cast<int>(shard_of(gid)) == rank_) {
+            uint32_t rlen = 0;
+            const uint8_t* ptr = nullptr;
+            size_t b = 0;
+            local_lookup_fn(local_of(gid), rlen, ptr, b);
+            if (b > 0) std::memcpy(out_batch.packed_bytes.data() + dst_off, ptr, b);
+        } else {
+            while (pv_cursor < pulled_views.size() && pulled_views[pv_cursor].gid < gid) ++pv_cursor;
+            if (pv_cursor < pulled_views.size() && pulled_views[pv_cursor].gid == gid) {
+                const uint32_t b = pulled_views[pv_cursor].byte_len;
+                if (b > 0) {
+                    std::memcpy(out_batch.packed_bytes.data() + dst_off,
+                                s3_recv_buf.data() + pulled_views[pv_cursor].payload_offset,
+                                b);
+                }
+            }
+        }
+    }
+}
+
+}  // namespace yclust::mpi
+
+#endif  // YCLUST_HAS_MPI
