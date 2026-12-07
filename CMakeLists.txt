@@ -139,9 +139,30 @@ if(YCLUST_ENABLE_CUDA)
     )
 endif()
 
-# ---- Main CLI Executable ----
+# ---- Main CLI Executable & Standalone ClusteredNR Post-Processor ----
 add_executable(yclust src/main.cpp)
 target_link_libraries(yclust PRIVATE yclust_core)
+
+add_library(yclust_tools STATIC src/tools/clustered_nr_builder.cpp)
+target_include_directories(yclust_tools
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_include_directories(yclust_tools
+    SYSTEM PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/include
+)
+target_link_libraries(yclust_tools
+    PUBLIC
+        aastore::aastore
+        OpenMP::OpenMP_CXX
+        Threads::Threads
+        ZLIB::ZLIB
+        yclust_compile_options
+)
+
+add_executable(yclust_clustered_nr src/clustered_nr_main.cpp)
+target_link_libraries(yclust_clustered_nr PRIVATE yclust_tools)
 
 # ---- Exact SW Ground-Truth Auditor & Benchmarks ----
 if(YCLUST_BUILD_BENCHMARKS)
@@ -176,6 +197,10 @@ if(YCLUST_BUILD_TESTS)
     add_executable(test_stage3 tests/test_stage3.cpp)
     target_link_libraries(test_stage3 PRIVATE yclust_core)
     add_test(NAME Stage3EndToEndPipelineTest COMMAND test_stage3)
+
+    add_executable(test_clustered_nr tests/test_clustered_nr.cpp)
+    target_link_libraries(test_clustered_nr PRIVATE yclust_tools)
+    add_test(NAME ClusteredNrPostProcessorTest COMMAND test_clustered_nr)
 
     if(YCLUST_ENABLE_MPI)
         add_executable(test_mpi_distributed tests/test_mpi_distributed.cpp)

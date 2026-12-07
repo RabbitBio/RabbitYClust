@@ -77,8 +77,9 @@ ctest --test-dir build_mpi --output-on-failure -V
 
 > **Tip**: Pass `-DYCLUST_CUDA_PORTABLE=ON` to build a multi-architecture CUDA fatbinary (`SM 70..90`) or `-DYCLUST_MARCH_NATIVE=OFF` when cross-packaging portable CPU binaries.
 
-Build artifacts produced in `build/`:
+Build artifacts produced in `build/` (or `build_mpi/`):
 - `yclust`: Main CLI executable (`makedb`, `easy-cluster`, `sketch`, `cluster`, `info`)
+- `yclust_clustered_nr`: Standalone zero-MPI-dependency post-processor for building official NCBI-style `ClusteredNR` (`nr_cluster_seq`) FASTA & `Ctrl-A` expanded membership tables
 - `yclust_audit`: Exact Smith-Waterman ground-truth purity & recall auditor
 
 ---
@@ -208,6 +209,34 @@ mpirun -np 128 --map-by numa --bind-to numa \
   -i metaclust_100b.dist_aastore \
   -o metaclust_100b_s70_dir --sharded-output \
   -s 0.70 --cov 0.80 -t 36
+```
+
+### 6. Building Official NCBI-Style `ClusteredNR` (`nr_cluster_seq` + Expanded Membership TSV)
+
+To build a production `ClusteredNR` database aligned with NCBI's `nr_cluster_seq` specification (**90% identity, 90% bidirectional length coverage**, zero cluster splitting, curated RefSeq / Swiss-Prot / model-organism functional title prioritization, `Ctrl-A` multi-defline stripping & full accession expansion, and 80-column BLAST+ line wrapping):
+
+```bash
+# Step 1: Cluster full NCBI nr at 90% identity & 90% length coverage (single-node or multi-node MPI)
+mpirun -np <total_numa_ranks> --map-by numa --bind-to numa \
+  ./build_mpi/yclust easy-cluster \
+  -i nr.fasta \
+  -o nr_s90_c90_dir \
+  --sharded-output \
+  -s 0.90 --cov 0.90 --cov-mode 0 \
+  -t <physical_cores_per_numa>
+
+# Step 2: Run standalone post-processor (accepts single TSV or --sharded-output directory directly!)
+./build_mpi/yclust_clustered_nr \
+  -i nr.fasta \
+  -c nr_s90_c90_dir \
+  -o nr_cluster_seq.fasta \
+  -m nr_cluster_members.tsv \
+  --out-summary nr_cluster_summary.tsv \
+  -t 64
+
+# Step 3: Build BLAST+ or DIAMOND search database from clean nr_cluster_seq.fasta
+makeblastdb -in nr_cluster_seq.fasta -dbtype prot -parse_seqids -out nr_cluster_seq
+# or: diamond makedb --in nr_cluster_seq.fasta -d nr_cluster_seq
 ```
 
 ---

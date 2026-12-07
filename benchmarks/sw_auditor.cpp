@@ -901,7 +901,7 @@ int run_streaming_fasta_audit(const std::string& fasta_path,
                                 (nl == std::string_view::npos) ? rec.substr(1) : rec.substr(1, nl - 1);
                             if (!hdr.empty() && hdr.back() == '\r') hdr.remove_suffix(1);
                             size_t hsp = 0;
-                            while (hsp < hdr.size() && hdr[hsp] != ' ' && hdr[hsp] != '\t') ++hsp;
+                            while (hsp < hdr.size() && static_cast<unsigned char>(hdr[hsp]) > 32u) ++hsp;
                             const std::string_view sv = hdr.substr(0, hsp);
 
                             const uint64_t hfull = hash64_name(sv);

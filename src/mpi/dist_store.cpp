@@ -734,11 +734,11 @@ void DistSeqStore::ingest_from_fasta_parallel(const MpiGrid& grid,
                 if (!hdr.empty() && hdr.back() == '\r') hdr.remove_suffix(1);
 
                 size_t sp = 0;
-                while (sp < hdr.size() && hdr[sp] != ' ' && hdr[sp] != '\t') ++sp;
+                while (sp < hdr.size() && static_cast<unsigned char>(hdr[sp]) > 32u) ++sp;
                 const std::string_view name = hdr.substr(0, sp);
                 std::string_view desc{};
                 if (sp < hdr.size()) {
-                    size_t ds = sp + 1;
+                    size_t ds = (hdr[sp] == '\x01') ? sp : (sp + 1u);
                     while (ds < hdr.size() && (hdr[ds] == ' ' || hdr[ds] == '\t')) ++ds;
                     desc = hdr.substr(ds);
                 }
@@ -884,11 +884,11 @@ void DistSeqStore::ingest_from_gzip_fasta(const MpiGrid& grid,
             std::string_view hdr = (nl == std::string_view::npos) ? rec.substr(1) : rec.substr(1, nl - 1);
             if (!hdr.empty() && hdr.back() == '\r') hdr.remove_suffix(1);
             size_t hsp = 0;
-            while (hsp < hdr.size() && hdr[hsp] != ' ' && hdr[hsp] != '\t') ++hsp;
+            while (hsp < hdr.size() && static_cast<unsigned char>(hdr[hsp]) > 32u) ++hsp;
             const std::string_view name = hdr.substr(0, hsp);
             std::string_view desc{};
             if (hsp < hdr.size()) {
-                size_t ds = hsp + 1;
+                size_t ds = (hdr[hsp] == '\x01') ? hsp : (hsp + 1u);
                 while (ds < hdr.size() && (hdr[ds] == ' ' || hdr[ds] == '\t')) ++ds;
                 desc = hdr.substr(ds);
             }
@@ -1472,7 +1472,7 @@ void DistSeqStore::load_headers_from_fasta_slice(size_t threads, bool need_descr
                 pos = next_rec;
 
                 size_t sp = 0;
-                while (sp < hdr.size() && hdr[sp] != ' ' && hdr[sp] != '\t') ++sp;
+                while (sp < hdr.size() && static_cast<unsigned char>(hdr[sp]) > 32u) ++sp;
                 const std::string_view name = hdr.substr(0, sp);
                 tc.name_chars.insert(tc.name_chars.end(), name.begin(), name.end());
                 tc.rel_name_offs.push_back(tc.name_chars.size());
@@ -1480,7 +1480,7 @@ void DistSeqStore::load_headers_from_fasta_slice(size_t threads, bool need_descr
                 if (need_descriptions) {
                     std::string_view desc{};
                     if (sp < hdr.size()) {
-                        size_t ds = sp + 1;
+                        size_t ds = (hdr[sp] == '\x01') ? sp : (sp + 1u);
                         while (ds < hdr.size() && (hdr[ds] == ' ' || hdr[ds] == '\t')) ++ds;
                         desc = hdr.substr(ds);
                     }
