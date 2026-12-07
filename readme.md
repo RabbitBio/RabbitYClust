@@ -16,14 +16,15 @@ Unlike heuristic-only prefilter pipelines that sacrifice cluster purity or split
   - `--cluster-mode 0` (**Dynamic Graph Set-Cover**, default): Maximizes homologous family consolidation while strictly enforcing pairwise alignment thresholds between every member and its representative.
   - `--cluster-mode 2` (**Longest-First Greedy**): Classic CD-HIT length-ordered greedy representative selection.
   - `--cluster-mode 1` (**Connected Component**): Ultra-fast single-linkage homology basin extraction without intra-basin pairwise partitioning.
+- **Strict Bit-Exact Determinism**: Guarantees byte-for-byte (`SHA-256`) identical `.tsv` and `--rep-fasta` outputs across arbitrary OpenMP thread counts (`-t 1..128+`) in pure OpenMP mode, as well as across MPI rank counts (`P`), SMP node topologies, and `--sharded-output` manifest concatenation in distributed MPI mode.
 - **True `10B–30B` Ultra-Scale Architecture**:
   - **Runtime Dual-Width IDs**: Zero-overhead `32-bit` (`uint32_t`) execution below `4.29B` sequences, automatically promoting to `64-bit` (`uint64_t`) above `4,294,967,294` sequences (or via `--force-64bit`).
   - **`0 B/seq` Paged Radix-Spill Sketching**: Automatically activates 8-lane MSB radix-partitioned disk spill (`--stream-sketch-rows`) when in-memory row buffers would exceed `--memory-limit`, keeping sketch RAM flat regardless of sequence count.
   - **Bounded Memory Lifecycle**: `--memory-limit` strictly bounds sequence preload, MSB radix sort partitions, LSH verified-edge inheritance, compact basin maps, and wave-streamed TSV output.
-- **20,000-Node Supercomputer MPI Distributed Engine (`-DYCLUST_ENABLE_MPI=ON`)**:
-  - **2D Topology-Aware Grid Collectives (`MpiGrid`)**: Replaces flat `MPI_Alltoallv(MPI_COMM_WORLD)` ($O(P^2)$ queue pairs) with bounded $\approx \sqrt{P} \times \sqrt{P}$ `col_comm` + `row_comm` sub-communicators (supporting arbitrary/prime rank counts $P$ and automatic `> 1 GiB` chunking against 32-bit MPI count overflow).
-  - **Block-Epoch Member-Stationary LSH & 2D Relay Pivot Pull**: Batches LSH rounds into `<= 4` coarse supersteps, prunes singletons and geometric overhangs on `32 B` metadata with zero sequence movement, and keeps member sequences 100% stationary in local 5-bit RAM (`~1.1 GB/node` at `100B / 20,000` nodes) while pulling deduplicated 5-bit pivots via intra-group relays.
-  - **Two-Regime Distributed `FinalCluster` + Collective `MPI-IO` + Checkpointing**: Combines `MPI_Bcast` Hub-Canopy parallel stripping for mega-basins (`--mpi-mega-basin`) with LPT bin-packed Sparse-Graph Dynamic Set-Cover for normal basins, collective `MPI_File_write_at_all` single-file or `--sharded-output` export, and per-cascade `--checkpoint-dir` / `--resume` fault tolerance.
+- **Zero-MPI-IO SMP & Supercomputer MPI Distributed Engine (`-DYCLUST_ENABLE_MPI=ON`)**:
+  - **Adaptive SMP Topology + 2D Grid Collectives (`MpiGrid`)**: Automatically detects physical node shared-memory domains (`MPI_COMM_TYPE_SHARED`), uses zero-framing 1-hop direct RDMA `MPI_Alltoallv` across `<= 100+` multi-NUMA compute nodes (`P <= 512` ranks), and switches seamlessly to bounded $\approx \sqrt{P} \times \sqrt{P}$ `col_comm` + `row_comm` 2D relays above `512` ranks (supporting arbitrary/prime rank counts $P$ and automatic `> 1 GiB` 64-bit chunking).
+  - **Zero-Extra-RAM `MPI_Win_allocate_shared` Store + Cross-Epoch `RemotePivotCache` + Lazy Headers**: Publishes NUMA-first-touched 5-bit sequence shards in-place into intra-node MPI-3 shared memory (`0` MPI messages and `0` intermediate copies across same-node NUMA ranks), caches up to `~2.1M` (`512 MiB`) hot remote Hub Pivots across LSH epochs, cascade passes, and `BoundaryCheck` so power-law hubs traverse inter-node links once, and defers FASTA/`.aastore`/`.dist_aastore` headers on demand until output writing (`0 B/seq` header RAM during LSH & `FinalCluster`).
+  - **Zero-MPI-IO `GridPosixWaveWriter` + `P`-Way Distributed Canopy + Checkpointing**: Completely eliminates `MPI_File_*` (`MPI-IO`) runtime dependency (zero Lustre/GPFS extent-lock thrashing, zero MDS `MPI_File_set_size` stalls, zero ROMIO collective-buffering deadlocks); provides RTS/CTS flow-controlled single-file POSIX wave streaming (`< 128 MiB` scratch) or node/group-leader aggregated `--sharded-output` (`1` sequential POSIX writer per physical node or 2D grid group + ordered `manifest.txt`), `P`-way distributed Canopy Hub deduplication (`--mpi-mega-basin 32768`), and per-cascade `--checkpoint-dir` / `--resume` fault tolerance.
 
 ---
 
@@ -159,33 +160,54 @@ When clustering billions of sequences on bounded-RAM nodes, point `--tmp-dir` to
   -t 128
 ```
 
-### 5. Distributed Multi-Node & Supercomputer MPI Clustering (`1B–100B+`)
+### 5. Distributed Multi-Node & Supercomputer MPI Clustering (`1 – 20,000+` Nodes)
 
-When built with `-DYCLUST_ENABLE_MPI=ON`, `yclust` runs as an `MPI + OpenMP` hybrid engine supporting up to **`4,194,303` MPI ranks** (`22-bit` shard header × `42-bit` `4.40T` local sequences/rank). For multi-socket / multi-NUMA supercomputer nodes, spawn **1 MPI rank per NUMA domain** and set `-t` to the core count of each NUMA domain (note: `-t` defaults to `1` when omitted to prevent silent thread oversubscription):
+When built with `-DYCLUST_ENABLE_MPI=ON`, `yclust` runs as a **Zero-MPI-IO `MPI + OpenMP` hybrid engine** supporting up to **`4,194,303` MPI ranks** (`22-bit` shard header × `42-bit` `4.40T` local sequences/rank).
+
+- **4 Supported Input Formats (`-i` auto-detected)**:
+  1. **Uncompressed FASTA** (`.fa` / `.fasta` / `.faa`): Rank-0 `stat` broadcast + direct byte-range record-aligned parallel `pread` & 5-bit packing (0 temporary files on shared FS).
+  2. **Gzip FASTA** (`.fa.gz` / `.fasta.gz`): Streaming decompression and multi-rank wave distribution.
+  3. **Single-Node `.aastore` Directory**: Parallel contiguous `[r*N/P, (r+1)*N/P)` sequential slice loading with lazy header reload.
+  4. **MPI Sharded `.dist_aastore` Directory**: Fastest reload for multi-threshold runs (`1:1` direct binary shard load when `P` matches, or automatic cross-shard re-sharding for arbitrary `P' != P`, skipping headers via `fseeko` until output).
+- **Recommended Topology**: Spawn **1 MPI rank per physical NUMA socket** and set `-t` to the physical core count of that NUMA socket (note: `-t` defaults to `1` when omitted to prevent silent thread oversubscription). Pass `--sharded-output` on multi-node clusters so each physical compute node (for `P <= 512`) or 2D grid group (`P > 512`) writes one clean sequential POSIX shard file with `0` cross-node output traffic:
 
 ```bash
-# Slurm (srun): e.g. 4 NUMA domains/node x 32 OpenMP threads/NUMA across N nodes (0 temp files on Lustre/GPFS!)
+# OpenMPI (mpirun, <= 100 nodes): 1 MPI rank per NUMA socket + node-aggregated POSIX sharded output
+mpirun -np <total_numa_ranks> --map-by numa --bind-to numa \
+  ./build_mpi/yclust easy-cluster \
+  -i nr.fasta \
+  -o nr_s90_tsv_dir \
+  --rep-fasta nr_s90_reps_dir \
+  --sharded-output \
+  -s 0.90 --cov 0.80 \
+  -t <physical_cores_per_numa>
+
+# Concatenate sharded parts in manifest order if a single file is needed (100% byte-identical to single-file output!)
+awk '$1 == "part" { print "nr_s90_tsv_dir/" $5 }' nr_s90_tsv_dir/manifest.txt | xargs cat > nr_s90.tsv
+
+# Slurm (srun): e.g. 4 NUMA domains/node x 32 physical cores/NUMA across N nodes + pass checkpointing
 srun --nodes=N --ntasks-per-node=4 --cpus-per-task=32 --cpu-bind=ldoms \
   ./build_mpi/yclust easy-cluster \
   -i metaclust_100b.fasta \
-  -o metaclust_100b_s50.tsv \
-  --rep-fasta metaclust_100b_reps.fasta \
+  -o metaclust_100b_s50_dir \
+  --rep-fasta metaclust_100b_reps_dir \
+  --sharded-output \
   -s 0.50 --cov 0.80 \
   --checkpoint-dir /lustre/scratch/yclust_ckpt \
   -t 32
 
-# OpenMPI (mpirun): 1 MPI rank per NUMA domain, bound to NUMA cores
-mpirun --map-by ppr:1:numa --bind-to numa ./build_mpi/yclust easy-cluster \
-  -i metaclust_100b.fasta \
-  -o metaclust_100b_s50.tsv \
-  -s 0.50 --cov 0.80 \
-  -t 32
-
-# Optional: Prebuild an MDS-safe hierarchical sharded 5-bit database (.dist_aastore) once
-mpirun --bind-to none -np 64 ./build_mpi/yclust makedb \
+# Optional: Prebuild a reusable sharded 5-bit database (.dist_aastore) once (supports arbitrary-P reload!)
+mpirun -np 64 --map-by numa --bind-to numa \
+  ./build_mpi/yclust makedb \
   -i metaclust_100b.fasta \
   -o metaclust_100b.dist_aastore \
-  -t 64 --overwrite
+  -t 36 --overwrite
+
+mpirun -np 128 --map-by numa --bind-to numa \
+  ./build_mpi/yclust easy-cluster \
+  -i metaclust_100b.dist_aastore \
+  -o metaclust_100b_s70_dir --sharded-output \
+  -s 0.70 --cov 0.80 -t 36
 ```
 
 ---
@@ -196,19 +218,19 @@ mpirun --bind-to none -np 64 ./build_mpi/yclust makedb \
 
 | Subcommand | Description |
 | :--- | :--- |
-| `easy-cluster` | End-to-end pipeline from `.fasta` / `.fa.gz` or `.aastore` directory to cluster TSV and/or representative FASTA (recommended). |
-| `makedb` | Convert a `.fasta` or `.fa.gz` file into a compact 5-bit `.aastore` database directory. |
-| `sketch` | Precompute columnar KHF MinHash sketches with anchor positions to a `.sketch` file. |
-| `cluster` | Run streaming LSH + alignment-verified clustering from an existing `.aastore` + `.sketch` pair. |
+| `easy-cluster` | End-to-end pipeline from `.fasta` / `.fa.gz` / `.aastore` / `.dist_aastore` to cluster TSV and/or representative FASTA (recommended). |
+| `makedb` | Convert a `.fasta` or `.fa.gz` file into a compact 5-bit `.aastore` (single-node) or `.dist_aastore` (MPI `--sharded-db` / multi-rank) directory. |
+| `sketch` | Precompute columnar KHF MinHash sketches with anchor positions to a `.sketch` file (single-node workflow). |
+| `cluster` | Run streaming LSH + alignment-verified clustering from an existing `.aastore` + `.sketch` pair (single-node workflow). |
 | `info` | Inspect compiled SIMD/BMI2 capabilities, adaptive profile parameters, and `.aastore` metadata. |
 
 ### `yclust easy-cluster` Options
 
 | Option | Default | Description |
 | :--- | :--- | :--- |
-| `-i, --input PATH` | *Required* | Input `.fasta` / `.fa.gz` file **or** prebuilt `.aastore` directory. |
-| `-o, --output PATH` | Optional* | Output cluster assignment TSV path (*at least one of `-o` or `--rep-fasta` is required). |
-| `--rep-fasta PATH` | Optional* | Output FASTA path for non-redundant cluster representative sequences. |
+| `-i, --input PATH` | *Required* | Input `.fasta` / `.fa.gz` file **or** prebuilt `.aastore` / `.dist_aastore` directory. |
+| `-o, --output PATH` | Optional* | Output cluster TSV file path (or output directory path when `--sharded-output` is set; *at least one of `-o` or `--rep-fasta` is required). |
+| `--rep-fasta PATH` | Optional* | Output representative FASTA file path (or output directory path when `--sharded-output` is set; wave-streamed with bounded RAM). |
 | `--keep-descriptions` | `false` | Preserve FASTA header descriptions when building from FASTA/FASTA.gz for `--rep-fasta`. |
 | `-s, --similarity FLOAT` | `0.90` | Minimum sequence identity threshold in `[0.50, 1.00]`. |
 | `--cov FLOAT` | `0.80` | Minimum alignment span coverage in `[0.10, 1.00]`. |
@@ -229,12 +251,14 @@ mpirun --bind-to none -np 64 ./build_mpi/yclust makedb \
 | `-b, --blacklist PATH` | None | Optional high-frequency seed blacklist file. |
 | `--stream-sketch-rows` | `false` | Force `0 B/seq` 8-lane paged radix-spill sketching regardless of sequence count. |
 | `--force-64bit` | `false` | Force `64-bit` (`SeqId64`) engine even when `N < 4.29B` (for ultra-scale parity testing). |
-| `--mpi-group-size INT` | `0` (auto) | Intra-group size hint for 2D MPI grid collectives (`0` = automatic $\lfloor\sqrt{P}\rfloor$). |
-| `--mpi-mega-basin INT` | `250000` | Basin size threshold above which MPI switches to parallel `MPI_Bcast` Hub-Canopy stripping. |
-| `--mpi-round-sync` | `false` | Synchronize Union-Find after every individual LSH round instead of progressive `[1, 1, 2, 4, 8, 8, ...]` supersteps. |
-| `--sharded-output` | `false` | Write hierarchical sharded `group_XXXX/part_YYYYYY` outputs instead of single collective `MPI-IO` file. |
+| `--mpi-group-size INT` | `0` (auto) | Intra-group size hint for MPI 2D grid collectives (`0` = automatic 1-hop direct RDMA for `P <= 512`, $\lfloor\sqrt{P}\rfloor$ 2D grid for `P > 512`). |
+| `--mpi-shm-size INT` | `0` (auto) | Max intra-node shared-memory (`MPI_Win_allocate_shared`) group size (`0` = automatic hardware SMP node via `MPI_COMM_TYPE_SHARED`). |
+| `--mpi-mega-basin INT` | `32768` | Basin size threshold above which MPI activates `P`-way distributed Hub-Canopy stripping. |
+| `--mpi-round-sync` | `false` | Synchronize Union-Find after every individual LSH round instead of adaptive progressive supersteps. |
+| `--sharded-output` | `false` | Write node-leader (`P <= 512`) or 2D-group-leader (`P > 512`) aggregated POSIX shard files + `manifest.txt` instead of streaming a single file via Rank 0 (zero `MPI-IO`). |
 | `--checkpoint-dir PATH` | None | Save cascade pass checkpoints (with intra-group buddy-rank mirror) after each pass. |
 | `--resume` | `false` | Resume distributed cascade from the latest valid pass in `--checkpoint-dir`. |
+| `--force-mpi` | `false` | Force MPI distributed execution engine even when `world_size == 1`. |
 | `--no-progress` | `false` | Disable interactive terminal progress bars. |
 
 ---
@@ -253,6 +277,8 @@ RabbitYClust writes one tab-separated line per input sequence:
   WP_000111222.1	WP_000111222.1
   WP_000111222.1	WP_012345678.1
   ```
+- **With `--sharded-output` (MPI directory output for `-o` and `--rep-fasta`)**:
+  Creates `<output_dir>/manifest.txt` and `<output_dir>/group_XXXX/part_YYYYYY.{tsv,fa}` (one file per physical compute node or 2D grid group leader). Concatenating the `part` entries listed in `manifest.txt` in order reproduces the exact single-file `.tsv` or `.fa` byte-for-byte.
 
 ---
 
