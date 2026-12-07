@@ -1495,6 +1495,134 @@ void test_dedup_short_fragment_containment_gz_and_rep_fasta() {
     std::cout << "[Stage3] .fa.gz streaming, --cov-mode 1 fragment containment, --rep-fasta, and s=1.00 tests passed!\n";
 }
 
+// Verify strict OpenMP thread-count bit-exactness (`threads = 1 == 4 == 11`) on both `rep_of`,
+// TSV output, and representative FASTA output across similarity thresholds (`0.90, 0.70, 0.50`),
+// cluster modes (`0, 1, 2`), coverage modes (`0, 1`), `--fast`, and `--stream-sketch-rows`!
+void test_openmp_thread_count_bit_exactness() {
+    namespace fs = std::filesystem;
+    const fs::path fa = fs::temp_directory_path() / "yclust_stage3_omp_det.fa";
+    const fs::path db = fs::temp_directory_path() / "yclust_stage3_omp_det.aastore";
+    fs::remove(fa);
+    fs::remove_all(db);
+
+    std::mt19937_64 rng(20261207ULL);
+    std::vector<std::string> seqs;
+    // Build a dense multi-scale homology graph (~1,800 sequences) with overlapping subfamilies,
+    // equal-length ties, indels, and short fragments so LSH buckets, neg_cache, Set-Cover,
+    // SlideConsolidate, MegaHubRehome, and ShortFragAbsorb are all heavily exercised!
+    for (int fam = 0; fam < 30; ++fam) {
+        const size_t base_len = 240 + static_cast<size_t>(fam % 6) * 25;
+        const std::string anc = random_protein(base_len, rng);
+        const std::string sub_a = evolve_homolog(anc, 0.18, rng);
+        std::string sub_b = evolve_homolog(anc, 0.24, rng);
+        if (sub_b.size() > 60) {
+            sub_b.erase(35, 4);  // 4-aa deletion forcing gapped SW DP & multi-seed diag_hint bins!
+        }
+        for (int c = 0; c < 22; ++c) {
+            seqs.push_back(evolve_homolog(sub_a, 0.04 + 0.01 * (c % 5), rng));
+        }
+        for (int c = 0; c < 22; ++c) {
+            seqs.push_back(evolve_homolog(sub_b, 0.05 + 0.01 * (c % 5), rng));
+        }
+        // Add truncated 110-aa domain fragments for `--cov-mode 1` ShortFragAbsorb coverage
+        for (int f = 0; f < 8; ++f) {
+            seqs.push_back(evolve_homolog(sub_a.substr(20 + static_cast<size_t>(f) * 5, 110), 0.06, rng));
+        }
+    }
+    for (int s = 0; s < 120; ++s) {
+        seqs.push_back(random_protein(180 + static_cast<size_t>(s % 7) * 15, rng));
+    }
+
+    {
+        std::ofstream ofs(fa);
+        for (size_t i = 0; i < seqs.size(); ++i) {
+            ofs << ">omp_det_" << i << " desc_" << (i % 17) << "\n" << seqs[i] << "\n";
+        }
+    }
+
+    aastore::BuildOptions bopts{};
+    bopts.threads = 2;
+    bopts.overwrite = true;
+    bopts.write_descriptions = true;
+    yclust::build_aastore_from_fasta(fa, db, bopts);
+
+    yclust::SeqProvider provider(db, yclust::SeqProviderOptions{64 * 1024 * 1024, 4, true});
+
+    struct CaseCfg {
+        float sim;
+        yclust::CoverageMode cov_mode;
+        yclust::ClusterMode cluster_mode;
+        bool fast_mode;
+        bool row_spill;
+    };
+    const std::vector<CaseCfg> cases = {
+        {0.90f, yclust::CoverageMode::Bidirectional, yclust::ClusterMode::SetCover, false, false},
+        {0.70f, yclust::CoverageMode::Bidirectional, yclust::ClusterMode::SetCover, false, false},
+        {0.50f, yclust::CoverageMode::Bidirectional, yclust::ClusterMode::SetCover, false, false},
+        {0.50f, yclust::CoverageMode::Bidirectional, yclust::ClusterMode::LongestFirst, false, false},
+        {0.50f, yclust::CoverageMode::Bidirectional, yclust::ClusterMode::ConnectedComponent, false, false},
+        {0.70f, yclust::CoverageMode::TargetShort,   yclust::ClusterMode::SetCover, false, false},
+        {0.90f, yclust::CoverageMode::Bidirectional, yclust::ClusterMode::SetCover, true,  true},
+    };
+
+    auto read_all_bytes = [](const fs::path& p) -> std::string {
+        std::ifstream ifs(p, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    };
+
+    for (size_t ci = 0; ci < cases.size(); ++ci) {
+        const auto& cfg = cases[ci];
+        std::vector<yclust::LocalSeqId> ref_rep;
+        std::string ref_tsv;
+        std::string ref_fasta;
+
+        for (size_t th : {size_t{1}, size_t{4}, size_t{11}}) {
+            yclust::PipelineOptions opts{};
+            opts.similarity = cfg.sim;
+            opts.coverage = 0.80f;
+            opts.cov_mode = cfg.cov_mode;
+            opts.cluster_mode = cfg.cluster_mode;
+            opts.fast_mode = cfg.fast_mode;
+            opts.stream_sketch_rows = cfg.row_spill;
+            opts.spill_dir = fs::temp_directory_path();
+            opts.threads = th;
+            opts.use_gpu = false;
+            opts.verbose = false;
+
+            std::vector<yclust::LocalSeqId> rep;
+            const auto st = yclust::ClusteringPipeline::run_end_to_end(provider, opts, rep);
+            YCLUST_REQUIRE(rep.size() == seqs.size());
+            YCLUST_REQUIRE(st.total_clusters >= 20 && st.total_clusters < seqs.size());
+
+            const fs::path tsv_p = fs::temp_directory_path() / ("yclust_omp_det_" + std::to_string(ci) + "_t" + std::to_string(th) + ".tsv");
+            const fs::path fa_p  = fs::temp_directory_path() / ("yclust_omp_det_" + std::to_string(ci) + "_t" + std::to_string(th) + ".fa");
+            yclust::ClusteringPipeline::write_cluster_tsv(
+                provider, rep, tsv_p, yclust::OutputFormat::YClustMemberRep, th, false);
+            yclust::ClusteringPipeline::write_rep_fasta(
+                provider, rep, fa_p, th, false);
+
+            const std::string cur_tsv = read_all_bytes(tsv_p);
+            const std::string cur_fa  = read_all_bytes(fa_p);
+            fs::remove(tsv_p);
+            fs::remove(fa_p);
+
+            if (th == 1) {
+                ref_rep = rep;
+                ref_tsv = cur_tsv;
+                ref_fasta = cur_fa;
+            } else {
+                YCLUST_REQUIRE(rep == ref_rep);
+                YCLUST_REQUIRE(cur_tsv == ref_tsv);
+                YCLUST_REQUIRE(cur_fa == ref_fasta);
+            }
+        }
+    }
+
+    fs::remove(fa);
+    fs::remove_all(db);
+    std::cout << "[Stage3] OpenMP thread-count bit-exactness (t=1 == t=4 == t=11 across modes/thresholds) passed!\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1508,6 +1636,7 @@ int main() {
     test_ultra_scale_64bit_and_row_spill_sketch_parity();
     test_auditor_cpu_zero_missed_adversarial_pairs();
     test_dedup_short_fragment_containment_gz_and_rep_fasta();
-    std::cout << "[PASS] All Stage 3 single-seq, end-to-end 0.90/0.50 cascade, hub-flood, set-cover, mode-1 CC, --fast, ultra-scale 64-bit/RowSpill, auditor-CPU, dedup/.fa.gz/--rep-fasta, and X/low-complexity tests passed!\n";
+    test_openmp_thread_count_bit_exactness();
+    std::cout << "[PASS] All Stage 3 single-seq, end-to-end 0.90/0.50 cascade, hub-flood, set-cover, mode-1 CC, --fast, ultra-scale 64-bit/RowSpill, auditor-CPU, dedup/.fa.gz/--rep-fasta, OpenMP bit-exactness, and X/low-complexity tests passed!\n";
     return 0;
 }

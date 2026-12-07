@@ -583,7 +583,16 @@ EdgeValidationStats AnchorEdgeValidatorT<IdT>::collect_gpu_tasks(
                 }
                 if (diag_eval.decision == align::DiagDecision::Reject) {
                     ++st.pairs_diag_rejected;
-                    if (neg_cache_ != nullptr) neg_cache_->insert(seq_i, seq_j, diag);
+                    if (neg_cache_ != nullptr) {
+                        if (ws.defer_neg_cache_writes) {
+                            const uint64_t ord = (static_cast<uint64_t>(ws.cur_bucket_ord) << 32) |
+                                                 static_cast<uint64_t>(ws.cur_local_neg_seq++);
+                            ws.deferred_neg_updates.push_back(
+                                DeferredNegCacheUpdateT<IdT>{ord, seq_i, seq_j, diag, 0});
+                        } else {
+                            neg_cache_->insert(seq_i, seq_j, diag);
+                        }
+                    }
                     ++probes_emitted;
                     continue;
                 }
@@ -606,14 +615,30 @@ EdgeValidationStats AnchorEdgeValidatorT<IdT>::collect_gpu_tasks(
                     ws.settled[j] = 1;
                 } else {
                     ++st.pairs_diag_rejected;
-                    if (exact_pos && neg_cache_ != nullptr) neg_cache_->insert(seq_i, seq_j, diag);
+                    if (exact_pos && neg_cache_ != nullptr) {
+                        if (ws.defer_neg_cache_writes) {
+                            const uint64_t ord = (static_cast<uint64_t>(ws.cur_bucket_ord) << 32) |
+                                                 static_cast<uint64_t>(ws.cur_local_neg_seq++);
+                            ws.deferred_neg_updates.push_back(
+                                DeferredNegCacheUpdateT<IdT>{ord, seq_i, seq_j, diag, 0});
+                        } else {
+                            neg_cache_->insert(seq_i, seq_j, diag);
+                        }
+                    }
                     if (exact_pos && root_neg_cache_ != nullptr) {
                         const float min_c = std::min(
                             static_cast<float>(fs.q_aligned_span) / static_cast<float>(len_i),
                             static_cast<float>(fs.t_aligned_span) / static_cast<float>(len_j));
                         if (fs.identity < basin_prof.similarity - 0.22f ||
                             min_c < basin_prof.coverage - 0.22f) {
-                            root_neg_cache_->record_clear_reject(orig_ri, orig_rj, diag);
+                            if (ws.defer_neg_cache_writes && orig_ri != orig_rj) {
+                                const uint64_t ord = (static_cast<uint64_t>(ws.cur_bucket_ord) << 32) |
+                                                     static_cast<uint64_t>(ws.cur_local_neg_seq++);
+                                ws.deferred_neg_updates.push_back(
+                                    DeferredNegCacheUpdateT<IdT>{ord, orig_ri, orig_rj, diag, 1});
+                            } else {
+                                root_neg_cache_->record_clear_reject(orig_ri, orig_rj, diag);
+                            }
                         }
                     }
                 }

@@ -2248,7 +2248,7 @@ GreedyClusterStats LocalGreedyClustererT<IdT>::begin_basin_set_cover_collect_res
         }
         std::vector<std::pair<IdT, IdT>> r_assign;
         GreedyClusterStats rst{};
-        if (count >= 16384 && rep_slots.size() >= 512 && nthreads > 1 && !profile_.fast_mode) {
+        if (count >= 16384 && rep_slots.size() >= 512 && !profile_.fast_mode) {
             // Sort already-decoded `(r_ids, r_views)` in memory by descending length (zero disk I/O on 707M!)
             // and run 32-lane AVX-512 `cluster_predecoded_simd_tiled`!
             std::vector<uint32_t> ord(rep_slots.size());
@@ -2266,7 +2266,7 @@ GreedyClusterStats LocalGreedyClustererT<IdT>::begin_basin_set_cover_collect_res
             }
             cluster_predecoded_simd_tiled(
                 ord_ids.data(), ord_views.data(), ord_ids.size(), threads, ws, rst, r_assign);
-        } else if (count >= 16384 && rep_slots.size() >= 512 && nthreads > 1) {
+        } else if (count >= 16384 && rep_slots.size() >= 512) {
             rst = cluster_group_parallel(r_ids.data(), r_ids.size(), threads, ws, r_assign);
         } else if (rep_slots.size() >= 64 && !profile_.fast_mode) {
             cluster_macro_group_exact_simd(
@@ -4128,7 +4128,7 @@ void LocalGreedyClustererT<IdT>::cluster_predecoded_simd_tiled(
     std::vector<SurvNode> surv_nodes;
     surv_nodes.reserve(32768);
 
-    const size_t tile_size = (nthreads == 1) ? 128 : ((count >= 16384) ? 512 : 256);
+    const size_t tile_size = (count >= 16384) ? 512 : 256;
     std::vector<uint32_t> tile_ungapped_fb(tile_size, UINT32_MAX);
     std::vector<uint8_t> tile_dp_settled(tile_size, 0);
     std::vector<std::vector<AlignPairTask>> th_tasks(static_cast<size_t>(nthreads));
@@ -5016,7 +5016,7 @@ void LocalGreedyClustererT<IdT>::cluster_macro_group_exact_simd(
         uint8_t slot_c;
     };
 
-    const size_t max_tile = (nthreads > 1) ? 256 : 96;
+    const size_t max_tile = 256;
     std::vector<std::array<CachedDpEntry, kMaxCands>> dp_cache(max_tile);
     std::vector<uint8_t> dp_cache_cnt(max_tile, 0);
     std::vector<uint32_t> snap_ungapped(max_tile, UINT32_MAX);

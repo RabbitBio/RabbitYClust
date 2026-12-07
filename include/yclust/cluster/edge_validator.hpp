@@ -89,13 +89,16 @@ struct EdgeValidationStats {
 class NegativePairCache {
 public:
     explicit NegativePairCache(size_t log2_slots = 22)
-        : mask_((1ULL << log2_slots) - 1ULL),
+        : log2_slots_(log2_slots),
+          mask_((1ULL << log2_slots) - 1ULL),
           slots_(std::make_unique<std::atomic<uint64_t>[]>(1ULL << log2_slots)) {
         const size_t cap = 1ULL << log2_slots;
         for (size_t i = 0; i < cap; ++i) {
             slots_[i].store(0ULL, std::memory_order_relaxed);
         }
     }
+
+    size_t log2_slots() const noexcept { return log2_slots_; }
 
     bool contains(uint64_t u, uint64_t v, int32_t diag) const noexcept {
         const auto [slot, fp] = make_entry(u, v, diag);
@@ -104,6 +107,14 @@ public:
 
     void insert(uint64_t u, uint64_t v, int32_t diag) noexcept {
         const auto [slot, fp] = make_entry(u, v, diag);
+        slots_[slot].store(fp, std::memory_order_relaxed);
+    }
+
+    std::pair<size_t, uint64_t> compute_entry(uint64_t u, uint64_t v, int32_t diag) const noexcept {
+        return make_entry(u, v, diag);
+    }
+
+    void store_entry(size_t slot, uint64_t fp) noexcept {
         slots_[slot].store(fp, std::memory_order_relaxed);
     }
 
@@ -119,6 +130,7 @@ private:
         return {slot, fp};
     }
 
+    size_t log2_slots_;
     size_t mask_;
     std::unique_ptr<std::atomic<uint64_t>[]> slots_;
 };
@@ -129,13 +141,16 @@ public:
     static constexpr uint8_t kDefaultThreshold = 6;
 
     explicit RootPairNegCache(size_t log2_slots = 22)
-        : mask_((1ULL << log2_slots) - 1ULL),
+        : log2_slots_(log2_slots),
+          mask_((1ULL << log2_slots) - 1ULL),
           slots_(std::make_unique<std::atomic<uint64_t>[]>(1ULL << log2_slots)) {
         const size_t cap = 1ULL << log2_slots;
         for (size_t i = 0; i < cap; ++i) {
             slots_[i].store(0ULL, std::memory_order_relaxed);
         }
     }
+
+    size_t log2_slots() const noexcept { return log2_slots_; }
 
     bool is_saturated(uint64_t root_a,
                       uint64_t root_b,
@@ -167,6 +182,25 @@ public:
         }
     }
 
+    std::pair<size_t, uint64_t> compute_tag(uint64_t root_a,
+                                            uint64_t root_b,
+                                            int32_t diag_a_to_b) const noexcept {
+        return make_tag(root_a, root_b, diag_a_to_b);
+    }
+
+    // Deterministic contention-free update when called by the exclusive owner of `slot`'s L2 stripe.
+    void record_tag_exclusive(size_t slot, uint64_t tag56) noexcept {
+        const uint64_t cur = slots_[slot].load(std::memory_order_relaxed);
+        if ((cur >> 8) == tag56) {
+            const uint64_t cnt = cur & 0xFFULL;
+            if (cnt < 255ULL) {
+                slots_[slot].store((tag56 << 8) | (cnt + 1ULL), std::memory_order_relaxed);
+            }
+        } else {
+            slots_[slot].store((tag56 << 8) | 1ULL, std::memory_order_relaxed);
+        }
+    }
+
 private:
     std::pair<size_t, uint64_t> make_tag(uint64_t root_a, uint64_t root_b, int32_t diag_a_to_b) const noexcept {
         const uint64_t lo = std::min(root_a, root_b);
@@ -180,8 +214,18 @@ private:
         return {slot, tag56};
     }
 
+    size_t log2_slots_;
     size_t mask_;
     std::unique_ptr<std::atomic<uint64_t>[]> slots_;
+};
+
+template <typename IdT = LocalSeqId>
+struct DeferredNegCacheUpdateT {
+    uint64_t order_key = 0;  // (uint64_t(bucket_ord) << 32) | local_seq
+    IdT a = 0;
+    IdT b = 0;
+    int32_t diag = 0;
+    uint8_t is_root = 0;     // 0 = NegativePairCache, 1 = RootPairNegCache
 };
 
 // Reusable per-thread workspace for AnchorEdgeValidatorT<IdT> (zero heap alloc in steady state!).
@@ -195,6 +239,10 @@ struct EdgeValidatorWorkspaceT {
     std::vector<uint32_t> local_uf;
     std::vector<uint8_t> settled;
     std::vector<uint64_t> bucket_tested_root_pairs;
+    bool defer_neg_cache_writes = false;
+    uint32_t cur_bucket_ord = 0;
+    uint32_t cur_local_neg_seq = 0;
+    std::vector<DeferredNegCacheUpdateT<IdT>> deferred_neg_updates;
 };
 
 using EdgeValidatorWorkspace = EdgeValidatorWorkspaceT<LocalSeqId>;
