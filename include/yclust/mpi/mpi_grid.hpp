@@ -54,6 +54,7 @@ struct PulledPackedSeqBatch {
     std::vector<uint8_t> packed_bytes;      // Concatenated 5-bit packed slices (`ceil(5*len/8)` bytes each)
 
     size_t size() const noexcept { return gids.size(); }
+    bool empty() const noexcept { return gids.empty(); }
 
     const uint8_t* packed_ptr(size_t idx) const noexcept {
         return packed_bytes.data() + byte_offsets[idx];
@@ -70,7 +71,9 @@ struct PulledPackedSeqBatch {
 // - Provides 2D relay-deduplicated 5-bit sequence pulls so hot mega-hub pivots cross inter-group links ONCE per group.
 class MpiGrid {
 public:
-    explicit MpiGrid(MPI_Comm comm = MPI_COMM_WORLD, int group_size_hint = 0);
+    explicit MpiGrid(MPI_Comm comm = MPI_COMM_WORLD,
+                     int group_size_hint = 0,
+                     int max_shm_group_size = 0);
     ~MpiGrid();
 
     MpiGrid(const MpiGrid&) = delete;
@@ -79,6 +82,7 @@ public:
     MPI_Comm comm() const noexcept { return base_comm_; }
     MPI_Comm col_comm() const noexcept { return col_comm_; }
     MPI_Comm row_comm() const noexcept { return row_comm_; }
+    MPI_Comm shm_comm() const noexcept { return shm_comm_; }
 
     int rank() const noexcept { return rank_; }
     int size() const noexcept { return size_; }
@@ -87,6 +91,17 @@ public:
     int my_group() const noexcept { return my_grp_; }
     int my_lane() const noexcept { return my_lane_; }
     int my_group_size() const noexcept { return my_grp_size_; }
+
+    int shm_rank() const noexcept { return shm_rank_; }
+    int shm_size() const noexcept { return shm_size_; }
+    int num_nodes() const noexcept { return num_nodes_; }
+    int shm_node_id() const noexcept { return shm_node_id_; }
+    bool shm_ranks_contiguous() const noexcept { return shm_ranks_contiguous_; }
+    int shm_to_world_rank(int sr) const noexcept { return shm_to_world_[static_cast<size_t>(sr)]; }
+    int world_to_shm_rank(int wr) const noexcept {
+        return (wr >= 0 && wr < size_) ? world_to_shm_[static_cast<size_t>(wr)] : -1;
+    }
+    bool is_same_shm_node(int wr) const noexcept { return world_to_shm_rank(wr) >= 0; }
 
     GridCoord rank_to_coord(int world_rank) const noexcept {
         const int split = rem_groups_ * (min_lanes_ + 1);
@@ -251,6 +266,7 @@ private:
     MPI_Comm base_comm_ = MPI_COMM_NULL;
     MPI_Comm col_comm_ = MPI_COMM_NULL;
     MPI_Comm row_comm_ = MPI_COMM_NULL;
+    MPI_Comm shm_comm_ = MPI_COMM_NULL;
 
     int rank_ = 0;
     int size_ = 1;
@@ -260,6 +276,14 @@ private:
     int my_grp_ = 0;
     int my_lane_ = 0;
     int my_grp_size_ = 1;
+
+    int shm_rank_ = 0;
+    int shm_size_ = 1;
+    int num_nodes_ = 1;
+    int shm_node_id_ = 0;
+    bool shm_ranks_contiguous_ = true;
+    std::vector<int> shm_to_world_;
+    std::vector<int> world_to_shm_;
 };
 
 }  // namespace yclust::mpi

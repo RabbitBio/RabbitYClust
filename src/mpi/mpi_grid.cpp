@@ -134,7 +134,7 @@ MpiSession::~MpiSession() {
     }
 }
 
-MpiGrid::MpiGrid(MPI_Comm comm, int group_size_hint) {
+MpiGrid::MpiGrid(MPI_Comm comm, int group_size_hint, int max_shm_group_size) {
     MPI_Comm_dup(comm, &base_comm_);
     MPI_Comm_rank(base_comm_, &rank_);
     MPI_Comm_size(base_comm_, &size_);
@@ -146,18 +146,66 @@ MpiGrid::MpiGrid(MPI_Comm comm, int group_size_hint) {
         my_grp_ = 0;
         my_lane_ = 0;
         my_grp_size_ = 1;
+        shm_rank_ = 0;
+        shm_size_ = 1;
+        num_nodes_ = 1;
+        shm_node_id_ = 0;
+        shm_ranks_contiguous_ = true;
+        shm_to_world_.assign(1u, 0);
+        world_to_shm_.assign(1u, 0);
         MPI_Comm_dup(base_comm_, &col_comm_);
         MPI_Comm_dup(base_comm_, &row_comm_);
+        MPI_Comm_dup(base_comm_, &shm_comm_);
         return;
+    }
+
+    // Build hardware SMP shared-memory communicator (`MPI_COMM_TYPE_SHARED`) for intra-node zero-copy SHM windows
+    // and node-local output aggregation across 1..100+ multi-NUMA compute nodes.
+    {
+        MPI_Comm raw_shm = MPI_COMM_NULL;
+        MPI_Comm_split_type(base_comm_, MPI_COMM_TYPE_SHARED, rank_, MPI_INFO_NULL, &raw_shm);
+        int raw_rank = 0, raw_size = 1;
+        MPI_Comm_rank(raw_shm, &raw_rank);
+        MPI_Comm_size(raw_shm, &raw_size);
+        if (max_shm_group_size > 0 && raw_size > max_shm_group_size) {
+            MPI_Comm_split(raw_shm, raw_rank / max_shm_group_size, raw_rank, &shm_comm_);
+            MPI_Comm_free(&raw_shm);
+        } else {
+            shm_comm_ = raw_shm;
+        }
+        MPI_Comm_rank(shm_comm_, &shm_rank_);
+        MPI_Comm_size(shm_comm_, &shm_size_);
+
+        shm_to_world_.assign(static_cast<size_t>(shm_size_), 0);
+        MPI_Allgather(&rank_, 1, MPI_INT, shm_to_world_.data(), 1, MPI_INT, shm_comm_);
+        world_to_shm_.assign(static_cast<size_t>(size_), -1);
+        for (int sr = 0; sr < shm_size_; ++sr) {
+            world_to_shm_[static_cast<size_t>(shm_to_world_[static_cast<size_t>(sr)])] = sr;
+        }
+
+        const int is_leader = (shm_rank_ == 0) ? 1 : 0;
+        MPI_Allreduce(&is_leader, &num_nodes_, 1, MPI_INT, MPI_SUM, base_comm_);
+        int prefix_nodes = 0;
+        MPI_Exscan(&is_leader, &prefix_nodes, 1, MPI_INT, MPI_SUM, base_comm_);
+        if (rank_ == 0) prefix_nodes = 0;
+        shm_node_id_ = prefix_nodes;
+        MPI_Bcast(&shm_node_id_, 1, MPI_INT, 0, shm_comm_);
+
+        const int loc_contig =
+            (shm_to_world_.back() - shm_to_world_.front() + 1 == shm_size_) ? 1 : 0;
+        int glob_contig = 0;
+        MPI_Allreduce(&loc_contig, &glob_contig, 1, MPI_INT, MPI_MIN, base_comm_);
+        shm_ranks_contiguous_ = (glob_contig == 1);
     }
 
     if (group_size_hint > 0) {
         const int target_g = static_cast<int>(
             std::lround(static_cast<double>(size_) / static_cast<double>(group_size_hint)));
         num_groups_ = std::clamp(target_g, 1, size_);
-    } else if (size_ <= 128) {
-        // Up to 128 MPI ranks, a single flat group (`1 x P`) achieves 1-hop zero-framing
-        // direct `MPI_Alltoallv`; above 128 ranks (`256 .. 20,000+`), switch to 2D `sqrt(P) x sqrt(P)`.
+    } else if (size_ <= 512) {
+        // Across `<= 100` multi-NUMA compute nodes (`P <= 512` MPI ranks), a single flat group (`1 x P`)
+        // achieves 1-hop zero-framing direct RDMA `MPI_Alltoallv` without 2x relay bandwidth amplification;
+        // above 512 ranks, switch automatically to 2D `sqrt(P) x sqrt(P)`.
         num_groups_ = 1;
     } else {
         num_groups_ = std::max(1, static_cast<int>(std::floor(std::sqrt(static_cast<double>(size_)))));
@@ -183,6 +231,7 @@ MpiGrid::~MpiGrid() {
     int finalized = 0;
     MPI_Finalized(&finalized);
     if (!finalized) {
+        if (shm_comm_ != MPI_COMM_NULL) MPI_Comm_free(&shm_comm_);
         if (row_comm_ != MPI_COMM_NULL) MPI_Comm_free(&row_comm_);
         if (col_comm_ != MPI_COMM_NULL) MPI_Comm_free(&col_comm_);
         if (base_comm_ != MPI_COMM_NULL) MPI_Comm_free(&base_comm_);

@@ -191,6 +191,214 @@ private:
     std::vector<uint32_t> slots_;
 };
 
+// Cross-epoch & cross-pass lossless 5-bit remote Pivot memoization cache (`<= 512 MiB` data + `64 MiB` index):
+// - Lazily allocated ONLY when cross-node remote pulls actually occur (`0 B` RAM on single-node SHM runs!).
+// - Caches up to ~2.1M hot remote Hub Pivots per rank so power-law centers cross inter-node RDMA links ONCE!
+class RemotePivotCache {
+public:
+    explicit RemotePivotCache(size_t max_data_bytes = 512ULL << 20,
+                              size_t table_pow2 = 1ULL << 22)
+        : max_data_bytes_(max_data_bytes),
+          table_pow2_(table_pow2),
+          mask_(table_pow2 - 1u),
+          max_entries_(table_pow2 / 2u) {}
+
+    bool lookup(GlobalSeqId gid,
+                uint32_t& out_residue_len,
+                const uint8_t*& out_ptr,
+                size_t& out_bytes) const noexcept {
+        if (slots_.empty()) return false;
+        size_t idx = static_cast<size_t>(mix_seq_id64(gid) & mask_);
+        while (true) {
+            const Slot& s = slots_[idx];
+            if (s.gid == kInvalidGlobalId) return false;
+            if (s.gid == gid) {
+                const uint32_t rl = static_cast<uint32_t>(s.meta & 0xFFFFFFULL);
+                const uint64_t boff = s.meta >> 24u;
+                out_residue_len = rl;
+                out_ptr = data_.data() + boff;
+                out_bytes = DistSeqStore::packed_byte_length(rl);
+                return true;
+            }
+            idx = (idx + 1u) & mask_;
+        }
+    }
+
+    void insert_batch(const PulledPackedSeqBatch& batch) {
+        if (batch.empty() || num_entries_ >= max_entries_ || data_.size() >= max_data_bytes_) {
+            return;
+        }
+        if (slots_.empty()) {
+            slots_.assign(table_pow2_, Slot{});
+            data_.reserve(std::min<size_t>(max_data_bytes_, 64ULL << 20));
+        }
+        for (size_t i = 0; i < batch.size(); ++i) {
+            if (num_entries_ >= max_entries_) break;
+            const uint32_t rl = batch.residue_lengths[i];
+            if (rl > 0xFFFFFFu) continue;
+            const size_t pb = batch.packed_size(i);
+            if (data_.size() + pb > max_data_bytes_) break;
+
+            const GlobalSeqId gid = batch.gids[i];
+            size_t idx = static_cast<size_t>(mix_seq_id64(gid) & mask_);
+            bool exists = false;
+            while (slots_[idx].gid != kInvalidGlobalId) {
+                if (slots_[idx].gid == gid) {
+                    exists = true;
+                    break;
+                }
+                idx = (idx + 1u) & mask_;
+            }
+            if (exists) continue;
+
+            const uint64_t boff = data_.size();
+            if (pb > 0) {
+                data_.insert(data_.end(), batch.packed_ptr(i), batch.packed_ptr(i) + pb);
+            }
+            slots_[idx] = Slot{gid, (boff << 24u) | static_cast<uint64_t>(rl)};
+            ++num_entries_;
+        }
+    }
+
+private:
+    struct Slot {
+        GlobalSeqId gid = kInvalidGlobalId;
+        uint64_t meta = 0ULL;  // bits [63:24]: byte offset, bits [23:0]: residue length
+    };
+
+    size_t max_data_bytes_ = 512ULL << 20;
+    size_t table_pow2_ = 1ULL << 22;
+    uint64_t mask_ = (1ULL << 22) - 1ULL;
+    size_t max_entries_ = 1ULL << 21;
+    size_t num_entries_ = 0;
+    std::vector<Slot> slots_;
+    std::vector<uint8_t> data_;
+};
+
+// Collective zero-copy SHM + `RemotePivotCache` + RDMA miss-only 5-bit sequence decoder:
+// - When all shards reside on one physical host (`store.all_shards_local_or_shm()`), unpacks directly from
+//   `MPI_Win_allocate_shared` with 0 MPI messages and 0 intermediate 5-bit copies!
+// - On multi-node clusters (`2 .. 100+` nodes), serves local/same-node SHM shards and `RemotePivotCache` hits
+//   locally in parallel, pulling ONLY cache-miss remote `GlobalSeqId`s over the network!
+void decode_sorted_unique_gids_to_ascii(const MpiGrid& grid,
+                                        const DistSeqStore& store,
+                                        const GlobalSeqId* sorted_unique_gids,
+                                        size_t count,
+                                        int nthreads,
+                                        RemotePivotCache* opt_cache,
+                                        std::unique_ptr<char[]>& out_ascii_buf,
+                                        std::vector<std::string_view>& out_views) {
+    const int nt = std::max(1, nthreads);
+    if (store.all_shards_local_or_shm()) {
+        if (count == 0u) {
+            out_ascii_buf.reset();
+            out_views.clear();
+            return;
+        }
+        std::vector<uint32_t> rlens(count, 0u);
+        std::vector<const uint8_t*> ptrs(count, nullptr);
+        #pragma omp parallel for schedule(static) num_threads(nt) if(count >= 8192u && nt > 1)
+        for (size_t i = 0; i < count; ++i) {
+            uint32_t rl = 0;
+            const uint8_t* ptr = nullptr;
+            size_t pb = 0;
+            store.try_local_or_shm_packed_slice(sorted_unique_gids[i], rl, ptr, pb);
+            rlens[i] = rl;
+            ptrs[i] = ptr;
+        }
+        std::vector<uint64_t> char_offs(count + 1u, 0ULL);
+        for (size_t i = 0; i < count; ++i) {
+            char_offs[i + 1u] = char_offs[i] + rlens[i] + 1ULL;
+        }
+        out_ascii_buf.reset(new char[static_cast<size_t>(char_offs[count]) + 64u]);
+        out_views.resize(count);
+        #pragma omp parallel for schedule(static) num_threads(nt) if(count >= 2048u && nt > 1)
+        for (size_t i = 0; i < count; ++i) {
+            const uint32_t rl = rlens[i];
+            char* dst = out_ascii_buf.get() + char_offs[i];
+            DistSeqStore::unpack_5bit_sequence(ptrs[i], rl, dst);
+            dst[rl] = '\0';
+            out_views[i] = std::string_view(dst, rl);
+        }
+        return;
+    }
+
+    std::vector<uint8_t> is_miss(count, 0u);
+    std::vector<uint32_t> rlens(count, 0u);
+    std::vector<const uint8_t*> ptrs(count, nullptr);
+    #pragma omp parallel for schedule(static) num_threads(nt) if(count >= 8192u && nt > 1)
+    for (size_t i = 0; i < count; ++i) {
+        const GlobalSeqId g = sorted_unique_gids[i];
+        uint32_t rl = 0;
+        const uint8_t* ptr = nullptr;
+        size_t pb = 0;
+        if (store.try_local_or_shm_packed_slice(g, rl, ptr, pb)) {
+            rlens[i] = rl;
+            ptrs[i] = ptr;
+        } else if (opt_cache != nullptr && opt_cache->lookup(g, rl, ptr, pb)) {
+            rlens[i] = rl;
+            ptrs[i] = ptr;
+        } else {
+            is_miss[i] = 1u;
+        }
+    }
+
+    std::vector<size_t> miss_indices;
+    std::vector<GlobalSeqId> miss_gids;
+    for (size_t i = 0; i < count; ++i) {
+        if (is_miss[i]) {
+            miss_indices.push_back(i);
+            miss_gids.push_back(sorted_unique_gids[i]);
+        }
+    }
+    std::vector<uint8_t>().swap(is_miss);
+
+    PulledPackedSeqBatch pulled_misses;
+    if (grid.allreduce_max_u64(miss_gids.size()) > 0ULL) {
+        grid.pull_5bit_sequences(
+            miss_gids.data(),
+            miss_gids.size(),
+            [&](uint64_t lid, uint32_t& rl, const uint8_t*& ptr, size_t& pb) {
+                store.packed_slice(lid, rl, ptr, pb);
+            },
+            pulled_misses,
+            nt);
+    }
+    std::vector<GlobalSeqId>().swap(miss_gids);
+
+    for (size_t m = 0; m < miss_indices.size(); ++m) {
+        const size_t idx = miss_indices[m];
+        rlens[idx] = pulled_misses.residue_lengths[m];
+        ptrs[idx] = pulled_misses.packed_ptr(m);
+    }
+    std::vector<size_t>().swap(miss_indices);
+
+    if (count == 0u) {
+        out_ascii_buf.reset();
+        out_views.clear();
+    } else {
+        std::vector<uint64_t> char_offs(count + 1u, 0ULL);
+        for (size_t i = 0; i < count; ++i) {
+            char_offs[i + 1u] = char_offs[i] + rlens[i] + 1ULL;
+        }
+        out_ascii_buf.reset(new char[static_cast<size_t>(char_offs[count]) + 64u]);
+        out_views.resize(count);
+        #pragma omp parallel for schedule(static) num_threads(nt) if(count >= 2048u && nt > 1)
+        for (size_t i = 0; i < count; ++i) {
+            const uint32_t rl = rlens[i];
+            char* dst = out_ascii_buf.get() + char_offs[i];
+            DistSeqStore::unpack_5bit_sequence(ptrs[i], rl, dst);
+            dst[rl] = '\0';
+            out_views[i] = std::string_view(dst, rl);
+        }
+    }
+
+    // Insert newly pulled misses AFTER unpacking so existing `opt_cache` pointers in `ptrs[]` never reallocate mid-read!
+    if (opt_cache != nullptr && !pulled_misses.empty()) {
+        opt_cache->insert_batch(pulled_misses);
+    }
+}
+
 std::string sharded_part_rel_path(int rank, const char* prefix, const char* ext) {
     const int grp = rank / 256;
     char buf[160];
@@ -260,6 +468,15 @@ public:
                 io_size_ = grid.my_group_size();
                 io_group_id_ = grid.my_group();
                 num_io_groups_ = grid.num_groups();
+            } else if (grid.size() > grid.num_nodes() && grid.num_nodes() > 1 && grid.shm_ranks_contiguous()) {
+                // Multi-node 1-hop cluster (`2 .. 100+` physical nodes): aggregate intra-node NUMA ranks over
+                // `shm_comm` onto 1 sequential POSIX writer per physical server (0 cross-node network I/O!).
+                io_comm_ = grid.shm_comm();
+                owns_comm_ = false;
+                io_rank_ = grid.shm_rank();
+                io_size_ = grid.shm_size();
+                io_group_id_ = grid.shm_node_id();
+                num_io_groups_ = grid.num_nodes();
             } else {
                 const int grp_width = (grid.size() <= 4) ? 1 : std::clamp(grid.size() / 16, 2, 8);
                 io_group_id_ = grid.rank() / grp_width;
@@ -732,7 +949,8 @@ void run_single_distributed_pass(const MpiGrid& grid,
                                  const std::vector<CentroidSubtreeMeta>* subtree_meta_local,
                                  std::vector<GlobalSeqId>& out_pass_rep_local,
                                  PipelineStats& io_stats,
-                                 bool is_final_target_pass) {
+                                 bool is_final_target_pass,
+                                 RemotePivotCache* opt_pivot_cache = nullptr) {
     const int nthreads = static_cast<int>(std::max<size_t>(1, opts.base.threads));
     const ShardId my_shard = store.my_shard_id();
     const size_t local_n = static_cast<size_t>(store.local_num_sequences());
@@ -765,7 +983,8 @@ void run_single_distributed_pass(const MpiGrid& grid,
         1u, opts.base.hashes_per_band_override > 0 ? opts.base.hashes_per_band_override : prof.hashes_per_band);
     const uint32_t total_rounds = std::max<uint32_t>(1u, avail_cols / r_band);
     const auto epochs =
-        build_superstep_epochs(total_rounds, opts.round_sync_lsh, global_active_n >= 8000000ULL);
+        build_superstep_epochs(total_rounds, opts.round_sync_lsh,
+                               global_active_n >= 8000000ULL && grid.size() > 512);
 
     ShardedSVUnionFind uf;
     uf.init_all(store);
@@ -1133,8 +1352,187 @@ void run_single_distributed_pass(const MpiGrid& grid,
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t_sort0).count();
 
             const auto t_flt0 = std::chrono::steady_clock::now();
-            uint64_t local_bkts_eval = bkts.size();
+            const uint64_t local_bkts_eval = bkts.size();
             std::vector<std::vector<PivotAlignTask>> th_tasks(static_cast<size_t>(nthreads));
+
+            auto emit_dedup_bucket_pairs = [&](const LshRouteTuple* dedup_ptr,
+                                               size_t m,
+                                               std::vector<PivotAlignTask>& out_t) {
+                if (!opts.base.enable_edge_validation) {
+                    const auto& piv = dedup_ptr[0];
+                    for (size_t j = 1; j < m; ++j) {
+                        if (dedup_ptr[j].prior_root == piv.prior_root) continue;
+                        out_t.push_back(PivotAlignTask{
+                            dedup_ptr[j].seq_gid, piv.seq_gid, align::kUnknownDiagHint, piv.seq_len});
+                    }
+                    return;
+                }
+
+                const size_t full_clique_cap = (basin_prof.similarity < 0.65f) ? 64u : 16u;
+                if (m <= full_clique_cap) {
+                    for (size_t i = 0; i < m; ++i) {
+                        const auto& piv = dedup_ptr[i];
+                        for (size_t j = i + 1; j < m; ++j) {
+                            const auto& mem = dedup_ptr[j];
+                            if (piv.prior_root == mem.prior_root) continue;
+                            if (!pass_length_gate(piv.seq_len, mem.seq_len, basin_prof.coverage, basin_cov_mode)) {
+                                break;
+                            }
+                            const uint32_t slack =
+                                static_cast<uint32_t>(basin_prof.max_indel_ratio * static_cast<float>(piv.seq_len)) + 4u;
+                            if (!pass_geometric_overhang(piv.seq_len, piv.pos16, mem.seq_len, mem.pos16,
+                                                         basin_prof.coverage, slack, basin_cov_mode)) {
+                                continue;
+                            }
+                            const int32_t diag =
+                                (piv.pos16 < PackedSketch::kPosOverflow && mem.pos16 < PackedSketch::kPosOverflow)
+                                    ? (static_cast<int32_t>(mem.pos16) - static_cast<int32_t>(piv.pos16))
+                                    : align::kUnknownDiagHint;
+                            out_t.push_back(PivotAlignTask{mem.seq_gid, piv.seq_gid, diag, piv.seq_len});
+                        }
+                    }
+                } else {
+                    size_t pivot_slots[64];
+                    size_t n_piv = 0;
+                    for (size_t i = 0; i < m && n_piv < 64u; ++i) {
+                        bool dup_root = false;
+                        for (size_t p = 0; p < n_piv; ++p) {
+                            if (dedup_ptr[pivot_slots[p]].prior_root == dedup_ptr[i].prior_root) {
+                                dup_root = true;
+                                break;
+                            }
+                        }
+                        if (!dup_root) pivot_slots[n_piv++] = i;
+                    }
+                    for (size_t p = 0; p < n_piv; ++p) {
+                        const size_t pi = pivot_slots[p];
+                        const auto& piv = dedup_ptr[pi];
+                        const size_t max_probes = (p < 4u) ? m : 20u;
+                        size_t probes = 0;
+                        for (size_t j = pi + 1; j < m; ++j) {
+                            const auto& mem = dedup_ptr[j];
+                            if (piv.prior_root == mem.prior_root) continue;
+                            if (!pass_length_gate(piv.seq_len, mem.seq_len, basin_prof.coverage, basin_cov_mode)) {
+                                break;
+                            }
+                            if (probes >= max_probes) break;
+                            const uint32_t slack =
+                                static_cast<uint32_t>(basin_prof.max_indel_ratio * static_cast<float>(piv.seq_len)) + 4u;
+                            if (!pass_geometric_overhang(piv.seq_len, piv.pos16, mem.seq_len, mem.pos16,
+                                                         basin_prof.coverage, slack, basin_cov_mode)) {
+                                continue;
+                            }
+                            const int32_t diag =
+                                (piv.pos16 < PackedSketch::kPosOverflow && mem.pos16 < PackedSketch::kPosOverflow)
+                                    ? (static_cast<int32_t>(mem.pos16) - static_cast<int32_t>(piv.pos16))
+                                    : align::kUnknownDiagHint;
+                            out_t.push_back(PivotAlignTask{mem.seq_gid, piv.seq_gid, diag, piv.seq_len});
+                            ++probes;
+                        }
+                    }
+                    for (size_t step = 1; step <= 2; ++step) {
+                        for (size_t j = step; j < m; ++j) {
+                            const auto& piv = dedup_ptr[j - step];
+                            const auto& mem = dedup_ptr[j];
+                            if (piv.prior_root == mem.prior_root) continue;
+                            if (!pass_length_gate(piv.seq_len, mem.seq_len, basin_prof.coverage, basin_cov_mode)) continue;
+                            const uint32_t slack =
+                                static_cast<uint32_t>(basin_prof.max_indel_ratio * static_cast<float>(piv.seq_len)) + 4u;
+                            if (!pass_geometric_overhang(piv.seq_len, piv.pos16, mem.seq_len, mem.pos16,
+                                                         basin_prof.coverage, slack, basin_cov_mode)) {
+                                continue;
+                            }
+                            const int32_t diag =
+                                (piv.pos16 < PackedSketch::kPosOverflow && mem.pos16 < PackedSketch::kPosOverflow)
+                                    ? (static_cast<int32_t>(mem.pos16) - static_cast<int32_t>(piv.pos16))
+                                    : align::kUnknownDiagHint;
+                            out_t.push_back(PivotAlignTask{mem.seq_gid, piv.seq_gid, diag, piv.seq_len});
+                        }
+                    }
+                }
+            };
+
+            // Collaborative multi-core processing for giant conserved-motif hot buckets (`len >= 8192`)
+            // so a single Referee thread never stalls 35+ sibling cores on 100k+ motif collisions!
+            constexpr uint32_t kGiantBktThresh = 8192u;
+            if (nthreads > 1) {
+                std::vector<LshRouteTuple> g_dedup;
+                for (size_t bi = 0; bi < bkts.size(); ++bi) {
+                    if (bkts[bi].len < kGiantBktThresh) continue;
+                    const LshRouteTuple* items = ref_tuples.data() + bkts[bi].off;
+                    const size_t cnt = bkts[bi].len;
+                    const GlobalSeqId r0 = items[0].prior_root;
+                    bool same_root = true;
+                    for (size_t k = 1; k < cnt; ++k) {
+                        if (items[k].prior_root != r0) {
+                            same_root = false;
+                            break;
+                        }
+                    }
+                    if (same_root) continue;
+
+                    g_dedup.assign(items, items + cnt);
+                    ips2ra::parallel::sort(
+                        g_dedup.begin(), g_dedup.end(),
+                        [](const LshRouteTuple& t) noexcept { return t.prior_root; }, nthreads);
+                    size_t s = 0;
+                    while (s < g_dedup.size()) {
+                        size_t e = s + 1u;
+                        while (e < g_dedup.size() && g_dedup[e].prior_root == g_dedup[s].prior_root) ++e;
+                        if (e - s >= 2u) {
+                            std::sort(g_dedup.begin() + static_cast<ptrdiff_t>(s),
+                                      g_dedup.begin() + static_cast<ptrdiff_t>(e),
+                                      [](const LshRouteTuple& a, const LshRouteTuple& b) noexcept {
+                                          return is_better_canonical_root(a.seq_gid, a.seq_len, b.seq_gid, b.seq_len);
+                                      });
+                        }
+                        s = e;
+                    }
+                    size_t m = 0;
+                    GlobalSeqId cur_r = kInvalidGlobalId;
+                    uint32_t cur_rc = 0;
+                    uint32_t distinct_roots = 0;
+                    for (size_t k = 0; k < g_dedup.size(); ++k) {
+                        if (g_dedup[k].prior_root != cur_r) {
+                            cur_r = g_dedup[k].prior_root;
+                            cur_rc = 0;
+                            ++distinct_roots;
+                        }
+                        if (cur_rc < 2u) {
+                            g_dedup[m++] = g_dedup[k];
+                            ++cur_rc;
+                        }
+                    }
+                    if (m < 2 || distinct_roots < 2) continue;
+                    g_dedup.resize(m);
+
+                    if (m >= 8192u) {
+                        ips2ra::parallel::sort(
+                            g_dedup.begin(), g_dedup.end(),
+                            [](const LshRouteTuple& t) noexcept { return ~static_cast<uint64_t>(t.seq_len); },
+                            nthreads);
+                        size_t ls = 0;
+                        while (ls < m) {
+                            size_t le = ls + 1u;
+                            while (le < m && g_dedup[le].seq_len == g_dedup[ls].seq_len) ++le;
+                            if (le - ls >= 2u) {
+                                std::sort(g_dedup.begin() + static_cast<ptrdiff_t>(ls),
+                                          g_dedup.begin() + static_cast<ptrdiff_t>(le),
+                                          [](const LshRouteTuple& a, const LshRouteTuple& b) noexcept {
+                                              return a.seq_gid < b.seq_gid;
+                                          });
+                            }
+                            ls = le;
+                        }
+                    } else {
+                        std::sort(g_dedup.begin(), g_dedup.end(),
+                                  [](const LshRouteTuple& a, const LshRouteTuple& b) noexcept {
+                                      return is_better_canonical_root(a.seq_gid, a.seq_len, b.seq_gid, b.seq_len);
+                                  });
+                    }
+                    emit_dedup_bucket_pairs(g_dedup.data(), m, th_tasks[0]);
+                }
+            }
 
             #pragma omp parallel num_threads(nthreads)
             {
@@ -1143,8 +1541,9 @@ void run_single_distributed_pass(const MpiGrid& grid,
                 std::vector<LshRouteTuple> dedup;
                 dedup.reserve(256);
 
-                #pragma omp for schedule(dynamic, 64)
+                #pragma omp for schedule(dynamic, 16)
                 for (size_t bi = 0; bi < bkts.size(); ++bi) {
+                    if (nthreads > 1 && bkts[bi].len >= kGiantBktThresh) continue;
                     const LshRouteTuple* items = ref_tuples.data() + bkts[bi].off;
                     const size_t cnt = bkts[bi].len;
 
@@ -1189,108 +1588,10 @@ void run_single_distributed_pass(const MpiGrid& grid,
                                   return is_better_canonical_root(a.seq_gid, a.seq_len, b.seq_gid, b.seq_len);
                               });
 
-                    if (!opts.base.enable_edge_validation) {
-                        // Direct unvalidated LSH edge mode (`--no-edge-validate`): star-connect to pivot 0
-                        const auto& piv = dedup[0];
-                        for (size_t j = 1; j < m; ++j) {
-                            if (dedup[j].prior_root == piv.prior_root) continue;
-                            out_t.push_back(PivotAlignTask{
-                                dedup[j].seq_gid, piv.seq_gid, align::kUnknownDiagHint, piv.seq_len});
-                        }
-                        continue;
-                    }
-
-                    // Adaptive full-clique threshold: `16` at `s >= 0.65` (eliminates conserved-motif clique
-                    // blowup with 0.00% recall loss!), `64` in deep twilight (`s < 0.65`) for full sensitivity.
-                    const size_t full_clique_cap = (basin_prof.similarity < 0.65f) ? 64u : 16u;
-                    if (m <= full_clique_cap) {
-                        for (size_t i = 0; i < m; ++i) {
-                            const auto& piv = dedup[i];
-                            for (size_t j = i + 1; j < m; ++j) {
-                                const auto& mem = dedup[j];
-                                if (piv.prior_root == mem.prior_root) continue;
-                                if (!pass_length_gate(piv.seq_len, mem.seq_len, basin_prof.coverage, basin_cov_mode)) {
-                                    break;
-                                }
-                                const uint32_t slack =
-                                    static_cast<uint32_t>(basin_prof.max_indel_ratio * static_cast<float>(piv.seq_len)) + 4u;
-                                if (!pass_geometric_overhang(piv.seq_len, piv.pos16, mem.seq_len, mem.pos16,
-                                                             basin_prof.coverage, slack, basin_cov_mode)) {
-                                    continue;
-                                }
-                                const int32_t diag =
-                                    (piv.pos16 < PackedSketch::kPosOverflow && mem.pos16 < PackedSketch::kPosOverflow)
-                                        ? (static_cast<int32_t>(mem.pos16) - static_cast<int32_t>(piv.pos16))
-                                        : align::kUnknownDiagHint;
-                                out_t.push_back(
-                                    PivotAlignTask{mem.seq_gid, piv.seq_gid, diag, piv.seq_len});
-                            }
-                        }
-                    } else {
-                        size_t pivot_slots[64];
-                        size_t n_piv = 0;
-                        for (size_t i = 0; i < m && n_piv < 64u; ++i) {
-                            bool dup_root = false;
-                            for (size_t p = 0; p < n_piv; ++p) {
-                                if (dedup[pivot_slots[p]].prior_root == dedup[i].prior_root) {
-                                    dup_root = true;
-                                    break;
-                                }
-                            }
-                            if (!dup_root) pivot_slots[n_piv++] = i;
-                        }
-                        for (size_t p = 0; p < n_piv; ++p) {
-                            const size_t pi = pivot_slots[p];
-                            const auto& piv = dedup[pi];
-                            const size_t max_probes = (p < 4u) ? m : 20u;
-                            size_t probes = 0;
-                            for (size_t j = pi + 1; j < m; ++j) {
-                                const auto& mem = dedup[j];
-                                if (piv.prior_root == mem.prior_root) continue;
-                                if (!pass_length_gate(piv.seq_len, mem.seq_len, basin_prof.coverage, basin_cov_mode)) {
-                                    break;
-                                }
-                                if (probes >= max_probes) break;
-                                const uint32_t slack =
-                                    static_cast<uint32_t>(basin_prof.max_indel_ratio * static_cast<float>(piv.seq_len)) + 4u;
-                                if (!pass_geometric_overhang(piv.seq_len, piv.pos16, mem.seq_len, mem.pos16,
-                                                             basin_prof.coverage, slack, basin_cov_mode)) {
-                                    continue;
-                                }
-                                const int32_t diag =
-                                    (piv.pos16 < PackedSketch::kPosOverflow && mem.pos16 < PackedSketch::kPosOverflow)
-                                        ? (static_cast<int32_t>(mem.pos16) - static_cast<int32_t>(piv.pos16))
-                                        : align::kUnknownDiagHint;
-                                out_t.push_back(
-                                    PivotAlignTask{mem.seq_gid, piv.seq_gid, diag, piv.seq_len});
-                                ++probes;
-                            }
-                        }
-                        for (size_t step = 1; step <= 2; ++step) {
-                            for (size_t j = step; j < m; ++j) {
-                                const auto& piv = dedup[j - step];
-                                const auto& mem = dedup[j];
-                                if (piv.prior_root == mem.prior_root) continue;
-                                if (!pass_length_gate(piv.seq_len, mem.seq_len, basin_prof.coverage, basin_cov_mode)) continue;
-                                const uint32_t slack =
-                                    static_cast<uint32_t>(basin_prof.max_indel_ratio * static_cast<float>(piv.seq_len)) + 4u;
-                                if (!pass_geometric_overhang(piv.seq_len, piv.pos16, mem.seq_len, mem.pos16,
-                                                             basin_prof.coverage, slack, basin_cov_mode)) {
-                                    continue;
-                                }
-                                const int32_t diag =
-                                    (piv.pos16 < PackedSketch::kPosOverflow && mem.pos16 < PackedSketch::kPosOverflow)
-                                        ? (static_cast<int32_t>(mem.pos16) - static_cast<int32_t>(piv.pos16))
-                                        : align::kUnknownDiagHint;
-                                out_t.push_back(
-                                    PivotAlignTask{mem.seq_gid, piv.seq_gid, diag, piv.seq_len});
-                            }
-                        }
-                    }
+                    emit_dedup_bucket_pairs(dedup.data(), m, out_t);
                 }
             }
             std::vector<LshRouteTuple>().swap(ref_tuples);
-            io_stats.lsh_buckets_evaluated += grid.allreduce_sum_u64(local_bkts_eval);
 
             std::vector<size_t> tsk_offs(static_cast<size_t>(nthreads) + 1u, 0u);
             for (int t = 0; t < nthreads; ++t) {
@@ -1396,62 +1697,89 @@ void run_single_distributed_pass(const MpiGrid& grid,
                     const uint32_t lm = store.length(local_of(t.member_gid));
                     epoch_uf_edges.push_back(DistUfEdge{t.member_gid, t.pivot_gid, lm, t.pivot_len});
                 }
+                io_stats.lsh_buckets_evaluated += grid.allreduce_sum_u64(local_bkts_eval);
                 io_stats.edge_filter_seconds +=
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t_flt0).count();
                 continue;
             }
 
-            // Pull unique `pivot_gid` 5-bit sequences via 2D Relay Deduplication!
-            std::vector<GlobalSeqId> unique_pivots(member_tasks.size());
-            #pragma omp parallel for schedule(static) num_threads(nthreads)
-            for (size_t i = 0; i < member_tasks.size(); ++i) unique_pivots[i] = member_tasks[i].pivot_gid;
-            if (unique_pivots.size() >= 16384u) {
-                ips2ra::parallel::sort(
-                    unique_pivots.begin(), unique_pivots.end(),
-                    [](GlobalSeqId g) noexcept { return g; }, nthreads);
-            } else {
-                std::sort(unique_pivots.begin(), unique_pivots.end());
-            }
-            unique_pivots.erase(std::unique(unique_pivots.begin(), unique_pivots.end()), unique_pivots.end());
-
-            PulledPackedSeqBatch pivot_batch;
-            grid.pull_5bit_sequences(
-                unique_pivots.data(),
-                unique_pivots.size(),
-                [&](uint64_t lid, uint32_t& rlen, const uint8_t*& ptr, size_t& bytes) {
-                    store.packed_slice(lid, rlen, ptr, bytes);
-                },
-                pivot_batch,
-                nthreads);
-
-            // Decode pulled unique pivots ONCE in parallel into a NUMA-faulted ASCII buffer (no serial memset!)
-            std::vector<uint64_t> piv_char_offs(pivot_batch.size() + 1u, 0ULL);
-            for (size_t i = 0; i < pivot_batch.size(); ++i) {
-                piv_char_offs[i + 1u] = piv_char_offs[i] + pivot_batch.residue_lengths[i] + 1ULL;
-            }
-            std::unique_ptr<char[]> piv_ascii_buf(
-                new char[static_cast<size_t>(piv_char_offs[pivot_batch.size()]) + 64u]);
-            std::vector<std::string_view> piv_views(pivot_batch.size());
-            #pragma omp parallel for schedule(static) num_threads(nthreads)
-            for (size_t i = 0; i < pivot_batch.size(); ++i) {
-                const uint32_t rl = pivot_batch.residue_lengths[i];
-                const uint64_t off = piv_char_offs[i];
-                char* dst = piv_ascii_buf.get() + off;
-                DistSeqStore::unpack_5bit_sequence(pivot_batch.packed_ptr(i), rl, dst);
-                dst[rl] = '\0';
-                piv_views[i] = std::string_view(dst, rl);
-            }
-            std::vector<uint64_t>().swap(piv_char_offs);
-            pivot_batch = PulledPackedSeqBatch{};
-
-            // Map each `member_tasks[k]` to its `piv_slot` via binary search
+            // Direct parallel `(pivot_gid, task_idx)` sort + slot assignment (0 binary searches, 0 serial `std::unique`)!
+            std::vector<GlobalSeqId> unique_pivots;
             std::vector<uint32_t> task_piv_slot(member_tasks.size(), 0u);
-            #pragma omp parallel for schedule(static) num_threads(nthreads)
-            for (size_t k = 0; k < member_tasks.size(); ++k) {
-                const auto it = std::lower_bound(
-                    unique_pivots.begin(), unique_pivots.end(), member_tasks[k].pivot_gid);
-                task_piv_slot[k] = static_cast<uint32_t>(it - unique_pivots.begin());
+            if (!member_tasks.empty()) {
+                struct PivotTaskRef {
+                    GlobalSeqId gid;
+                    uint32_t task_idx;
+                    uint32_t pad;
+                };
+                const size_t n_mt = member_tasks.size();
+                std::vector<PivotTaskRef> piv_refs(n_mt);
+                #pragma omp parallel for schedule(static) num_threads(nthreads) if(n_mt >= 8192u && nthreads > 1)
+                for (size_t i = 0; i < n_mt; ++i) {
+                    piv_refs[i] = PivotTaskRef{member_tasks[i].pivot_gid, static_cast<uint32_t>(i), 0u};
+                }
+                if (n_mt >= 16384u && nthreads > 1) {
+                    ips2ra::parallel::sort(
+                        piv_refs.begin(), piv_refs.end(),
+                        [](const PivotTaskRef& r) noexcept { return r.gid; }, nthreads);
+                } else if (n_mt >= 2u) {
+                    std::sort(piv_refs.begin(), piv_refs.end(),
+                              [](const PivotTaskRef& a, const PivotTaskRef& b) noexcept {
+                                  return a.gid < b.gid;
+                              });
+                }
+
+                const size_t eff_u = (n_mt >= 16384u && nthreads > 1) ? static_cast<size_t>(nthreads) : 1u;
+                std::vector<size_t> u_bounds(eff_u + 1u, 0u);
+                u_bounds[eff_u] = n_mt;
+                for (size_t c = 1; c < eff_u; ++c) {
+                    size_t b = (n_mt * c) / eff_u;
+                    while (b > 0 && b < n_mt && piv_refs[b].gid == piv_refs[b - 1u].gid) ++b;
+                    u_bounds[c] = b;
+                }
+                for (size_t c = 1; c <= eff_u; ++c) {
+                    if (u_bounds[c] < u_bounds[c - 1u]) u_bounds[c] = u_bounds[c - 1u];
+                }
+
+                std::vector<size_t> u_counts(eff_u, 0u);
+                #pragma omp parallel for schedule(static) num_threads(static_cast<int>(eff_u)) if(eff_u > 1u)
+                for (size_t c = 0; c < eff_u; ++c) {
+                    const size_t cb = u_bounds[c];
+                    const size_t ce = u_bounds[c + 1u];
+                    size_t cnt = 0;
+                    for (size_t i = cb; i < ce; ++i) {
+                        if (i == cb || piv_refs[i].gid != piv_refs[i - 1u].gid) ++cnt;
+                    }
+                    u_counts[c] = cnt;
+                }
+
+                std::vector<size_t> u_offs(eff_u + 1u, 0u);
+                for (size_t c = 0; c < eff_u; ++c) u_offs[c + 1u] = u_offs[c] + u_counts[c];
+
+                unique_pivots.resize(u_offs[eff_u]);
+                #pragma omp parallel for schedule(static) num_threads(static_cast<int>(eff_u)) if(eff_u > 1u)
+                for (size_t c = 0; c < eff_u; ++c) {
+                    const size_t cb = u_bounds[c];
+                    const size_t ce = u_bounds[c + 1u];
+                    if (cb >= ce) continue;
+                    uint32_t slot = static_cast<uint32_t>(u_offs[c]);
+                    unique_pivots[slot] = piv_refs[cb].gid;
+                    task_piv_slot[piv_refs[cb].task_idx] = slot;
+                    for (size_t i = cb + 1u; i < ce; ++i) {
+                        if (piv_refs[i].gid != piv_refs[i - 1u].gid) {
+                            ++slot;
+                            unique_pivots[slot] = piv_refs[i].gid;
+                        }
+                        task_piv_slot[piv_refs[i].task_idx] = slot;
+                    }
+                }
             }
+
+            std::unique_ptr<char[]> piv_ascii_buf;
+            std::vector<std::string_view> piv_views;
+            decode_sorted_unique_gids_to_ascii(
+                grid, store, unique_pivots.data(), unique_pivots.size(),
+                nthreads, opt_pivot_cache, piv_ascii_buf, piv_views);
             std::vector<GlobalSeqId>().swap(unique_pivots);
 
             io_stats.edge_filter_seconds +=
@@ -1732,10 +2060,14 @@ void run_single_distributed_pass(const MpiGrid& grid,
                 inherited_edges.insert(inherited_edges.end(), ep_ve.begin(), ep_ve.begin() + static_cast<ptrdiff_t>(take));
             }
 
-            io_stats.lsh_ungapped_accepted += grid.allreduce_sum_u64(diag_acc);
-            io_stats.lsh_diag_rejected += grid.allreduce_sum_u64(diag_rej);
-            io_stats.lsh_banded_dp_calls += grid.allreduce_sum_u64(tot_sw);
-            io_stats.lsh_banded_dp_rejected += grid.allreduce_sum_u64(dp_rej);
+            const uint64_t loc_sw_cnts[5] = {local_bkts_eval, diag_acc, diag_rej, tot_sw, dp_rej};
+            uint64_t glob_sw_cnts[5] = {0ULL, 0ULL, 0ULL, 0ULL, 0ULL};
+            grid.allreduce_sum_u64_array(loc_sw_cnts, glob_sw_cnts, 5);
+            io_stats.lsh_buckets_evaluated += glob_sw_cnts[0];
+            io_stats.lsh_ungapped_accepted += glob_sw_cnts[1];
+            io_stats.lsh_diag_rejected += glob_sw_cnts[2];
+            io_stats.lsh_banded_dp_calls += glob_sw_cnts[3];
+            io_stats.lsh_banded_dp_rejected += glob_sw_cnts[4];
             io_stats.edge_align_seconds +=
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t_aln0).count();
         }
@@ -3808,7 +4140,8 @@ void run_distributed_boundary_check(const MpiGrid& grid,
                                     const DistPipelineOptions& opts,
                                     const std::vector<GlobalSeqId>& pass0_rep_local,
                                     std::vector<GlobalSeqId>& inout_rep_local,
-                                    PipelineStats& io_stats) {
+                                    PipelineStats& io_stats,
+                                    RemotePivotCache* opt_pivot_cache = nullptr) {
     const auto t0 = std::chrono::steady_clock::now();
     const int nthreads = static_cast<int>(std::max<size_t>(1, opts.base.threads));
     const size_t local_n = inout_rep_local.size();
@@ -3885,35 +4218,14 @@ void run_distributed_boundary_check(const MpiGrid& grid,
             }
         }
 
-        // Collective 2D Relay Deduplicated pull across all ranks (even if `unique_reps` is empty on a rank!)
-        PulledPackedSeqBatch rep_batch;
-        grid.pull_5bit_sequences(
-            unique_reps.data(), unique_reps.size(),
-            [&](uint64_t lid, uint32_t& rlen, const uint8_t*& ptr, size_t& bytes) {
-                store.packed_slice(lid, rlen, ptr, bytes);
-            },
-            rep_batch,
-            nthreads);
+        // Collective zero-copy SHM + `RemotePivotCache` + miss-only RDMA pull across all ranks!
+        std::unique_ptr<char[]> rep_ascii;
+        std::vector<std::string_view> rep_views;
+        decode_sorted_unique_gids_to_ascii(
+            grid, store, unique_reps.data(), unique_reps.size(),
+            nthreads, opt_pivot_cache, rep_ascii, rep_views);
 
         if (mw0 >= mw1) continue;
-
-        std::vector<uint64_t> rep_char_offs(rep_batch.size() + 1u, 0ULL);
-        for (size_t i = 0; i < rep_batch.size(); ++i) {
-            rep_char_offs[i + 1u] = rep_char_offs[i] + rep_batch.residue_lengths[i] + 1ULL;
-        }
-        std::unique_ptr<char[]> rep_ascii(
-            new char[static_cast<size_t>(rep_char_offs[rep_batch.size()]) + 64u]);
-        std::vector<std::string_view> rep_views(rep_batch.size());
-        #pragma omp parallel for schedule(static) num_threads(nthreads)
-        for (size_t i = 0; i < rep_batch.size(); ++i) {
-            const uint32_t rl = rep_batch.residue_lengths[i];
-            char* dst = rep_ascii.get() + rep_char_offs[i];
-            DistSeqStore::unpack_5bit_sequence(rep_batch.packed_ptr(i), rl, dst);
-            dst[rl] = '\0';
-            rep_views[i] = std::string_view(dst, rl);
-        }
-        std::vector<uint64_t>().swap(rep_char_offs);
-        rep_batch = PulledPackedSeqBatch{};  // Free 5-bit `rep_batch` immediately!
 
         std::vector<uint64_t> m_char_offs;
         std::vector<std::string_view> m_views;
@@ -4478,28 +4790,11 @@ void run_distributed_short_frag_absorption(const MpiGrid& grid,
     std::sort(unique_parents.begin(), unique_parents.end());
     unique_parents.erase(std::unique(unique_parents.begin(), unique_parents.end()), unique_parents.end());
 
-    PulledPackedSeqBatch pbatch;
-    grid.pull_5bit_sequences(
-        unique_parents.data(), unique_parents.size(),
-        [&](uint64_t lid, uint32_t& rlen, const uint8_t*& ptr, size_t& bytes) {
-            store.packed_slice(lid, rlen, ptr, bytes);
-        },
-        pbatch,
-        nthreads);
-
-    uint64_t tot_pchars = 0;
-    for (uint32_t l : pbatch.residue_lengths) tot_pchars += l + 1ULL;
-    std::vector<char> p_ascii(static_cast<size_t>(tot_pchars) + 64u, '\0');
-    std::vector<std::string_view> p_views(pbatch.size());
-    {
-        uint64_t off = 0;
-        for (size_t i = 0; i < pbatch.size(); ++i) {
-            const uint32_t rl = pbatch.residue_lengths[i];
-            DistSeqStore::unpack_5bit_sequence(pbatch.packed_ptr(i), rl, p_ascii.data() + off);
-            p_views[i] = std::string_view(p_ascii.data() + off, rl);
-            off += rl + 1ULL;
-        }
-    }
+    std::unique_ptr<char[]> p_ascii;
+    std::vector<std::string_view> p_views;
+    decode_sorted_unique_gids_to_ascii(
+        grid, store, unique_parents.data(), unique_parents.size(),
+        nthreads, nullptr, p_ascii, p_views);
 
     // Group `recv_fcands` runs per `frag_gid` and verify exact `TargetShort` containment!
     struct FragSpan {
@@ -4518,7 +4813,7 @@ void run_distributed_short_frag_absorption(const MpiGrid& grid,
     }
 
     uint64_t max_plen = 0;
-    for (uint32_t l : pbatch.residue_lengths) max_plen = std::max<uint64_t>(max_plen, l);
+    for (const auto& pv : p_views) max_plen = std::max<uint64_t>(max_plen, pv.size());
 
     std::vector<GlobalSeqId> absorbed_rep_local = inout_rep_local;
     #pragma omp parallel num_threads(nthreads)
@@ -4898,30 +5193,11 @@ void run_distributed_rep_consolidation(const MpiGrid& grid,
     std::sort(unique_hubs.begin(), unique_hubs.end());
     unique_hubs.erase(std::unique(unique_hubs.begin(), unique_hubs.end()), unique_hubs.end());
 
-    PulledPackedSeqBatch hbatch;
-    grid.pull_5bit_sequences(
-        unique_hubs.data(), unique_hubs.size(),
-        [&](uint64_t lid, uint32_t& rlen, const uint8_t*& ptr, size_t& bytes) {
-            store.packed_slice(lid, rlen, ptr, bytes);
-        },
-        hbatch,
-        nthreads);
-
-    uint64_t tot_hchars = 0;
-    for (uint32_t l : hbatch.residue_lengths) {
-        tot_hchars += l + 1ULL;
-    }
-    std::vector<char> h_ascii(static_cast<size_t>(tot_hchars) + 64u, '\0');
-    std::vector<std::string_view> h_views(hbatch.size());
-    {
-        uint64_t off = 0;
-        for (size_t i = 0; i < hbatch.size(); ++i) {
-            const uint32_t rl = hbatch.residue_lengths[i];
-            DistSeqStore::unpack_5bit_sequence(hbatch.packed_ptr(i), rl, h_ascii.data() + off);
-            h_views[i] = std::string_view(h_ascii.data() + off, rl);
-            off += rl + 1ULL;
-        }
-    }
+    std::unique_ptr<char[]> h_ascii;
+    std::vector<std::string_view> h_views;
+    decode_sorted_unique_gids_to_ascii(
+        grid, store, unique_hubs.data(), unique_hubs.size(),
+        nthreads, nullptr, h_ascii, h_views);
 
     struct VSpan { size_t beg; size_t end; };
     std::vector<VSpan> vspans;
@@ -5951,6 +6227,8 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
         }
     }
 
+    RemotePivotCache remote_pivot_cache;
+
     for (size_t p = start_pass; p < cascade.size(); ++p) {
         const bool is_final = (p + 1 == cascade.size());
         SimilarityProfile pass_prof = is_final
@@ -6017,7 +6295,7 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
         run_single_distributed_pass(
             grid, store, pass_prof, pass_opts,
             is_active, active_lids, global_active,
-            sub_meta_ptr, pass_rep_local, stats, is_final);
+            sub_meta_ptr, pass_rep_local, stats, is_final, &remote_pivot_cache);
 
         if (p == 0) {
             out_local_rep_of = pass_rep_local;
@@ -6037,7 +6315,7 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
         opts.base.enable_final_clustering &&
         cluster_mode_runs_final(target_prof.cluster_mode)) {
         run_distributed_boundary_check(
-            grid, store, target_prof, opts, pass0_direct_rep, out_local_rep_of, stats);
+            grid, store, target_prof, opts, pass0_direct_rep, out_local_rep_of, stats, &remote_pivot_cache);
     }
 
     // Distributed Dual-Alphabet Sliding-Window Representative Consolidation (sparse `< 5M` twilight sets

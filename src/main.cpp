@@ -174,6 +174,7 @@ int main(int argc, char* argv[]) {
     bool ez_force_64bit = false;
     bool ez_stream_sketch_rows = false;
     int ez_mpi_group_size = 0;
+    int ez_mpi_shm_size = 0;
     uint32_t ez_mpi_mega_basin = 32768;
     bool ez_mpi_round_sync = false;
     bool ez_sharded_output = false;
@@ -221,7 +222,8 @@ int main(int argc, char* argv[]) {
     sub_easy->add_flag("--no-boundary-check", ez_no_boundary_check, "Ablation: disable multi-hop cascade boundary re-homing");
     sub_easy->add_flag("--force-64bit", ez_force_64bit, "Force 64-bit SeqId64 execution engine even when sequence count < 4.29B");
     sub_easy->add_flag("--stream-sketch-rows", ez_stream_sketch_rows, "Force 0 B/seq 8-lane radix-spill row-streaming sketch");
-    sub_easy->add_option("--mpi-group-size", ez_mpi_group_size, "MPI 2D grid intra-group size hint (0 = auto sqrt(P))");
+    sub_easy->add_option("--mpi-group-size", ez_mpi_group_size, "MPI 2D grid intra-group size hint (0 = auto)");
+    sub_easy->add_option("--mpi-shm-size", ez_mpi_shm_size, "Max intra-node shared-memory group size (0 = auto hardware node)");
     sub_easy->add_option("--mpi-mega-basin", ez_mpi_mega_basin, "Basin size threshold for MPI Hub-Canopy stripping (default 32768)");
     sub_easy->add_flag("--mpi-round-sync", ez_mpi_round_sync, "Synchronize MPI LSH per round for strict single-node LSH parity");
     sub_easy->add_flag("--sharded-output", ez_sharded_output, "Write 2D-grid group-aggregated POSIX shards (recommended for large clusters)");
@@ -435,10 +437,11 @@ int main(int argc, char* argv[]) {
         const auto t_wall0 = std::chrono::steady_clock::now();
 
 #ifdef YCLUST_HAS_MPI
-        const bool in_is_dist_db =
-            fs::is_directory(ez_in) && fs::exists(fs::path(ez_in) / "manifest.txt");
-        if (mpi_session.world_size() > 1 || ez_force_mpi || in_is_dist_db || ez_sharded_output) {
-            yclust::mpi::MpiGrid grid(MPI_COMM_WORLD, ez_mpi_group_size);
+        const bool run_mpi_easy =
+            mpi_session.world_size() > 1 || ez_force_mpi || ez_sharded_output ||
+            (fs::is_directory(ez_in) && fs::exists(fs::path(ez_in) / "manifest.txt"));
+        if (run_mpi_easy) {
+            yclust::mpi::MpiGrid grid(MPI_COMM_WORLD, ez_mpi_group_size, ez_mpi_shm_size);
             const bool in_is_gz =
                 ez_in.size() >= 3 && ez_in.compare(ez_in.size() - 3, 3, ".gz") == 0;
             yclust::mpi::DistIngestOptions ing_opts{};
@@ -454,8 +457,8 @@ int main(int argc, char* argv[]) {
             if (grid.rank() == 0) {
                 std::cerr << "[MPI easy-cluster] Ingested " << ing_st.global_sequences
                           << " sequences (" << ing_st.global_residues << " aa) across "
-                          << grid.size() << " MPI ranks (" << grid.num_groups() << "x"
-                          << grid.min_lanes() << " 2D grid) in "
+                          << grid.size() << " MPI ranks on " << grid.num_nodes() << " SMP node(s) ("
+                          << grid.num_groups() << "x" << grid.min_lanes() << " grid) in "
                           << std::fixed << std::setprecision(3) << ing_st.ingest_seconds << " s\n"
                           << std::flush;
             }

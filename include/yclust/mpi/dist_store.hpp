@@ -41,7 +41,27 @@ struct DistStoreStats {
 // 4. Sharded `.dist_aastore` hierarchical container build & reload (<= 256 files/subdir, MDS-safe at 20,000 nodes).
 class DistSeqStore {
 public:
+    struct ShmOverflowEntry {
+        uint64_t local_id;
+        uint32_t full_len;
+        uint32_t pad;
+    };
+
+    struct ShmPeerView {
+        bool valid = false;
+        uint64_t local_n = 0;
+        uint64_t ov_count = 0;
+        const uint64_t* offsets_ptr = nullptr;
+        const uint16_t* clens_ptr = nullptr;
+        const ShmOverflowEntry* ov_ptr = nullptr;
+        const uint8_t* packed_ptr = nullptr;
+    };
+
     DistSeqStore() = default;
+    ~DistSeqStore();
+
+    DistSeqStore(const DistSeqStore&) = delete;
+    DistSeqStore& operator=(const DistSeqStore&) = delete;
 
     // Lossless 5-bit amino-acid codec ('A'..'Z' -> 0..25, '*' -> 26; 8 residues -> 5 bytes).
     static constexpr size_t packed_byte_length(uint32_t residue_len) noexcept {
@@ -81,7 +101,7 @@ public:
     uint64_t local_residues() const noexcept { return local_residues_; }
     uint64_t global_residues() const noexcept { return global_residues_; }
     uint64_t local_packed_bytes() const noexcept {
-        return packed_data_.size() > 16 ? (packed_data_.size() - 16) : 0;
+        return local_packed_bytes_;
     }
 
     GlobalSeqId local_to_global_id(uint64_t local_id) const noexcept {
@@ -94,12 +114,12 @@ public:
     }
 
     uint32_t length(uint64_t local_id) const noexcept {
-        const uint16_t v = compact_lengths_[static_cast<size_t>(local_id)];
+        const uint16_t v = clens_ptr_[static_cast<size_t>(local_id)];
         return (v != kLengthOverflowSentinel) ? static_cast<uint32_t>(v) : lookup_overflow_length(local_id);
     }
 
     uint16_t compact_length(uint64_t local_id) const noexcept {
-        return compact_lengths_[static_cast<size_t>(local_id)];
+        return clens_ptr_[static_cast<size_t>(local_id)];
     }
 
     void packed_slice(uint64_t local_id,
@@ -107,11 +127,19 @@ public:
                       const uint8_t*& out_ptr,
                       size_t& out_bytes) const noexcept {
         out_residue_len = length(local_id);
-        const uint64_t b0 = seq_byte_offsets_[static_cast<size_t>(local_id)];
-        const uint64_t b1 = seq_byte_offsets_[static_cast<size_t>(local_id) + 1u];
-        out_ptr = packed_data_.data() + b0;
+        const uint64_t b0 = offsets_ptr_[static_cast<size_t>(local_id)];
+        const uint64_t b1 = offsets_ptr_[static_cast<size_t>(local_id) + 1u];
+        out_ptr = packed_ptr_ + b0;
         out_bytes = static_cast<size_t>(b1 - b0);
     }
+
+    bool all_shards_local_or_shm() const noexcept { return all_shards_local_or_shm_; }
+
+    // Zero-copy O(1) lookup for self-owned OR same-node (`MPI_Win_allocate_shared`) sequences!
+    bool try_local_or_shm_packed_slice(GlobalSeqId gid,
+                                       uint32_t& out_residue_len,
+                                       const uint8_t*& out_ptr,
+                                       size_t& out_bytes) const noexcept;
 
     std::string_view decode_local_into_arena(uint64_t local_id, ScratchArena& arena) const {
         uint32_t rlen = 0;
@@ -181,18 +209,30 @@ private:
     void read_shard_headers_only(const std::filesystem::path& shard_file, bool need_descriptions);
     void load_headers_from_fasta_slice(size_t threads, bool need_descriptions);
 
+    void bind_local_vector_views() noexcept;
+    void publish_shm_window(const MpiGrid& grid, size_t threads);
+    void free_shm_window() noexcept;
+
     ShardId shard_id_ = 0;
     uint64_t local_n_ = 0;
     uint64_t global_n_ = 0;
     uint64_t global_id_offset_ = 0;
     uint64_t local_residues_ = 0;
     uint64_t global_residues_ = 0;
+    uint64_t local_packed_bytes_ = 0;
     std::vector<uint64_t> shard_global_offsets_;  // P + 1 prefix offsets (`160 KB` at P = 20,000)
 
-    std::vector<uint64_t> seq_byte_offsets_;  // local_n_ + 1
-    std::vector<uint8_t> packed_data_;        // +16 zero padding bytes for safe 64-bit word loads
-    std::vector<uint16_t> compact_lengths_;
+    std::vector<uint64_t> seq_byte_offsets_;  // local_n_ + 1 (freed once moved into `shm_win_`)
+    std::vector<uint8_t> packed_data_;        // +16 zero padding bytes (freed once moved into `shm_win_`)
+    std::vector<uint16_t> compact_lengths_;   // (freed once moved into `shm_win_`)
     std::unordered_map<uint64_t, uint32_t> overflow_lengths_;
+
+    const uint64_t* offsets_ptr_ = nullptr;
+    const uint8_t* packed_ptr_ = nullptr;
+    const uint16_t* clens_ptr_ = nullptr;
+    MPI_Win shm_win_ = MPI_WIN_NULL;
+    std::vector<ShmPeerView> shm_peers_;
+    bool all_shards_local_or_shm_ = false;
 
     std::vector<uint64_t> name_offsets_;
     std::vector<char> name_chars_;

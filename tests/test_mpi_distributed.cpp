@@ -672,6 +672,89 @@ void test_end_to_end_modes_cascade_megabasin_shortfrag_and_ckpt() {
             YCLUST_MPI_REQUIRE(read_all_bytes(rs_fa) == ref_repfa90_bytes);
         }
         grid.barrier();
+
+        // 6. Test <=100-Node Cluster Topology Mode (`group_size_hint = 0` -> 1-hop direct RDMA,
+        //    `max_shm_group_size = 2` -> multi-node SMP SHM windows + cross-epoch/cross-pass `RemotePivotCache`
+        //    + node-aligned `shm_comm` `--sharded-output`) across BOTH `s = 0.90` and multi-pass `s = 0.50`!
+        {
+            yclust::mpi::MpiGrid cluster_grid(MPI_COMM_WORLD, /*group_size_hint=*/0, /*max_shm_group_size=*/2);
+            YCLUST_MPI_REQUIRE(cluster_grid.num_groups() == 1);
+            if (cluster_grid.size() > 2) {
+                YCLUST_MPI_REQUIRE(cluster_grid.num_nodes() >= 2);
+            }
+
+            yclust::mpi::DistSeqStore store_cl;
+            store_cl.open_or_ingest(cluster_grid, fa_path, {2, false, false, false});
+            if (cluster_grid.size() > 2) {
+                YCLUST_MPI_REQUIRE(!store_cl.all_shards_local_or_shm());
+            }
+
+            // 6a. `s = 0.90` + node-aligned `--sharded-output` must match `ref_tsv90_bytes` & `ref_repfa90_bytes`!
+            {
+                yclust::mpi::DistPipelineOptions dopts{};
+                dopts.base.similarity = 0.90f;
+                dopts.base.coverage = 0.80f;
+                dopts.base.cluster_mode = yclust::ClusterMode::SetCover;
+                dopts.base.threads = 2;
+                dopts.base.verbose = false;
+                dopts.keep_descriptions = true;
+
+                std::vector<yclust::GlobalSeqId> rep_cl90;
+                (void)yclust::mpi::DistClusteringPipeline::run_end_to_end(cluster_grid, store_cl, dopts, rep_cl90);
+
+                const fs::path cl_shard_tsv = work_dir / "cl_node_shard_tsv90";
+                const fs::path cl_shard_fa = work_dir / "cl_node_shard_fa90";
+                yclust::mpi::DistClusteringPipeline::write_cluster_tsv(
+                    cluster_grid, store_cl, rep_cl90, cl_shard_tsv, yclust::OutputFormat::YClustMemberRep, 2, true);
+                yclust::mpi::DistClusteringPipeline::write_rep_fasta(
+                    cluster_grid, store_cl, rep_cl90, cl_shard_fa, 2, true, true);
+                cluster_grid.barrier();
+
+                const int exp_node_writers =
+                    (cluster_grid.size() > cluster_grid.num_nodes() &&
+                     cluster_grid.num_nodes() > 1 &&
+                     cluster_grid.shm_ranks_contiguous())
+                        ? cluster_grid.num_nodes()
+                        : cluster_grid.size();
+                if (cluster_grid.rank() == 0) {
+                    YCLUST_MPI_REQUIRE(concat_sharded_manifest(cl_shard_tsv, exp_node_writers) == ref_tsv90_bytes);
+                    YCLUST_MPI_REQUIRE(concat_sharded_manifest(cl_shard_fa, exp_node_writers) == ref_repfa90_bytes);
+                }
+                cluster_grid.barrier();
+            }
+
+            // 6b. Multi-pass `s = 0.50` cascade + `BoundaryCheck` with cross-pass `RemotePivotCache`
+            //     must match single-rank `P = 1` byte-for-byte!
+            {
+                yclust::mpi::DistPipelineOptions dopts50{};
+                dopts50.base.similarity = 0.50f;
+                dopts50.base.coverage = 0.80f;
+                dopts50.base.cluster_mode = yclust::ClusterMode::SetCover;
+                dopts50.base.threads = 2;
+                dopts50.base.verbose = false;
+
+                std::vector<yclust::GlobalSeqId> rep_cl50;
+                (void)yclust::mpi::DistClusteringPipeline::run_end_to_end(cluster_grid, store_cl, dopts50, rep_cl50);
+                const fs::path cl_tsv50 = work_dir / "cl_node_out50.tsv";
+                yclust::mpi::DistClusteringPipeline::write_cluster_tsv(
+                    cluster_grid, store_cl, rep_cl50, cl_tsv50, yclust::OutputFormat::YClustMemberRep, 2, false);
+                cluster_grid.barrier();
+
+                if (cluster_grid.rank() == 0) {
+                    yclust::mpi::MpiGrid self_grid(MPI_COMM_SELF);
+                    yclust::mpi::DistSeqStore store_s1;
+                    store_s1.open_or_ingest(self_grid, fa_path, {1, false, false, false});
+                    dopts50.base.threads = 1;
+                    std::vector<yclust::GlobalSeqId> rep_s1;
+                    (void)yclust::mpi::DistClusteringPipeline::run_end_to_end(self_grid, store_s1, dopts50, rep_s1);
+                    const fs::path s1_tsv50 = work_dir / "cl_self_out50.tsv";
+                    yclust::mpi::DistClusteringPipeline::write_cluster_tsv(
+                        self_grid, store_s1, rep_s1, s1_tsv50, yclust::OutputFormat::YClustMemberRep, 1, false);
+                    YCLUST_MPI_REQUIRE(read_all_bytes(cl_tsv50) == read_all_bytes(s1_tsv50));
+                }
+                cluster_grid.barrier();
+            }
+        }
     }
 
     grid.barrier();
