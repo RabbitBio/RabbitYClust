@@ -143,19 +143,22 @@ public:
         return std::string_view(desc_chars_.data() + a, static_cast<size_t>(b - a));
     }
 
+    bool has_names() const noexcept { return !name_offsets_.empty(); }
     bool has_descriptions() const noexcept { return !desc_offsets_.empty(); }
 
     // Pull sequence header names for a sorted unique list of `GlobalSeqId`s across the 2D MPI grid.
     void pull_names_for_gids(const MpiGrid& grid,
                              const GlobalSeqId* sorted_unique_gids,
                              size_t count,
-                             std::vector<std::string>& out_names) const;
+                             std::vector<std::string>& out_names,
+                             int omp_threads = 1) const;
 
     // Zero-heap-per-string flat batch variant (`~3x` lower RAM on 100M..1B unique representatives!).
     void pull_names_batch_for_gids(const MpiGrid& grid,
                                    const GlobalSeqId* sorted_unique_gids,
                                    size_t count,
-                                   PulledPackedSeqBatch& out_batch) const;
+                                   PulledPackedSeqBatch& out_batch,
+                                   int omp_threads = 1) const;
 
 private:
     uint32_t lookup_overflow_length(uint64_t local_id) const noexcept;
@@ -175,6 +178,8 @@ private:
 
     void write_shard_binary(const std::filesystem::path& shard_file, bool write_descriptions) const;
     void read_shard_binary(const std::filesystem::path& shard_file, bool read_headers);
+    void read_shard_headers_only(const std::filesystem::path& shard_file, bool need_descriptions);
+    void load_headers_from_fasta_slice(size_t threads, bool need_descriptions);
 
     ShardId shard_id_ = 0;
     uint64_t local_n_ = 0;
@@ -198,6 +203,12 @@ private:
     uint64_t backing_slice_begin_ = 0;
     uint64_t backing_slice_end_ = 0;
     std::filesystem::path backing_shard_file_;
+    std::filesystem::path backing_dist_dir_;
+    uint64_t backing_dist_g0_ = 0;
+    uint64_t backing_dist_g1_ = 0;
+    std::filesystem::path backing_fasta_path_;
+    uint64_t backing_fasta_byte_begin_ = 0;
+    uint64_t backing_fasta_byte_end_ = 0;
 };
 
 }  // namespace yclust::mpi

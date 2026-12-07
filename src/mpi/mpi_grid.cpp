@@ -2,6 +2,8 @@
 
 #ifdef YCLUST_HAS_MPI
 
+#include "ips2ra.hpp"
+
 #include <cmath>
 #include <numeric>
 
@@ -68,6 +70,39 @@ void sendrecv_large_bytes(MPI_Comm comm,
 }
 
 }  // namespace
+
+void MpiGrid::sendrecv_bytes(MPI_Comm comm,
+                             int send_peer,
+                             const void* send_ptr,
+                             uint64_t send_bytes,
+                             int recv_peer,
+                             void* recv_ptr,
+                             uint64_t recv_bytes,
+                             int base_tag) {
+    const uint8_t* sp = static_cast<const uint8_t*>(send_ptr);
+    uint8_t* rp = static_cast<uint8_t*>(recv_ptr);
+    uint64_t s_off = 0;
+    uint64_t r_off = 0;
+    int tag = base_tag;
+    while (s_off < send_bytes || r_off < recv_bytes) {
+        MPI_Request reqs[2];
+        int nreq = 0;
+        if (r_off < recv_bytes && recv_peer != MPI_PROC_NULL) {
+            const int chunk = static_cast<int>(std::min<uint64_t>(kP2PChunkBytes, recv_bytes - r_off));
+            MPI_Irecv(rp + r_off, chunk, MPI_BYTE, recv_peer, tag, comm, &reqs[nreq++]);
+            r_off += static_cast<uint64_t>(chunk);
+        }
+        if (s_off < send_bytes && send_peer != MPI_PROC_NULL) {
+            const int chunk = static_cast<int>(std::min<uint64_t>(kP2PChunkBytes, send_bytes - s_off));
+            MPI_Isend(sp + s_off, chunk, MPI_BYTE, send_peer, tag, comm, &reqs[nreq++]);
+            s_off += static_cast<uint64_t>(chunk);
+        }
+        if (nreq > 0) {
+            MPI_Waitall(nreq, reqs, MPI_STATUSES_IGNORE);
+        }
+        ++tag;
+    }
+}
 
 MpiSession::MpiSession(int* argc, char*** argv) {
     int initialized = 0;
@@ -307,7 +342,9 @@ void MpiGrid::exchange_comm_bytes(MPI_Comm sub_comm,
 
 void MpiGrid::route_2d_variable_bytes(const std::vector<uint64_t>& send_counts_per_rank,
                                       const uint8_t* send_buf,
-                                      std::vector<uint8_t>& out_recv_buf) const {
+                                      std::vector<uint8_t>& out_recv_buf,
+                                      int omp_threads) const {
+    const int nt = std::max(1, omp_threads);
     if (static_cast<int>(send_counts_per_rank.size()) != size_) {
         throw std::invalid_argument("route_2d_variable_bytes: send_counts_per_rank size mismatch");
     }
@@ -336,14 +373,15 @@ void MpiGrid::route_2d_variable_bytes(const std::vector<uint64_t>& send_counts_p
     }
 
     // ---- Hop 1: Intra-group `col_comm_` exchange to `inter_lane` ----
-    // Each non-empty destination `dst_rank` is framed with a 12-byte `RoutedFrameHeader{dst_rank, bytes}`.
+    // Precompute exact write offset for every destination rank `r` so large multi-MiB copies parallelize across `nt`!
     std::vector<uint64_t> col_send_counts(static_cast<size_t>(my_grp_size_), 0);
+    std::vector<int> dst_col_lane(static_cast<size_t>(size_), -1);
     for (int r = 0; r < size_; ++r) {
         const uint64_t b = send_counts_per_rank[static_cast<size_t>(r)];
         if (b == 0) continue;
         const GridCoord dc = rank_to_coord(r);
-        // Fast shortcut: if `dc.grp == my_grp_`, send directly to `dc.lane` in Hop 1 and skip Hop 2/3!
         const int target_col_lane = (dc.grp == my_grp_) ? dc.lane : relay_lane_for_coord(dc);
+        dst_col_lane[static_cast<size_t>(r)] = target_col_lane;
         col_send_counts[static_cast<size_t>(target_col_lane)] += sizeof(RoutedFrameHeader) + b;
     }
 
@@ -353,20 +391,27 @@ void MpiGrid::route_2d_variable_bytes(const std::vector<uint64_t>& send_counts_p
             col_send_off[static_cast<size_t>(l)] + col_send_counts[static_cast<size_t>(l)];
     }
 
-    std::vector<uint8_t> col_send_buf(static_cast<size_t>(col_send_off[static_cast<size_t>(my_grp_size_)]));
-    {
+    const uint64_t tot_hop1_bytes = col_send_off[static_cast<size_t>(my_grp_size_)];
+    std::vector<uint8_t> col_send_buf(static_cast<size_t>(tot_hop1_bytes));
+    if (tot_hop1_bytes > 0) {
+        std::vector<uint64_t> rank_frame_pos(static_cast<size_t>(size_), 0ULL);
         std::vector<uint64_t> wr = col_send_off;
         for (int r = 0; r < size_; ++r) {
+            const int tl = dst_col_lane[static_cast<size_t>(r)];
+            if (tl < 0) continue;
+            rank_frame_pos[static_cast<size_t>(r)] = wr[static_cast<size_t>(tl)];
+            wr[static_cast<size_t>(tl)] += sizeof(RoutedFrameHeader) + send_counts_per_rank[static_cast<size_t>(r)];
+        }
+        #pragma omp parallel for schedule(dynamic, 16) num_threads(nt) if(tot_hop1_bytes >= (4ULL << 20) && nt > 1 && size_ >= 4)
+        for (int r = 0; r < size_; ++r) {
+            if (dst_col_lane[static_cast<size_t>(r)] < 0) continue;
             const uint64_t b = send_counts_per_rank[static_cast<size_t>(r)];
-            if (b == 0) continue;
-            const GridCoord dc = rank_to_coord(r);
-            const int target_col_lane = (dc.grp == my_grp_) ? dc.lane : relay_lane_for_coord(dc);
-            uint64_t& pos = wr[static_cast<size_t>(target_col_lane)];
+            const uint64_t pos = rank_frame_pos[static_cast<size_t>(r)];
             const RoutedFrameHeader hdr{static_cast<uint32_t>(r), b};
             std::memcpy(col_send_buf.data() + pos, &hdr, sizeof(hdr));
-            pos += sizeof(hdr);
-            std::memcpy(col_send_buf.data() + pos, send_buf + src_rank_off[static_cast<size_t>(r)], static_cast<size_t>(b));
-            pos += b;
+            std::memcpy(col_send_buf.data() + pos + sizeof(hdr),
+                        send_buf + src_rank_off[static_cast<size_t>(r)],
+                        static_cast<size_t>(b));
         }
     }
 
@@ -529,7 +574,9 @@ void MpiGrid::route_2d_variable_bytes(const std::vector<uint64_t>& send_counts_p
 void MpiGrid::pull_5bit_sequences(const GlobalSeqId* sorted_unique_req_gids,
                                   size_t req_count,
                                   const LocalPackedLookupFn& local_lookup_fn,
-                                  PulledPackedSeqBatch& out_batch) const {
+                                  PulledPackedSeqBatch& out_batch,
+                                  int omp_threads) const {
+    const int nt = std::max(1, omp_threads);
     out_batch.gids.assign(sorted_unique_req_gids, sorted_unique_req_gids + req_count);
     out_batch.residue_lengths.assign(req_count, 0u);
     out_batch.byte_offsets.assign(req_count + 1, 0ULL);
@@ -548,6 +595,7 @@ void MpiGrid::pull_5bit_sequences(const GlobalSeqId* sorted_unique_req_gids,
         }
         out_batch.byte_offsets[req_count] = total_b;
         out_batch.packed_bytes.resize(static_cast<size_t>(total_b));
+        #pragma omp parallel for schedule(static) num_threads(nt) if(req_count >= 16384u && nt > 1)
         for (size_t i = 0; i < req_count; ++i) {
             uint32_t rlen = 0;
             const uint8_t* ptr = nullptr;
@@ -608,52 +656,52 @@ void MpiGrid::pull_5bit_sequences(const GlobalSeqId* sorted_unique_req_gids,
         };
         #pragma pack(pop)
 
+        const size_t tot_in_reqs = req_recv_buf.size() / sizeof(GlobalSeqId);
+        std::vector<uint64_t> in_item_off(tot_in_reqs + 1u, 0ULL);
         std::vector<uint64_t> resp_send_bytes(static_cast<size_t>(size_), 0ULL);
-        {
-            size_t off = 0;
+        if (tot_in_reqs > 0) {
+            std::vector<uint32_t> in_item_bytes(tot_in_reqs, 0u);
+            #pragma omp parallel for schedule(static) num_threads(nt) if(tot_in_reqs >= 16384u && nt > 1)
+            for (size_t idx = 0; idx < tot_in_reqs; ++idx) {
+                GlobalSeqId g = 0;
+                std::memcpy(&g, req_recv_buf.data() + idx * sizeof(GlobalSeqId), sizeof(GlobalSeqId));
+                uint32_t rl = 0;
+                const uint8_t* ptr = nullptr;
+                size_t pb = 0;
+                local_lookup_fn(local_of(g), rl, ptr, pb);
+                in_item_bytes[idx] = static_cast<uint32_t>(sizeof(DirectRespHdr) + pb);
+            }
+            for (size_t idx = 0; idx < tot_in_reqs; ++idx) {
+                in_item_off[idx + 1u] = in_item_off[idx] + in_item_bytes[idx];
+            }
+            size_t cur_i = 0;
             for (int r = 0; r < size_; ++r) {
                 const size_t n_r = static_cast<size_t>(req_recv_bytes[static_cast<size_t>(r)]) / sizeof(GlobalSeqId);
-                uint64_t b_acc = 0;
-                for (size_t k = 0; k < n_r; ++k) {
-                    GlobalSeqId g = 0;
-                    std::memcpy(&g, req_recv_buf.data() + off + k * sizeof(GlobalSeqId), sizeof(GlobalSeqId));
-                    uint32_t rl = 0;
-                    const uint8_t* ptr = nullptr;
-                    size_t pb = 0;
-                    local_lookup_fn(local_of(g), rl, ptr, pb);
-                    b_acc += sizeof(DirectRespHdr) + pb;
-                }
-                resp_send_bytes[static_cast<size_t>(r)] = b_acc;
-                off += n_r * sizeof(GlobalSeqId);
+                resp_send_bytes[static_cast<size_t>(r)] = in_item_off[cur_i + n_r] - in_item_off[cur_i];
+                cur_i += n_r;
             }
         }
 
-        uint64_t tot_resp_send = 0;
-        for (uint64_t c : resp_send_bytes) tot_resp_send += c;
+        const uint64_t tot_resp_send = in_item_off[tot_in_reqs];
         std::vector<uint8_t> resp_send_buf(static_cast<size_t>(tot_resp_send));
-        {
-            size_t req_off = 0;
-            uint64_t wr_pos = 0;
-            for (int r = 0; r < size_; ++r) {
-                const size_t n_r = static_cast<size_t>(req_recv_bytes[static_cast<size_t>(r)]) / sizeof(GlobalSeqId);
-                for (size_t k = 0; k < n_r; ++k) {
-                    GlobalSeqId g = 0;
-                    std::memcpy(&g, req_recv_buf.data() + req_off + k * sizeof(GlobalSeqId), sizeof(GlobalSeqId));
-                    uint32_t rl = 0;
-                    const uint8_t* ptr = nullptr;
-                    size_t pb = 0;
-                    local_lookup_fn(local_of(g), rl, ptr, pb);
-                    const DirectRespHdr dh{rl, static_cast<uint32_t>(pb)};
-                    std::memcpy(resp_send_buf.data() + wr_pos, &dh, sizeof(dh));
-                    wr_pos += sizeof(dh);
-                    if (pb > 0) {
-                        std::memcpy(resp_send_buf.data() + wr_pos, ptr, pb);
-                        wr_pos += pb;
-                    }
+        if (tot_in_reqs > 0) {
+            #pragma omp parallel for schedule(static) num_threads(nt) if(tot_in_reqs >= 16384u && nt > 1)
+            for (size_t idx = 0; idx < tot_in_reqs; ++idx) {
+                GlobalSeqId g = 0;
+                std::memcpy(&g, req_recv_buf.data() + idx * sizeof(GlobalSeqId), sizeof(GlobalSeqId));
+                uint32_t rl = 0;
+                const uint8_t* ptr = nullptr;
+                size_t pb = 0;
+                local_lookup_fn(local_of(g), rl, ptr, pb);
+                const DirectRespHdr dh{rl, static_cast<uint32_t>(pb)};
+                const uint64_t wr_pos = in_item_off[idx];
+                std::memcpy(resp_send_buf.data() + wr_pos, &dh, sizeof(dh));
+                if (pb > 0) {
+                    std::memcpy(resp_send_buf.data() + wr_pos + sizeof(dh), ptr, pb);
                 }
-                req_off += n_r * sizeof(GlobalSeqId);
             }
         }
+        std::vector<uint64_t>().swap(in_item_off);
         std::vector<uint8_t>().swap(req_recv_buf);
 
         std::vector<uint64_t> resp_recv_bytes;
@@ -697,6 +745,7 @@ void MpiGrid::pull_5bit_sequences(const GlobalSeqId* sorted_unique_req_gids,
             const size_t i0 = shard_beg[static_cast<size_t>(r)];
             const size_t i1 = shard_beg[static_cast<size_t>(r + 1)];
             if (r == rank_) {
+                #pragma omp parallel for schedule(static) num_threads(nt) if((i1 - i0) >= 16384u && nt > 1)
                 for (size_t i = i0; i < i1; ++i) {
                     uint32_t rl = 0;
                     const uint8_t* ptr = nullptr;
@@ -707,6 +756,7 @@ void MpiGrid::pull_5bit_sequences(const GlobalSeqId* sorted_unique_req_gids,
                     }
                 }
             } else {
+                #pragma omp parallel for schedule(static) num_threads(nt) if((i1 - i0) >= 16384u && nt > 1)
                 for (size_t i = i0; i < i1; ++i) {
                     const size_t pb = static_cast<size_t>(out_batch.byte_offsets[i + 1] - out_batch.byte_offsets[i]);
                     if (pb > 0) {
@@ -773,9 +823,15 @@ void MpiGrid::pull_5bit_sequences(const GlobalSeqId* sorted_unique_req_gids,
     }
     std::vector<uint8_t>().swap(s1_recv_buf);
 
-    std::sort(subs.begin(), subs.end(), [](const RelaySub& a, const RelaySub& b) noexcept {
-        return (a.gid != b.gid) ? (a.gid < b.gid) : (a.req_col_lane < b.req_col_lane);
-    });
+    if (subs.size() >= 16384u && nt > 1) {
+        ips2ra::parallel::sort(
+            subs.begin(), subs.end(),
+            [](const RelaySub& a) noexcept { return a.gid; }, nt);
+    } else {
+        std::sort(subs.begin(), subs.end(), [](const RelaySub& a, const RelaySub& b) noexcept {
+            return (a.gid != b.gid) ? (a.gid < b.gid) : (a.req_col_lane < b.req_col_lane);
+        });
+    }
 
     std::vector<PullOwnerReq> unique_owner_reqs;
     std::vector<size_t> unique_sub_runs;  // CSR offsets into `subs`
@@ -800,48 +856,65 @@ void MpiGrid::pull_5bit_sequences(const GlobalSeqId* sorted_unique_req_gids,
         unique_owner_reqs.data(),
         unique_owner_reqs.size(),
         [](const PullOwnerReq& req) noexcept { return static_cast<int>(shard_of(req.gid)); },
-        incoming_owner_reqs);
+        incoming_owner_reqs,
+        nt);
 
     // Owner ranks package 5-bit slices addressed back to `req.relay_world_rank`
-    std::sort(incoming_owner_reqs.begin(), incoming_owner_reqs.end(),
-              [](const PullOwnerReq& a, const PullOwnerReq& b) noexcept {
-                  return (a.relay_world_rank != b.relay_world_rank)
-                             ? (a.relay_world_rank < b.relay_world_rank)
-                             : (a.gid < b.gid);
-              });
-
-    std::vector<uint64_t> owner_resp_counts(static_cast<size_t>(size_), 0);
-    for (const auto& req : incoming_owner_reqs) {
-        uint32_t rlen = 0;
-        const uint8_t* ptr = nullptr;
-        size_t b = 0;
-        local_lookup_fn(local_of(req.gid), rlen, ptr, b);
-        owner_resp_counts[req.relay_world_rank] += sizeof(PackedSeqFrameHeader) + b;
+    if (incoming_owner_reqs.size() >= 16384u && nt > 1) {
+        ips2ra::parallel::sort(
+            incoming_owner_reqs.begin(), incoming_owner_reqs.end(),
+            [](const PullOwnerReq& a) noexcept { return a.relay_world_rank; }, nt);
+    } else {
+        std::sort(incoming_owner_reqs.begin(), incoming_owner_reqs.end(),
+                  [](const PullOwnerReq& a, const PullOwnerReq& b) noexcept {
+                      return (a.relay_world_rank != b.relay_world_rank)
+                                 ? (a.relay_world_rank < b.relay_world_rank)
+                                 : (a.gid < b.gid);
+                  });
     }
 
-    uint64_t total_owner_resp_bytes = 0;
-    for (uint64_t c : owner_resp_counts) total_owner_resp_bytes += c;
+    const size_t n_own = incoming_owner_reqs.size();
+    std::vector<uint64_t> own_item_off(n_own + 1u, 0ULL);
+    std::vector<uint64_t> owner_resp_counts(static_cast<size_t>(size_), 0ULL);
+    if (n_own > 0) {
+        std::vector<uint32_t> own_item_sz(n_own, 0u);
+        #pragma omp parallel for schedule(static) num_threads(nt) if(n_own >= 16384u && nt > 1)
+        for (size_t k = 0; k < n_own; ++k) {
+            uint32_t rlen = 0;
+            const uint8_t* ptr = nullptr;
+            size_t b = 0;
+            local_lookup_fn(local_of(incoming_owner_reqs[k].gid), rlen, ptr, b);
+            own_item_sz[k] = static_cast<uint32_t>(sizeof(PackedSeqFrameHeader) + b);
+        }
+        for (size_t k = 0; k < n_own; ++k) {
+            own_item_off[k + 1u] = own_item_off[k] + own_item_sz[k];
+            owner_resp_counts[incoming_owner_reqs[k].relay_world_rank] += own_item_sz[k];
+        }
+    }
+
+    const uint64_t total_owner_resp_bytes = own_item_off[n_own];
     std::vector<uint8_t> owner_resp_buf(static_cast<size_t>(total_owner_resp_bytes));
-    {
-        uint64_t pos = 0;
-        for (const auto& req : incoming_owner_reqs) {
+    if (n_own > 0) {
+        #pragma omp parallel for schedule(static) num_threads(nt) if(n_own >= 16384u && nt > 1)
+        for (size_t k = 0; k < n_own; ++k) {
+            const auto& req = incoming_owner_reqs[k];
             uint32_t rlen = 0;
             const uint8_t* ptr = nullptr;
             size_t b = 0;
             local_lookup_fn(local_of(req.gid), rlen, ptr, b);
             const PackedSeqFrameHeader fhdr{req.gid, rlen, static_cast<uint32_t>(b)};
+            const uint64_t pos = own_item_off[k];
             std::memcpy(owner_resp_buf.data() + pos, &fhdr, sizeof(fhdr));
-            pos += sizeof(fhdr);
             if (b > 0) {
-                std::memcpy(owner_resp_buf.data() + pos, ptr, b);
-                pos += b;
+                std::memcpy(owner_resp_buf.data() + pos + sizeof(fhdr), ptr, b);
             }
         }
     }
+    std::vector<uint64_t>().swap(own_item_off);
     std::vector<PullOwnerReq>().swap(incoming_owner_reqs);
 
     std::vector<uint8_t> relay_resp_raw;
-    route_2d_variable_bytes(owner_resp_counts, owner_resp_buf.data(), relay_resp_raw);
+    route_2d_variable_bytes(owner_resp_counts, owner_resp_buf.data(), relay_resp_raw, nt);
     std::vector<uint8_t>().swap(owner_resp_buf);
 
     // Index received frames on the relay lane by `gid` so we fan them out inside `col_comm_`
@@ -862,8 +935,14 @@ void MpiGrid::pull_5bit_sequences(const GlobalSeqId* sorted_unique_req_gids,
             cur += flen;
         }
     }
-    std::sort(relay_frames.begin(), relay_frames.end(),
-              [](const FrameRef& a, const FrameRef& b) noexcept { return a.gid < b.gid; });
+    if (relay_frames.size() >= 16384u && nt > 1) {
+        ips2ra::parallel::sort(
+            relay_frames.begin(), relay_frames.end(),
+            [](const FrameRef& a) noexcept { return a.gid; }, nt);
+    } else {
+        std::sort(relay_frames.begin(), relay_frames.end(),
+                  [](const FrameRef& a, const FrameRef& b) noexcept { return a.gid < b.gid; });
+    }
 
     // ---- Stage 3: Intra-group `col_comm_` Fan-Out from Relay Lane to Requesting Lanes ----
     std::vector<uint64_t> s3_send_counts(static_cast<size_t>(my_grp_size_), 0);
@@ -927,9 +1006,16 @@ void MpiGrid::pull_5bit_sequences(const GlobalSeqId* sorted_unique_req_gids,
             cur += fhdr.packed_bytes;
         }
     }
-    std::sort(pulled_views.begin(), pulled_views.end(),
-              [](const PulledView& a, const PulledView& b) noexcept { return a.gid < b.gid; });
+    if (pulled_views.size() >= 16384u && nt > 1) {
+        ips2ra::parallel::sort(
+            pulled_views.begin(), pulled_views.end(),
+            [](const PulledView& a) noexcept { return a.gid; }, nt);
+    } else {
+        std::sort(pulled_views.begin(), pulled_views.end(),
+                  [](const PulledView& a, const PulledView& b) noexcept { return a.gid < b.gid; });
+    }
 
+    std::vector<size_t> req_pv_idx(req_count, SIZE_MAX);
     uint64_t total_out_bytes = 0;
     size_t pv_cursor = 0;
     for (size_t i = 0; i < req_count; ++i) {
@@ -945,6 +1031,7 @@ void MpiGrid::pull_5bit_sequences(const GlobalSeqId* sorted_unique_req_gids,
         } else {
             while (pv_cursor < pulled_views.size() && pulled_views[pv_cursor].gid < gid) ++pv_cursor;
             if (pv_cursor < pulled_views.size() && pulled_views[pv_cursor].gid == gid) {
+                req_pv_idx[i] = pv_cursor;
                 out_batch.residue_lengths[i] = pulled_views[pv_cursor].residue_len;
                 total_out_bytes += pulled_views[pv_cursor].byte_len;
             }
@@ -953,7 +1040,7 @@ void MpiGrid::pull_5bit_sequences(const GlobalSeqId* sorted_unique_req_gids,
     out_batch.byte_offsets[req_count] = total_out_bytes;
     out_batch.packed_bytes.resize(static_cast<size_t>(total_out_bytes));
 
-    pv_cursor = 0;
+    #pragma omp parallel for schedule(static) num_threads(nt) if(req_count >= 16384u && nt > 1)
     for (size_t i = 0; i < req_count; ++i) {
         const GlobalSeqId gid = sorted_unique_req_gids[i];
         const uint64_t dst_off = out_batch.byte_offsets[i];
@@ -964,12 +1051,12 @@ void MpiGrid::pull_5bit_sequences(const GlobalSeqId* sorted_unique_req_gids,
             local_lookup_fn(local_of(gid), rlen, ptr, b);
             if (b > 0) std::memcpy(out_batch.packed_bytes.data() + dst_off, ptr, b);
         } else {
-            while (pv_cursor < pulled_views.size() && pulled_views[pv_cursor].gid < gid) ++pv_cursor;
-            if (pv_cursor < pulled_views.size() && pulled_views[pv_cursor].gid == gid) {
-                const uint32_t b = pulled_views[pv_cursor].byte_len;
+            const size_t pvi = req_pv_idx[i];
+            if (pvi != SIZE_MAX) {
+                const uint32_t b = pulled_views[pvi].byte_len;
                 if (b > 0) {
                     std::memcpy(out_batch.packed_bytes.data() + dst_off,
-                                s3_recv_buf.data() + pulled_views[pv_cursor].payload_offset,
+                                s3_recv_buf.data() + pulled_views[pvi].payload_offset,
                                 b);
                 }
             }

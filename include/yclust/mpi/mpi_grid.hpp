@@ -113,6 +113,16 @@ public:
     void allreduce_sum_u64_array(const uint64_t* send_vals, uint64_t* recv_vals, size_t count) const;
     uint64_t exscan_sum_u64(uint64_t val) const;
 
+    // 64-bit safe chunked point-to-point byte transfer over `comm` (`<= 512 MiB` slices per MPI tag).
+    static void sendrecv_bytes(MPI_Comm comm,
+                               int send_peer,
+                               const void* send_ptr,
+                               uint64_t send_bytes,
+                               int recv_peer,
+                               void* recv_ptr,
+                               uint64_t recv_bytes,
+                               int base_tag = 3100);
+
     // 2 GiB-safe byte exchange over a bounded sub-communicator (`col_comm_` or `row_comm_`).
     static void exchange_comm_bytes(MPI_Comm sub_comm,
                                     const std::vector<uint64_t>& send_counts,
@@ -125,7 +135,8 @@ public:
     // Output `out_recv_buf` contains all bytes destined for `this->rank()`.
     void route_2d_variable_bytes(const std::vector<uint64_t>& send_counts_per_rank,
                                  const uint8_t* send_buf,
-                                 std::vector<uint8_t>& out_recv_buf) const;
+                                 std::vector<uint8_t>& out_recv_buf,
+                                 int omp_threads = 1) const;
 
     // Route fixed-size trivially-copyable structs `items` across all `P` ranks via 2D grid routing.
     // `dst_fn(const T&)` returns destination rank in `[0, size())`.
@@ -208,7 +219,8 @@ public:
         route_2d_variable_bytes(
             byte_counts,
             reinterpret_cast<const uint8_t*>(grouped.data()),
-            raw_recv);
+            raw_recv,
+            omp_threads);
         std::vector<T>().swap(grouped);
 
         const size_t recv_n = raw_recv.size() / sizeof(T);
@@ -228,7 +240,8 @@ public:
     void pull_5bit_sequences(const GlobalSeqId* sorted_unique_req_gids,
                              size_t req_count,
                              const LocalPackedLookupFn& local_lookup_fn,
-                             PulledPackedSeqBatch& out_batch) const;
+                             PulledPackedSeqBatch& out_batch,
+                             int omp_threads = 1) const;
 
 private:
     int relay_lane_for_coord(GridCoord dst) const noexcept {

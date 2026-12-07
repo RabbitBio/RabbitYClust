@@ -174,7 +174,7 @@ int main(int argc, char* argv[]) {
     bool ez_force_64bit = false;
     bool ez_stream_sketch_rows = false;
     int ez_mpi_group_size = 0;
-    uint32_t ez_mpi_mega_basin = 250000;
+    uint32_t ez_mpi_mega_basin = 32768;
     bool ez_mpi_round_sync = false;
     bool ez_sharded_output = false;
     bool ez_force_mpi = false;
@@ -222,9 +222,9 @@ int main(int argc, char* argv[]) {
     sub_easy->add_flag("--force-64bit", ez_force_64bit, "Force 64-bit SeqId64 execution engine even when sequence count < 4.29B");
     sub_easy->add_flag("--stream-sketch-rows", ez_stream_sketch_rows, "Force 0 B/seq 8-lane radix-spill row-streaming sketch");
     sub_easy->add_option("--mpi-group-size", ez_mpi_group_size, "MPI 2D grid intra-group size hint (0 = auto sqrt(P))");
-    sub_easy->add_option("--mpi-mega-basin", ez_mpi_mega_basin, "Basin size threshold for MPI Hub-Canopy stripping (default 250000)");
+    sub_easy->add_option("--mpi-mega-basin", ez_mpi_mega_basin, "Basin size threshold for MPI Hub-Canopy stripping (default 32768)");
     sub_easy->add_flag("--mpi-round-sync", ez_mpi_round_sync, "Synchronize MPI LSH per round for strict single-node LSH parity");
-    sub_easy->add_flag("--sharded-output", ez_sharded_output, "Write sharded output directory instead of collective single MPI-IO file");
+    sub_easy->add_flag("--sharded-output", ez_sharded_output, "Write 2D-grid group-aggregated POSIX shards (recommended for large clusters)");
     sub_easy->add_option("--checkpoint-dir", ez_checkpoint_dir, "Directory for MPI cascade pass checkpoints");
     sub_easy->add_flag("--resume", ez_resume, "Resume MPI cascade from latest completed pass in --checkpoint-dir");
     sub_easy->add_flag("--force-mpi", ez_force_mpi, "Force MPI distributed engine even when world_size == 1");
@@ -439,10 +439,14 @@ int main(int argc, char* argv[]) {
             fs::is_directory(ez_in) && fs::exists(fs::path(ez_in) / "manifest.txt");
         if (mpi_session.world_size() > 1 || ez_force_mpi || in_is_dist_db || ez_sharded_output) {
             yclust::mpi::MpiGrid grid(MPI_COMM_WORLD, ez_mpi_group_size);
+            const bool in_is_gz =
+                ez_in.size() >= 3 && ez_in.compare(ez_in.size() - 3, 3, ".gz") == 0;
             yclust::mpi::DistIngestOptions ing_opts{};
             ing_opts.threads = ez_threads;
-            ing_opts.keep_descriptions = ez_keep_desc;
-            ing_opts.load_names = true;
+            // Defer FASTA / AAStore / DistAAStore sequence headers until output writing so LSH & FinalCluster
+            // run with 0 B/seq header RAM across the cluster (streaming .gz loads headers in single pass).
+            ing_opts.load_names = in_is_gz;
+            ing_opts.keep_descriptions = in_is_gz && ez_keep_desc;
             ing_opts.verbose = !ez_no_progress;
 
             yclust::mpi::DistSeqStore store;
@@ -528,7 +532,7 @@ int main(int argc, char* argv[]) {
                           << "Final Cluster Time   : " << stats.final_cluster_seconds
                           << " s [BasinGreedy=" << stats.intra_basin_greedy_seconds
                           << "s, BoundaryCheck=" << stats.boundary_check_seconds << "s]\n"
-                          << "MPI-IO Write Time    : " << stats.output_seconds << " s\n"
+                          << "POSIX Write Time     : " << stats.output_seconds << " s\n"
                           << "Total Wall Time      : " << wall_sec << " s\n"
                           << "Alignment Telemetry  : Rounds=" << stats.rounds_executed
                           << (stats.early_stopped ? " (early_stop)" : "")

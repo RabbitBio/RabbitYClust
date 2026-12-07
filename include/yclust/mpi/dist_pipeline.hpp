@@ -18,10 +18,10 @@ struct DistPipelineOptions {
     PipelineOptions base;
 
     int mpi_group_size = 0;                 // 0 = auto sqrt(P) 2D grid
-    uint32_t mega_basin_threshold = 250000; // Switch to parallel Hub-Canopy stripping above this size
+    uint32_t mega_basin_threshold = 32768;  // Switch to parallel Hub-Canopy stripping above this size
     bool round_sync_lsh = false;            // Per-round LSH sync (--mpi-round-sync) for exact single-node LSH parity
     bool keep_descriptions = false;
-    bool sharded_output = false;            // Write group_XXXX/part_YYYYYY.tsv instead of single MPI-IO file
+    bool sharded_output = false;            // Write 2D-grid group-aggregated POSIX shards instead of single file
     std::string checkpoint_dir;             // Optional cascade pass checkpoint directory
     bool resume = false;                    // Resume from latest valid cascade pass in checkpoint_dir
 };
@@ -36,7 +36,7 @@ public:
                                         const DistPipelineOptions& opts,
                                         std::vector<GlobalSeqId>& out_local_rep_of);
 
-    // Collective MPI-IO single-file TSV writer (or hierarchical sharded directory when `sharded_output == true`).
+    // Zero-MPI-IO POSIX wave TSV writer (single-file via Rank-0 wave streaming, or 2D-grid group-aggregated shards).
     static double write_cluster_tsv(const MpiGrid& grid,
                                     DistSeqStore& store,
                                     const std::vector<GlobalSeqId>& local_rep_of,
@@ -45,7 +45,7 @@ public:
                                     size_t threads,
                                     bool sharded_output = false);
 
-    // Collective MPI-IO single-file representative FASTA writer (or sharded directory when `sharded_output == true`).
+    // Zero-MPI-IO POSIX wave representative FASTA writer (single-file or 2D-grid group-aggregated shards).
     static double write_rep_fasta(const MpiGrid& grid,
                                   DistSeqStore& store,
                                   const std::vector<GlobalSeqId>& local_rep_of,

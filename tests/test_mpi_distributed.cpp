@@ -346,7 +346,7 @@ void test_end_to_end_modes_cascade_megabasin_shortfrag_and_ckpt() {
     yclust::mpi::DistSeqStore::build_dist_aastore(
         grid, fa_path, dist_db_dir, true, {2, true, true, false});
 
-    // 1. Test `s = 0.90` SetCover (Mode 0) directly from uncompressed FASTA + MPI-IO TSV + `--rep-fasta`
+    // 1. Test `s = 0.90` SetCover (Mode 0) directly from uncompressed FASTA + POSIX Grid Wave TSV + `--rep-fasta`
     {
         yclust::mpi::DistSeqStore store_fa;
         store_fa.open_or_ingest(grid, fa_path, {2, true, true, false});
@@ -516,6 +516,162 @@ void test_end_to_end_modes_cascade_megabasin_shortfrag_and_ckpt() {
             }
             grid.barrier();
         }
+    }
+
+    // 5. Test Lazy On-Demand Header/Description Loading (`load_names = false, keep_descriptions = false`)
+    //    across FASTA, `.aastore`, and `.dist_aastore` (both 1:1 and re-sharded), PLUS 2D-Grid Group-Aggregator
+    //    `--sharded-output` (`GridPosixWaveWriter`) byte-for-byte concatenation identity!
+    {
+        auto read_all_bytes = [](const fs::path& p) -> std::string {
+            std::ifstream ifs(p, std::ios::binary);
+            return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        };
+
+        auto concat_sharded_manifest = [&](const fs::path& dir_path, int expected_parts) -> std::string {
+            const fs::path mf = dir_path / "manifest.txt";
+            YCLUST_MPI_REQUIRE(fs::exists(mf));
+            std::ifstream mfs(mf);
+            std::string line;
+            int declared_parts = -1;
+            uint64_t declared_bytes = 0;
+            std::vector<std::pair<uint64_t, std::string>> parts;
+            while (std::getline(mfs, line)) {
+                if (line.empty()) continue;
+                std::istringstream iss(line);
+                std::string tag;
+                iss >> tag;
+                if (tag == "num_parts") {
+                    iss >> declared_parts;
+                } else if (tag == "total_bytes") {
+                    iss >> declared_bytes;
+                } else if (tag == "part") {
+                    int idx = -1;
+                    uint64_t recs = 0, pbytes = 0;
+                    std::string rel;
+                    iss >> idx >> recs >> pbytes >> rel;
+                    YCLUST_MPI_REQUIRE(idx == static_cast<int>(parts.size()));
+                    parts.emplace_back(pbytes, rel);
+                }
+            }
+            YCLUST_MPI_REQUIRE(declared_parts == expected_parts);
+            YCLUST_MPI_REQUIRE(static_cast<int>(parts.size()) == expected_parts);
+
+            std::string joined;
+            joined.reserve(static_cast<size_t>(declared_bytes));
+            for (const auto& [pbytes, rel] : parts) {
+                const std::string chunk = read_all_bytes(dir_path / rel);
+                YCLUST_MPI_REQUIRE(chunk.size() == static_cast<size_t>(pbytes));
+                joined.append(chunk);
+            }
+            YCLUST_MPI_REQUIRE(joined.size() == static_cast<size_t>(declared_bytes));
+            return joined;
+        };
+
+        std::string ref_tsv90_bytes;
+        std::string ref_repfa90_bytes;
+        if (grid.rank() == 0) {
+            ref_tsv90_bytes = read_all_bytes(work_dir / "out90.tsv");
+            ref_repfa90_bytes = read_all_bytes(work_dir / "rep90.fa");
+            YCLUST_MPI_REQUIRE(!ref_tsv90_bytes.empty());
+            YCLUST_MPI_REQUIRE(!ref_repfa90_bytes.empty());
+        }
+
+        const std::vector<std::pair<std::string, fs::path>> lazy_sources = {
+            {"fa", fa_path},
+            {"aastore", aastore_dir},
+            {"dist", dist_db_dir},
+        };
+        const int expected_io_groups =
+            (grid.num_groups() > 1) ? grid.num_groups() : grid.size();
+
+        for (const auto& [tag, src_path] : lazy_sources) {
+            yclust::mpi::DistSeqStore store_lazy;
+            store_lazy.open_or_ingest(grid, src_path, {2, false, false, false});
+            if (store_lazy.local_num_sequences() > 0) {
+                YCLUST_MPI_REQUIRE(!store_lazy.has_names());
+                YCLUST_MPI_REQUIRE(!store_lazy.has_descriptions());
+            }
+
+            yclust::mpi::DistPipelineOptions dopts{};
+            dopts.base.similarity = 0.90f;
+            dopts.base.coverage = 0.80f;
+            dopts.base.cluster_mode = yclust::ClusterMode::SetCover;
+            dopts.base.threads = 2;
+            dopts.base.verbose = false;
+            dopts.keep_descriptions = true;
+
+            std::vector<yclust::GlobalSeqId> rep_lazy;
+            (void)yclust::mpi::DistClusteringPipeline::run_end_to_end(grid, store_lazy, dopts, rep_lazy);
+            if (store_lazy.local_num_sequences() > 0) {
+                // Headers MUST remain unloaded throughout LSH & FinalCluster!
+                YCLUST_MPI_REQUIRE(!store_lazy.has_names());
+                YCLUST_MPI_REQUIRE(!store_lazy.has_descriptions());
+            }
+
+            const fs::path lazy_tsv = work_dir / ("lazy_" + tag + ".tsv");
+            const fs::path lazy_repfa = work_dir / ("lazy_" + tag + ".fa");
+            const fs::path shard_tsv_dir = work_dir / ("shard_tsv_" + tag);
+            const fs::path shard_repfa_dir = work_dir / ("shard_repfa_" + tag);
+
+            yclust::mpi::DistClusteringPipeline::write_cluster_tsv(
+                grid, store_lazy, rep_lazy, lazy_tsv, yclust::OutputFormat::YClustMemberRep, 2, false);
+            if (store_lazy.local_num_sequences() > 0) {
+                // `write_cluster_tsv` only loads names, NOT descriptions!
+                YCLUST_MPI_REQUIRE(store_lazy.has_names());
+                if (tag == "fa" || tag == "aastore") {
+                    YCLUST_MPI_REQUIRE(!store_lazy.has_descriptions());
+                }
+            }
+
+            yclust::mpi::DistClusteringPipeline::write_rep_fasta(
+                grid, store_lazy, rep_lazy, lazy_repfa, 2, true, false);
+            if (store_lazy.local_num_sequences() > 0) {
+                YCLUST_MPI_REQUIRE(store_lazy.has_descriptions());
+            }
+
+            // Also write 2D-Grid Group-Aggregator `--sharded-output` TSV and Rep-FASTA!
+            yclust::mpi::DistClusteringPipeline::write_cluster_tsv(
+                grid, store_lazy, rep_lazy, shard_tsv_dir, yclust::OutputFormat::YClustMemberRep, 2, true);
+            yclust::mpi::DistClusteringPipeline::write_rep_fasta(
+                grid, store_lazy, rep_lazy, shard_repfa_dir, 2, true, true);
+            grid.barrier();
+
+            if (grid.rank() == 0) {
+                YCLUST_MPI_REQUIRE(read_all_bytes(lazy_tsv) == ref_tsv90_bytes);
+                YCLUST_MPI_REQUIRE(read_all_bytes(lazy_repfa) == ref_repfa90_bytes);
+                YCLUST_MPI_REQUIRE(concat_sharded_manifest(shard_tsv_dir, expected_io_groups) == ref_tsv90_bytes);
+                YCLUST_MPI_REQUIRE(concat_sharded_manifest(shard_repfa_dir, expected_io_groups) == ref_repfa90_bytes);
+            }
+            grid.barrier();
+        }
+
+        // Also test re-sharded `.dist_aastore` lazy header/description reload (`P_build = world` -> `P_open = 1`)!
+        if (grid.rank() == 0 && grid.size() > 1) {
+            yclust::mpi::MpiGrid self_grid(MPI_COMM_SELF);
+            yclust::mpi::DistSeqStore store_reshard;
+            store_reshard.open_or_ingest(self_grid, dist_db_dir, {1, false, false, false});
+            YCLUST_MPI_REQUIRE(!store_reshard.has_names());
+            YCLUST_MPI_REQUIRE(!store_reshard.has_descriptions());
+
+            yclust::mpi::DistPipelineOptions dopts{};
+            dopts.base.similarity = 0.90f;
+            dopts.base.coverage = 0.80f;
+            dopts.base.cluster_mode = yclust::ClusterMode::SetCover;
+            dopts.base.threads = 1;
+            dopts.base.verbose = false;
+
+            std::vector<yclust::GlobalSeqId> rep_rs;
+            (void)yclust::mpi::DistClusteringPipeline::run_end_to_end(self_grid, store_reshard, dopts, rep_rs);
+            const fs::path rs_tsv = work_dir / "lazy_reshard.tsv";
+            const fs::path rs_fa = work_dir / "lazy_reshard.fa";
+            yclust::mpi::DistClusteringPipeline::write_cluster_tsv(
+                self_grid, store_reshard, rep_rs, rs_tsv, yclust::OutputFormat::YClustMemberRep, 1, false);
+            yclust::mpi::DistClusteringPipeline::write_rep_fasta(
+                self_grid, store_reshard, rep_rs, rs_fa, 1, true, false);
+            YCLUST_MPI_REQUIRE(read_all_bytes(rs_tsv) == ref_tsv90_bytes);
+            YCLUST_MPI_REQUIRE(read_all_bytes(rs_fa) == ref_repfa90_bytes);
+        }
+        grid.barrier();
     }
 
     grid.barrier();

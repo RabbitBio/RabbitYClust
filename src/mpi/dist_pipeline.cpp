@@ -12,10 +12,13 @@
 #include "yclust/sketch/khf_sketcher.hpp"
 #include "yclust/sketch/kmer_blacklist.hpp"
 
+#include <fcntl.h>
 #include <omp.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -101,13 +104,35 @@ struct EpochRange {
 };
 
 std::vector<EpochRange> build_superstep_epochs(uint32_t total_rounds, bool round_sync, bool ultra_scale) {
-    (void)ultra_scale;
     std::vector<EpochRange> out;
     if (total_rounds == 0) return out;
     if (round_sync) {
         out.reserve(total_rounds);
         for (uint32_t r = 0; r < total_rounds; ++r) {
             out.push_back(EpochRange{r, r + 1u});
+        }
+        return out;
+    }
+    if (ultra_scale) {
+        // Large-scale cluster schedule (`global_active_n >= 8M`, strictly P-invariant!):
+        // Keeps fine 1-round UF root pruning in Rounds 0..1 and 2-round in 2..4 where >80% of early merges happen,
+        // then widens to 4..8-round supersteps to cut cluster-wide 2D-grid Alltoallv barrier cycles nearly in half!
+        const uint32_t big_cuts[11] = {
+            0u,
+            std::min<uint32_t>(1u, total_rounds),
+            std::min<uint32_t>(2u, total_rounds),
+            std::min<uint32_t>(4u, total_rounds),
+            std::min<uint32_t>(8u, total_rounds),
+            std::min<uint32_t>(12u, total_rounds),
+            std::min<uint32_t>(16u, total_rounds),
+            std::min<uint32_t>(24u, total_rounds),
+            std::min<uint32_t>(32u, total_rounds),
+            std::min<uint32_t>(40u, total_rounds),
+            total_rounds};
+        for (int i = 0; i < 10; ++i) {
+            if (big_cuts[i] < big_cuts[i + 1]) {
+                out.push_back(EpochRange{big_cuts[i], big_cuts[i + 1]});
+            }
         }
         return out;
     }
@@ -173,47 +198,239 @@ std::string sharded_part_rel_path(int rank, const char* prefix, const char* ext)
     return std::string(buf);
 }
 
-void write_mpi_io_collective(const MpiGrid& grid,
-                             const std::filesystem::path& output_path,
-                             const char* local_data,
-                             uint64_t local_bytes) {
-    if (grid.rank() == 0 && !output_path.parent_path().empty()) {
-        std::filesystem::create_directories(output_path.parent_path());
+void pwrite_all_fd(int fd, const void* src, size_t len, uint64_t offset, const std::string& path_str) {
+    const uint8_t* p = static_cast<const uint8_t*>(src);
+    size_t rem = len;
+    uint64_t cur = offset;
+    while (rem > 0) {
+        const ssize_t w = ::pwrite(fd, p, std::min<size_t>(rem, 1ULL << 29), static_cast<off_t>(cur));
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            throw std::runtime_error("POSIX pwrite failed on " + path_str + ": " + std::strerror(errno));
+        }
+        p += w;
+        rem -= static_cast<size_t>(w);
+        cur += static_cast<uint64_t>(w);
     }
-    grid.barrier();
+}
 
-    const uint64_t my_off = grid.exscan_sum_u64(local_bytes);
-    const uint64_t total_bytes = grid.allreduce_sum_u64(local_bytes);
+// Zero-MPI-IO 2D-Grid Aggregator POSIX Wave Writer:
+// - Eliminates `MPI_File_*` completely (zero Lustre/GPFS extent-lock thrashing, zero `MPI_File_set_size` MDS stalls,
+//   zero ROMIO/OMPIO collective-buffering deadlocks at 20,000+ nodes).
+// - In `--sharded-output` mode: aggregates each 2D grid group (`col_comm_`, `G <= ~141` leaders at `P = 20,000`)
+//   onto its exclusive Group Leader (`io_rank == 0`), matching parallel filesystem OST count with 1-writer-per-file
+//   POSIX writes and writing an ordered `manifest.txt` on World Rank 0 so `cat` reproduces exact global row order!
+// - In single-file mode: streams RTS/CTS flow-controlled waves to World Rank 0's exclusive POSIX FD (`< 128 MiB` peak buffer).
+class GridPosixWaveWriter {
+public:
+    GridPosixWaveWriter(const MpiGrid& grid,
+                        const std::filesystem::path& output_path,
+                        uint64_t my_total_bytes,
+                        uint64_t my_total_records,
+                        bool sharded_output,
+                        const char* shard_prefix,
+                        const char* shard_ext,
+                        const char* manifest_kind)
+        : grid_(grid), sharded_(sharded_output) {
+        if (!sharded_) {
+            io_comm_ = grid.comm();
+            owns_comm_ = false;
+            io_rank_ = grid.rank();
+            io_size_ = grid.size();
+            io_group_id_ = 0;
+            num_io_groups_ = 1;
 
-    MPI_File fh = MPI_FILE_NULL;
-    const int rc = MPI_File_open(
-        grid.comm(), output_path.c_str(),
-        MPI_MODE_CREATE | MPI_MODE_WRONLY, MPI_INFO_NULL, &fh);
-    if (rc != MPI_SUCCESS) {
-        throw std::runtime_error("MPI_File_open failed for: " + output_path.string());
-    }
-    MPI_File_set_size(fh, static_cast<MPI_Offset>(total_bytes));
+            if (grid.rank() == 0) {
+                if (!output_path.parent_path().empty()) {
+                    std::filesystem::create_directories(output_path.parent_path());
+                }
+                file_path_str_ = output_path.string();
+                fd_ = ::open(file_path_str_.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
+                if (fd_ < 0) {
+                    throw std::runtime_error("Failed to open output file " + file_path_str_ + ": " +
+                                             std::strerror(errno));
+                }
+            }
+            grid.barrier();
+        } else {
+            if (grid.num_groups() > 1) {
+                io_comm_ = grid.col_comm();
+                owns_comm_ = false;
+                io_rank_ = grid.my_lane();
+                io_size_ = grid.my_group_size();
+                io_group_id_ = grid.my_group();
+                num_io_groups_ = grid.num_groups();
+            } else {
+                const int grp_width = (grid.size() <= 4) ? 1 : std::clamp(grid.size() / 16, 2, 8);
+                io_group_id_ = grid.rank() / grp_width;
+                num_io_groups_ = (grid.size() + grp_width - 1) / grp_width;
+                if (grp_width == 1) {
+                    io_comm_ = MPI_COMM_SELF;
+                    owns_comm_ = false;
+                    io_rank_ = 0;
+                    io_size_ = 1;
+                } else {
+                    MPI_Comm_split(grid.comm(), io_group_id_, grid.rank(), &io_comm_);
+                    owns_comm_ = true;
+                    MPI_Comm_rank(io_comm_, &io_rank_);
+                    MPI_Comm_size(io_comm_, &io_size_);
+                }
+            }
 
-    // Collective `MPI_File_write_at_all` in <= 512 MiB waves so `int count` never overflows 2 GiB!
-    constexpr uint64_t kWaveMax = 1ULL << 29;
-    const uint64_t max_local = grid.allreduce_max_u64(local_bytes);
-    const uint64_t num_waves = std::max<uint64_t>(1ULL, (max_local + kWaveMax - 1ULL) / kWaveMax);
-    static const char kDummy = 0;
+            if (grid.rank() == 0) {
+                std::filesystem::create_directories(output_path);
+                const int subdirs = (num_io_groups_ + 255) / 256;
+                for (int sd = 0; sd < subdirs; ++sd) {
+                    char dbuf[64];
+                    std::snprintf(dbuf, sizeof(dbuf), "group_%04d", sd);
+                    std::filesystem::create_directories(output_path / dbuf);
+                }
+            }
+            grid.barrier();
 
-    for (uint64_t w = 0; w < num_waves; ++w) {
-        const uint64_t w_off = w * kWaveMax;
-        const uint64_t rem = (local_bytes > w_off) ? (local_bytes - w_off) : 0ULL;
-        const int chunk = static_cast<int>(std::min<uint64_t>(kWaveMax, rem));
-        const char* ptr = (chunk > 0 && local_data != nullptr) ? (local_data + w_off) : &kDummy;
-        const int wrc = MPI_File_write_at_all(
-            fh, static_cast<MPI_Offset>(my_off + w_off), ptr, chunk, MPI_CHAR, MPI_STATUS_IGNORE);
-        if (wrc != MPI_SUCCESS) {
-            MPI_File_close(&fh);
-            throw std::runtime_error("MPI_File_write_at_all failed on: " + output_path.string());
+            if (io_rank_ == 0) {
+                const std::filesystem::path pfile =
+                    output_path / sharded_part_rel_path(io_group_id_, shard_prefix, shard_ext);
+                file_path_str_ = pfile.string();
+                fd_ = ::open(file_path_str_.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
+                if (fd_ < 0) {
+                    throw std::runtime_error("Failed creating sharded output " + file_path_str_ + ": " +
+                                             std::strerror(errno));
+                }
+            }
+
+            // Collect per-aggregator record & byte counts onto World Rank 0 (`<= 2.2 KiB` at 20,000 nodes!)
+            std::vector<uint64_t> loc_grp_rec(static_cast<size_t>(num_io_groups_), 0ULL);
+            std::vector<uint64_t> loc_grp_bytes(static_cast<size_t>(num_io_groups_), 0ULL);
+            loc_grp_rec[static_cast<size_t>(io_group_id_)] = my_total_records;
+            loc_grp_bytes[static_cast<size_t>(io_group_id_)] = my_total_bytes;
+
+            std::vector<uint64_t> glob_grp_rec(static_cast<size_t>(num_io_groups_), 0ULL);
+            std::vector<uint64_t> glob_grp_bytes(static_cast<size_t>(num_io_groups_), 0ULL);
+            grid.allreduce_sum_u64_array(loc_grp_rec.data(), glob_grp_rec.data(), loc_grp_rec.size());
+            grid.allreduce_sum_u64_array(loc_grp_bytes.data(), glob_grp_bytes.data(), loc_grp_bytes.size());
+
+            if (grid.rank() == 0) {
+                uint64_t tot_r = 0, tot_b = 0;
+                for (int g = 0; g < num_io_groups_; ++g) {
+                    tot_r += glob_grp_rec[static_cast<size_t>(g)];
+                    tot_b += glob_grp_bytes[static_cast<size_t>(g)];
+                }
+                std::ofstream mfs(output_path / "manifest.txt");
+                mfs << "magic YCLUST_SHARDED_OUTPUT_V1\n"
+                    << "kind " << manifest_kind << "\n"
+                    << "num_parts " << num_io_groups_ << "\n"
+                    << "total_records " << tot_r << "\n"
+                    << "total_bytes " << tot_b << "\n";
+                for (int g = 0; g < num_io_groups_; ++g) {
+                    mfs << "part " << g << " " << glob_grp_rec[static_cast<size_t>(g)]
+                        << " " << glob_grp_bytes[static_cast<size_t>(g)]
+                        << " " << sharded_part_rel_path(g, shard_prefix, shard_ext) << "\n";
+                }
+            }
+        }
+
+        if (io_size_ == 1) {
+            peer_cursor_.assign(1u, 0ULL);
+        } else {
+            std::vector<uint64_t> peer_totals(io_rank_ == 0 ? static_cast<size_t>(io_size_) : 1u, 0ULL);
+            MPI_Gather(&my_total_bytes, 1, MPI_UINT64_T,
+                       peer_totals.data(), 1, MPI_UINT64_T, 0, io_comm_);
+            if (io_rank_ == 0) {
+                peer_cursor_.assign(static_cast<size_t>(io_size_), 0ULL);
+                uint64_t off = 0;
+                for (int r = 0; r < io_size_; ++r) {
+                    peer_cursor_[static_cast<size_t>(r)] = off;
+                    off += peer_totals[static_cast<size_t>(r)];
+                }
+            }
         }
     }
-    MPI_File_close(&fh);
-}
+
+    ~GridPosixWaveWriter() {
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+        if (owns_comm_ && io_comm_ != MPI_COMM_NULL) {
+            int fin = 0;
+            MPI_Finalized(&fin);
+            if (!fin) MPI_Comm_free(&io_comm_);
+        }
+    }
+
+    void write_wave(const char* my_data, uint64_t my_bytes) {
+        if (io_size_ == 1) {
+            if (my_bytes > 0) {
+                pwrite_all_fd(fd_, my_data, static_cast<size_t>(my_bytes), peer_cursor_[0], file_path_str_);
+                peer_cursor_[0] += my_bytes;
+            }
+            return;
+        }
+
+        std::vector<uint64_t> wave_bytes(io_rank_ == 0 ? static_cast<size_t>(io_size_) : 1u, 0ULL);
+        MPI_Gather(&my_bytes, 1, MPI_UINT64_T,
+                   wave_bytes.data(), 1, MPI_UINT64_T, 0, io_comm_);
+
+        if (io_rank_ == 0) {
+            if (my_bytes > 0) {
+                pwrite_all_fd(fd_, my_data, static_cast<size_t>(my_bytes), peer_cursor_[0], file_path_str_);
+                peer_cursor_[0] += my_bytes;
+            }
+            for (int r = 1; r < io_size_; ++r) {
+                const uint64_t rb = wave_bytes[static_cast<size_t>(r)];
+                if (rb == 0ULL) continue;
+                uint8_t ready = 1u;
+                MPI_Send(&ready, 1, MPI_BYTE, r, 3098, io_comm_);
+                if (recv_scratch_.size() < static_cast<size_t>(rb)) {
+                    recv_scratch_.resize(static_cast<size_t>(rb));
+                }
+                MpiGrid::sendrecv_bytes(
+                    io_comm_, MPI_PROC_NULL, nullptr, 0, r, recv_scratch_.data(), rb, 3100);
+                pwrite_all_fd(
+                    fd_, recv_scratch_.data(), static_cast<size_t>(rb),
+                    peer_cursor_[static_cast<size_t>(r)], file_path_str_);
+                peer_cursor_[static_cast<size_t>(r)] += rb;
+            }
+        } else if (my_bytes > 0ULL) {
+            uint8_t ready = 0u;
+            MPI_Recv(&ready, 1, MPI_BYTE, 0, 3098, io_comm_, MPI_STATUS_IGNORE);
+            MpiGrid::sendrecv_bytes(
+                io_comm_, 0, my_data, my_bytes, MPI_PROC_NULL, nullptr, 0, 3100);
+        }
+    }
+
+    void close() {
+        std::vector<uint8_t>().swap(recv_scratch_);
+        if (fd_ >= 0) {
+            const int rc = ::close(fd_);
+            fd_ = -1;
+            if (rc != 0) {
+                throw std::runtime_error("POSIX close failed on " + file_path_str_ + ": " +
+                                         std::strerror(errno));
+            }
+        }
+        if (owns_comm_ && io_comm_ != MPI_COMM_NULL) {
+            MPI_Comm_free(&io_comm_);
+            owns_comm_ = false;
+        }
+        grid_.barrier();
+    }
+
+private:
+    const MpiGrid& grid_;
+    bool sharded_ = false;
+    MPI_Comm io_comm_ = MPI_COMM_NULL;
+    bool owns_comm_ = false;
+    int io_rank_ = 0;
+    int io_size_ = 1;
+    int io_group_id_ = 0;
+    int num_io_groups_ = 1;
+    int fd_ = -1;
+    std::string file_path_str_;
+    std::vector<uint64_t> peer_cursor_;
+    std::vector<uint8_t> recv_scratch_;
+};
 
 // Checkpoint helpers (`pass_<k>/group_XXXX/rank_YYYYYY.ckpt` + buddy-rank mirror)
 constexpr uint64_t kCkptMagic = 0x59434D5049434B31ULL;
@@ -548,7 +765,7 @@ void run_single_distributed_pass(const MpiGrid& grid,
         1u, opts.base.hashes_per_band_override > 0 ? opts.base.hashes_per_band_override : prof.hashes_per_band);
     const uint32_t total_rounds = std::max<uint32_t>(1u, avail_cols / r_band);
     const auto epochs =
-        build_superstep_epochs(total_rounds, opts.round_sync_lsh, global_active_n >= 20000000ULL);
+        build_superstep_epochs(total_rounds, opts.round_sync_lsh, global_active_n >= 8000000ULL);
 
     ShardedSVUnionFind uf;
     uf.init_all(store);
@@ -1204,7 +1421,8 @@ void run_single_distributed_pass(const MpiGrid& grid,
                 [&](uint64_t lid, uint32_t& rlen, const uint8_t*& ptr, size_t& bytes) {
                     store.packed_slice(lid, rlen, ptr, bytes);
                 },
-                pivot_batch);
+                pivot_batch,
+                nthreads);
 
             // Decode pulled unique pivots ONCE in parallel into a NUMA-faulted ASCII buffer (no serial memset!)
             std::vector<uint64_t> piv_char_offs(pivot_batch.size() + 1u, 0ULL);
@@ -1847,17 +2065,28 @@ void run_single_distributed_pass(const MpiGrid& grid,
                 }
             }
 
+            // Distributed P-way Canopy Hub Deduplication: route each mega-basin's top candidates to
+            // `owner_wrk = mix_seq_id64(basin_root) % P` so all cluster nodes deduplicate Canopy Hubs in parallel
+            // (eliminating Rank-0 network incast and Rank-0 CPU serialization at 20,000+ nodes)!
+            const uint64_t world_p_mega = static_cast<uint64_t>(grid.size());
             std::vector<uint64_t> cand_send_counts(static_cast<size_t>(grid.size()), 0ULL);
             std::vector<uint8_t> cand_send_buf;
             if (!top_mega_cands.empty()) {
-                uint64_t bytes = 0;
                 for (uint64_t lid : top_mega_cands) {
-                    bytes += sizeof(ShippedMemberHdr) + DistSeqStore::packed_byte_length(store.length(lid));
+                    const size_t dst_w = static_cast<size_t>(mix_seq_id64(uf.parent_gid(lid)) % world_p_mega);
+                    cand_send_counts[dst_w] +=
+                        sizeof(ShippedMemberHdr) + DistSeqStore::packed_byte_length(store.length(lid));
                 }
-                cand_send_counts[0] = bytes;
-                cand_send_buf.resize(static_cast<size_t>(bytes));
-                uint64_t pos = 0;
+                std::vector<uint64_t> cand_off(static_cast<size_t>(grid.size() + 1), 0ULL);
+                for (int r = 0; r < grid.size(); ++r) {
+                    cand_off[static_cast<size_t>(r + 1)] =
+                        cand_off[static_cast<size_t>(r)] + cand_send_counts[static_cast<size_t>(r)];
+                }
+                cand_send_buf.resize(static_cast<size_t>(cand_off[static_cast<size_t>(grid.size())]));
+                std::vector<uint64_t> wr = cand_off;
                 for (uint64_t lid : top_mega_cands) {
+                    const GlobalSeqId broot = uf.parent_gid(lid);
+                    const size_t dst_w = static_cast<size_t>(mix_seq_id64(broot) % world_p_mega);
                     uint32_t rlen = 0;
                     const uint8_t* ptr = nullptr;
                     size_t pb = 0;
@@ -1869,7 +2098,8 @@ void run_single_distributed_pass(const MpiGrid& grid,
                                                   static_cast<uint16_t>(std::min<uint32_t>(65535u, rlen)),
                                                   static_cast<uint16_t>(std::min<uint32_t>(65535u, rlen))};
                     const ShippedMemberHdr hdr{
-                        uf.parent_gid(lid), store.local_to_global_id(lid), sm, rlen, static_cast<uint32_t>(pb)};
+                        broot, store.local_to_global_id(lid), sm, rlen, static_cast<uint32_t>(pb)};
+                    uint64_t& pos = wr[dst_w];
                     std::memcpy(cand_send_buf.data() + pos, &hdr, sizeof(hdr));
                     pos += sizeof(hdr);
                     if (pb > 0) {
@@ -1879,22 +2109,21 @@ void run_single_distributed_pass(const MpiGrid& grid,
                 }
             }
 
-            std::vector<uint8_t> r0_cand_raw;
-            grid.route_2d_variable_bytes(cand_send_counts, cand_send_buf.data(), r0_cand_raw);
+            std::vector<uint8_t> my_cand_raw;
+            grid.route_2d_variable_bytes(cand_send_counts, cand_send_buf.data(), my_cand_raw, nthreads);
             std::vector<uint8_t>().swap(cand_send_buf);
 
-            // Rank 0 deduplicates Hub candidates per mega-basin into diverse Canopy Hub seeds and broadcasts!
-            std::vector<uint8_t> bcast_hub_buf;
-            if (grid.rank() == 0 && !r0_cand_raw.empty()) {
+            std::vector<uint8_t> local_hub_buf;
+            if (!my_cand_raw.empty()) {
                 struct HubCand {
                     ShippedMemberHdr hdr;
                     size_t raw_off;
                 };
                 std::vector<HubCand> hcands;
                 size_t cur = 0;
-                while (cur < r0_cand_raw.size()) {
+                while (cur < my_cand_raw.size()) {
                     ShippedMemberHdr hdr{};
-                    std::memcpy(&hdr, r0_cand_raw.data() + cur, sizeof(hdr));
+                    std::memcpy(&hdr, my_cand_raw.data() + cur, sizeof(hdr));
                     cur += sizeof(hdr);
                     hcands.push_back(HubCand{hdr, cur});
                     cur += hdr.packed_bytes;
@@ -1925,7 +2154,7 @@ void run_single_distributed_pass(const MpiGrid& grid,
                     for (size_t k = 0; k < cnt; ++k) {
                         ids[k] = hcands[i + k].hdr.member_gid;
                         views[k] = DistSeqStore::unpack_into_arena(
-                            r0_cand_raw.data() + hcands[i + k].raw_off,
+                            my_cand_raw.data() + hcands[i + k].raw_off,
                             hcands[i + k].hdr.residue_len, carena);
                     }
                     std::vector<std::pair<GlobalSeqId, GlobalSeqId>> cassign;
@@ -1943,13 +2172,13 @@ void run_single_distributed_pass(const MpiGrid& grid,
                         std::max<size_t>(16u, 4096u / std::max<size_t>(1u, mega_roots.size()));
                     for (size_t k = i; k < j && emitted_in_basin < max_bcast_per_basin; ++k) {
                         if (std::binary_search(chosen_hubs.begin(), chosen_hubs.end(), hcands[k].hdr.member_gid)) {
-                            const size_t old_sz = bcast_hub_buf.size();
+                            const size_t old_sz = local_hub_buf.size();
                             const size_t frame_sz = sizeof(ShippedMemberHdr) + hcands[k].hdr.packed_bytes;
-                            bcast_hub_buf.resize(old_sz + frame_sz);
-                            std::memcpy(bcast_hub_buf.data() + old_sz, &hcands[k].hdr, sizeof(ShippedMemberHdr));
+                            local_hub_buf.resize(old_sz + frame_sz);
+                            std::memcpy(local_hub_buf.data() + old_sz, &hcands[k].hdr, sizeof(ShippedMemberHdr));
                             if (hcands[k].hdr.packed_bytes > 0) {
-                                std::memcpy(bcast_hub_buf.data() + old_sz + sizeof(ShippedMemberHdr),
-                                            r0_cand_raw.data() + hcands[k].raw_off,
+                                std::memcpy(local_hub_buf.data() + old_sz + sizeof(ShippedMemberHdr),
+                                            my_cand_raw.data() + hcands[k].raw_off,
                                             hcands[k].hdr.packed_bytes);
                             }
                             ++emitted_in_basin;
@@ -1958,14 +2187,28 @@ void run_single_distributed_pass(const MpiGrid& grid,
                     i = j;
                 }
             }
+            std::vector<uint8_t>().swap(my_cand_raw);
 
-            uint64_t bcast_bytes = bcast_hub_buf.size();
-            MPI_Bcast(&bcast_bytes, 1, MPI_UINT64_T, 0, grid.comm());
+            // Allgather compact deduplicated Canopy Hub frames (`<= ~1.5 MiB` total globally) across all ranks!
+            const int my_hb = static_cast<int>(local_hub_buf.size());
+            std::vector<int> hb_counts(static_cast<size_t>(grid.size()), 0);
+            MPI_Allgather(&my_hb, 1, MPI_INT, hb_counts.data(), 1, MPI_INT, grid.comm());
+            std::vector<int> hb_displs(static_cast<size_t>(grid.size()), 0);
+            uint64_t bcast_bytes = 0;
+            for (int r = 0; r < grid.size(); ++r) {
+                hb_displs[static_cast<size_t>(r)] = static_cast<int>(bcast_bytes);
+                bcast_bytes += static_cast<uint64_t>(hb_counts[static_cast<size_t>(r)]);
+            }
             if (bcast_bytes == 0ULL) break;
-            if (grid.rank() != 0) bcast_hub_buf.resize(static_cast<size_t>(bcast_bytes));
-            MPI_Bcast(bcast_hub_buf.data(), static_cast<int>(bcast_bytes), MPI_BYTE, 0, grid.comm());
+            std::vector<uint8_t> bcast_hub_buf(static_cast<size_t>(bcast_bytes));
+            static const uint8_t kDummyHub = 0;
+            MPI_Allgatherv(
+                local_hub_buf.empty() ? &kDummyHub : local_hub_buf.data(), my_hb, MPI_BYTE,
+                bcast_hub_buf.data(), hb_counts.data(), hb_displs.data(), MPI_BYTE, grid.comm());
+            std::vector<uint8_t>().swap(local_hub_buf);
 
-            // Unpack broadcasted Canopy Hubs on every rank and align local mega-basin members in parallel!
+            // Unpack broadcasted Canopy Hubs on every rank and restore ascending `basin_root` order (`stable_sort`
+            // preserves exact intra-basin canonical hub priority!)
             struct DecodedHub {
                 GlobalSeqId basin_root;
                 GlobalSeqId hub_gid;
@@ -1996,6 +2239,10 @@ void run_single_distributed_pass(const MpiGrid& grid,
                 }
             }
             std::vector<uint8_t>().swap(bcast_hub_buf);
+            std::stable_sort(hubs.begin(), hubs.end(),
+                             [](const DecodedHub& a, const DecodedHub& b) noexcept {
+                                 return a.basin_root < b.basin_root;
+                             });
             const size_t num_hubs = hubs.size();
             if (num_hubs == 0u) break;
 
@@ -2824,7 +3071,7 @@ void run_single_distributed_pass(const MpiGrid& grid,
         std::vector<WaveShipItem>().swap(wave_ship_items[fw]);
 
         std::vector<uint8_t> worker_recv_members;
-        grid.route_2d_variable_bytes(ship_counts, ship_buf.data(), worker_recv_members);
+        grid.route_2d_variable_bytes(ship_counts, ship_buf.data(), worker_recv_members, nthreads);
         std::vector<uint8_t>().swap(ship_buf);
 
         std::vector<ShippedSeedEdge> worker_seed_edges;
@@ -3645,7 +3892,8 @@ void run_distributed_boundary_check(const MpiGrid& grid,
             [&](uint64_t lid, uint32_t& rlen, const uint8_t*& ptr, size_t& bytes) {
                 store.packed_slice(lid, rlen, ptr, bytes);
             },
-            rep_batch);
+            rep_batch,
+            nthreads);
 
         if (mw0 >= mw1) continue;
 
@@ -4236,7 +4484,8 @@ void run_distributed_short_frag_absorption(const MpiGrid& grid,
         [&](uint64_t lid, uint32_t& rlen, const uint8_t*& ptr, size_t& bytes) {
             store.packed_slice(lid, rlen, ptr, bytes);
         },
-        pbatch);
+        pbatch,
+        nthreads);
 
     uint64_t tot_pchars = 0;
     for (uint32_t l : pbatch.residue_lengths) tot_pchars += l + 1ULL;
@@ -4655,7 +4904,8 @@ void run_distributed_rep_consolidation(const MpiGrid& grid,
         [&](uint64_t lid, uint32_t& rlen, const uint8_t*& ptr, size_t& bytes) {
             store.packed_slice(lid, rlen, ptr, bytes);
         },
-        hbatch);
+        hbatch,
+        nthreads);
 
     uint64_t tot_hchars = 0;
     for (uint32_t l : hbatch.residue_lengths) {
@@ -5901,12 +6151,16 @@ double DistClusteringPipeline::write_cluster_tsv(
 
     const size_t local_n = local_rep_of.size();
     std::vector<GlobalSeqId> unique_reps = local_rep_of;
-    ips2ra::parallel::sort(
-        unique_reps.begin(), unique_reps.end(), [](GlobalSeqId x) noexcept { return x; }, nthreads);
+    if (unique_reps.size() >= 16384u && nthreads > 1) {
+        ips2ra::parallel::sort(
+            unique_reps.begin(), unique_reps.end(), [](GlobalSeqId x) noexcept { return x; }, nthreads);
+    } else {
+        std::sort(unique_reps.begin(), unique_reps.end());
+    }
     unique_reps.erase(std::unique(unique_reps.begin(), unique_reps.end()), unique_reps.end());
 
     PulledPackedSeqBatch rep_nb;
-    store.pull_names_batch_for_gids(grid, unique_reps.data(), unique_reps.size(), rep_nb);
+    store.pull_names_batch_for_gids(grid, unique_reps.data(), unique_reps.size(), rep_nb, nthreads);
 
     auto rep_name_view = [&](GlobalSeqId rgid) noexcept -> std::string_view {
         const auto it = std::lower_bound(unique_reps.begin(), unique_reps.end(), rgid);
@@ -5915,65 +6169,6 @@ double DistClusteringPipeline::write_cluster_tsv(
             reinterpret_cast<const char*>(rep_nb.packed_ptr(slot)), rep_nb.packed_size(slot));
     };
 
-    // Wave-stream in <= 16M-row windows (`~512 MiB` buffer/rank instead of 28 GiB/rank on 707M!)
-    constexpr size_t kRowWave = 16ULL << 20;
-    const uint64_t max_local_n = grid.allreduce_max_u64(local_n);
-    const size_t num_row_waves =
-        static_cast<size_t>(std::max<uint64_t>(1ULL, (max_local_n + kRowWave - 1ULL) / kRowWave));
-
-    if (sharded_output) {
-        const std::filesystem::path pfile =
-            output_path / sharded_part_rel_path(grid.rank(), "part", ".tsv");
-        if (!pfile.parent_path().empty()) {
-            std::filesystem::create_directories(pfile.parent_path());
-        }
-        FILE* fp = std::fopen(pfile.c_str(), "wb");
-        if (!fp) throw std::runtime_error("Failed creating sharded TSV: " + pfile.string());
-        std::vector<std::string> th_bufs(static_cast<size_t>(nthreads));
-        for (size_t w = 0; w < num_row_waves; ++w) {
-            const size_t w0 = std::min<size_t>(local_n, w * kRowWave);
-            const size_t w1 = std::min<size_t>(local_n, w0 + kRowWave);
-            if (w0 >= w1) continue;
-            const size_t wn = w1 - w0;
-            #pragma omp parallel num_threads(nthreads)
-            {
-                const int tid = omp_get_thread_num();
-                std::string& lb = th_bufs[static_cast<size_t>(tid)];
-                lb.clear();
-                const size_t beg = w0 + (wn * static_cast<size_t>(tid)) / static_cast<size_t>(nthreads);
-                const size_t end = w0 + (wn * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nthreads);
-                lb.reserve((end - beg) * 32u);
-                for (size_t i = beg; i < end; ++i) {
-                    std::string_view m_name = store.local_name(i);
-                    std::string fallback_m;
-                    if (m_name.empty()) {
-                        fallback_m = std::to_string(store.global_id_offset() + i);
-                        m_name = fallback_m;
-                    }
-                    std::string_view r_name = rep_name_view(local_rep_of[i]);
-                    std::string fallback_r;
-                    if (r_name.empty()) {
-                        fallback_r = std::to_string(local_rep_of[i]);
-                        r_name = fallback_r;
-                    }
-                    if (fmt == OutputFormat::MmseqsRepMember) {
-                        lb.append(r_name); lb.push_back('\t'); lb.append(m_name); lb.push_back('\n');
-                    } else {
-                        lb.append(m_name); lb.push_back('\t'); lb.append(r_name); lb.push_back('\n');
-                    }
-                }
-            }
-            for (const auto& s : th_bufs) {
-                if (!s.empty()) std::fwrite(s.data(), 1, s.size(), fp);
-            }
-        }
-        std::fclose(fp);
-        grid.barrier();
-        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    }
-
-    // Collective MPI-IO single-file writer: compute exact byte length in O(local_n) with 0 extra bytes,
-    // reserve exact global offsets via `MPI_Exscan`, and write in <= 16M-row (`~512 MiB`) collective waves!
     uint64_t my_total_bytes = 0;
     #pragma omp parallel for schedule(static) num_threads(nthreads) reduction(+:my_total_bytes)
     for (size_t i = 0; i < local_n; ++i) {
@@ -5984,26 +6179,17 @@ double DistClusteringPipeline::write_cluster_tsv(
         my_total_bytes += m_len + r_len + 2ULL;
     }
 
-    if (grid.rank() == 0 && !output_path.parent_path().empty()) {
-        std::filesystem::create_directories(output_path.parent_path());
-    }
-    grid.barrier();
+    // Stream <= 4M-row waves (`~110 MiB` formatted text per rank) through Zero-MPI-IO `GridPosixWaveWriter`!
+    constexpr size_t kRowWave = 4ULL << 20;
+    const uint64_t max_local_n = grid.allreduce_max_u64(local_n);
+    const size_t num_row_waves =
+        static_cast<size_t>(std::max<uint64_t>(1ULL, (max_local_n + kRowWave - 1ULL) / kRowWave));
 
-    const uint64_t my_base_off = grid.exscan_sum_u64(my_total_bytes);
-    const uint64_t global_bytes = grid.allreduce_sum_u64(my_total_bytes);
-
-    MPI_File fh = MPI_FILE_NULL;
-    if (MPI_File_open(grid.comm(), output_path.c_str(),
-                      MPI_MODE_CREATE | MPI_MODE_WRONLY, MPI_INFO_NULL, &fh) != MPI_SUCCESS) {
-        throw std::runtime_error("MPI_File_open failed for: " + output_path.string());
-    }
-    MPI_File_set_size(fh, static_cast<MPI_Offset>(global_bytes));
+    GridPosixWaveWriter writer(
+        grid, output_path, my_total_bytes, local_n, sharded_output, "part", ".tsv", "cluster_tsv");
 
     std::vector<std::string> th_bufs(static_cast<size_t>(nthreads));
     std::string wave_buf;
-    uint64_t cur_written = 0;
-    static const char kDummy = 0;
-
     for (size_t w = 0; w < num_row_waves; ++w) {
         const size_t w0 = std::min<size_t>(local_n, w * kRowWave);
         const size_t w1 = std::min<size_t>(local_n, w0 + kRowWave);
@@ -6017,7 +6203,8 @@ double DistClusteringPipeline::write_cluster_tsv(
                 lb.clear();
                 const size_t beg = w0 + (wn * static_cast<size_t>(tid)) / static_cast<size_t>(nthreads);
                 const size_t end = w0 + (wn * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nthreads);
-                lb.reserve((end - beg) * 32u);
+                const size_t est_b = (end - beg) * 32u + 4096u;
+                if (lb.capacity() < est_b) lb.reserve(est_b);
                 for (size_t i = beg; i < end; ++i) {
                     std::string_view m_name = store.local_name(i);
                     std::string fallback_m;
@@ -6040,29 +6227,12 @@ double DistClusteringPipeline::write_cluster_tsv(
             }
             size_t tot_wb = 0;
             for (const auto& s : th_bufs) tot_wb += s.size();
-            wave_buf.reserve(tot_wb);
+            if (wave_buf.capacity() < tot_wb) wave_buf.reserve(tot_wb);
             for (const auto& s : th_bufs) wave_buf.append(s);
         }
-
-        // Write `wave_buf` collectively in <= 512 MiB sub-chunks
-        constexpr uint64_t kIoStep = 1ULL << 29;
-        const uint64_t max_wb = grid.allreduce_max_u64(wave_buf.size());
-        const uint64_t sub_steps = std::max<uint64_t>(1ULL, (max_wb + kIoStep - 1ULL) / kIoStep);
-        for (uint64_t ss = 0; ss < sub_steps; ++ss) {
-            const uint64_t soff = ss * kIoStep;
-            const uint64_t rem = (wave_buf.size() > soff) ? (wave_buf.size() - soff) : 0ULL;
-            const int chunk = static_cast<int>(std::min<uint64_t>(kIoStep, rem));
-            const char* ptr = (chunk > 0) ? (wave_buf.data() + soff) : &kDummy;
-            if (MPI_File_write_at_all(
-                    fh, static_cast<MPI_Offset>(my_base_off + cur_written + soff),
-                    ptr, chunk, MPI_CHAR, MPI_STATUS_IGNORE) != MPI_SUCCESS) {
-                MPI_File_close(&fh);
-                throw std::runtime_error("MPI_File_write_at_all failed on: " + output_path.string());
-            }
-        }
-        cur_written += wave_buf.size();
+        writer.write_wave(wave_buf.data(), wave_buf.size());
     }
-    MPI_File_close(&fh);
+    writer.close();
 
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
@@ -6082,71 +6252,103 @@ double DistClusteringPipeline::write_rep_fasta(
 
     const size_t local_n = local_rep_of.size();
     std::vector<uint64_t> rep_lids;
-    for (size_t i = 0; i < local_n; ++i) {
-        if (local_rep_of[i] == store.local_to_global_id(i)) {
-            rep_lids.push_back(i);
-        }
-    }
-
-    std::vector<std::string> th_bufs(static_cast<size_t>(nthreads));
-    #pragma omp parallel num_threads(nthreads)
     {
-        const int tid = omp_get_thread_num();
-        std::string& lb = th_bufs[static_cast<size_t>(tid)];
-        ScratchArena f_arena(1ULL << 20);
-        const size_t beg = (rep_lids.size() * static_cast<size_t>(tid)) / static_cast<size_t>(nthreads);
-        const size_t end = (rep_lids.size() * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nthreads);
-
-        for (size_t k = beg; k < end; ++k) {
-            f_arena.reset();
-            const uint64_t lid = rep_lids[k];
-            f_arena.ensure_capacity(static_cast<size_t>(store.length(lid)) + 256u);
-            const std::string_view sv = store.decode_local_into_arena(lid, f_arena);
-            lb.push_back('>');
-            const std::string_view nm = store.local_name(lid);
-            if (!nm.empty()) {
-                lb.append(nm);
-            } else {
-                lb.append(std::to_string(store.global_id_offset() + lid));
-            }
-            if (has_descs) {
-                const std::string_view dv = store.local_description(lid);
-                if (!dv.empty()) {
-                    lb.push_back(' ');
-                    lb.append(dv);
+        std::vector<std::vector<uint64_t>> th_r(static_cast<size_t>(nthreads));
+        #pragma omp parallel num_threads(nthreads)
+        {
+            const int tid = omp_get_thread_num();
+            auto& loc = th_r[static_cast<size_t>(tid)];
+            #pragma omp for schedule(static)
+            for (size_t i = 0; i < local_n; ++i) {
+                if (local_rep_of[i] == store.local_to_global_id(i)) {
+                    loc.push_back(i);
                 }
             }
-            lb.push_back('\n');
-            lb.append(sv);
-            lb.push_back('\n');
         }
+        size_t tot_r = 0;
+        for (const auto& v : th_r) tot_r += v.size();
+        rep_lids.reserve(tot_r);
+        for (const auto& v : th_r) rep_lids.insert(rep_lids.end(), v.begin(), v.end());
     }
 
-    size_t tot_bytes = 0;
-    for (const auto& s : th_bufs) tot_bytes += s.size();
-    std::string full_local;
-    full_local.reserve(tot_bytes);
-    for (auto& s : th_bufs) {
-        full_local.append(s);
-        std::string().swap(s);
+    const size_t num_local_reps = rep_lids.size();
+    uint64_t my_total_bytes = 0;
+    #pragma omp parallel for schedule(static) num_threads(nthreads) reduction(+:my_total_bytes)
+    for (size_t k = 0; k < num_local_reps; ++k) {
+        const uint64_t lid = rep_lids[k];
+        const std::string_view nm = store.local_name(lid);
+        const size_t nm_len = !nm.empty() ? nm.size() : std::to_string(store.global_id_offset() + lid).size();
+        size_t d_extra = 0;
+        if (has_descs) {
+            const std::string_view dv = store.local_description(lid);
+            if (!dv.empty()) d_extra = 1u + dv.size();
+        }
+        // '>' + name + [' ' + desc] + '\n' + seq + '\n'
+        my_total_bytes += 1ULL + nm_len + d_extra + 1ULL + store.length(lid) + 1ULL;
     }
 
-    if (sharded_output) {
-        const std::filesystem::path pfile =
-            fasta_output_path / sharded_part_rel_path(grid.rank(), "rep_part", ".fasta");
-        if (!pfile.parent_path().empty()) {
-            std::filesystem::create_directories(pfile.parent_path());
+    // Stream <= 512K-rep waves (`~180 MiB` peak buffer vs 62 GiB full-buffer on 707M!) through Zero-MPI-IO writer!
+    constexpr size_t kRepWave = 512ULL << 10;
+    const uint64_t max_local_reps = grid.allreduce_max_u64(num_local_reps);
+    const size_t num_rep_waves =
+        static_cast<size_t>(std::max<uint64_t>(1ULL, (max_local_reps + kRepWave - 1ULL) / kRepWave));
+
+    GridPosixWaveWriter writer(
+        grid, fasta_output_path, my_total_bytes, num_local_reps,
+        sharded_output, "rep_part", ".fasta", "rep_fasta");
+
+    std::vector<std::string> th_bufs(static_cast<size_t>(nthreads));
+    std::string wave_buf;
+    for (size_t w = 0; w < num_rep_waves; ++w) {
+        const size_t w0 = std::min<size_t>(num_local_reps, w * kRepWave);
+        const size_t w1 = std::min<size_t>(num_local_reps, w0 + kRepWave);
+        wave_buf.clear();
+        if (w0 < w1) {
+            const size_t wn = w1 - w0;
+            #pragma omp parallel num_threads(nthreads)
+            {
+                const int tid = omp_get_thread_num();
+                std::string& lb = th_bufs[static_cast<size_t>(tid)];
+                lb.clear();
+                ScratchArena f_arena(1ULL << 20);
+                const size_t beg = w0 + (wn * static_cast<size_t>(tid)) / static_cast<size_t>(nthreads);
+                const size_t end = w0 + (wn * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nthreads);
+                size_t est_b = 4096u;
+                for (size_t k = beg; k < end; ++k) est_b += store.length(rep_lids[k]) + 48u;
+                if (lb.capacity() < est_b) lb.reserve(est_b);
+
+                for (size_t k = beg; k < end; ++k) {
+                    f_arena.reset();
+                    const uint64_t lid = rep_lids[k];
+                    f_arena.ensure_capacity(static_cast<size_t>(store.length(lid)) + 256u);
+                    const std::string_view sv = store.decode_local_into_arena(lid, f_arena);
+                    lb.push_back('>');
+                    const std::string_view nm = store.local_name(lid);
+                    if (!nm.empty()) {
+                        lb.append(nm);
+                    } else {
+                        lb.append(std::to_string(store.global_id_offset() + lid));
+                    }
+                    if (has_descs) {
+                        const std::string_view dv = store.local_description(lid);
+                        if (!dv.empty()) {
+                            lb.push_back(' ');
+                            lb.append(dv);
+                        }
+                    }
+                    lb.push_back('\n');
+                    lb.append(sv);
+                    lb.push_back('\n');
+                }
+            }
+            size_t tot_wb = 0;
+            for (const auto& s : th_bufs) tot_wb += s.size();
+            if (wave_buf.capacity() < tot_wb) wave_buf.reserve(tot_wb);
+            for (const auto& s : th_bufs) wave_buf.append(s);
         }
-        FILE* fp = std::fopen(pfile.c_str(), "wb");
-        if (!fp) throw std::runtime_error("Failed creating sharded rep FASTA: " + pfile.string());
-        if (!full_local.empty()) {
-            std::fwrite(full_local.data(), 1, full_local.size(), fp);
-        }
-        std::fclose(fp);
-        grid.barrier();
-    } else {
-        write_mpi_io_collective(grid, fasta_output_path, full_local.data(), full_local.size());
+        writer.write_wave(wave_buf.data(), wave_buf.size());
     }
+    writer.close();
 
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
