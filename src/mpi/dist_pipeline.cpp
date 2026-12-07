@@ -338,18 +338,27 @@ bool try_load_cascade_checkpoint(const MpiGrid& grid,
 void compute_active_subtree_meta(const MpiGrid& grid,
                                  const DistSeqStore& store,
                                  const std::vector<GlobalSeqId>& current_local_rep_of,
-                                 std::vector<CentroidSubtreeMeta>& out_local_meta) {
+                                 std::vector<CentroidSubtreeMeta>& out_local_meta,
+                                 int nthreads = 1) {
+    const int nt = std::max(1, nthreads);
     const size_t local_n = static_cast<size_t>(store.local_num_sequences());
     out_local_meta.assign(local_n, CentroidSubtreeMeta{0u, 0xFFFFu, 0u});
 
     std::vector<SubtreeAggMsg> msgs(local_n);
+    #pragma omp parallel for schedule(static) num_threads(nt) if(local_n >= 16384u)
     for (size_t i = 0; i < local_n; ++i) {
         const uint16_t cl = static_cast<uint16_t>(std::min<uint32_t>(65535u, store.length(i)));
         msgs[i] = SubtreeAggMsg{current_local_rep_of[i], 1u, cl, cl};
     }
-    std::sort(msgs.begin(), msgs.end(), [](const SubtreeAggMsg& a, const SubtreeAggMsg& b) noexcept {
-        return a.rep_gid < b.rep_gid;
-    });
+    if (msgs.size() >= 16384u && nt > 1) {
+        ips2ra::parallel::sort(
+            msgs.begin(), msgs.end(),
+            [](const SubtreeAggMsg& a) noexcept { return a.rep_gid; }, nt);
+    } else {
+        std::sort(msgs.begin(), msgs.end(), [](const SubtreeAggMsg& a, const SubtreeAggMsg& b) noexcept {
+            return a.rep_gid < b.rep_gid;
+        });
+    }
 
     size_t wr = 0;
     size_t i = 0;
@@ -371,7 +380,8 @@ void compute_active_subtree_meta(const MpiGrid& grid,
     grid.route_2d_pods(
         msgs.data(), msgs.size(),
         [](const SubtreeAggMsg& m) noexcept { return static_cast<int>(shard_of(m.rep_gid)); },
-        recv_msgs);
+        recv_msgs, nt);
+    std::vector<SubtreeAggMsg>().swap(msgs);
 
     for (const auto& m : recv_msgs) {
         const size_t lid = static_cast<size_t>(local_of(m.rep_gid));
@@ -380,6 +390,7 @@ void compute_active_subtree_meta(const MpiGrid& grid,
         dst.min_len = std::min(dst.min_len, m.min_len);
         dst.max_len = std::max(dst.max_len, m.max_len);
     }
+    #pragma omp parallel for schedule(static) num_threads(nt) if(local_n >= 16384u)
     for (size_t k = 0; k < local_n; ++k) {
         if (out_local_meta[k].weight == 0u) {
             const uint16_t cl = static_cast<uint16_t>(std::min<uint32_t>(65535u, store.length(k)));
@@ -392,12 +403,41 @@ void compute_active_subtree_meta(const MpiGrid& grid,
 void compose_cascade_assignments(const MpiGrid& grid,
                                  ShardId my_shard,
                                  const std::vector<GlobalSeqId>& active_next_rep_local,
-                                 std::vector<GlobalSeqId>& inout_local_rep_of) {
+                                 std::vector<GlobalSeqId>& inout_local_rep_of,
+                                 int nthreads = 1) {
+    const int nt = std::max(1, nthreads);
     std::vector<GlobalSeqId> rem_reps;
-    for (GlobalSeqId r : inout_local_rep_of) {
-        if (shard_of(r) != my_shard) rem_reps.push_back(r);
+    if (inout_local_rep_of.size() >= 16384u && nt > 1) {
+        std::vector<std::vector<GlobalSeqId>> th_rem(static_cast<size_t>(nt));
+        #pragma omp parallel num_threads(nt)
+        {
+            const int tid = omp_get_thread_num();
+            auto& loc = th_rem[static_cast<size_t>(tid)];
+            #pragma omp for schedule(static)
+            for (size_t i = 0; i < inout_local_rep_of.size(); ++i) {
+                const GlobalSeqId r = inout_local_rep_of[i];
+                if (shard_of(r) != my_shard) loc.push_back(r);
+            }
+        }
+        size_t tot = 0;
+        for (const auto& v : th_rem) tot += v.size();
+        rem_reps.reserve(tot);
+        for (auto& v : th_rem) {
+            rem_reps.insert(rem_reps.end(), v.begin(), v.end());
+            std::vector<GlobalSeqId>().swap(v);
+        }
+        if (rem_reps.size() >= 16384u) {
+            ips2ra::parallel::sort(
+                rem_reps.begin(), rem_reps.end(), [](GlobalSeqId g) noexcept { return g; }, nt);
+        } else {
+            std::sort(rem_reps.begin(), rem_reps.end());
+        }
+    } else {
+        for (GlobalSeqId r : inout_local_rep_of) {
+            if (shard_of(r) != my_shard) rem_reps.push_back(r);
+        }
+        std::sort(rem_reps.begin(), rem_reps.end());
     }
-    std::sort(rem_reps.begin(), rem_reps.end());
     rem_reps.erase(std::unique(rem_reps.begin(), rem_reps.end()), rem_reps.end());
 
     struct QueryReq {
@@ -413,30 +453,43 @@ void compose_cascade_assignments(const MpiGrid& grid,
     };
     const uint32_t me = static_cast<uint32_t>(grid.rank());
     std::vector<QueryReq> reqs(rem_reps.size());
+    #pragma omp parallel for schedule(static) num_threads(nt) if(rem_reps.size() >= 16384u)
     for (size_t i = 0; i < rem_reps.size(); ++i) reqs[i] = QueryReq{rem_reps[i], me, 0u};
+    std::vector<GlobalSeqId>().swap(rem_reps);
 
     std::vector<QueryReq> in_reqs;
     grid.route_2d_pods(
         reqs.data(), reqs.size(),
         [](const QueryReq& q) noexcept { return static_cast<int>(shard_of(q.gid)); },
-        in_reqs);
+        in_reqs, nt);
+    std::vector<QueryReq>().swap(reqs);
 
     std::vector<QueryResp> resps(in_reqs.size());
+    #pragma omp parallel for schedule(static) num_threads(nt) if(in_reqs.size() >= 16384u)
     for (size_t i = 0; i < in_reqs.size(); ++i) {
         const size_t lid = static_cast<size_t>(local_of(in_reqs[i].gid));
         resps[i] = QueryResp{in_reqs[i].gid, active_next_rep_local[lid], in_reqs[i].requester, 0u};
     }
+    std::vector<QueryReq>().swap(in_reqs);
 
     std::vector<QueryResp> recv_resps;
     grid.route_2d_pods(
         resps.data(), resps.size(),
         [](const QueryResp& r) noexcept { return static_cast<int>(r.dst_rank); },
-        recv_resps);
+        recv_resps, nt);
+    std::vector<QueryResp>().swap(resps);
 
-    std::sort(recv_resps.begin(), recv_resps.end(),
-              [](const QueryResp& a, const QueryResp& b) noexcept { return a.gid < b.gid; });
+    if (recv_resps.size() >= 16384u && nt > 1) {
+        ips2ra::parallel::sort(
+            recv_resps.begin(), recv_resps.end(), [](const QueryResp& a) noexcept { return a.gid; }, nt);
+    } else {
+        std::sort(recv_resps.begin(), recv_resps.end(),
+                  [](const QueryResp& a, const QueryResp& b) noexcept { return a.gid < b.gid; });
+    }
 
-    for (GlobalSeqId& cur_r : inout_local_rep_of) {
+    #pragma omp parallel for schedule(static) num_threads(nt) if(inout_local_rep_of.size() >= 16384u)
+    for (size_t i = 0; i < inout_local_rep_of.size(); ++i) {
+        GlobalSeqId& cur_r = inout_local_rep_of[i];
         if (shard_of(cur_r) == my_shard) {
             cur_r = active_next_rep_local[static_cast<size_t>(local_of(cur_r))];
         } else {
@@ -3513,209 +3566,262 @@ void run_distributed_boundary_check(const MpiGrid& grid,
     const int nthreads = static_cast<int>(std::max<size_t>(1, opts.base.threads));
     const size_t local_n = inout_rep_local.size();
 
-    // Identify multi-hop cascade members on this shard (`final_rep != self && final_rep != pass0_rep`)
-    std::vector<uint64_t> multi_hop_lids;
-    for (size_t lid = 0; lid < local_n; ++lid) {
-        const GlobalSeqId self_gid = store.local_to_global_id(lid);
-        const GlobalSeqId fr = inout_rep_local[lid];
-        if (fr != self_gid && fr != pass0_rep_local[lid]) {
-            multi_hop_lids.push_back(lid);
+    // Identify multi-hop cascade members on this shard (`final_rep != self && final_rep != pass0_rep`) in parallel
+    struct MultiHopPair {
+        GlobalSeqId fr;
+        uint64_t lid;
+    };
+    std::vector<MultiHopPair> mh_pairs;
+    {
+        std::vector<std::vector<MultiHopPair>> th_mh(static_cast<size_t>(nthreads));
+        #pragma omp parallel num_threads(nthreads)
+        {
+            const int tid = omp_get_thread_num();
+            auto& loc = th_mh[static_cast<size_t>(tid)];
+            #pragma omp for schedule(static)
+            for (size_t lid = 0; lid < local_n; ++lid) {
+                const GlobalSeqId self_gid = store.local_to_global_id(lid);
+                const GlobalSeqId fr = inout_rep_local[lid];
+                if (fr != self_gid && fr != pass0_rep_local[lid]) {
+                    loc.push_back(MultiHopPair{fr, lid});
+                }
+            }
+        }
+        size_t tot = 0;
+        for (const auto& v : th_mh) tot += v.size();
+        mh_pairs.reserve(tot);
+        for (auto& v : th_mh) {
+            mh_pairs.insert(mh_pairs.end(), v.begin(), v.end());
+            std::vector<MultiHopPair>().swap(v);
         }
     }
 
-    const uint64_t global_checked = grid.allreduce_sum_u64(multi_hop_lids.size());
+    const uint64_t global_checked = grid.allreduce_sum_u64(mh_pairs.size());
     io_stats.boundary_checked_members = global_checked;
     if (global_checked == 0ULL) return;
 
-    // Pull unique `final_rep` 5-bit sequences via 2D Relay Deduplication!
-    std::vector<GlobalSeqId> unique_reps(multi_hop_lids.size());
-    for (size_t i = 0; i < multi_hop_lids.size(); ++i) {
-        unique_reps[i] = inout_rep_local[static_cast<size_t>(multi_hop_lids[i])];
+    // Sort `mh_pairs` by `fr` (`final_rep`) so members sharing a representative coalesce into the SAME
+    // memory-bounded macro-wave (`<= 8M` members/rank -> `< 2 GiB/rank` pulled rep RAM even on 707M!)
+    if (mh_pairs.size() >= 16384u && nthreads > 1) {
+        ips2ra::parallel::sort(
+            mh_pairs.begin(), mh_pairs.end(), [](const MultiHopPair& p) noexcept { return p.fr; }, nthreads);
+    } else {
+        std::sort(mh_pairs.begin(), mh_pairs.end(),
+                  [](const MultiHopPair& a, const MultiHopPair& b) noexcept {
+                      return (a.fr != b.fr) ? (a.fr < b.fr) : (a.lid < b.lid);
+                  });
     }
-    std::sort(unique_reps.begin(), unique_reps.end());
-    unique_reps.erase(std::unique(unique_reps.begin(), unique_reps.end()), unique_reps.end());
 
-    PulledPackedSeqBatch rep_batch;
-    grid.pull_5bit_sequences(
-        unique_reps.data(), unique_reps.size(),
-        [&](uint64_t lid, uint32_t& rlen, const uint8_t*& ptr, size_t& bytes) {
-            store.packed_slice(lid, rlen, ptr, bytes);
-        },
-        rep_batch);
+    constexpr size_t kBvMacroWave = 8ULL << 20;
+    const uint64_t max_local_mh = grid.allreduce_max_u64(mh_pairs.size());
+    const size_t num_macro_waves =
+        static_cast<size_t>(std::max<uint64_t>(1ULL, (max_local_mh + kBvMacroWave - 1ULL) / kBvMacroWave));
 
-    std::vector<uint64_t> rep_char_offs(rep_batch.size() + 1u, 0ULL);
-    for (size_t i = 0; i < rep_batch.size(); ++i) {
-        rep_char_offs[i + 1u] = rep_char_offs[i] + rep_batch.residue_lengths[i] + 1ULL;
-    }
-    std::unique_ptr<char[]> rep_ascii(
-        new char[static_cast<size_t>(rep_char_offs[rep_batch.size()]) + 64u]);
-    std::vector<std::string_view> rep_views(rep_batch.size());
-    #pragma omp parallel for schedule(static) num_threads(nthreads)
-    for (size_t i = 0; i < rep_batch.size(); ++i) {
-        const uint32_t rl = rep_batch.residue_lengths[i];
-        char* dst = rep_ascii.get() + rep_char_offs[i];
-        DistSeqStore::unpack_5bit_sequence(rep_batch.packed_ptr(i), rl, dst);
-        dst[rl] = '\0';
-        rep_views[i] = std::string_view(dst, rl);
-    }
-    std::vector<uint64_t>().swap(rep_char_offs);
-
-    // Tile across `multi_hop_lids` (`kBvTile = 65536`), screen with `evaluate_anchor_diagonal`,
-    // and execute 32-way AVX-512 `align_banded_batch_views_simd` (+ `bw = 64` wide retry)!
     struct BvSwItem {
         uint32_t tile_idx;
         int32_t diag;
     };
     constexpr size_t kBvTile = 65536;
     std::vector<uint64_t> drifted_lids;
-    std::vector<uint64_t> m_char_offs;
-    std::vector<std::string_view> m_views;
-    std::vector<uint32_t> fr_slots;
-    std::vector<std::vector<uint64_t>> th_drifted(static_cast<size_t>(nthreads));
-    std::vector<std::vector<BvSwItem>> th_sw(static_cast<size_t>(nthreads));
 
-    for (size_t t0_idx = 0; t0_idx < multi_hop_lids.size(); t0_idx += kBvTile) {
-        const size_t cnt = std::min<size_t>(kBvTile, multi_hop_lids.size() - t0_idx);
-        m_char_offs.resize(cnt + 1u);
-        m_char_offs[0] = 0ULL;
-        for (size_t i = 0; i < cnt; ++i) {
-            m_char_offs[i + 1u] = m_char_offs[i] + store.length(multi_hop_lids[t0_idx + i]) + 1ULL;
+    for (size_t mw = 0; mw < num_macro_waves; ++mw) {
+        const size_t mw0 = std::min<size_t>(mh_pairs.size(), mw * kBvMacroWave);
+        const size_t mw1 = std::min<size_t>(mh_pairs.size(), mw0 + kBvMacroWave);
+
+        std::vector<GlobalSeqId> unique_reps;
+        if (mw0 < mw1) {
+            unique_reps.reserve((mw1 - mw0) / 2u + 16u);
+            for (size_t k = mw0; k < mw1; ++k) {
+                if (unique_reps.empty() || mh_pairs[k].fr != unique_reps.back()) {
+                    unique_reps.push_back(mh_pairs[k].fr);
+                }
+            }
         }
-        std::unique_ptr<char[]> m_ascii(
-            new char[static_cast<size_t>(m_char_offs[cnt]) + 64u]);
-        m_views.resize(cnt);
-        fr_slots.resize(cnt);
 
+        // Collective 2D Relay Deduplicated pull across all ranks (even if `unique_reps` is empty on a rank!)
+        PulledPackedSeqBatch rep_batch;
+        grid.pull_5bit_sequences(
+            unique_reps.data(), unique_reps.size(),
+            [&](uint64_t lid, uint32_t& rlen, const uint8_t*& ptr, size_t& bytes) {
+                store.packed_slice(lid, rlen, ptr, bytes);
+            },
+            rep_batch);
+
+        if (mw0 >= mw1) continue;
+
+        std::vector<uint64_t> rep_char_offs(rep_batch.size() + 1u, 0ULL);
+        for (size_t i = 0; i < rep_batch.size(); ++i) {
+            rep_char_offs[i + 1u] = rep_char_offs[i] + rep_batch.residue_lengths[i] + 1ULL;
+        }
+        std::unique_ptr<char[]> rep_ascii(
+            new char[static_cast<size_t>(rep_char_offs[rep_batch.size()]) + 64u]);
+        std::vector<std::string_view> rep_views(rep_batch.size());
         #pragma omp parallel for schedule(static) num_threads(nthreads)
-        for (size_t i = 0; i < cnt; ++i) {
-            const uint64_t lid = multi_hop_lids[t0_idx + i];
-            uint32_t rlen = 0;
-            const uint8_t* ptr = nullptr;
-            size_t pb = 0;
-            store.packed_slice(lid, rlen, ptr, pb);
-            char* dst = m_ascii.get() + m_char_offs[i];
-            DistSeqStore::unpack_5bit_sequence(ptr, rlen, dst);
-            dst[rlen] = '\0';
-            m_views[i] = std::string_view(dst, rlen);
-
-            const GlobalSeqId fr = inout_rep_local[static_cast<size_t>(lid)];
-            const auto it = std::lower_bound(unique_reps.begin(), unique_reps.end(), fr);
-            fr_slots[i] = static_cast<uint32_t>(it - unique_reps.begin());
+        for (size_t i = 0; i < rep_batch.size(); ++i) {
+            const uint32_t rl = rep_batch.residue_lengths[i];
+            char* dst = rep_ascii.get() + rep_char_offs[i];
+            DistSeqStore::unpack_5bit_sequence(rep_batch.packed_ptr(i), rl, dst);
+            dst[rl] = '\0';
+            rep_views[i] = std::string_view(dst, rl);
         }
+        std::vector<uint64_t>().swap(rep_char_offs);
+        rep_batch = PulledPackedSeqBatch{};  // Free 5-bit `rep_batch` immediately!
 
-        for (auto& v : th_drifted) v.clear();
-        for (auto& v : th_sw) v.clear();
+        std::vector<uint64_t> m_char_offs;
+        std::vector<std::string_view> m_views;
+        std::vector<uint32_t> fr_slots;
+        std::vector<std::vector<uint64_t>> th_drifted(static_cast<size_t>(nthreads));
+        std::vector<std::vector<BvSwItem>> th_sw(static_cast<size_t>(nthreads));
 
-        #pragma omp parallel num_threads(nthreads)
-        {
-            const int tid = omp_get_thread_num();
-            auto& loc_d = th_drifted[static_cast<size_t>(tid)];
-            auto& loc_s = th_sw[static_cast<size_t>(tid)];
-            ScratchArena aux_arena(128ULL << 10);
-
-            #pragma omp for schedule(dynamic, 128)
+        for (size_t t0_idx = mw0; t0_idx < mw1; t0_idx += kBvTile) {
+            const size_t cnt = std::min<size_t>(kBvTile, mw1 - t0_idx);
+            m_char_offs.resize(cnt + 1u);
+            m_char_offs[0] = 0ULL;
             for (size_t i = 0; i < cnt; ++i) {
-                const uint64_t lid = multi_hop_lids[t0_idx + i];
-                const std::string_view v_m = m_views[i];
-                const std::string_view v_fr = rep_views[fr_slots[i]];
-
-                if (!pass_length_gate(
-                        static_cast<uint32_t>(v_m.size()), static_cast<uint32_t>(v_fr.size()),
-                        target_prof.coverage, target_prof.cov_mode)) {
-                    loc_d.push_back(lid);
-                    continue;
-                }
-
-                aux_arena.reset();
-                aux_arena.ensure_capacity((v_m.size() + v_fr.size()) * 8u + 65536u);
-                const int32_t diag =
-                    align::estimate_best_diagonal(v_m, v_fr, aux_arena, target_prof.alphabet_lut);
-                const auto de = align::evaluate_anchor_diagonal(v_m, v_fr, diag, target_prof);
-                if (de.decision == align::DiagDecision::AcceptUngapped) continue;
-
-                if (target_prof.fast_mode) {
-                    aux_arena.reset();
-                    aux_arena.ensure_capacity((v_m.size() + v_fr.size()) * 16u + 65536u);
-                    const auto fs =
-                        align::evaluate_fast_single_shift_splice(v_m, v_fr, diag, target_prof, aux_arena);
-                    if (!fs.passed) loc_d.push_back(lid);
-                    continue;
-                }
-
-                loc_s.push_back(BvSwItem{static_cast<uint32_t>(i), diag});
+                m_char_offs[i + 1u] = m_char_offs[i] + store.length(mh_pairs[t0_idx + i].lid) + 1ULL;
             }
-        }
+            std::unique_ptr<char[]> m_ascii(
+                new char[static_cast<size_t>(m_char_offs[cnt]) + 64u]);
+            m_views.resize(cnt);
+            fr_slots.resize(cnt);
 
-        for (const auto& v : th_drifted) {
-            drifted_lids.insert(drifted_lids.end(), v.begin(), v.end());
-        }
-
-        size_t n_sw = 0;
-        for (const auto& v : th_sw) n_sw += v.size();
-        if (n_sw > 0) {
-            std::vector<BvSwItem> sw_items;
-            sw_items.reserve(n_sw);
-            for (const auto& v : th_sw) sw_items.insert(sw_items.end(), v.begin(), v.end());
-
-            std::vector<AlignPairTask64> tasks64(n_sw);
-            std::vector<AlignPairResult> res64(n_sw);
             #pragma omp parallel for schedule(static) num_threads(nthreads)
-            for (size_t s = 0; s < n_sw; ++s) {
-                tasks64[s] = AlignPairTask64{
-                    0ULL, 0ULL,
-                    static_cast<int16_t>(std::clamp(sw_items[s].diag, -32767, 32767)),
-                    target_prof.band_width};
+            for (size_t i = 0; i < cnt; ++i) {
+                const uint64_t lid = mh_pairs[t0_idx + i].lid;
+                uint32_t rlen = 0;
+                const uint8_t* ptr = nullptr;
+                size_t pb = 0;
+                store.packed_slice(lid, rlen, ptr, pb);
+                char* dst = m_ascii.get() + m_char_offs[i];
+                DistSeqStore::unpack_5bit_sequence(ptr, rlen, dst);
+                dst[rlen] = '\0';
+                m_views[i] = std::string_view(dst, rlen);
+
+                const GlobalSeqId fr = mh_pairs[t0_idx + i].fr;
+                const auto it = std::lower_bound(unique_reps.begin(), unique_reps.end(), fr);
+                fr_slots[i] = static_cast<uint32_t>(it - unique_reps.begin());
             }
 
-            align::align_banded_batch_views_simd(
-                tasks64.data(), res64.data(), n_sw,
-                [&](size_t s) noexcept {
-                    const uint32_t ti = sw_items[s].tile_idx;
-                    return std::pair<std::string_view, std::string_view>{
-                        m_views[ti], rep_views[fr_slots[ti]]};
-                },
-                target_prof.similarity, target_prof.coverage, target_prof.cov_mode,
-                FailSpanMode::None, nthreads);
+            for (auto& v : th_drifted) v.clear();
+            for (auto& v : th_sw) v.clear();
 
-            std::vector<uint32_t> wide_idx;
-            for (size_t s = 0; s < n_sw; ++s) {
-                if (!res64[s].passed) wide_idx.push_back(static_cast<uint32_t>(s));
-            }
-            if (!wide_idx.empty()) {
-                const size_t n_wide = wide_idx.size();
-                std::vector<AlignPairTask64> wide_tasks(n_wide);
-                std::vector<AlignPairResult> wide_res(n_wide);
-                for (size_t w = 0; w < n_wide; ++w) {
-                    const uint32_t ti = sw_items[wide_idx[w]].tile_idx;
-                    const int32_t lm = static_cast<int32_t>(m_views[ti].size());
-                    const int32_t lfr = static_cast<int32_t>(rep_views[fr_slots[ti]].size());
-                    wide_tasks[w] = AlignPairTask64{
-                        0ULL, 0ULL,
-                        static_cast<int16_t>(std::clamp((lm - lfr) / 2, -32767, 32767)),
-                        64u};
+            #pragma omp parallel num_threads(nthreads)
+            {
+                const int tid = omp_get_thread_num();
+                auto& loc_d = th_drifted[static_cast<size_t>(tid)];
+                auto& loc_s = th_sw[static_cast<size_t>(tid)];
+                ScratchArena aux_arena(128ULL << 10);
+
+                #pragma omp for schedule(dynamic, 128)
+                for (size_t i = 0; i < cnt; ++i) {
+                    const uint64_t lid = mh_pairs[t0_idx + i].lid;
+                    const std::string_view v_m = m_views[i];
+                    const std::string_view v_fr = rep_views[fr_slots[i]];
+
+                    if (!pass_length_gate(
+                            static_cast<uint32_t>(v_m.size()), static_cast<uint32_t>(v_fr.size()),
+                            target_prof.coverage, target_prof.cov_mode)) {
+                        loc_d.push_back(lid);
+                        continue;
+                    }
+
+                    aux_arena.reset();
+                    aux_arena.ensure_capacity((v_m.size() + v_fr.size()) * 8u + 65536u);
+                    const int32_t diag =
+                        align::estimate_best_diagonal(v_m, v_fr, aux_arena, target_prof.alphabet_lut);
+                    const auto de = align::evaluate_anchor_diagonal(v_m, v_fr, diag, target_prof);
+                    if (de.decision == align::DiagDecision::AcceptUngapped) continue;
+
+                    if (target_prof.fast_mode) {
+                        aux_arena.reset();
+                        aux_arena.ensure_capacity((v_m.size() + v_fr.size()) * 16u + 65536u);
+                        const auto fs =
+                            align::evaluate_fast_single_shift_splice(v_m, v_fr, diag, target_prof, aux_arena);
+                        if (!fs.passed) loc_d.push_back(lid);
+                        continue;
+                    }
+
+                    loc_s.push_back(BvSwItem{static_cast<uint32_t>(i), diag});
                 }
+            }
+
+            for (const auto& v : th_drifted) {
+                drifted_lids.insert(drifted_lids.end(), v.begin(), v.end());
+            }
+
+            size_t n_sw = 0;
+            for (const auto& v : th_sw) n_sw += v.size();
+            if (n_sw > 0) {
+                std::vector<BvSwItem> sw_items;
+                sw_items.reserve(n_sw);
+                for (const auto& v : th_sw) sw_items.insert(sw_items.end(), v.begin(), v.end());
+
+                std::vector<AlignPairTask64> tasks64(n_sw);
+                std::vector<AlignPairResult> res64(n_sw);
+                #pragma omp parallel for schedule(static) num_threads(nthreads)
+                for (size_t s = 0; s < n_sw; ++s) {
+                    tasks64[s] = AlignPairTask64{
+                        0ULL, 0ULL,
+                        static_cast<int16_t>(std::clamp(sw_items[s].diag, -32767, 32767)),
+                        target_prof.band_width};
+                }
+
                 align::align_banded_batch_views_simd(
-                    wide_tasks.data(), wide_res.data(), n_wide,
-                    [&](size_t w) noexcept {
-                        const uint32_t ti = sw_items[wide_idx[w]].tile_idx;
+                    tasks64.data(), res64.data(), n_sw,
+                    [&](size_t s) noexcept {
+                        const uint32_t ti = sw_items[s].tile_idx;
                         return std::pair<std::string_view, std::string_view>{
                             m_views[ti], rep_views[fr_slots[ti]]};
                     },
                     target_prof.similarity, target_prof.coverage, target_prof.cov_mode,
                     FailSpanMode::None, nthreads);
-                for (size_t w = 0; w < n_wide; ++w) {
-                    if (wide_res[w].passed) res64[wide_idx[w]].passed = true;
-                }
-            }
 
-            for (size_t s = 0; s < n_sw; ++s) {
-                if (!res64[s].passed) {
-                    drifted_lids.push_back(multi_hop_lids[t0_idx + sw_items[s].tile_idx]);
+                std::vector<uint32_t> wide_idx;
+                for (size_t s = 0; s < n_sw; ++s) {
+                    if (!res64[s].passed) wide_idx.push_back(static_cast<uint32_t>(s));
+                }
+                if (!wide_idx.empty()) {
+                    const size_t n_wide = wide_idx.size();
+                    std::vector<AlignPairTask64> wide_tasks(n_wide);
+                    std::vector<AlignPairResult> wide_res(n_wide);
+                    for (size_t w = 0; w < n_wide; ++w) {
+                        const uint32_t ti = sw_items[wide_idx[w]].tile_idx;
+                        const int32_t lm = static_cast<int32_t>(m_views[ti].size());
+                        const int32_t lfr = static_cast<int32_t>(rep_views[fr_slots[ti]].size());
+                        wide_tasks[w] = AlignPairTask64{
+                            0ULL, 0ULL,
+                            static_cast<int16_t>(std::clamp((lm - lfr) / 2, -32767, 32767)),
+                            64u};
+                    }
+                    align::align_banded_batch_views_simd(
+                        wide_tasks.data(), wide_res.data(), n_wide,
+                        [&](size_t w) noexcept {
+                            const uint32_t ti = sw_items[wide_idx[w]].tile_idx;
+                            return std::pair<std::string_view, std::string_view>{
+                                m_views[ti], rep_views[fr_slots[ti]]};
+                        },
+                        target_prof.similarity, target_prof.coverage, target_prof.cov_mode,
+                        FailSpanMode::None, nthreads);
+                    for (size_t w = 0; w < n_wide; ++w) {
+                        if (wide_res[w].passed) res64[wide_idx[w]].passed = true;
+                    }
+                }
+
+                for (size_t s = 0; s < n_sw; ++s) {
+                    if (!res64[s].passed) {
+                        drifted_lids.push_back(mh_pairs[t0_idx + sw_items[s].tile_idx].lid);
+                    }
                 }
             }
         }
     }
-    std::sort(drifted_lids.begin(), drifted_lids.end());
+    std::vector<MultiHopPair>().swap(mh_pairs);
+    if (drifted_lids.size() >= 16384u && nthreads > 1) {
+        ips2ra::parallel::sort(
+            drifted_lids.begin(), drifted_lids.end(), [](uint64_t x) noexcept { return x; }, nthreads);
+    } else {
+        std::sort(drifted_lids.begin(), drifted_lids.end());
+    }
     const uint64_t global_drifted = grid.allreduce_sum_u64(drifted_lids.size());
     io_stats.boundary_drifted_members = global_drifted;
 
@@ -3786,34 +3892,56 @@ void run_distributed_boundary_check(const MpiGrid& grid,
                 a.hdr.member_gid, a.hdr.residue_len, b.hdr.member_gid, b.hdr.residue_len);
         });
 
-        LocalGreedyClusterer64 dcl(target_prof);
-        GreedyClusterWorkspace64 dws;
-        ScratchArena darena(1ULL << 20);
-        std::vector<RepAssignMsg> d_assign_out;
+        std::vector<std::pair<size_t, size_t>> d_spans;
         {
             size_t i = 0;
             while (i < drefs.size()) {
                 size_t j = i + 1;
                 while (j < drefs.size() && drefs[j].hdr.basin_root == drefs[i].hdr.basin_root) ++j;
-                const size_t cnt = j - i;
-                if (cnt >= 2) {
-                    darena.reset();
-                    uint64_t chars = 0;
-                    for (size_t k = i; k < j; ++k) chars += drefs[k].hdr.residue_len + 128ULL;
-                    darena.ensure_capacity(static_cast<size_t>(chars + 65536ULL));
-                    std::vector<GlobalSeqId> ids(cnt);
-                    std::vector<std::string_view> views(cnt);
-                    for (size_t k = 0; k < cnt; ++k) {
-                        ids[k] = drefs[i + k].hdr.member_gid;
-                        views[k] = DistSeqStore::unpack_into_arena(
-                            d_recv.data() + drefs[i + k].off, drefs[i + k].hdr.residue_len, darena);
-                    }
-                    std::vector<std::pair<GlobalSeqId, GlobalSeqId>> grp_a;
-                    dcl.cluster_predecoded(ids.data(), views.data(), cnt, dws, grp_a);
-                    for (const auto& [m, r] : grp_a) d_assign_out.push_back(RepAssignMsg{m, r});
-                }
+                if (j - i >= 2) d_spans.emplace_back(i, j);
                 i = j;
             }
+        }
+
+        std::vector<std::vector<RepAssignMsg>> th_da(static_cast<size_t>(nthreads));
+        #pragma omp parallel num_threads(nthreads)
+        {
+            const int tid = omp_get_thread_num();
+            auto& loc_out = th_da[static_cast<size_t>(tid)];
+            LocalGreedyClusterer64 dcl(target_prof);
+            GreedyClusterWorkspace64 dws;
+            ScratchArena darena(1ULL << 20);
+            std::vector<GlobalSeqId> ids;
+            std::vector<std::string_view> views;
+            std::vector<std::pair<GlobalSeqId, GlobalSeqId>> grp_a;
+
+            #pragma omp for schedule(dynamic, 8)
+            for (size_t si = 0; si < d_spans.size(); ++si) {
+                const auto [i, j] = d_spans[si];
+                const size_t cnt = j - i;
+                darena.reset();
+                uint64_t chars = 0;
+                for (size_t k = i; k < j; ++k) chars += drefs[k].hdr.residue_len + 128ULL;
+                darena.ensure_capacity(static_cast<size_t>(chars + 65536ULL));
+                ids.resize(cnt);
+                views.resize(cnt);
+                for (size_t k = 0; k < cnt; ++k) {
+                    ids[k] = drefs[i + k].hdr.member_gid;
+                    views[k] = DistSeqStore::unpack_into_arena(
+                        d_recv.data() + drefs[i + k].off, drefs[i + k].hdr.residue_len, darena);
+                }
+                grp_a.clear();
+                dcl.cluster_predecoded_parallel(ids.data(), views.data(), cnt, 1u, dws, grp_a);
+                for (const auto& [m, r] : grp_a) loc_out.push_back(RepAssignMsg{m, r});
+            }
+        }
+        std::vector<RepAssignMsg> d_assign_out;
+        size_t tot_da = 0;
+        for (const auto& v : th_da) tot_da += v.size();
+        d_assign_out.reserve(tot_da);
+        for (auto& v : th_da) {
+            d_assign_out.insert(d_assign_out.end(), v.begin(), v.end());
+            std::vector<RepAssignMsg>().swap(v);
         }
 
         std::vector<RepAssignMsg> d_assign_recv;
@@ -3829,6 +3957,12 @@ void run_distributed_boundary_check(const MpiGrid& grid,
     const double bsec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     io_stats.boundary_check_seconds += bsec;
     io_stats.final_cluster_seconds += bsec;
+    if (opts.base.verbose && grid.rank() == 0 && store.global_num_sequences() >= 5000000ULL) {
+        std::cerr << "  [MPI BoundaryCheck] checked=" << global_checked
+                  << ", drifted=" << global_drifted
+                  << ", time=" << std::fixed << std::setprecision(2) << bsec << " s\n"
+                  << std::flush;
+    }
 }
 
 // Distributed `--cov-mode 1` (`CoverageMode::TargetShort`) Windowed Containment-Minimizer Short-Fragment Absorption!
@@ -5614,13 +5748,15 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
                       << ", seed=" << static_cast<int>(pass_prof.seed_weight)
                       << "-of-" << static_cast<int>(pass_prof.seed_span)
                       << " (" << static_cast<int>(pass_prof.alphabet_size) << "-AA, H2="
-                      << std::setprecision(2) << h2 << ")\n";
+                      << std::setprecision(2) << h2 << ")\n"
+                      << std::flush;
         }
 
+        const int pass_nt = static_cast<int>(std::max<size_t>(1, opts.base.threads));
         std::vector<CentroidSubtreeMeta> sub_meta;
         const std::vector<CentroidSubtreeMeta>* sub_meta_ptr = nullptr;
         if (p > 0) {
-            compute_active_subtree_meta(grid, store, out_local_rep_of, sub_meta);
+            compute_active_subtree_meta(grid, store, out_local_rep_of, sub_meta, pass_nt);
             sub_meta_ptr = &sub_meta;
         }
 
@@ -5637,7 +5773,7 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
             out_local_rep_of = pass_rep_local;
             pass0_direct_rep = out_local_rep_of;
         } else {
-            compose_cascade_assignments(grid, store.my_shard_id(), pass_rep_local, out_local_rep_of);
+            compose_cascade_assignments(grid, store.my_shard_id(), pass_rep_local, out_local_rep_of, pass_nt);
         }
 
         if (!opts.checkpoint_dir.empty()) {
