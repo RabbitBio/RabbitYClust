@@ -216,11 +216,96 @@ void test_clustered_nr_end_to_end_modes() {
     fs::remove_all(work_dir);
 }
 
+void test_blastdbcmd_space_gt_multi_deflines() {
+    namespace fs = std::filesystem;
+    const fs::path work_dir = fs::temp_directory_path() / "yclust_test_clustered_nr_blastdbcmd";
+    fs::remove_all(work_dir);
+    fs::create_directories(work_dir);
+
+    const std::string seq_c1_rep(105, 'V');
+    const std::string seq_c1_mem(103, 'V');
+    const std::string seq_c2_sing(60, 'L');
+
+    // Simulate `blastdbcmd -entry all -outfmt "%f"` multi-defline output (`] >ACC ...`, `prf||...`, PDB `12GC_A`,
+    // plus inline prose comparisons `"pH >7.5"` and `"mass >50kDa"` that MUST NOT be falsely split!)
+    std::ostringstream fa_ss;
+    fa_ss << ">12GC_A Chain A, Lysozyme C [Gallus gallus]"
+          << " >prf||0907233A unnamed protein product [uncultured bacterium]"
+          << " >NP_000509.1 enzyme active at pH >7.5 and mass >50kDa [Homo sapiens]"
+          << " >CAA23774.1 beta-globin, partial [Homo sapiens]\n"
+          << seq_c1_rep << "\n";
+    fa_ss << ">WP_413685322.1 hypothetical protein [Proteus mirabilis]"
+          << " >XNR99298.1 transposase [Proteus mirabilis]\n"
+          << seq_c1_mem << "\n";
+    fa_ss << ">KJX92028.1 decarboxylating dehydrogenase (length > 100 aa) [Escherichia coli]\n"
+          << seq_c2_sing << "\n";
+
+    const fs::path fa_path = work_dir / "nr_blastdbcmd.fasta";
+    const fs::path tsv_path = work_dir / "clusters.tsv";
+    {
+        std::ofstream ofs(fa_path, std::ios::binary);
+        ofs << fa_ss.str();
+        std::ofstream tfs(tsv_path, std::ios::binary);
+        tfs << "12GC_A\t12GC_A\n"
+            << "WP_413685322.1\t12GC_A\n"
+            << "KJX92028.1\tKJX92028.1\n";
+    }
+
+    yclust::tools::ClusteredNrOptions opts{};
+    opts.input_fasta = fa_path;
+    opts.clusters_path = tsv_path;
+    opts.out_fasta = work_dir / "nr_cluster_seq.fasta";
+    opts.out_members_tsv = work_dir / "nr_cluster_members.tsv";
+    opts.out_summary_tsv = work_dir / "nr_cluster_summary.tsv";
+    opts.threads = 2;
+    opts.line_width = 80;
+    opts.verbose = false;
+
+    const auto st = yclust::tools::build_clustered_nr(opts);
+    YCLUST_REQUIRE(st.used_ordered_fast_path);
+    YCLUST_REQUIRE(st.total_fasta_records == 3u);
+    YCLUST_REQUIRE(st.total_expanded_accessions == 7u);  // 4 + 2 + 1 = 7
+    YCLUST_REQUIRE(st.total_clusters == 2u);
+    YCLUST_REQUIRE(st.promoted_same_seq_rep_ids == 1u);  // 12GC_A -> NP_000509.1
+    YCLUST_REQUIRE(st.non_hypothetical_clusters == 2u);
+
+    const std::string fa_out = read_all(opts.out_fasta);
+    // Inline `"pH >7.5 and mass >50kDa"` and `"(length > 100 aa)"` preserved intact, while all secondary ` >ACC` stripped!
+    YCLUST_REQUIRE(
+        fa_out.find(">NP_000509.1 enzyme active at pH >7.5 and mass >50kDa [Homo sapiens]\n") !=
+        std::string::npos);
+    YCLUST_REQUIRE(
+        fa_out.find(">KJX92028.1 decarboxylating dehydrogenase (length > 100 aa) [Escherichia coli]\n") !=
+        std::string::npos);
+    YCLUST_REQUIRE(fa_out.find(" >prf||") == std::string::npos);
+    YCLUST_REQUIRE(fa_out.find(" >CAA23774.1") == std::string::npos);
+
+    std::unordered_map<std::string, std::string> mem_map;
+    {
+        std::ifstream mfs(opts.out_members_tsv);
+        std::string m, r;
+        while (mfs >> m >> r) {
+            mem_map[m] = r;
+        }
+    }
+    YCLUST_REQUIRE(mem_map.size() == 7u);
+    YCLUST_REQUIRE(mem_map["12GC_A"] == "NP_000509.1");
+    YCLUST_REQUIRE(mem_map["prf||0907233A"] == "NP_000509.1");
+    YCLUST_REQUIRE(mem_map["NP_000509.1"] == "NP_000509.1");
+    YCLUST_REQUIRE(mem_map["CAA23774.1"] == "NP_000509.1");
+    YCLUST_REQUIRE(mem_map["WP_413685322.1"] == "NP_000509.1");
+    YCLUST_REQUIRE(mem_map["XNR99298.1"] == "NP_000509.1");
+    YCLUST_REQUIRE(mem_map["KJX92028.1"] == "KJX92028.1");
+
+    fs::remove_all(work_dir);
+}
+
 }  // namespace
 
 int main() {
     test_defline_scoring_hierarchy();
     test_clustered_nr_end_to_end_modes();
+    test_blastdbcmd_space_gt_multi_deflines();
     std::cout << "[PASS] ClusteredNR Post-Processor Tests passed!\n";
     return 0;
 }

@@ -304,6 +304,109 @@ bool looks_like_pdb_acc(std::string_view acc) noexcept {
             const bool an = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
             if (!an) return false;
         }
+        for (size_t k = 5; k < acc.size(); ++k) {
+            const char c = acc[k];
+            const bool an = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+            if (!an) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+// Recognize a valid secondary accession token immediately following `" >"` in `blastdbcmd -outfmt "%f"`
+// exports (e.g. `... [Organism] >XNR99298.1 ...`, `>prf||0907233A ...`, `>193L_A Chain A ...`), while
+// never falsely splitting inline prose comparisons such as `"pH >7.5"` or `"mass >50kDa"`.
+bool looks_like_blastdbcmd_secondary_acc(std::string_view tok, bool preceded_by_rbracket) noexcept {
+    if (tok.size() < 3u || tok.size() > 64u) return false;
+    const auto is_alpha = [](char c) noexcept {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    };
+    const auto is_digit = [](char c) noexcept { return c >= '0' && c <= '9'; };
+    const auto is_alnum = [&](char c) noexcept { return is_alpha(c) || is_digit(c); };
+
+    if (!is_alnum(tok[0])) return false;
+
+    bool has_pipe = false;
+    size_t dot_pos = std::string_view::npos;
+    for (size_t i = 0; i < tok.size(); ++i) {
+        const char c = tok[i];
+        if (c == '|') {
+            has_pipe = true;
+        } else if (c == '.') {
+            if (dot_pos != std::string_view::npos) return false;
+            dot_pos = i;
+        } else if (!is_alnum(c) && c != '_' && c != ':' && c != '-') {
+            return false;
+        }
+    }
+
+    // Standard `blastdbcmd -outfmt "%f"` multi-deflines place `" >ACC"` immediately after `[Organism]` (`']'`).
+    if (preceded_by_rbracket) {
+        return true;
+    }
+
+    if (has_pipe || looks_like_pdb_acc(tok)) {
+        return true;
+    }
+    if (is_alpha(tok[0]) && dot_pos != std::string_view::npos && dot_pos >= 3u && dot_pos + 1u < tok.size()) {
+        bool ver_digits = true;
+        for (size_t k = dot_pos + 1u; k < tok.size(); ++k) {
+            if (!is_digit(tok[k])) {
+                ver_digits = false;
+                break;
+            }
+        }
+        if (ver_digits) return true;
+    }
+    if (is_alpha(tok[0]) && tok.size() >= 6u &&
+        (looks_like_uniprot_swissprot_acc(tok) ||
+         istarts_with(tok, "NP_") || istarts_with(tok, "YP_") || istarts_with(tok, "AP_") ||
+         istarts_with(tok, "XP_") || istarts_with(tok, "WP_") || istarts_with(tok, "ZP_") ||
+         istarts_with(tok, "MGYP"))) {
+        return true;
+    }
+    return false;
+}
+
+bool find_next_nr_sub_defline_sep(std::string_view hdr,
+                                  size_t pos,
+                                  size_t& out_sep_pos,
+                                  size_t& out_sep_len) noexcept {
+    const size_t c1 = hdr.find('\x01', pos);
+
+    size_t search = pos;
+    size_t sgt = std::string_view::npos;
+    while (search < hdr.size()) {
+        const size_t cand = hdr.find(" >", search);
+        if (cand == std::string_view::npos || (c1 != std::string_view::npos && cand > c1)) {
+            break;
+        }
+        const size_t tok_beg = cand + 2u;
+        if (tok_beg < hdr.size() && static_cast<unsigned char>(hdr[tok_beg]) > 32u) {
+            size_t tok_end = tok_beg;
+            while (tok_end < hdr.size() &&
+                   static_cast<unsigned char>(hdr[tok_end]) > 32u &&
+                   hdr[tok_end] != '\x01') {
+                ++tok_end;
+            }
+            const bool after_rbracket = (cand > pos && hdr[cand - 1u] == ']');
+            if (looks_like_blastdbcmd_secondary_acc(hdr.substr(tok_beg, tok_end - tok_beg), after_rbracket)) {
+                sgt = cand;
+                break;
+            }
+        }
+        search = cand + 2u;
+    }
+
+    if (c1 != std::string_view::npos && (sgt == std::string_view::npos || c1 < sgt)) {
+        out_sep_pos = c1;
+        out_sep_len = 1u;
+        return true;
+    }
+    if (sgt != std::string_view::npos) {
+        out_sep_pos = sgt;
+        out_sep_len = 2u;
         return true;
     }
     return false;
@@ -320,15 +423,18 @@ bool is_uninformative_hypothetical_title(std::string_view title) noexcept {
            icontains(title, "no_name");
 }
 
-// Split an NCBI `nr` defline (without leading '>' or trailing '\r'/'\n') on '\x01' (`Ctrl-A`)
-// and invoke `fn(uint32_t sub_idx, std::string_view sub_acc, std::string_view sub_title, size_t title_off_in_hdr)`.
+// Split an NCBI `nr` defline (without leading '>' or trailing '\r'/'\n') on either FTP '\x01' (`Ctrl-A`)
+// or `blastdbcmd -outfmt "%f"` `" >Accession"` delimiters, invoking
+// `fn(uint32_t sub_idx, std::string_view sub_acc, std::string_view sub_title, size_t title_off_in_hdr)`.
 template <typename Fn>
 uint32_t for_each_nr_sub_defline(std::string_view hdr, Fn&& fn) {
     uint32_t sub_idx = 0;
     size_t pos = 0;
     while (pos <= hdr.size()) {
-        const size_t sep = hdr.find('\x01', pos);
-        const size_t seg_end = (sep == std::string_view::npos) ? hdr.size() : sep;
+        size_t sep = std::string_view::npos;
+        size_t sep_len = 0u;
+        const bool has_sep = find_next_nr_sub_defline_sep(hdr, pos, sep, sep_len);
+        const size_t seg_end = has_sep ? sep : hdr.size();
 
         size_t b = pos;
         while (b < seg_end && static_cast<unsigned char>(hdr[b]) <= 32u) ++b;
@@ -348,8 +454,8 @@ uint32_t for_each_nr_sub_defline(std::string_view hdr, Fn&& fn) {
             ++sub_idx;
         }
 
-        if (sep == std::string_view::npos) break;
-        pos = sep + 1u;
+        if (!has_sep) break;
+        pos = sep + sep_len;
     }
     return sub_idx;
 }
