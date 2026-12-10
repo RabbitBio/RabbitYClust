@@ -545,7 +545,8 @@ void LocalGreedyClustererT<IdT>::cluster_micro_group(
         compute_sig128(views[i], profile_.alphabet_lut, ws.sig_lo[i], ws.sig_hi[i]);
     }
 
-    const float min_sig_ratio = (profile_.similarity >= 0.85f) ? 0.25f : 0.10f;
+    const float min_sig_ratio =
+        (profile_.similarity >= 0.85f) ? 0.25f : ((profile_.similarity < 0.48f) ? 0.06f : 0.10f);
 
     for (size_t i = 0; i < count; ++i) {
         const std::string_view seq_i = views[i];
@@ -615,7 +616,8 @@ void LocalGreedyClustererT<IdT>::cluster_micro_set_cover(
         compute_sig128(views[i], profile_.alphabet_lut, ws.sig_lo[i], ws.sig_hi[i]);
     }
 
-    const float min_sig_ratio = (profile_.similarity >= 0.85f) ? 0.25f : 0.10f;
+    const float min_sig_ratio =
+        (profile_.similarity >= 0.85f) ? 0.25f : ((profile_.similarity < 0.48f) ? 0.06f : 0.10f);
     uint64_t adj[64] = {};
     uint16_t id_mat[64][64] = {};
     for (size_t i = 0; i < count; ++i) {
@@ -897,7 +899,8 @@ void LocalGreedyClustererT<IdT>::prepare_micro_set_cover(
         }
     }
 
-    const float min_sig_ratio = (profile_.similarity >= 0.85f) ? 0.25f : 0.10f;
+    const float min_sig_ratio =
+        (profile_.similarity >= 0.85f) ? 0.25f : ((profile_.similarity < 0.48f) ? 0.06f : 0.10f);
     const bool use_neg_cache = (neg_cache != nullptr && profile_.cov_mode == CoverageMode::Bidirectional);
     ws.arena.reset();
 
@@ -1146,13 +1149,18 @@ void LocalGreedyClustererT<IdT>::reorder_by_centrality(
     constexpr size_t kFreqTab = 65536;
     ws.centrality_freq.assign(kFreqTab, 0);
 
-    const bool use_spaced6 = (profile_.alphabet_size <= 16);
-    const uint8_t index_span = use_spaced6 ? 8 : 5;
-    const uint8_t bits_per_aa = use_spaced6 ? 4 : 5;
+    const bool use_spaced5 = (profile_.similarity < 0.48f);
+    const bool use_spaced6 = !use_spaced5 && (profile_.alphabet_size <= 16);
+    const uint8_t index_span = use_spaced5 ? 7 : (use_spaced6 ? 8 : 5);
+    const uint8_t bits_per_aa = (use_spaced5 || use_spaced6) ? 4 : 5;
     const uint64_t win_mask = (1ULL << (index_span * bits_per_aa)) - 1ULL;
     const uint8_t* lut = profile_.alphabet_lut;
 
     auto extract_key = [&](uint64_t w) noexcept -> uint32_t {
+        if (use_spaced5) {
+            return static_cast<uint32_t>(
+                (w & 0xFFu) | (((w >> 12) & 0xFu) << 8) | (((w >> 20) & 0xFFu) << 12));
+        }
         if (!use_spaced6) return static_cast<uint32_t>(w);
         return static_cast<uint32_t>(
             (w & 0xFFFu) | (((w >> 16) & 0xFu) << 12) | (((w >> 24) & 0xFFu) << 16));
@@ -1447,19 +1455,29 @@ void LocalGreedyClustererT<IdT>::prepare_basin_graph_from_predecoded_state(
 
     // 4 & 5. Select Canopy-Diverse Centrality Hubs `hub_slots` (`canopy_sim = min(0.97, s + 0.04)`)
     //        and build the 3-tier inverted k-mer index WITHOUT 128-copy sibling k-NN shadowing!
-    const bool use_spaced6 = (profile_.alphabet_size <= 16);
-    const uint8_t index_span = use_spaced6 ? 8 : 5;
-    const uint8_t bits_per_aa = use_spaced6 ? 4 : 5;
+    const bool use_spaced5 = (profile_.similarity < 0.48f);
+    const bool use_spaced6 = !use_spaced5 && (profile_.alphabet_size <= 16);
+    const uint8_t index_span = use_spaced5 ? 7 : (use_spaced6 ? 8 : 5);
+    const uint8_t bits_per_aa = (use_spaced5 || use_spaced6) ? 4 : 5;
     const uint64_t win_mask = (1ULL << (index_span * bits_per_aa)) - 1ULL;
     const int32_t colinear_tol = std::max<int32_t>(16, profile_.band_width);
     const uint8_t* lut = profile_.alphabet_lut;
 
     auto extract_index_key = [&](uint64_t w) noexcept -> uint32_t {
+        if (use_spaced5) {
+            return static_cast<uint32_t>(
+                (w & 0xFFu) | (((w >> 12) & 0xFu) << 8) | (((w >> 20) & 0xFFu) << 12));
+        }
         if (!use_spaced6) return static_cast<uint32_t>(w);
         return static_cast<uint32_t>(
             (w & 0xFFFu) | (((w >> 16) & 0xFu) << 12) | (((w >> 24) & 0xFFu) << 16));
     };
     auto pass_window_complexity = [&](uint64_t w) noexcept -> bool {
+        if (use_spaced5) {
+            uint32_t m = 0;
+            for (int s = 0; s < 7; ++s) m |= (1u << ((w >> (s * 4)) & 0xFu));
+            return __builtin_popcount(m) >= 3;
+        }
         if (!use_spaced6) return true;
         uint32_t m = 0;
         for (int s = 0; s < 8; ++s) m |= (1u << ((w >> (s * 4)) & 0xFu));
@@ -2940,14 +2958,19 @@ void LocalGreedyClustererT<IdT>::cluster_macro_group(
     constexpr int kMaxHubSteps    = 128;
     constexpr int kMaxRecentSteps = 64;
 
-    const bool use_spaced6 = (profile_.alphabet_size <= 16);
-    const uint8_t index_span = use_spaced6 ? 8 : 5;
-    const uint8_t bits_per_aa = use_spaced6 ? 4 : 5;
+    const bool use_spaced5 = (profile_.similarity < 0.48f);
+    const bool use_spaced6 = !use_spaced5 && (profile_.alphabet_size <= 16);
+    const uint8_t index_span = use_spaced5 ? 7 : (use_spaced6 ? 8 : 5);
+    const uint8_t bits_per_aa = (use_spaced5 || use_spaced6) ? 4 : 5;
     const uint64_t win_mask = (1ULL << (index_span * bits_per_aa)) - 1ULL;
     const int32_t colinear_tol = std::max<int32_t>(16, profile_.band_width);
     const uint8_t* lut = profile_.alphabet_lut;
 
     auto extract_index_key = [&](uint64_t w) noexcept -> uint32_t {
+        if (use_spaced5) {
+            return static_cast<uint32_t>(
+                (w & 0xFFu) | (((w >> 12) & 0xFu) << 8) | (((w >> 20) & 0xFFu) << 12));
+        }
         if (!use_spaced6) return static_cast<uint32_t>(w);
         return static_cast<uint32_t>(
             (w & 0xFFFu) |
@@ -2955,6 +2978,11 @@ void LocalGreedyClustererT<IdT>::cluster_macro_group(
             (((w >> 24) & 0xFFu) << 16));
     };
     auto pass_window_complexity = [&](uint64_t w) noexcept -> bool {
+        if (use_spaced5) {
+            uint32_t m = 0;
+            for (int s = 0; s < 7; ++s) m |= (1u << ((w >> (s * 4)) & 0xFu));
+            return __builtin_popcount(m) >= 3;
+        }
         if (!use_spaced6) return true;
         uint32_t m = 0;
         for (int s = 0; s < 8; ++s) m |= (1u << ((w >> (s * 4)) & 0xFu));
@@ -3319,25 +3347,37 @@ GreedyClusterStats LocalGreedyClustererT<IdT>::cluster_group_parallel(
     constexpr int kMaxHubSteps    = 128;
     constexpr int kMaxRecentSteps = 64;
 
-    const bool use_spaced6 = (profile_.alphabet_size <= 16);
-    const uint8_t index_span = use_spaced6 ? 8 : 5;
-    const uint8_t bits_per_aa = use_spaced6 ? 4 : 5;
+    const bool use_spaced5 = (profile_.similarity < 0.48f);
+    const bool use_spaced6 = !use_spaced5 && (profile_.alphabet_size <= 16);
+    const uint8_t index_span = use_spaced5 ? 7 : (use_spaced6 ? 8 : 5);
+    const uint8_t bits_per_aa = (use_spaced5 || use_spaced6) ? 4 : 5;
     const uint64_t win_mask = (1ULL << (index_span * bits_per_aa)) - 1ULL;
     const int32_t colinear_tol = std::max<int32_t>(16, profile_.band_width);
     const uint8_t* lut = profile_.alphabet_lut;
-    const float min_sig_ratio = (profile_.similarity >= 0.85f) ? 0.45f : 0.20f;
+    const float min_sig_ratio =
+        (profile_.similarity >= 0.85f) ? 0.45f : ((profile_.similarity < 0.48f) ? 0.12f : 0.20f);
 
     auto extract_index_key = [&](uint64_t w) noexcept -> uint32_t {
+        if (use_spaced5) {
+            return static_cast<uint32_t>(
+                (w & 0xFFu) | (((w >> 12) & 0xFu) << 8) | (((w >> 20) & 0xFFu) << 12));
+        }
         if (!use_spaced6) return static_cast<uint32_t>(w);
         return static_cast<uint32_t>(
             (w & 0xFFFu) | (((w >> 16) & 0xFu) << 12) | (((w >> 24) & 0xFFu) << 16));
     };
     auto pass_window_complexity = [&](uint64_t w) noexcept -> bool {
+        if (use_spaced5) {
+            uint32_t m = 0;
+            for (int s = 0; s < 7; ++s) m |= (1u << ((w >> (s * 4)) & 0xFu));
+            return __builtin_popcount(m) >= 3;
+        }
         if (!use_spaced6) return true;
         uint32_t m = 0;
         for (int s = 0; s < 8; ++s) m |= (1u << ((w >> (s * 4)) & 0xFu));
         return __builtin_popcount(m) >= 4;
     };
+
     auto kmer_sample_bits = [](uint32_t win) noexcept -> uint32_t {
         return static_cast<uint32_t>((static_cast<uint64_t>(win) * 0x9E3779B97F4A7C15ULL) >> 62);
     };
@@ -3967,22 +4007,33 @@ void LocalGreedyClustererT<IdT>::cluster_predecoded_simd_tiled(
     constexpr int kMaxHubSteps    = 128;
     constexpr int kMaxRecentSteps = 64;
 
-    const bool use_spaced6 = (profile_.alphabet_size <= 16);
-    const uint8_t index_span = use_spaced6 ? 8 : 5;
-    const uint8_t bits_per_aa = use_spaced6 ? 4 : 5;
+    const bool use_spaced5 = (profile_.similarity < 0.48f);
+    const bool use_spaced6 = !use_spaced5 && (profile_.alphabet_size <= 16);
+    const uint8_t index_span = use_spaced5 ? 7 : (use_spaced6 ? 8 : 5);
+    const uint8_t bits_per_aa = (use_spaced5 || use_spaced6) ? 4 : 5;
     const uint64_t win_mask = (1ULL << (index_span * bits_per_aa)) - 1ULL;
     const int32_t colinear_tol = std::max<int32_t>(16, profile_.band_width);
     const uint8_t* lut = profile_.alphabet_lut;
-    const float min_sig_ratio = (profile_.similarity >= 0.85f) ? 0.45f : 0.20f;
+    const float min_sig_ratio =
+        (profile_.similarity >= 0.85f) ? 0.45f : ((profile_.similarity < 0.48f) ? 0.12f : 0.20f);
     const bool is_set_cover = (profile_.cluster_mode == ClusterMode::SetCover &&
                                profile_.cov_mode != CoverageMode::TargetShort);
 
     auto extract_index_key = [&](uint64_t w) noexcept -> uint32_t {
+        if (use_spaced5) {
+            return static_cast<uint32_t>(
+                (w & 0xFFu) | (((w >> 12) & 0xFu) << 8) | (((w >> 20) & 0xFFu) << 12));
+        }
         if (!use_spaced6) return static_cast<uint32_t>(w);
         return static_cast<uint32_t>(
             (w & 0xFFFu) | (((w >> 16) & 0xFu) << 12) | (((w >> 24) & 0xFFu) << 16));
     };
     auto pass_window_complexity = [&](uint64_t w) noexcept -> bool {
+        if (use_spaced5) {
+            uint32_t m = 0;
+            for (int s = 0; s < 7; ++s) m |= (1u << ((w >> (s * 4)) & 0xFu));
+            return __builtin_popcount(m) >= 3;
+        }
         if (!use_spaced6) return true;
         uint32_t m = 0;
         for (int s = 0; s < 8; ++s) m |= (1u << ((w >> (s * 4)) & 0xFu));
@@ -4779,9 +4830,10 @@ void LocalGreedyClustererT<IdT>::cluster_macro_group_exact_simd(
     constexpr int kMaxRecentSteps = 64;
     constexpr size_t kMaxCands    = 8;
 
-    const bool use_spaced6 = (profile_.alphabet_size <= 16);
-    const uint8_t index_span = use_spaced6 ? 8 : 5;
-    const uint8_t bits_per_aa = use_spaced6 ? 4 : 5;
+    const bool use_spaced5 = (profile_.similarity < 0.48f);
+    const bool use_spaced6 = !use_spaced5 && (profile_.alphabet_size <= 16);
+    const uint8_t index_span = use_spaced5 ? 7 : (use_spaced6 ? 8 : 5);
+    const uint8_t bits_per_aa = (use_spaced5 || use_spaced6) ? 4 : 5;
     const uint64_t win_mask = (1ULL << (index_span * bits_per_aa)) - 1ULL;
     const int32_t colinear_tol = std::max<int32_t>(16, profile_.band_width);
     const uint8_t* lut = profile_.alphabet_lut;
@@ -4789,11 +4841,20 @@ void LocalGreedyClustererT<IdT>::cluster_macro_group_exact_simd(
                                profile_.cov_mode != CoverageMode::TargetShort);
 
     auto extract_index_key = [&](uint64_t w) noexcept -> uint32_t {
+        if (use_spaced5) {
+            return static_cast<uint32_t>(
+                (w & 0xFFu) | (((w >> 12) & 0xFu) << 8) | (((w >> 20) & 0xFFu) << 12));
+        }
         if (!use_spaced6) return static_cast<uint32_t>(w);
         return static_cast<uint32_t>(
             (w & 0xFFFu) | (((w >> 16) & 0xFu) << 12) | (((w >> 24) & 0xFFu) << 16));
     };
     auto pass_window_complexity = [&](uint64_t w) noexcept -> bool {
+        if (use_spaced5) {
+            uint32_t m = 0;
+            for (int s = 0; s < 7; ++s) m |= (1u << ((w >> (s * 4)) & 0xFu));
+            return __builtin_popcount(m) >= 3;
+        }
         if (!use_spaced6) return true;
         uint32_t m = 0;
         for (int s = 0; s < 8; ++s) m |= (1u << ((w >> (s * 4)) & 0xFu));

@@ -1,6 +1,7 @@
 #include "aastore/store.hpp"
 #include "yclust/align/banded_align.hpp"
 #include "yclust/align/cuda_aligner.hpp"
+#include "yclust/align/diag_filter.hpp"
 #include "yclust/align/exact_sw.hpp"
 #include "yclust/align/simd_banded_sw.hpp"
 #include "yclust/core/arena.hpp"
@@ -525,6 +526,114 @@ void test_milestone1_continuous_schedule_and_spaced_seeds() {
     std::cout << "[Stage0-M1] Verified w=10/11/12 8-seed spaced templates & continuous collision-entropy schedule!\n";
 }
 
+void test_deep_twilight_s40_profile_and_ultrawide_diag_filter() {
+    using namespace yclust;
+    const auto p40 = SimilarityProfile::from_similarity(0.40f, 0.80f);
+    YCLUST_REQUIRE(p40.alphabet_size == 12);
+    YCLUST_REQUIRE(p40.band_width == 48);
+    YCLUST_REQUIRE(std::abs(p40.max_indel_ratio - 0.42f) < 1e-6f);
+    YCLUST_REQUIRE(p40.num_hashes == 48);
+    YCLUST_REQUIRE(p40.num_seed_patterns == 8);
+    YCLUST_REQUIRE(p40.enable_micro_core_prepass);
+    // 12-AA biochemical equivalence checks: {I,L,V,M} unified, {S,T} unified, {N,Q} unified, X invalid
+    YCLUST_REQUIRE(p40.alphabet_lut[static_cast<unsigned char>('I')] ==
+                   p40.alphabet_lut[static_cast<unsigned char>('L')]);
+    YCLUST_REQUIRE(p40.alphabet_lut[static_cast<unsigned char>('I')] ==
+                   p40.alphabet_lut[static_cast<unsigned char>('V')]);
+    YCLUST_REQUIRE(p40.alphabet_lut[static_cast<unsigned char>('I')] ==
+                   p40.alphabet_lut[static_cast<unsigned char>('M')]);
+    YCLUST_REQUIRE(p40.alphabet_lut[static_cast<unsigned char>('S')] ==
+                   p40.alphabet_lut[static_cast<unsigned char>('T')]);
+    YCLUST_REQUIRE(p40.alphabet_lut[static_cast<unsigned char>('N')] ==
+                   p40.alphabet_lut[static_cast<unsigned char>('Q')]);
+    YCLUST_REQUIRE(p40.alphabet_lut[static_cast<unsigned char>('X')] == kInvalidResidue);
+
+    // Adaptive schedule at s=0.40 must keep 12-AA alphabet, unlock w=5 (5-of-7) on small sets (~4K),
+    // interleave 6-of-9 + 5-of-7 on SCOP40-scale sets (~15K), and keep num_hashes a multiple of 8 (48 -> 56).
+    auto p40_small = p40;
+    p40_small.configure_adaptive_schedule(4000ULL, 2.96, true);
+    YCLUST_REQUIRE(p40_small.alphabet_size == 12);
+    YCLUST_REQUIRE(p40_small.seed_weight == 5);
+    YCLUST_REQUIRE(p40_small.seed_span == 7);
+    YCLUST_REQUIRE(p40_small.num_hashes == 48);
+
+    auto p40_scop = p40;
+    p40_scop.configure_adaptive_schedule(15000ULL, 2.96, true);
+    YCLUST_REQUIRE(p40_scop.alphabet_size == 12);
+    YCLUST_REQUIRE(p40_scop.block_seed_plans[0].active_slots == 6);
+    YCLUST_REQUIRE(p40_scop.block_seed_plans[1].active_slots == 5);
+    YCLUST_REQUIRE(p40_scop.num_hashes == 48);
+
+    auto p40_10m = p40;
+    p40_10m.configure_adaptive_schedule(4000000ULL, 2.96, true);
+    YCLUST_REQUIRE(p40_10m.alphabet_size == 12);
+    YCLUST_REQUIRE(p40_10m.num_hashes == 56);
+    YCLUST_REQUIRE((p40_10m.num_hashes % 8u) == 0u);
+
+    // Verify AVX-512 / scalar `count_equiv_matches_simd` exact parity across random mixed-case + invalid bytes
+    std::mt19937_64 rng(2026040ULL);
+    static constexpr const char* kTestChars = "ACDEFGHIKLMNPQRSTVWYacdefghiklmnpqrstvwyXBZJUO*-";
+    for (size_t len : {size_t{1}, size_t{17}, size_t{63}, size_t{64}, size_t{191}, size_t{333}}) {
+        std::string sa(len, 'A');
+        std::string sb(len, 'A');
+        uint32_t ref_eq = 0;
+        for (size_t i = 0; i < len; ++i) {
+            sa[i] = kTestChars[rng() % 48];
+            sb[i] = kTestChars[rng() % 48];
+            const uint8_t ca = p40.alphabet_lut[static_cast<unsigned char>(sa[i])];
+            const uint8_t cb = p40.alphabet_lut[static_cast<unsigned char>(sb[i])];
+            if (ca == cb && ca != kInvalidResidue) ++ref_eq;
+        }
+        YCLUST_REQUIRE(align::count_equiv_matches_simd(sa.data(), sb.data(), len, p40.alphabet_lut) == ref_eq);
+    }
+
+    // Verify 97-diagonal `kShiftsUltraWide[-48..+48]` 12-AA 1D chaining passes a ~43% homolog with a +42-aa
+    // wide internal insertion (> 36 old band, <= 48 new band!) while rejecting unrelated random sequences!
+    static constexpr const char* kAA20 = "ACDEFGHIKLMNPQRSTVWY";
+    auto conservative_sub = [](char c) noexcept -> char {
+        switch (c) {
+            case 'I': return 'L'; case 'L': return 'V'; case 'V': return 'M'; case 'M': return 'I';
+            case 'D': return 'E'; case 'E': return 'D'; case 'K': return 'R'; case 'R': return 'K';
+            case 'F': return 'Y'; case 'Y': return 'F'; case 'S': return 'T'; case 'T': return 'S';
+            case 'N': return 'Q'; case 'Q': return 'N';
+            default:  return (c == 'A') ? 'G' : 'A';
+        }
+    };
+    std::string anc(300, 'A');
+    for (size_t i = 0; i < anc.size(); ++i) anc[i] = kAA20[rng() % 20];
+    std::string hom = anc;
+    for (size_t i = 0; i < hom.size(); ++i) {
+        const size_t mod = i % 20;
+        if (mod >= 10 && mod < 16) {
+            hom[i] = conservative_sub(hom[i]);
+        } else if (mod >= 16) {
+            char r = kAA20[(i * 7 + 3) % 20];
+            if (r == hom[i]) r = kAA20[(i * 7 + 4) % 20];
+            hom[i] = r;
+        }
+    }
+    std::string ins42(42, 'G');
+    for (size_t i = 0; i < 42; ++i) ins42[i] = kAA20[(i * 5 + 1) % 20];
+    const std::string hom_wide_indel = hom.substr(0, 150) + ins42 + hom.substr(150);
+
+    ScratchArena arena(1024 * 1024);
+    const auto ex_pos = align::exact_smith_waterman(
+        hom_wide_indel, anc, 0.40f, 0.80f, CoverageMode::Bidirectional, arena);
+    YCLUST_REQUIRE(ex_pos.passed && ex_pos.identity >= 0.40f && ex_pos.identity < 0.48f);
+
+    const auto de_pos = align::evaluate_anchor_diagonal(hom_wide_indel, anc, 0, p40);
+    YCLUST_REQUIRE(de_pos.decision == align::DiagDecision::NeedBandedDp);
+    const auto bsw_pos = align::banded_smith_waterman(
+        hom_wide_indel, anc, 0, p40.band_width, 0.40f, 0.80f, CoverageMode::Bidirectional, arena);
+    YCLUST_REQUIRE(bsw_pos.passed);
+
+    std::string neg_rand(300, 'A');
+    for (size_t i = 0; i < neg_rand.size(); ++i) neg_rand[i] = kAA20[rng() % 20];
+    const auto de_neg = align::evaluate_anchor_diagonal(neg_rand, anc, 0, p40);
+    YCLUST_REQUIRE(de_neg.decision == align::DiagDecision::Reject);
+    std::cout << "[Stage0-s40] Verified 12-AA profile, w=5..6 schedule, and 97-diagonal UltraWide 1D chain!\n";
+}
+
 }  // namespace
 
 int main() {
@@ -534,6 +643,7 @@ int main() {
     test_profiles_and_exact_sw();
     test_cpu_simd_banded_sw();
     test_milestone1_continuous_schedule_and_spaced_seeds();
+    test_deep_twilight_s40_profile_and_ultrawide_diag_filter();
     test_aastore_roundtrip();
     std::cout << "[PASS] All Stage 0 core, SIMD (" << yclust::simd::isa_name()
               << "), RabbitAAStore, and Exact-SW tests passed!\n";

@@ -1623,6 +1623,138 @@ void test_openmp_thread_count_bit_exactness() {
     std::cout << "[Stage3] OpenMP thread-count bit-exactness (t=1 == t=4 == t=11 across modes/thresholds) passed!\n";
 }
 
+// End-to-end `s = 0.40` deep twilight test:
+// 1. Recalls ~42%-45% homologs including `+40 aa` wide internal indels (`> 36`, `<= 48`);
+// 2. Strictly rejects `< 0.40` (`~32%-37%` Exact-SW identity) boundary decoys (100% Exact-SW purity!);
+// 3. Verifies thread-count determinism (`t=1 == t=4`) at `s = 0.40`, `s = 0.50`, and `s = 0.90`.
+void test_deep_twilight_s40_wide_indel_recall_and_boundary_purity() {
+    namespace fs = std::filesystem;
+    const fs::path fa = fs::temp_directory_path() / "yclust_stage3_s40_twilight.fa";
+    const fs::path db = fs::temp_directory_path() / "yclust_stage3_s40_twilight.aastore";
+    fs::remove_all(db);
+
+    std::mt19937_64 rng(2026040040ULL);
+    static constexpr const char* kAA = "ACDEFGHIKLMNPQRSTVWY";
+    auto conservative_sub = [](char c) noexcept -> char {
+        switch (c) {
+            case 'I': return 'L'; case 'L': return 'V'; case 'V': return 'M'; case 'M': return 'I';
+            case 'D': return 'E'; case 'E': return 'D'; case 'K': return 'R'; case 'R': return 'K';
+            case 'F': return 'Y'; case 'Y': return 'F'; case 'S': return 'T'; case 'T': return 'S';
+            case 'N': return 'Q'; case 'Q': return 'N';
+            default:  return (c == 'A') ? 'G' : 'A';
+        }
+    };
+    auto make_divergent = [&](const std::string& src, int keep_per_20, int cons_per_20, int ins_len) {
+        std::string out = src;
+        std::vector<size_t> perm(out.size());
+        std::iota(perm.begin(), perm.end(), 0);
+        std::shuffle(perm.begin(), perm.end(), rng);
+        const size_t n_keep = (out.size() * static_cast<size_t>(keep_per_20)) / 20u;
+        const size_t n_cons = (out.size() * static_cast<size_t>(cons_per_20)) / 20u;
+        for (size_t k = n_keep; k < out.size(); ++k) {
+            const size_t p = perm[k];
+            if (k < n_keep + n_cons) {
+                char nc = conservative_sub(out[p]);
+                if (nc == out[p]) nc = kAA[(std::string_view(kAA).find(nc) + 3) % 20];
+                out[p] = nc;
+            } else {
+                char nc = kAA[rng() % 20];
+                if (nc == out[p]) nc = kAA[(std::string_view(kAA).find(nc) + 7) % 20];
+                out[p] = nc;
+            }
+        }
+        if (ins_len > 0) {
+            std::string ins(static_cast<size_t>(ins_len), 'G');
+            for (int j = 0; j < ins_len; ++j) ins[static_cast<size_t>(j)] = kAA[rng() % 20];
+            const size_t mid = out.size() / 2;
+            out = out.substr(0, mid) + ins + out.substr(mid);
+        }
+        return out;
+    };
+
+    std::vector<std::string> seqs;
+    std::vector<std::pair<size_t, size_t>> wide_homolog_pairs;
+    for (int f = 0; f < 10; ++f) {
+        const std::string center = random_protein(300 + (f % 4) * 20, rng);
+        const size_t center_id = seqs.size();
+        seqs.push_back(center);
+        // 3 true ~44% homologs without wide indels + 1 true ~43% homolog with a +40 aa wide insertion (>36, <=48)
+        for (int m = 0; m < 3; ++m) {
+            seqs.push_back(make_divergent(center, 9, 7, (m == 1) ? 8 : 0));
+        }
+        const size_t wide_id = seqs.size();
+        seqs.push_back(make_divergent(center, 10, 7, 40));
+        wide_homolog_pairs.emplace_back(wide_id, center_id);
+        // 2 boundary decoys strictly below 0.40 (~32%-35% identity) that MUST NOT merge into `center`!
+        seqs.push_back(make_divergent(center, 6, 6, 0));
+        seqs.push_back(make_divergent(center, 5, 7, 12));
+    }
+    // 40 unrelated random singletons
+    for (int i = 0; i < 40; ++i) {
+        seqs.push_back(random_protein(220 + (i * 11) % 140, rng));
+    }
+
+    {
+        std::ofstream ofs(fa);
+        for (size_t i = 0; i < seqs.size(); ++i) {
+            ofs << ">s40_" << i << "\n" << seqs[i] << "\n";
+        }
+    }
+    aastore::BuildOptions bopts{};
+    bopts.threads = 2;
+    bopts.overwrite = true;
+    aastore::build_fasta(fa, db, bopts);
+    yclust::SeqProvider provider(db, yclust::SeqProviderOptions{64 * 1024 * 1024, 2, false});
+
+    yclust::ScratchArena sw_arena(2 * 1024 * 1024);
+    for (float sim : {0.40f, 0.50f, 0.90f}) {
+        std::vector<yclust::LocalSeqId> rep_t1;
+        std::vector<yclust::LocalSeqId> rep_t4;
+        for (size_t th : {size_t{1}, size_t{4}}) {
+            yclust::PipelineOptions opts{};
+            opts.similarity = sim;
+            opts.coverage = 0.80f;
+            opts.threads = th;
+            opts.enable_rep_consolidation = true;
+            opts.verbose = false;
+            auto& out_rep = (th == 1) ? rep_t1 : rep_t4;
+            (void)yclust::ClusteringPipeline::run_end_to_end(provider, opts, out_rep);
+        }
+        YCLUST_REQUIRE(rep_t1 == rep_t4);
+
+        // 100% Exact-SW purity verification: zero `< sim` boundary decoys allowed!
+        size_t non_singleton_members = 0;
+        for (size_t i = 0; i < seqs.size(); ++i) {
+            const size_t r = rep_t4[i];
+            YCLUST_REQUIRE(rep_t4[r] == r);
+            if (i != r) {
+                ++non_singleton_members;
+                sw_arena.reset();
+                const auto ex = yclust::align::exact_smith_waterman(
+                    seqs[i], seqs[r], sim, 0.80f, yclust::CoverageMode::Bidirectional, sw_arena);
+                YCLUST_REQUIRE(ex.passed);
+            }
+        }
+        if (sim == 0.40f) {
+            YCLUST_REQUIRE(non_singleton_members >= 32);
+            size_t recalled_wide = 0;
+            for (const auto& [wid, cid] : wide_homolog_pairs) {
+                sw_arena.reset();
+                const auto ex_w = yclust::align::exact_smith_waterman(
+                    seqs[wid], seqs[cid], 0.40f, 0.80f, yclust::CoverageMode::Bidirectional, sw_arena);
+                if (ex_w.passed && rep_t4[wid] == rep_t4[cid]) {
+                    ++recalled_wide;
+                }
+            }
+            YCLUST_REQUIRE(recalled_wide >= 8);
+        }
+    }
+
+    fs::remove(fa);
+    fs::remove_all(db);
+    std::cout << "[Stage3-s40] Deep twilight s=0.40 wide-indel recall, <0.40 boundary rejection (100% Exact-SW purity), and t=1/t=4 determinism passed!\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1637,6 +1769,7 @@ int main() {
     test_auditor_cpu_zero_missed_adversarial_pairs();
     test_dedup_short_fragment_containment_gz_and_rep_fasta();
     test_openmp_thread_count_bit_exactness();
+    test_deep_twilight_s40_wide_indel_recall_and_boundary_purity();
     std::cout << "[PASS] All Stage 3 single-seq, end-to-end 0.90/0.50 cascade, hub-flood, set-cover, mode-1 CC, --fast, ultra-scale 64-bit/RowSpill, auditor-CPU, dedup/.fa.gz/--rep-fasta, OpenMP bit-exactness, and X/low-complexity tests passed!\n";
     return 0;
 }

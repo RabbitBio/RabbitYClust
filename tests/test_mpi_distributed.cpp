@@ -754,6 +754,73 @@ void test_end_to_end_modes_cascade_megabasin_shortfrag_and_ckpt() {
                 }
                 cluster_grid.barrier();
             }
+
+            // 6c. Deep twilight `s = 0.40` (12-AA profile, `band_width = 48`, dual 12-AA spaced-6-mer
+            //     consolidation) must achieve 100% Exact-SW purity AND match single-node & `P = 1` byte-for-byte!
+            {
+                yclust::mpi::DistPipelineOptions dopts40{};
+                dopts40.base.similarity = 0.40f;
+                dopts40.base.coverage = 0.80f;
+                dopts40.base.cluster_mode = yclust::ClusterMode::SetCover;
+                dopts40.base.threads = 2;
+                dopts40.base.verbose = false;
+
+                std::vector<yclust::GlobalSeqId> rep_cl40;
+                const auto st40 =
+                    yclust::mpi::DistClusteringPipeline::run_end_to_end(cluster_grid, store_cl, dopts40, rep_cl40);
+                const fs::path cl_tsv40 = work_dir / "cl_node_out40.tsv";
+                yclust::mpi::DistClusteringPipeline::write_cluster_tsv(
+                    cluster_grid, store_cl, rep_cl40, cl_tsv40, yclust::OutputFormat::YClustMemberRep, 2, false);
+                cluster_grid.barrier();
+
+                if (cluster_grid.rank() == 0) {
+                    size_t ncl40 = 0, nrows40 = 0;
+                    audit_tsv_exact_sw_on_rank0(
+                        cl_tsv40, name_to_seq, 0.40f, 0.80f, yclust::CoverageMode::Bidirectional, ncl40, nrows40);
+                    YCLUST_MPI_REQUIRE(ncl40 == st40.total_clusters);
+
+                    // Compare against MPI `P = 1` (`MPI_COMM_SELF`)
+                    yclust::mpi::MpiGrid self_grid(MPI_COMM_SELF);
+                    yclust::mpi::DistSeqStore store_s1;
+                    store_s1.open_or_ingest(self_grid, fa_path, {1, false, false, false});
+                    dopts40.base.threads = 1;
+                    std::vector<yclust::GlobalSeqId> rep_s1;
+                    (void)yclust::mpi::DistClusteringPipeline::run_end_to_end(self_grid, store_s1, dopts40, rep_s1);
+                    const fs::path s1_tsv40 = work_dir / "cl_self_out40.tsv";
+                    yclust::mpi::DistClusteringPipeline::write_cluster_tsv(
+                        self_grid, store_s1, rep_s1, s1_tsv40, yclust::OutputFormat::YClustMemberRep, 1, false);
+                    YCLUST_MPI_REQUIRE(read_all_bytes(cl_tsv40) == read_all_bytes(s1_tsv40));
+
+                    // Compare against single-node `ClusteringPipeline::run_end_to_end` on `aastore_dir`
+                    yclust::SeqProvider sn_prov(aastore_dir, yclust::SeqProviderOptions{64 * 1024 * 1024, 2, false});
+                    yclust::PipelineOptions sn_opts = dopts40.base;
+                    sn_opts.threads = 2;
+                    std::vector<yclust::LocalSeqId> sn_rep40;
+                    const auto sn_st40 = yclust::ClusteringPipeline::run_end_to_end(sn_prov, sn_opts, sn_rep40);
+                    const fs::path sn_tsv40 = work_dir / "sn_out40.tsv";
+                    yclust::ClusteringPipeline::write_cluster_tsv(
+                        sn_prov, sn_rep40, sn_tsv40, yclust::OutputFormat::YClustMemberRep, 2, false);
+                    YCLUST_MPI_REQUIRE(sn_st40.total_clusters == st40.total_clusters);
+
+                    auto extract_canonical_partition = [](const fs::path& p) {
+                        std::ifstream ifs(p);
+                        std::unordered_map<std::string, std::vector<std::string>> cl;
+                        std::string m, r;
+                        while (ifs >> m >> r) cl[r].push_back(m);
+                        std::vector<std::vector<std::string>> parts;
+                        parts.reserve(cl.size());
+                        for (auto& kv : cl) {
+                            std::sort(kv.second.begin(), kv.second.end());
+                            parts.push_back(std::move(kv.second));
+                        }
+                        std::sort(parts.begin(), parts.end());
+                        return parts;
+                    };
+                    YCLUST_MPI_REQUIRE(extract_canonical_partition(cl_tsv40) ==
+                                       extract_canonical_partition(sn_tsv40));
+                }
+                cluster_grid.barrier();
+            }
         }
     }
 

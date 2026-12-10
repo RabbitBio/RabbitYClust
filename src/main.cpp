@@ -59,7 +59,7 @@ int main(int argc, char* argv[]) {
 
     auto* sub_info = app.add_subcommand("info", "Inspect hardware SIMD capabilities, profile, and .aastore database");
     sub_info->add_option("-d,--db", info_db, "Optional .aastore database path to inspect");
-    sub_info->add_option("-s,--similarity", info_sim, "Target sequence similarity in [0.50, 1.00]");
+    sub_info->add_option("-s,--similarity", info_sim, "Target sequence similarity in [0.40, 1.00]");
     sub_info->add_option("-c,--coverage", info_cov, "Target alignment coverage in [0.10, 1.00]");
     sub_info->add_option("--cov-mode", info_cov_mode, "Coverage mode: 0=bidirectional, 1=short, 2=rep")
         ->check(CLI::IsMember({0, 1, 2}));
@@ -80,7 +80,7 @@ int main(int argc, char* argv[]) {
     auto* sub_sketch = app.add_subcommand("sketch", "Generate columnar KHF MinHash sketches with anchor positions");
     sub_sketch->add_option("-i,--input,-d,--db", sketch_db, "Input .aastore database directory")->required();
     sub_sketch->add_option("-o,--output", sketch_out, "Output .sketch file path")->required();
-    sub_sketch->add_option("-s,--similarity", sketch_sim, "Target similarity in [0.50, 1.00] (default 0.90)");
+    sub_sketch->add_option("-s,--similarity", sketch_sim, "Target similarity in [0.40, 1.00] (default 0.90)");
     sub_sketch->add_option("-c,--coverage", sketch_cov, "Target coverage in [0.10, 1.00] (default 0.80)");
     sub_sketch->add_option("--cov-mode", sketch_cov_mode, "Coverage mode: 0=bidirectional, 1=short, 2=rep")
         ->check(CLI::IsMember({0, 1, 2}));
@@ -117,7 +117,7 @@ int main(int argc, char* argv[]) {
     sub_cluster->add_option("-S,--sketch", cl_sketch, "Input .sketch file path")->required();
     sub_cluster->add_option("-o,--output", cl_out, "Output cluster TSV path (optional if --rep-fasta is set)");
     sub_cluster->add_option("--rep-fasta", cl_rep_fasta, "Optional output FASTA path for non-redundant representative sequences");
-    sub_cluster->add_option("-s,--similarity", cl_sim, "Target similarity in [0.50, 1.00] (default 0.90)");
+    sub_cluster->add_option("-s,--similarity", cl_sim, "Target similarity in [0.40, 1.00] (default 0.90)");
     sub_cluster->add_option("--cov", cl_cov, "Target alignment coverage in [0.10, 1.00] (default 0.80)");
     sub_cluster->add_option("--cov-mode", cl_cov_mode, "Coverage mode: 0=bidirectional, 1=short, 2=rep")
         ->check(CLI::IsMember({0, 1, 2}));
@@ -187,7 +187,7 @@ int main(int argc, char* argv[]) {
     sub_easy->add_option("-o,--output", ez_out, "Output cluster TSV path (optional if --rep-fasta is set)");
     sub_easy->add_option("--rep-fasta", ez_rep_fasta, "Optional output FASTA path for non-redundant representative sequences");
     sub_easy->add_option("--tmp-dir", ez_tmp_dir, "Temporary directory if building .aastore from FASTA");
-    sub_easy->add_option("-s,--similarity", ez_sim, "Target similarity in [0.50, 1.00] (default 0.90)");
+    sub_easy->add_option("-s,--similarity", ez_sim, "Target similarity in [0.40, 1.00] (default 0.90)");
     sub_easy->add_option("--cov", ez_cov, "Target alignment coverage in [0.10, 1.00] (default 0.80)");
     sub_easy->add_option("--cov-mode", ez_cov_mode, "Coverage mode: 0=bidirectional, 1=short, 2=rep")
         ->check(CLI::IsMember({0, 1, 2}));

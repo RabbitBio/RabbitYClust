@@ -119,6 +119,8 @@ void fill_alphabet_15(uint8_t (&lut)[256]) noexcept {
     set_pair('W', 14);
 }
 
+inline const uint16_t* spaced_seed_table_8(uint8_t w, uint8_t& out_span) noexcept;
+
 }  // namespace
 
 const SubstitutionMatrix& blosum62_matrix() noexcept {
@@ -164,7 +166,7 @@ SimilarityProfile SimilarityProfile::from_similarity(float similarity,
         p.ungapped_accept_identity = p.similarity + 0.03f;
         p.ungapped_reject_blosum_per_100aa = 80;
         p.enable_micro_core_prepass = false;
-    } else {
+    } else if (p.similarity >= 0.48f) {
         // Medium / family-level homology regime (0.50 .. 0.75, e.g., UniRef50, NR50, MGnify families):
         // Use stereochemically balanced 15-class BLOSUM62 alphabet ({I,V} split from {L,M}, max freq <= 12.4%)
         // + default coarse-to-fine w=7 -> w=6 schedule across 64 lanes (refined dynamically via H2 & N!).
@@ -209,6 +211,35 @@ SimilarityProfile SimilarityProfile::from_similarity(float similarity,
         p.ungapped_accept_identity = p.similarity + 0.05f;
         p.ungapped_reject_blosum_per_100aa = 30;
         // Automatically collapse >=0.92 near-identical redundancy first to eliminate 100k-copy blowups
+        p.enable_micro_core_prepass = true;
+        p.micro_core_similarity = 0.92f;
+        p.micro_core_coverage = std::max(0.92f, p.coverage);
+    } else {
+        // Deep twilight homology regime (`[0.40, 0.48)`, e.g., SCOP40 / ML fold-split benchmarks):
+        // Use 12-class BLOSUM62 biochemical equivalence alphabet ({I,L,V,M} unified, {S,T} unified, {N,Q} unified)
+        // + interleaved complementary `kS6` (6-of-9) and `kS5` (5-of-7) spaced seeds, wider `band_width = 48`
+        // (fits GPU sub-warp register kernel `<= 64` and CPU AVX-512 SIMD `<= 192`), and `max_indel_ratio = 0.42f`.
+        fill_alphabet_12(p.alphabet_lut);
+        p.alphabet_size = 12;
+        uint8_t sp6 = 9;
+        uint8_t sp5 = 7;
+        const uint16_t* tbl6 = spaced_seed_table_8(6, sp6);
+        const uint16_t* tbl5 = spaced_seed_table_8(5, sp5);
+        p.seed_span = std::max(sp6, sp5);  // 9
+        p.seed_weight = 6;
+        p.num_seed_patterns = 8;
+        p.seed_pattern_bits = tbl6[0];
+        for (int i = 0; i < 4; ++i) {
+            p.block_seed_plans[2 * i]     = simd::make_seed_extract_plan(tbl6[i], p.seed_span, 5);
+            p.block_seed_plans[2 * i + 1] = simd::make_seed_extract_plan(tbl5[i], p.seed_span, 5);
+        }
+        p.num_hashes = 48;
+        p.hashes_per_band = 1;
+        p.early_stop_merge_ratio = 1.0e-4f;
+        p.max_indel_ratio = 0.42f;
+        p.band_width = 48;
+        p.ungapped_accept_identity = p.similarity + 0.05f;
+        p.ungapped_reject_blosum_per_100aa = 25;
         p.enable_micro_core_prepass = true;
         p.micro_core_similarity = 0.92f;
         p.micro_core_coverage = std::max(0.92f, p.coverage);
@@ -369,6 +400,47 @@ void SimilarityProfile::configure_adaptive_schedule(uint64_t active_sequences,
                 block_seed_plans[b] = ((b & 1) == 0) ? plan_hi : plan_lo;
             }
             seed_plan = plan_hi;
+        }
+        return;
+    }
+
+    if (similarity < 0.48f) {
+        // Deep twilight homology (`[0.40, 0.48)`) in 12-class biochemical BLOSUM62 alphabet (`H2(12) ~ 3.04 bits/aa`):
+        // Keep 12-AA alphabet intact, unlock continuous seed weight `w_cont` down to `5.0` (interleaving `kS5` 5-of-7
+        // and `kS6` 6-of-9 complementary spaced seeds on medium sets, ramping smoothly to `w >= 6..14` at scale),
+        // and keep `num_hashes` in multiples of 8 (`48` default, `56` on dense multi-million+ graphs).
+        fill_alphabet_12(alphabet_lut);
+        alphabet_size = 12;
+        num_hashes = (log2_n >= 21.25) ? 56u : 48u;
+
+        const double h2_eff = 0.92 * h2;
+        const double t_sim = std::clamp((static_cast<double>(similarity) - 0.40) / 0.08, 0.0, 1.0);
+        const double w_cont = std::clamp((log2_n + 4.20 + 0.32 * t_sim - len_bits) / h2_eff, 5.0, 14.0);
+        const uint8_t w_lo = static_cast<uint8_t>(std::floor(w_cont));
+        const double frac = w_cont - static_cast<double>(w_lo);
+
+        if (w_lo >= 14u || frac < 0.24) {
+            apply_seed_override(std::min<uint8_t>(14u, w_lo), 12);
+        } else if (frac > 0.76) {
+            apply_seed_override(std::min<uint8_t>(14u, static_cast<uint8_t>(w_lo + 1u)), 12);
+        } else {
+            const uint8_t w_hi = static_cast<uint8_t>(w_lo + 1u);
+            uint8_t sp_hi = 12;
+            uint8_t sp_lo = 12;
+            const uint16_t* tbl_hi = spaced_seed_table_8(w_hi, sp_hi);
+            const uint16_t* tbl_lo = spaced_seed_table_8(w_lo, sp_lo);
+            const uint8_t shared_span = std::max(sp_hi, sp_lo);
+            const uint8_t slot_bits = (shared_span > 12) ? uint8_t{4} : uint8_t{5};
+
+            seed_span = shared_span;
+            seed_weight = w_hi;
+            num_seed_patterns = 8;
+            seed_pattern_bits = tbl_hi[0];
+            for (int i = 0; i < 4; ++i) {
+                block_seed_plans[2 * i]     = simd::make_seed_extract_plan(tbl_hi[i], shared_span, slot_bits);
+                block_seed_plans[2 * i + 1] = simd::make_seed_extract_plan(tbl_lo[i], shared_span, slot_bits);
+            }
+            seed_plan = simd::make_seed_extract_plan(seed_pattern_bits, seed_span, slot_bits);
         }
         return;
     }

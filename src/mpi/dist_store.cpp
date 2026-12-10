@@ -309,9 +309,11 @@ void DistSeqStore::publish_shm_window(const MpiGrid& grid, size_t threads) {
                 std::vector<uint16_t>().swap(compact_lengths_);
                 std::vector<uint8_t>().swap(packed_data_);
 
+                MPI_Win_lock_all(MPI_MODE_NOCHECK, shm_win_);
                 MPI_Win_sync(shm_win_);
                 MPI_Barrier(grid.shm_comm());
                 MPI_Win_sync(shm_win_);
+                MPI_Win_unlock_all(shm_win_);
 
                 for (int sr = 0; sr < grid.shm_size(); ++sr) {
                     MPI_Aint peer_sz = 0;

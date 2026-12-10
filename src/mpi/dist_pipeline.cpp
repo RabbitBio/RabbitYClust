@@ -4963,6 +4963,7 @@ void run_distributed_rep_consolidation(const MpiGrid& grid,
     #pragma pack(pop)
 
     const bool deep_twilight = (prof.similarity < 0.65f);
+    const bool ultra_twilight = (prof.similarity < 0.48f);
     std::vector<std::vector<SlideSeedMsg>> th_seeds(static_cast<size_t>(nthreads));
 
     #pragma omp parallel num_threads(nthreads)
@@ -4981,7 +4982,7 @@ void run_distributed_rep_consolidation(const MpiGrid& grid,
             const GlobalSeqId gid = store.local_to_global_id(lid);
             const uint32_t wt = std::max<uint32_t>(1u, sub_meta[static_cast<size_t>(lid)].weight);
 
-            // Template A: 15-AA spaced-6-mer (`11010111` over span 8)
+            // Template A: 15-AA (or 12-AA when `s < 0.48f`) spaced-6-mer (`11010111` over span 8)
             const uint32_t smask_a = (slen > 512u) ? 3u : ((slen > 220u) ? 1u : 0u);
             uint64_t w15 = 0;
             uint32_t run15 = 0;
@@ -4991,8 +4992,17 @@ void run_distributed_rep_consolidation(const MpiGrid& grid,
                 w15 = ((w15 << 4) | c) & 0xFFFFFFFFULL;
                 if (++run15 >= 8u) {
                     uint32_t cm = 0;
-                    for (int s = 0; s < 8; ++s) cm |= (1u << ((w15 >> (s * 4)) & 0xFu));
-                    if (__builtin_popcount(cm) < 4) continue;
+                    int ilvm = 0;
+                    for (int s = 0; s < 8; ++s) {
+                        const uint32_t nib = static_cast<uint32_t>((w15 >> (s * 4)) & 0xFu);
+                        cm |= (1u << nib);
+                        if (nib == 6u) ++ilvm;
+                    }
+                    if (ultra_twilight) {
+                        if (__builtin_popcount(cm) < 3 || ilvm > 5) continue;
+                    } else {
+                        if (__builtin_popcount(cm) < 4) continue;
+                    }
                     const uint32_t key24 = static_cast<uint32_t>(
                         (w15 & 0xFFFu) | (((w15 >> 16) & 0xFu) << 12) | (((w15 >> 24) & 0xFFu) << 16));
                     const uint32_t sbits = static_cast<uint32_t>((static_cast<uint64_t>(key24) * 0x9E3779B97F4A7C15ULL) >> 61);
@@ -5002,7 +5012,9 @@ void run_distributed_rep_consolidation(const MpiGrid& grid,
                 }
             }
 
-            // Template B: 12-AA biochemical spaced-7-mer (`1101011011` over span 10)
+            // Template B:
+            // - For `0.48f <= s < 0.65f`: 12-AA biochemical spaced-7-mer (`1101011011` over span 10)
+            // - For `s < 0.48f`: complementary 12-AA spaced-6-mer (`110101011` over span 9, direct 24-bit key)
             if (deep_twilight) {
                 const uint32_t smask_b = (slen > 512u) ? 3u : ((slen > 220u) ? 1u : 0u);
                 uint64_t w12 = 0;
@@ -5011,7 +5023,27 @@ void run_distributed_rep_consolidation(const MpiGrid& grid,
                     const uint8_t c = lut12[static_cast<unsigned char>(sv[p])];
                     if (c == kInvalidResidue) { run12 = 0; w12 = 0; continue; }
                     w12 = ((w12 << 4) | c) & 0xFFFFFFFFFFULL;
-                    if (++run12 >= 10u) {
+                    ++run12;
+                    if (ultra_twilight) {
+                        if (run12 >= 9u) {
+                            const uint32_t raw24 = static_cast<uint32_t>(
+                                (w12 & 0xFFu) | (((w12 >> 12) & 0xFu) << 8) |
+                                (((w12 >> 20) & 0xFu) << 12) | (((w12 >> 28) & 0xFFu) << 16));
+                            uint32_t cm = 0;
+                            int ilvm = 0;
+                            for (int s = 0; s < 6; ++s) {
+                                const uint32_t nib = (raw24 >> (s * 4)) & 0xFu;
+                                cm |= (1u << nib);
+                                if (nib == 6u) ++ilvm;
+                            }
+                            if (__builtin_popcount(cm) < 3 || ilvm > 4) continue;
+                            const uint32_t sbits = static_cast<uint32_t>(
+                                (static_cast<uint64_t>(raw24) * 0x9E3779B97F4A7C15ULL) >> 61);
+                            if ((sbits & smask_b) != 0u) continue;
+                            const uint16_t p16 = static_cast<uint16_t>(std::min<size_t>(65534u, p + 1u - 9u));
+                            loc_s.push_back(SlideSeedMsg{(1u << 24) | raw24, gid, slen, wt, p16, 0u});
+                        }
+                    } else if (run12 >= 10u) {
                         const uint32_t raw28 = static_cast<uint32_t>(
                             (w12 & 0xFFu) | (((w12 >> 12) & 0xFFu) << 8) |
                             (((w12 >> 24) & 0xFu) << 16) | (((w12 >> 32) & 0xFFu) << 20));
@@ -5699,6 +5731,9 @@ void run_distributed_mega_hub_rehome(const MpiGrid& grid,
         set15('P', 11); set15('S', 12);
         set15('T', 13); set15('W', 14);
     }
+    if (prof.similarity < 0.48f) {
+        std::memcpy(lut15, prof.alphabet_lut, sizeof(lut15));
+    }
     auto extract_spaced6 = [](uint32_t w) noexcept -> uint32_t {
         return (w & 0xFFFu) | (((w >> 16) & 0xFu) << 12) | (((w >> 24) & 0xFFu) << 16);
     };
@@ -6194,7 +6229,21 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
             (stats.total_sequences <= 15000000ULL)
                 ? 0.0
                 : std::clamp((static_cast<double>(stats.total_sequences) - 15000000.0) / 5000000.0, 0.0, 1.0);
-        if (target_prof.similarity < 0.62f && stats.total_sequences >= 200000ULL) {
+        if (target_prof.similarity < 0.48f && stats.total_sequences >= 200000ULL) {
+            // 4-stage geometric cascade (`0.92 -> 0.72 -> 0.54 -> target_sim`) matching single-node `s < 0.48f`
+            const float p1_sim = 0.92f;
+            const float p1_cov = std::max(target_prof.coverage, 0.92f);
+            const uint32_t p1_m = (cascade_dense_t >= 0.5) ? 14u : 16u;
+            const float p2_sim = 0.72f;
+            const float p2_cov = std::max(target_prof.coverage, 0.90f);
+            const uint32_t p2_m = (cascade_dense_t >= 0.5) ? 18u : 20u;
+            const float p3_sim = 0.54f;
+            const float p3_cov = std::max(target_prof.coverage, 0.88f);
+            const uint32_t p3_m = 24u;
+            cascade.push_back(CascadePassSpec{p1_sim, p1_cov, p1_m});
+            cascade.push_back(CascadePassSpec{p2_sim, p2_cov, p2_m});
+            cascade.push_back(CascadePassSpec{p3_sim, p3_cov, p3_m});
+        } else if (target_prof.similarity < 0.62f && stats.total_sequences >= 200000ULL) {
             const float p1_sim = static_cast<float>(0.95 - 0.03 * cascade_dense_t);
             const float p1_cov = std::max(target_prof.coverage, static_cast<float>(0.97 - 0.05 * cascade_dense_t));
             const uint32_t p1_m = (cascade_dense_t >= 0.5) ? 14u : 16u;

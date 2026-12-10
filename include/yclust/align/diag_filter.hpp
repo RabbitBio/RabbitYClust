@@ -85,6 +85,62 @@ inline uint32_t count_exact_matches_simd(const char* a, const char* b, size_t le
 #endif
 }
 
+// Count reduced-alphabet biochemical equivalence-class matches (e.g. 12-AA BLOSUM62 classes for `s < 0.48f`)
+// between two equal-length byte slices using AVX-512BW dual 16-byte shuffle lookup + POPCNT.
+inline uint32_t count_equiv_matches_simd(const char* a,
+                                         const char* b,
+                                         size_t len,
+                                         const uint8_t* lut) noexcept {
+    uint32_t matches = 0;
+    size_t i = 0;
+
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    alignas(16) uint8_t lut_lo16[16];
+    alignas(16) uint8_t lut_hi16[16];
+    for (int k = 0; k < 16; ++k) {
+        lut_lo16[k] = lut[static_cast<unsigned char>('A' + k)];
+        lut_hi16[k] = (k < 10) ? lut[static_cast<unsigned char>('Q' + k)] : kInvalidResidue;
+    }
+    const __m512i v_lut_lo = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(lut_lo16)));
+    const __m512i v_lut_hi = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(lut_hi16)));
+    const __m512i v_20 = _mm512_set1_epi8(0x20);
+    const __m512i v_a  = _mm512_set1_epi8('a');
+    const __m512i v_16 = _mm512_set1_epi8(0x10);
+    const __m512i v_26 = _mm512_set1_epi8(26);
+    const __m512i v_ff = _mm512_set1_epi8(static_cast<char>(kInvalidResidue));
+
+    while (i + 64 <= len) {
+        const __m512i va = _mm512_loadu_si512(reinterpret_cast<const void*>(a + i));
+        const __m512i vb = _mm512_loadu_si512(reinterpret_cast<const void*>(b + i));
+        const __m512i idx_a = _mm512_sub_epi8(_mm512_or_si512(va, v_20), v_a);
+        const __m512i idx_b = _mm512_sub_epi8(_mm512_or_si512(vb, v_20), v_a);
+        const __m512i ca = _mm512_mask_blend_epi8(
+            _mm512_test_epi8_mask(idx_a, v_16),
+            _mm512_shuffle_epi8(v_lut_lo, idx_a),
+            _mm512_shuffle_epi8(v_lut_hi, idx_a));
+        const __m512i cb = _mm512_mask_blend_epi8(
+            _mm512_test_epi8_mask(idx_b, v_16),
+            _mm512_shuffle_epi8(v_lut_lo, idx_b),
+            _mm512_shuffle_epi8(v_lut_hi, idx_b));
+        const __mmask64 valid_ab =
+            _mm512_cmplt_epu8_mask(idx_a, v_26) &
+            _mm512_cmplt_epu8_mask(idx_b, v_26) &
+            _mm512_cmpneq_epi8_mask(ca, v_ff);
+        const __mmask64 eq_mask = _mm512_mask_cmpeq_epi8_mask(valid_ab, ca, cb);
+        matches += static_cast<uint32_t>(__builtin_popcountll(eq_mask));
+        i += 64;
+    }
+#endif
+    for (; i < len; ++i) {
+        const uint8_t ca = lut[static_cast<unsigned char>(a[i])];
+        const uint8_t cb = lut[static_cast<unsigned char>(b[i])];
+        if (ca == cb && ca != kInvalidResidue) {
+            ++matches;
+        }
+    }
+    return matches;
+}
+
 // Fast O(L) ungapped evaluation along anchor diagonal `diag = pos_q - pos_t`.
 inline DiagEvalResult evaluate_anchor_diagonal(std::string_view query,
                                                std::string_view target,
@@ -169,17 +225,36 @@ inline DiagEvalResult evaluate_anchor_diagonal(std::string_view query,
           0,   1,   2,   3,   4,   5,   6,   7,   8,   9,  10,  11,  12,  13,  14,  15,  16,  17,
          18,  19,  20,  21,  22,  23,  24,  25,  26,  27,  28,  29,  30,  31,  32,  33,  34,  35, 36
     };
+    static constexpr int32_t kShiftsUltraWide[] = {
+        -48, -47, -46, -45, -44, -43, -42, -41, -40, -39, -38, -37,
+        -36, -35, -34, -33, -32, -31, -30, -29, -28, -27, -26, -25, -24, -23, -22, -21, -20, -19,
+        -18, -17, -16, -15, -14, -13, -12, -11, -10,  -9,  -8,  -7,  -6,  -5,  -4,  -3,  -2,  -1,
+          0,   1,   2,   3,   4,   5,   6,   7,   8,   9,  10,  11,  12,  13,  14,  15,  16,  17,
+         18,  19,  20,  21,  22,  23,  24,  25,  26,  27,  28,  29,  30,  31,  32,  33,  34,  35, 36,
+         37,  38,  39,  40,  41,  42,  43,  44,  45,  46,  47,  48
+    };
+    const bool use_ultra_wide = (profile.band_width > 36);
     const bool use_wide = (profile.band_width > 20);
-    const int32_t* shifts = use_wide ? kShiftsWide : kShiftsNarrow;
-    const size_t num_shifts = use_wide ? (sizeof(kShiftsWide) / sizeof(int32_t))
-                                       : (sizeof(kShiftsNarrow) / sizeof(int32_t));
-    const uint16_t jump_pen = use_wide ? uint16_t{5} : uint16_t{4};
+    const bool use_equiv12 = (profile.similarity < 0.48f);
+    const int32_t* shifts = use_ultra_wide ? kShiftsUltraWide : (use_wide ? kShiftsWide : kShiftsNarrow);
+    const size_t num_shifts = use_ultra_wide
+                                  ? (sizeof(kShiftsUltraWide) / sizeof(int32_t))
+                                  : (use_wide ? (sizeof(kShiftsWide) / sizeof(int32_t))
+                                              : (sizeof(kShiftsNarrow) / sizeof(int32_t)));
+    const uint16_t jump_pen = use_equiv12 ? uint16_t{9} : (use_wide ? uint16_t{5} : uint16_t{4});
 
-    const float keep_factor = (profile.similarity >= 0.80f)
-                                  ? 0.70f
-                                  : std::clamp(0.44f + (profile.similarity - 0.50f) * 0.70f, 0.44f, 0.65f);
-    const int32_t min_multi_matches = std::max<int32_t>(
-        6, static_cast<int32_t>(static_cast<float>(req_matches) * keep_factor) - 5);
+    int32_t min_multi_matches = 0;
+    if (use_equiv12) {
+        const float equiv_keep = 0.35f + 0.50f * std::max(0.0f, profile.similarity - 0.40f);
+        min_multi_matches = std::max<int32_t>(
+            9, static_cast<int32_t>(static_cast<float>(min_req_cols) * equiv_keep) - 4);
+    } else {
+        const float keep_factor = (profile.similarity >= 0.80f)
+                                      ? 0.70f
+                                      : std::clamp(0.44f + (profile.similarity - 0.50f) * 0.70f, 0.44f, 0.65f);
+        min_multi_matches = std::max<int32_t>(
+            6, static_cast<int32_t>(static_cast<float>(req_matches) * keep_factor) - 5);
+    }
 
     auto clipped_win_matches = [&](int32_t q0, int32_t wlen, int32_t t0) noexcept -> uint16_t {
         if (t0 < 0 && t0 + wlen <= 0) return 0;
@@ -188,11 +263,16 @@ inline DiagEvalResult evaluate_anchor_diagonal(std::string_view query,
         const int32_t q_eff = q0 + clip_left;
         const int32_t eff_len = std::min<int32_t>(wlen - clip_left, tlen - t_eff);
         if (eff_len <= 0) return 0;
+        if (use_equiv12) {
+            return static_cast<uint16_t>(count_equiv_matches_simd(
+                query.data() + q_eff, target.data() + t_eff, static_cast<size_t>(eff_len),
+                profile.alphabet_lut));
+        }
         return static_cast<uint16_t>(count_exact_matches_simd(
             query.data() + q_eff, target.data() + t_eff, static_cast<size_t>(eff_len)));
     };
 
-    alignas(64) uint16_t chain_dp[96] = {};
+    alignas(64) uint16_t chain_dp[128] = {};
     uint16_t cur_max_all = 0;
     int32_t q_pos = 0;
 
@@ -210,27 +290,77 @@ inline DiagEvalResult evaluate_anchor_diagonal(std::string_view query,
     __m512i v_dp0 = _mm512_setzero_si512();
     __m512i v_dp1 = _mm512_setzero_si512();
     __m512i v_dp2 = _mm512_setzero_si512();
+    __m512i v_dp3 = _mm512_setzero_si512();
     const __mmask32 m_tail0 = 0xFFFFFFFFu;
     const __mmask32 m_tail1 = use_wide ? 0xFFFFFFFFu : 0x00000001u;  // lane 32 for 33 shifts
-    const __mmask32 m_tail2 = use_wide ? 0x000001FFu : 0x00000000u;  // lanes 64..72 for 73 shifts
+    const __mmask32 m_tail2 = use_ultra_wide ? 0xFFFFFFFFu : (use_wide ? 0x000001FFu : 0x00000000u);  // lanes 64..72 or 64..95
+    const __mmask32 m_tail3 = use_ultra_wide ? 0x00000001u : 0x00000000u;  // lane 96 for 97 shifts
+
+    __m512i v_lut_lo = _mm512_setzero_si512();
+    __m512i v_lut_hi = _mm512_setzero_si512();
+    const __m512i v_20 = _mm512_set1_epi8(0x20);
+    const __m512i v_a  = _mm512_set1_epi8('a');
+    const __m512i v_16 = _mm512_set1_epi8(0x10);
+    const __m512i v_26 = _mm512_set1_epi8(26);
+    const __m512i v_ff = _mm512_set1_epi8(static_cast<char>(kInvalidResidue));
+    if (use_equiv12) {
+        alignas(16) uint8_t lut_lo16[16];
+        alignas(16) uint8_t lut_hi16[16];
+        for (int k = 0; k < 16; ++k) {
+            lut_lo16[k] = profile.alphabet_lut[static_cast<unsigned char>('A' + k)];
+            lut_hi16[k] = (k < 10) ? profile.alphabet_lut[static_cast<unsigned char>('Q' + k)] : kInvalidResidue;
+        }
+        v_lut_lo = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(lut_lo16)));
+        v_lut_hi = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(lut_hi16)));
+    }
 
     const __m512i vx512 = _mm512_set1_epi8('X');
     while (q_pos + 64 <= qlen) {
         const __m512i vq = _mm512_loadu_si512(reinterpret_cast<const void*>(query.data() + q_pos));
-        const __mmask64 non_x = _mm512_cmpneq_epi8_mask(vq, vx512);
-        alignas(64) uint16_t w_lo[96] = {};
-        alignas(64) uint16_t w_hi[96] = {};
+        alignas(64) uint16_t w_lo[128] = {};
+        alignas(64) uint16_t w_hi[128] = {};
 
-        for (size_t si = 0; si < num_shifts; ++si) {
-            const int32_t t_pos = q_pos - (diag + shifts[si]);
-            if (t_pos >= 0 && t_pos + 64 <= tlen) {
-                const __m512i vt = _mm512_loadu_si512(reinterpret_cast<const void*>(target.data() + t_pos));
-                const uint64_t m64 = static_cast<uint64_t>(_mm512_cmpeq_epi8_mask(vq, vt) & non_x);
-                w_lo[si] = static_cast<uint16_t>(__builtin_popcount(static_cast<uint32_t>(m64)));
-                w_hi[si] = static_cast<uint16_t>(__builtin_popcount(static_cast<uint32_t>(m64 >> 32)));
-            } else {
-                w_lo[si] = clipped_win_matches(q_pos, 32, t_pos);
-                w_hi[si] = clipped_win_matches(q_pos + 32, 32, t_pos + 32);
+        if (use_equiv12) {
+            const __m512i idx_q = _mm512_sub_epi8(_mm512_or_si512(vq, v_20), v_a);
+            const __m512i vq_cls = _mm512_mask_blend_epi8(
+                _mm512_test_epi8_mask(idx_q, v_16),
+                _mm512_shuffle_epi8(v_lut_lo, idx_q),
+                _mm512_shuffle_epi8(v_lut_hi, idx_q));
+            const __mmask64 valid_q =
+                _mm512_cmplt_epu8_mask(idx_q, v_26) & _mm512_cmpneq_epi8_mask(vq_cls, v_ff);
+
+            for (size_t si = 0; si < num_shifts; ++si) {
+                const int32_t t_pos = q_pos - (diag + shifts[si]);
+                if (t_pos >= 0 && t_pos + 64 <= tlen) {
+                    const __m512i vt = _mm512_loadu_si512(reinterpret_cast<const void*>(target.data() + t_pos));
+                    const __m512i idx_t = _mm512_sub_epi8(_mm512_or_si512(vt, v_20), v_a);
+                    const __mmask64 m_valid = valid_q & _mm512_cmplt_epu8_mask(idx_t, v_26);
+                    const __m512i vt_cls = _mm512_mask_blend_epi8(
+                        _mm512_test_epi8_mask(idx_t, v_16),
+                        _mm512_shuffle_epi8(v_lut_lo, idx_t),
+                        _mm512_shuffle_epi8(v_lut_hi, idx_t));
+                    const uint64_t m64 = static_cast<uint64_t>(
+                        _mm512_mask_cmpeq_epi8_mask(m_valid, vq_cls, vt_cls));
+                    w_lo[si] = static_cast<uint16_t>(__builtin_popcount(static_cast<uint32_t>(m64)));
+                    w_hi[si] = static_cast<uint16_t>(__builtin_popcount(static_cast<uint32_t>(m64 >> 32)));
+                } else {
+                    w_lo[si] = clipped_win_matches(q_pos, 32, t_pos);
+                    w_hi[si] = clipped_win_matches(q_pos + 32, 32, t_pos + 32);
+                }
+            }
+        } else {
+            const __mmask64 non_x = _mm512_cmpneq_epi8_mask(vq, vx512);
+            for (size_t si = 0; si < num_shifts; ++si) {
+                const int32_t t_pos = q_pos - (diag + shifts[si]);
+                if (t_pos >= 0 && t_pos + 64 <= tlen) {
+                    const __m512i vt = _mm512_loadu_si512(reinterpret_cast<const void*>(target.data() + t_pos));
+                    const uint64_t m64 = static_cast<uint64_t>(_mm512_cmpeq_epi8_mask(vq, vt) & non_x);
+                    w_lo[si] = static_cast<uint16_t>(__builtin_popcount(static_cast<uint32_t>(m64)));
+                    w_hi[si] = static_cast<uint16_t>(__builtin_popcount(static_cast<uint32_t>(m64 >> 32)));
+                } else {
+                    w_lo[si] = clipped_win_matches(q_pos, 32, t_pos);
+                    w_hi[si] = clipped_win_matches(q_pos + 32, 32, t_pos + 32);
+                }
             }
         }
 
@@ -239,7 +369,12 @@ inline DiagEvalResult evaluate_anchor_diagonal(std::string_view query,
         const __m512i v_jb0 = _mm512_set1_epi16(static_cast<int16_t>(jb0));
         v_dp0 = _mm512_maskz_add_epi16(m_tail0, _mm512_max_epu16(v_dp0, v_jb0), _mm512_load_si512(w_lo + 0));
         v_dp1 = _mm512_maskz_add_epi16(m_tail1, _mm512_max_epu16(v_dp1, v_jb0), _mm512_load_si512(w_lo + 32));
-        if (use_wide) {
+        if (use_ultra_wide) {
+            v_dp2 = _mm512_maskz_add_epi16(m_tail2, _mm512_max_epu16(v_dp2, v_jb0), _mm512_load_si512(w_lo + 64));
+            v_dp3 = _mm512_maskz_add_epi16(m_tail3, _mm512_max_epu16(v_dp3, v_jb0), _mm512_load_si512(w_lo + 96));
+            cur_max_all = hmax_epu16_512(
+                _mm512_max_epu16(_mm512_max_epu16(v_dp0, v_dp1), _mm512_max_epu16(v_dp2, v_dp3)));
+        } else if (use_wide) {
             v_dp2 = _mm512_maskz_add_epi16(m_tail2, _mm512_max_epu16(v_dp2, v_jb0), _mm512_load_si512(w_lo + 64));
             cur_max_all = hmax_epu16_512(_mm512_max_epu16(_mm512_max_epu16(v_dp0, v_dp1), v_dp2));
         } else {
@@ -251,7 +386,12 @@ inline DiagEvalResult evaluate_anchor_diagonal(std::string_view query,
         const __m512i v_jb1 = _mm512_set1_epi16(static_cast<int16_t>(jb1));
         v_dp0 = _mm512_maskz_add_epi16(m_tail0, _mm512_max_epu16(v_dp0, v_jb1), _mm512_load_si512(w_hi + 0));
         v_dp1 = _mm512_maskz_add_epi16(m_tail1, _mm512_max_epu16(v_dp1, v_jb1), _mm512_load_si512(w_hi + 32));
-        if (use_wide) {
+        if (use_ultra_wide) {
+            v_dp2 = _mm512_maskz_add_epi16(m_tail2, _mm512_max_epu16(v_dp2, v_jb1), _mm512_load_si512(w_hi + 64));
+            v_dp3 = _mm512_maskz_add_epi16(m_tail3, _mm512_max_epu16(v_dp3, v_jb1), _mm512_load_si512(w_hi + 96));
+            cur_max_all = hmax_epu16_512(
+                _mm512_max_epu16(_mm512_max_epu16(v_dp0, v_dp1), _mm512_max_epu16(v_dp2, v_dp3)));
+        } else if (use_wide) {
             v_dp2 = _mm512_maskz_add_epi16(m_tail2, _mm512_max_epu16(v_dp2, v_jb1), _mm512_load_si512(w_hi + 64));
             cur_max_all = hmax_epu16_512(_mm512_max_epu16(_mm512_max_epu16(v_dp0, v_dp1), v_dp2));
         } else {
@@ -270,6 +410,7 @@ inline DiagEvalResult evaluate_anchor_diagonal(std::string_view query,
     _mm512_store_si512(chain_dp + 0, v_dp0);
     _mm512_store_si512(chain_dp + 32, v_dp1);
     if (use_wide) _mm512_store_si512(chain_dp + 64, v_dp2);
+    if (use_ultra_wide) _mm512_store_si512(chain_dp + 96, v_dp3);
 #endif
 
     // Remainder (< 64 aa, or full sequence on non-AVX512 hosts) in 32-aa / tail chunks

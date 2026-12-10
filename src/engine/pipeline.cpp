@@ -171,6 +171,7 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
                                prof.cov_mode == CoverageMode::Bidirectional);
     const bool is_cc_mode = (prof.cluster_mode == ClusterMode::ConnectedComponent);
     const bool deep_twilight = (prof.similarity < 0.65f);
+    const bool ultra_twilight = (prof.similarity < 0.48f);
 
 #ifdef YCLUST_HAS_CUDA
     if (gpu_aligner != nullptr) {
@@ -362,16 +363,24 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
         set12('W', 11);
     }
 
-    // Template A: 15-class `11010111` over span 8 (24 bits direct)
+    // Template A: 15-class (or 12-class when `s < 0.48f`) `11010111` over span 8 (24 bits direct)
     auto extract_spaced6_a = [](uint64_t w) noexcept -> uint32_t {
         return static_cast<uint32_t>(
             (w & 0xFFFu) |
             (((w >> 16) & 0xFu) << 12) |
             (((w >> 24) & 0xFFu) << 16));
     };
-    auto window_distinct_ge4_8 = [](uint64_t w) noexcept -> bool {
+    auto window_distinct_ge4_8 = [ultra_twilight](uint64_t w) noexcept -> bool {
         uint32_t m = 0;
-        for (int s = 0; s < 8; ++s) m |= (1u << ((w >> (s * 4)) & 0xFu));
+        int ilvm = 0;
+        for (int s = 0; s < 8; ++s) {
+            const uint32_t nib = static_cast<uint32_t>((w >> (s * 4)) & 0xFu);
+            m |= (1u << nib);
+            if (nib == 6u) ++ilvm;
+        }
+        if (ultra_twilight) {
+            return (__builtin_popcount(m) >= 3) && (ilvm <= 5);
+        }
         return __builtin_popcount(m) >= 4;
     };
     auto spaced6_sample_bits = [](uint32_t key) noexcept -> uint32_t {
@@ -384,7 +393,9 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
         return (len > 400) ? 7u : ((len > 160) ? 3u : 1u);
     };
 
-    // Template B: 12-class `1101011011` over span 10 (7 residues = 28 bits -> 24-bit uniform bucket + 16-bit exact fp)
+    // Template B:
+    // - For `0.48f <= s < 0.65f`: 12-class `1101011011` over span 10 (7 residues = 28 bits -> 24-bit bucket + 16-bit fp)
+    // - For `s < 0.48f`: complementary 12-class spaced-6-mer `110101011` over span 9 (6 residues = 24 bits direct, fp16 = 0)
     auto extract_spaced7_b = [](uint64_t w12) noexcept -> uint32_t {
         return static_cast<uint32_t>(
             (w12 & 0xFFu) |
@@ -401,6 +412,23 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
             if (nib == 6u) ++ilvm;
         }
         return (__builtin_popcount(m) >= 4) && (ilvm <= 4);
+    };
+    auto extract_spaced6_b = [](uint64_t w12) noexcept -> uint32_t {
+        return static_cast<uint32_t>(
+            (w12 & 0xFFu) |
+            (((w12 >> 12) & 0xFu) << 8) |
+            (((w12 >> 20) & 0xFu) << 12) |
+            (((w12 >> 28) & 0xFFu) << 16));
+    };
+    auto valid_spaced6_b = [](uint32_t raw24) noexcept -> bool {
+        uint32_t m = 0;
+        int ilvm = 0;
+        for (int s = 0; s < 6; ++s) {
+            const uint32_t nib = (raw24 >> (s * 4)) & 0xFu;
+            m |= (1u << nib);
+            if (nib == 6u) ++ilvm;
+        }
+        return (__builtin_popcount(m) >= 3) && (ilvm <= 4);
     };
     auto get_sample_mask_b = [](size_t len) noexcept -> uint32_t {
         return (len > 512) ? 3u : ((len > 220) ? 1u : 0u);
@@ -473,7 +501,18 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
                                 rw12 = 0;
                             } else {
                                 rw12 = ((rw12 << 4) | cb) & 0xFFFFFFFFFFULL;
-                                if (++run12 >= 10) {
+                                ++run12;
+                                if (ultra_twilight) {
+                                    if (run12 >= 9) {
+                                        const uint32_t key_b = extract_spaced6_b(rw12);
+                                        if (valid_spaced6_b(key_b) &&
+                                            (spaced6_sample_bits(key_b) & mask_b) == 0) {
+                                            const uint16_t sp = static_cast<uint16_t>(std::min<size_t>(65534, p + 1 - 9));
+                                            bins[(key_b >> 18) & 63u].push_back(
+                                                RawSlideSeed{slot, (1u << 24) | key_b, sp, 0});
+                                        }
+                                    }
+                                } else if (run12 >= 10) {
                                     const uint32_t raw28 = extract_spaced7_b(rw12);
                                     if (valid_spaced7_b(raw28)) {
                                         const uint64_t h64 = static_cast<uint64_t>(raw28) * 0x9E3779B97F4A7C15ULL;
@@ -632,9 +671,15 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
         if (q_start < qlen && t_start < tlen) {
             const int32_t ov = std::min(qlen - q_start, tlen - t_start);
             if (ov > 0) {
-                const uint32_t ug = align::count_exact_matches_simd(
-                    vq.data() + q_start, vt.data() + t_start, static_cast<size_t>(ov));
-                if (ug * 4u >= min_req_cols) return true;
+                if (ultra_twilight) {
+                    const uint32_t ug12 = align::count_equiv_matches_simd(
+                        vq.data() + q_start, vt.data() + t_start, static_cast<size_t>(ov), lut);
+                    if (ug12 * 3u >= min_req_cols) return true;
+                } else {
+                    const uint32_t ug = align::count_exact_matches_simd(
+                        vq.data() + q_start, vt.data() + t_start, static_cast<size_t>(ov));
+                    if (ug * 4u >= min_req_cols) return true;
+                }
             }
         }
 
@@ -647,19 +692,28 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
         for (int32_t sh = -8; sh <= 8; ++sh) {
             const int32_t tp0 = q0 - (diag + sh);
             if (tp0 >= 0 && tp0 + h1 <= tlen) {
-                const uint32_t c1 = align::count_exact_matches_simd(
-                    vq.data() + q0, vt.data() + tp0, static_cast<size_t>(h1));
+                const uint32_t c1 = ultra_twilight
+                                        ? align::count_equiv_matches_simd(
+                                              vq.data() + q0, vt.data() + tp0, static_cast<size_t>(h1), lut)
+                                        : align::count_exact_matches_simd(
+                                              vq.data() + q0, vt.data() + tp0, static_cast<size_t>(h1));
                 if (c1 > best_lo) best_lo = c1;
             }
             const int32_t tp1 = tp0 + h1;
             if (tp1 >= 0 && tp1 + h2 <= tlen) {
-                const uint32_t c2 = align::count_exact_matches_simd(
-                    vq.data() + q0 + h1, vt.data() + tp1, static_cast<size_t>(h2));
+                const uint32_t c2 = ultra_twilight
+                                        ? align::count_equiv_matches_simd(
+                                              vq.data() + q0 + h1, vt.data() + tp1, static_cast<size_t>(h2), lut)
+                                        : align::count_exact_matches_simd(
+                                              vq.data() + q0 + h1, vt.data() + tp1, static_cast<size_t>(h2));
                 if (c2 > best_hi) best_hi = c2;
             }
         }
-        const uint32_t req_local = std::max<uint32_t>(
-            7u, static_cast<uint32_t>(static_cast<float>(wlen) * prof.similarity * 0.45f));
+        const uint32_t req_local = ultra_twilight
+                                       ? std::max<uint32_t>(
+                                             11u, static_cast<uint32_t>(static_cast<float>(wlen) * 0.27f))
+                                       : std::max<uint32_t>(
+                                             7u, static_cast<uint32_t>(static_cast<float>(wlen) * prof.similarity * 0.45f));
         return (best_lo + best_hi) >= req_local;
     };
 
@@ -794,7 +848,18 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
                     rw12 = 0;
                 } else {
                     rw12 = ((rw12 << 4) | cb) & 0xFFFFFFFFFFULL;
-                    if (++run12 >= 10) {
+                    ++run12;
+                    if (ultra_twilight) {
+                        if (run12 >= 9) {
+                            const uint32_t key_b = extract_spaced6_b(rw12);
+                            if (valid_spaced6_b(key_b) &&
+                                (spaced6_sample_bits(key_b) & mask_b) == 0) {
+                                const int32_t qp_b = static_cast<int32_t>(p + 1 - 9);
+                                probe_posting_chain(head_b, key_b, 0, qp_b, end_p16, q_slot, len_q,
+                                                    min_valid_slot, tile_start_slot, max_steps, sws);
+                            }
+                        }
+                    } else if (run12 >= 10) {
                         const uint32_t raw28 = extract_spaced7_b(rw12);
                         if (valid_spaced7_b(raw28)) {
                             const uint64_t h64 = static_cast<uint64_t>(raw28) * 0x9E3779B97F4A7C15ULL;
@@ -4678,6 +4743,9 @@ void rehome_small_clusters_to_mega_hubs(const SeqProvider& provider,
         set15('T', 13);
         set15('W', 14);
     }
+    if (prof.similarity < 0.48f) {
+        std::memcpy(lut15, prof.alphabet_lut, sizeof(lut15));
+    }
 
     auto extract_spaced6 = [](uint32_t w) noexcept -> uint32_t {
         return (w & 0xFFFu) | (((w >> 16) & 0xFu) << 12) | (((w >> 24) & 0xFFu) << 16);
@@ -6146,7 +6214,25 @@ PipelineStats run_end_to_end_impl(
             (total_n <= 15000000ULL)
                 ? 0.0
                 : std::clamp((static_cast<double>(total_n) - 15000000.0) / 5000000.0, 0.0, 1.0);
-        if (opts.similarity < 0.62f && total_n >= 200000) {
+        if (opts.similarity < 0.48f && total_n >= 200000) {
+            // 4-stage geometric cascade (`0.92 -> 0.72 -> 0.54 -> target_sim`) for deep twilight (`s < 0.48f`):
+            // Bounds inter-stage identity jumps (`<= 20%` per step) so species, subfamily, and family centroids
+            // condense cleanly before entering `12-AA` fold/superfamily LSH!
+            const float p1_sim = 0.92f;
+            const float p1_cov = std::max(opts.coverage, 0.92f);
+            const uint32_t p1_rounds = (cascade_dense_t >= 0.5) ? 14u : 16u;
+            const float p2_sim = 0.72f;
+            const float p2_cov = std::max(opts.coverage, 0.90f);
+            const uint32_t p2_rounds = (cascade_dense_t >= 0.5) ? 18u : 20u;
+            const float p3_sim = 0.54f;
+            const float p3_cov = std::max(opts.coverage, 0.88f);
+            const uint32_t p3_rounds = 24u;
+            const uint32_t p4_rounds = opts.max_rounds_override;
+            stages.push_back(CascadeStage{p1_sim, p1_cov, CoverageMode::Bidirectional, p1_rounds});
+            stages.push_back(CascadeStage{p2_sim, p2_cov, CoverageMode::Bidirectional, p2_rounds});
+            stages.push_back(CascadeStage{p3_sim, p3_cov, CoverageMode::Bidirectional, p3_rounds});
+            stages.push_back(CascadeStage{opts.similarity, opts.coverage, opts.cov_mode, p4_rounds});
+        } else if (opts.similarity < 0.62f && total_n >= 200000) {
             const float p1_sim = static_cast<float>(0.95 - 0.03 * cascade_dense_t);
             const float p1_cov = std::max(opts.coverage, static_cast<float>(0.97 - 0.05 * cascade_dense_t));
             const uint32_t p1_rounds = (cascade_dense_t >= 0.5) ? 14u : 16u;
