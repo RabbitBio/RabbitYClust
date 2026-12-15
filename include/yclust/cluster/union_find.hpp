@@ -36,6 +36,10 @@ public:
 
     void reset(uint64_t num_elements, int threads = omp_get_max_threads()) {
         size_ = static_cast<size_t>(num_elements);
+        if (size_ == 0) {
+            parent_.reset();
+            return;
+        }
         parent_ = std::make_unique<std::atomic<IdT>[]>(size_);
         #pragma omp parallel for schedule(static) num_threads(std::max(1, threads))
         for (size_t i = 0; i < size_; ++i) {
@@ -87,6 +91,16 @@ public:
         }
     }
 
+    // Same root preference and acceptance test for local and sharded unions.
+    template <typename LenFn>
+    static bool order_bounded_roots(IdT& better, IdT& worse, LenFn&& len_fn, float min_span_ratio) {
+        const uint32_t a = len_fn(better);
+        const uint32_t b = len_fn(worse);
+        if (a < b || (a == b && better > worse)) std::swap(better, worse);
+        return !(min_span_ratio > 0.0f &&
+                 static_cast<float>(std::min(a, b)) < min_span_ratio * static_cast<float>(std::max(a, b)));
+    }
+
     // Bounded-Length-Span Wait-Free Unite:
     // - Uses strict total DAG order `(len(u) > len(v)) || (len(u) == len(v) && u < v)` so the
     //   canonical component root is ALWAYS the longest sequence in the component (cycle-free & deterministic!).
@@ -102,22 +116,11 @@ public:
             IdT rb = find(b);
             if (ra == rb) return false;
 
-            const uint32_t la = len_fn(ra);
-            const uint32_t lb = len_fn(rb);
-            const bool ra_better = (la != lb) ? (la > lb) : (ra < rb);
-            const IdT better = ra_better ? ra : rb;
-            const IdT worse  = ra_better ? rb : ra;
-            const uint32_t l_better = ra_better ? la : lb;
-            const uint32_t l_worse  = ra_better ? lb : la;
+            if (!order_bounded_roots(ra, rb, len_fn, min_span_ratio)) return false;
 
-            if (min_span_ratio > 0.0f &&
-                static_cast<float>(l_worse) < min_span_ratio * static_cast<float>(l_better)) {
-                return false;
-            }
-
-            IdT expected = worse;
-            if (parent_[worse].compare_exchange_weak(
-                    expected, better, std::memory_order_relaxed, std::memory_order_relaxed)) {
+            IdT expected = rb;
+            if (parent_[rb].compare_exchange_weak(
+                    expected, ra, std::memory_order_relaxed, std::memory_order_relaxed)) {
                 return true;
             }
         }

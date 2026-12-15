@@ -1,6 +1,7 @@
 #pragma once
 
 #include "yclust/cluster/union_find.hpp"
+#include "yclust/engine/parent_store.hpp"
 #include "yclust/engine/pipeline.hpp"
 
 #include <algorithm>
@@ -68,9 +69,11 @@ struct BasinExecutor {
     virtual ~BasinExecutor() = default;
     virtual void retain(const VerifiedEdge*, size_t) = 0;
     virtual void retain(const VerifiedEdge64*, size_t) = 0;
-    virtual void unite(WaitFreeUnionFind&, const OrderedEdge<uint32_t>*, size_t, float,
+    virtual ParentStore<uint32_t>& parents(uint32_t) = 0;
+    virtual ParentStore<uint64_t>& parents(uint64_t) = 0;
+    virtual void unite(const OrderedEdge<uint32_t>*, size_t, float,
                        const std::vector<uint32_t>*) = 0;
-    virtual void unite(WaitFreeUnionFind64&, const OrderedEdge<uint64_t>*, size_t, float,
+    virtual void unite(const OrderedEdge<uint64_t>*, size_t, float,
                        const std::vector<uint64_t>*) = 0;
     virtual BasinStats refine(const SimilarityProfile&, const BasinView<uint32_t>&) = 0;
     virtual BasinStats refine(const SimilarityProfile&, const BasinView<uint64_t>&) = 0;

@@ -1,6 +1,7 @@
 #include "yclust/mpi/dist_pipeline.hpp"
 #include "yclust/mpi/basin_shards.hpp"
 #include "yclust/mpi/ordered_unions.hpp"
+#include "yclust/mpi/parent_shards.hpp"
 #include "yclust/align/simd_banded_sw.hpp"
 
 #include <algorithm>
@@ -15,7 +16,9 @@ namespace {
 // All collectives are driven by the MPI initialization thread. Each
 // instruction names the original ID width, even for an empty worker slice.
 class DistributedBatches final : public LshBatchExecutor, public BasinExecutor {
-    enum class Op : uint8_t { Align, Retain, Unite, Refine, Stop, Fail };
+    enum class Op : uint8_t {
+        Align, Retain, Unite, Refine, Stop, Fail, Reset, Read, Write, Range, Flatten
+    };
     struct Header {
         int count;
         bool wide;
@@ -25,6 +28,7 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor {
         FailSpanMode fail;
         Op op = Op::Align;
         BatchStage stage = BatchStage::Lsh;
+        uint64_t offset = 0;
     };
     const MpiGrid& grid_;
     const SeqProvider& provider_;
@@ -39,34 +43,127 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor {
     uint64_t union_edges_ = 0;
 
     template<class IdT>
+    class Parents final : public ParentStore<IdT> {
+        const DistributedBatches& batches_;
+        ParentShards<IdT> data_;
+    public:
+        Parents(const DistributedBatches& batches, const MpiGrid& grid)
+            : batches_(batches), data_(grid) {}
+        void reset(uint64_t n) override {
+            batches_.graph_command<IdT>(Op::Reset, 0, 0, n);
+            data_.reset(n);
+            if (n && batches_.opts_.verbose)
+                std::cerr << "[MPI] Parent shard on rank 0: " << data_.local_size()
+                          << " of " << n << " (" << sizeof(IdT) << " bytes/ID)\n";
+        }
+        void read(const IdT* ids, IdT* out, size_t n) override {
+            batches_.graph_command<IdT>(Op::Read, n);
+            data_.read(ids, out, n);
+        }
+        void write(const IdT* ids, const IdT* values, size_t n) override {
+            batches_.graph_command<IdT>(Op::Write, n);
+            data_.write(ids, values, n);
+        }
+        void read_range(uint64_t start, IdT* out, size_t n) override {
+            batches_.graph_command<IdT>(Op::Range, n, 0, start);
+            data_.read_range(start, out, n);
+        }
+        uint64_t flatten_and_count() override {
+            batches_.graph_command<IdT>(Op::Flatten);
+            return data_.flatten_and_count();
+        }
+        void serve(const Header& h) {
+            switch (h.op) {
+            case Op::Reset: data_.reset(h.offset); break;
+            case Op::Read: data_.read(nullptr, nullptr, h.count); break;
+            case Op::Write: data_.write(nullptr, nullptr, h.count); break;
+            case Op::Range: data_.read_range(h.offset, nullptr, h.count); break;
+            case Op::Flatten: data_.flatten_and_count(); break;
+            default: throw std::logic_error("Invalid MPI parent command");
+            }
+        }
+    };
+    Parents<uint32_t> parents32_;
+    Parents<uint64_t> parents64_;
+
+    template<class IdT>
     BasinShards<IdT>& shards() {
         if constexpr (sizeof(IdT) == 4) return narrow_;
         else return wide_;
     }
 
     template<class IdT>
-    void graph_command(Op op, size_t n = 0, float ratio = 0) const {
+    void graph_command(Op op, size_t n = 0, float ratio = 0, uint64_t offset = 0) const {
         Header h{};
         h.op = op;
         h.wide = sizeof(IdT) == 8;
         h.count = static_cast<int>(n);
         h.cov = ratio;
+        h.offset = offset;
         MPI_Bcast(&h, sizeof(h), MPI_BYTE, 0, grid_.comm());
     }
 
     template<class IdT>
-    void merge(WaitFreeUnionFindT<IdT>* uf, const OrderedEdge<IdT>* pairs,
-               size_t n, float ratio, const std::vector<IdT>* active) {
-        union_edges_ += commit_ordered_unions(grid_, uf, pairs, n, ratio, [&](IdT i) {
-            return provider_.length(active ? (*active)[i] : i);
-        });
+    void merge(const OrderedEdge<IdT>* pairs, size_t n, float ratio,
+               const std::vector<IdT>* active) {
+        if (!n) return;
+        auto& store = parents(IdT{});
+        const auto length = [&](IdT id) { return provider_.length(active ? (*active)[id] : id); };
+        {
+            // Stage only this ordered window. The persistent forest stays on
+            // the owners, including when a short slice is processed locally.
+            std::vector<IdT> keys(2*n);
+            for (size_t i = 0; i < n; ++i) {
+                keys[2*i] = pairs[i].u;
+                keys[2*i+1] = pairs[i].v;
+            }
+            detail::ParentWindow<IdT> w;
+            if (w.load(store, keys.data(), keys.size())) {
+                const auto len = [&](IdT i) { return length(w.ids[i]); };
+                if (n < 4096) {
+                    for (size_t i = 0; i < n; ++i)
+                        w.local.unite_length_bounded(w.slots[2*i], w.slots[2*i+1], len, ratio);
+                } else {
+                    std::vector<OrderedEdge<IdT>> local(n);
+                    for (size_t i = 0; i < n; ++i) local[i] = {w.slots[2*i], w.slots[2*i+1]};
+                    graph_command<IdT>(Op::Unite, n, ratio);
+                    union_edges_ += commit_ordered_unions(grid_, &w.local, local.data(), n, ratio, len);
+                }
+                w.commit(store);
+                return;
+            }
+        }
+        // Split in order if a deep ancestor closure exceeds scratch space.
+        if (n > 1) {
+            merge(pairs, n/2, ratio, active);
+            merge(pairs+n/2, n-n/2, ratio, active);
+        } else {
+            IdT u = detail::halve_one(store, pairs->u);
+            IdT v = detail::halve_one(store, pairs->v);
+            if (u != v && WaitFreeUnionFindT<IdT>::order_bounded_roots(u, v, length, ratio))
+                store.write(&v, &u, 1);
+        }
     }
 
     template<class IdT>
     void handle_graph(const Header& h) {
         if (h.op == Op::Retain) shards<IdT>().retain(nullptr, h.count);
-        else if (h.op == Op::Unite) merge<IdT>(nullptr, nullptr, h.count, h.cov, nullptr);
-        else shards<IdT>().refine(provider_, source_, opts_, nullptr, nullptr);
+        else if (h.op == Op::Unite)
+            union_edges_ += commit_ordered_unions<IdT>(grid_, nullptr, nullptr, h.count, h.cov,
+                                                       [](IdT) { return 0u; });
+        else if (h.op == Op::Refine) shards<IdT>().refine(provider_, source_, opts_, nullptr, nullptr);
+        else {
+            // ParentShards reports invalid batches and non-convergence to
+            // every rank together. Keep workers in the command loop for the
+            // coordinator's Fail broadcast instead of leaving MPI early.
+            try {
+                parents(IdT{}).serve(h);
+            } catch (const std::logic_error&) {
+                Header failed{};
+                MPI_Bcast(&failed, sizeof(failed), MPI_BYTE, 0, grid_.comm());
+                throw;
+            }
+        }
     }
 
     template<class Task>
@@ -127,7 +224,10 @@ public:
                        const OrdinalSource& source, const PipelineOptions& opts)
         : grid_(grid), provider_(provider), source_(source), opts_(opts),
           threads_(static_cast<int>(opts.threads)), narrow_(grid), wide_(grid),
-          sizes_(grid.size()), starts_(grid.size()) {}
+          sizes_(grid.size()), starts_(grid.size()), parents32_(*this, grid), parents64_(*this, grid) {}
+
+    Parents<uint32_t>& parents(uint32_t) override { return parents32_; }
+    Parents<uint64_t>& parents(uint64_t) override { return parents64_; }
 
     void evaluate(const AlignPairTask* t, AlignPairResult* out, size_t n, float sim,
                   float cov, CoverageMode mode, FailSpanMode fail, BatchStage stage) override {
@@ -141,10 +241,9 @@ public:
         graph_command<uint32_t>(Op::Retain, n);
         shards<uint32_t>().retain(data, n);
     }
-    void unite(WaitFreeUnionFindT<uint32_t>& uf, const OrderedEdge<uint32_t>* pairs, size_t n,
+    void unite(const OrderedEdge<uint32_t>* pairs, size_t n,
                float ratio, const std::vector<uint32_t>* active) override {
-        graph_command<uint32_t>(Op::Unite, n, ratio);
-        merge(&uf, pairs, n, ratio, active);
+        merge(pairs, n, ratio, active);
     }
     BasinStats refine(const SimilarityProfile& prof, const BasinView<uint32_t>& view) override {
         graph_command<uint32_t>(Op::Refine);
@@ -154,10 +253,9 @@ public:
         graph_command<uint64_t>(Op::Retain, n);
         shards<uint64_t>().retain(data, n);
     }
-    void unite(WaitFreeUnionFindT<uint64_t>& uf, const OrderedEdge<uint64_t>* pairs, size_t n,
+    void unite(const OrderedEdge<uint64_t>* pairs, size_t n,
                float ratio, const std::vector<uint64_t>* active) override {
-        graph_command<uint64_t>(Op::Unite, n, ratio);
-        merge(&uf, pairs, n, ratio, active);
+        merge(pairs, n, ratio, active);
     }
     BasinStats refine(const SimilarityProfile& prof, const BasinView<uint64_t>& view) override {
         graph_command<uint64_t>(Op::Refine);
@@ -217,7 +315,7 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
         throw std::invalid_argument("The canonical MPI path is CPU only");
     if (grid.rank() == 0 && opts.base.verbose)
         std::cerr << "[MPI] CPU decision order, "
-                  << (opts.coordinator || grid.size() == 1 ? "coordinator graph" : "sharded edges and whole basins")
+                  << (opts.coordinator || grid.size() == 1 ? "coordinator graph" : "sharded parents, edges and whole basins")
                   << (store.all_shards_local_or_shm() ? " (shared input)" : " (on-demand worker input)") << '\n';
     const OrdinalSource source(grid, store);
     const SeqProvider provider(source, opts.base.threads, grid.rank() != 0, opts.base.memory_limit_bytes);

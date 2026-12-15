@@ -199,6 +199,10 @@ if(YCLUST_BUILD_TESTS)
     target_link_libraries(test_stage3 PRIVATE yclust_core)
     add_test(NAME Stage3EndToEndPipelineTest COMMAND test_stage3)
 
+    add_executable(test_parent_store tests/test_parent_store.cpp)
+    target_link_libraries(test_parent_store PRIVATE yclust_core)
+    add_test(NAME ParentWindowParity COMMAND test_parent_store)
+
     add_executable(test_clustered_nr tests/test_clustered_nr.cpp)
     target_link_libraries(test_clustered_nr PRIVATE yclust_tools)
     add_test(NAME ClusteredNrPostProcessorTest COMMAND test_clustered_nr)
@@ -208,6 +212,10 @@ if(YCLUST_BUILD_TESTS)
         target_link_libraries(test_ordered_unions PRIVATE yclust_core)
         add_test(NAME OrderedUnionParity
             COMMAND ${MPIEXEC_EXECUTABLE} --oversubscribe --bind-to none -np 3 $<TARGET_FILE:test_ordered_unions>)
+        add_executable(test_parent_shards tests/test_parent_shards.cpp)
+        target_link_libraries(test_parent_shards PRIVATE yclust_core)
+        add_test(NAME ParentShardParity
+            COMMAND ${MPIEXEC_EXECUTABLE} --oversubscribe --bind-to none -np 3 $<TARGET_FILE:test_parent_shards>)
         add_executable(test_mpi_distributed tests/test_mpi_distributed.cpp)
         target_link_libraries(test_mpi_distributed PRIVATE yclust_core)
         add_test(

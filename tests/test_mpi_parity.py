@@ -73,6 +73,12 @@ def run(args, path, fasta, threshold, ranks, forced, extra=(), mode=0, coverage_
                                 CUDA_VISIBLE_DEVICES=""))
     text = log.read_text(errors="replace")
     if forced or ranks > 1:
+        if ranks > 1 and "--mpi-coordinator" not in extra:
+            shards = re.findall(r"Parent shard on rank 0: (\d+) of (\d+) \((\d+) bytes/ID\)", text)
+            if not shards or any(int(local) != (int(n) + ranks - 1) // ranks or
+                                 int(width) != (8 if "--force-64bit" in extra else 4)
+                                 for local, n, width in shards):
+                raise RuntimeError("Invalid parent distribution in {}".format(log))
         if not all(marker in text for marker in (
                 "[MPI easy-cluster] Ingested ", "across {} MPI ranks on ".format(ranks),
                 "MPI Summary ({} ranks x {} threads)".format(ranks, args.threads))):
@@ -132,6 +138,8 @@ def check_options(args, root, fasta):
         (0.50, 2, 0, ["--no-dynamic-setcover", "--stream-sketch-rows"]),
         (0.50, 2, 1, ["--force-64bit", "--no-cascade"]),
         (0.40, 0, 2, ["--no-boundary-check", "--no-hub-tiers"]),
+        (0.70, 1, 0, ["--no-edge-validate", "--radix-bits", "2"]),
+        (0.50, 0, 0, ["--radix-bits", "2", "--force-64bit", "--stream-sketch-rows"]),
     ]
     for i, (threshold, mode, coverage_mode, flags) in enumerate(cases):
         prefix = "options-{}-".format(i)
