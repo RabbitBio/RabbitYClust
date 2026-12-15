@@ -19,22 +19,28 @@ struct DistPipelineOptions {
 
     int mpi_group_size = 0;                 // 0 = auto sqrt(P) 2D grid
     uint32_t mega_basin_threshold = 32768;  // Switch to parallel Hub-Canopy stripping above this size
-    bool round_sync_lsh = false;            // Per-round LSH sync (--mpi-round-sync) for exact single-node LSH parity
+    bool round_sync_lsh = false;            // Per-round LSH sync for the sharded engine only
     bool keep_descriptions = false;
     bool sharded_output = false;            // Write 2D-grid group-aggregated POSIX shards instead of single file
     std::string checkpoint_dir;             // Optional cascade pass checkpoint directory
     bool resume = false;                    // Resume from latest valid cascade pass in checkpoint_dir
+    bool sharded_engine = false;            // Independent distributed heuristic, not CPU-equivalent
 };
 
 class DistClusteringPipeline {
 public:
-    // Run full distributed multi-pass cascade + Block-Epoch LSH + Two-Regime FinalCluster + BoundaryCheck.
+    // CPU decision order by default. The legacy sharded algorithm is an explicit opt-in.
     // Populates `out_local_rep_of[0 .. store.local_num_sequences() - 1]` with each local sequence's final
     // canonical `GlobalSeqId` representative.
     static PipelineStats run_end_to_end(const MpiGrid& grid,
                                         DistSeqStore& store,
                                         const DistPipelineOptions& opts,
                                         std::vector<GlobalSeqId>& out_local_rep_of);
+
+    static PipelineStats run_sharded(const MpiGrid& grid,
+                                     DistSeqStore& store,
+                                     const DistPipelineOptions& opts,
+                                     std::vector<GlobalSeqId>& out_local_rep_of);
 
     // Zero-MPI-IO POSIX wave TSV writer (single-file via Rank-0 wave streaming, or 2D-grid group-aggregated shards).
     static double write_cluster_tsv(const MpiGrid& grid,

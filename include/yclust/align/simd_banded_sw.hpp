@@ -57,7 +57,9 @@ inline uint8_t simd_pack_aa_byte(unsigned char ch, const SubstitutionMatrix& mat
 
 struct SimdBlosumTables {
     alignas(64) int8_t sym384[384];
-    alignas(64) int32_t flat768[24 * 32];
+    // The unmasked SIMD gather also reads padded lanes. Both packed
+    // symbols have five bits, so a padding byte of 0xff can index 1023.
+    alignas(64) int32_t flat1024[32 * 32];
     alignas(64) uint8_t pack256[256];
     alignas(64) uint8_t exact23[256];
 };
@@ -70,7 +72,7 @@ inline const SimdBlosumTables& simd_blosum_tables() noexcept {
         for (int a = 0; a < 24; ++a) {
             for (int b = 0; b < 24; ++b) {
                 const int8_t sc = mat.score[a][b];
-                t.flat768[(a << 5) | b] = static_cast<int32_t>(sc);
+                t.flat1024[(a << 5) | b] = static_cast<int32_t>(sc);
                 const int u = (a < b) ? a : b;
                 const int v = (a < b) ? b : a;
                 const int r = (u < 12) ? u : (23 - u);
@@ -595,8 +597,8 @@ inline uint32_t screen_packet_avx512_32(const PacketItem* items,
             const __m512i v_idx = _mm512_or_si512(v_q_off16, v_te);
             const __m512i idx_lo = _mm512_cvtepu16_epi32(_mm512_castsi512_si256(v_idx));
             const __m512i idx_hi = _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(v_idx, 1));
-            const __m512i sc_lo32 = _mm512_i32gather_epi32(idx_lo, btabs.flat768, 4);
-            const __m512i sc_hi32 = _mm512_i32gather_epi32(idx_hi, btabs.flat768, 4);
+            const __m512i sc_lo32 = _mm512_i32gather_epi32(idx_lo, btabs.flat1024, 4);
+            const __m512i sc_hi32 = _mm512_i32gather_epi32(idx_hi, btabs.flat1024, 4);
             const __m256i sc_lo16 = _mm512_cvtsepi32_epi16(sc_lo32);
             const __m256i sc_hi16 = _mm512_cvtsepi32_epi16(sc_hi32);
             const __m512i v_sub_sc = _mm512_inserti64x4(_mm512_castsi256_si512(sc_lo16), sc_hi16, 1);
@@ -994,8 +996,8 @@ inline void exec_exact_packet_avx512_32(const PacketItem* items,
             const __m512i v_idx = _mm512_or_si512(v_q_off16, v_te);
             const __m512i idx_lo = _mm512_cvtepu16_epi32(_mm512_castsi512_si256(v_idx));
             const __m512i idx_hi = _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(v_idx, 1));
-            const __m512i sc_lo32 = _mm512_i32gather_epi32(idx_lo, btabs.flat768, 4);
-            const __m512i sc_hi32 = _mm512_i32gather_epi32(idx_hi, btabs.flat768, 4);
+            const __m512i sc_lo32 = _mm512_i32gather_epi32(idx_lo, btabs.flat1024, 4);
+            const __m512i sc_hi32 = _mm512_i32gather_epi32(idx_hi, btabs.flat1024, 4);
             const __m256i sc_lo16 = _mm512_cvtsepi32_epi16(sc_lo32);
             const __m256i sc_hi16 = _mm512_cvtsepi32_epi16(sc_hi32);
             const __m512i v_sub_sc = _mm512_inserti64x4(_mm512_castsi256_si512(sc_lo16), sc_hi16, 1);
@@ -1469,8 +1471,8 @@ inline uint32_t screen_packet_avx2_16(const PacketItem* items,
 
             const __m256i v_te    = _mm256_and_si256(v_traw, c_0x1F);
             const __m256i v_idx   = _mm256_or_si256(v_q_off16, v_te);
-            const __m256i sc_lo32 = _mm256_i32gather_epi32(btabs.flat768, _mm256_cvtepu16_epi32(_mm256_castsi256_si128(v_idx)), 4);
-            const __m256i sc_hi32 = _mm256_i32gather_epi32(btabs.flat768, _mm256_cvtepu16_epi32(_mm256_extracti128_si256(v_idx, 1)), 4);
+            const __m256i sc_lo32 = _mm256_i32gather_epi32(btabs.flat1024, _mm256_cvtepu16_epi32(_mm256_castsi256_si128(v_idx)), 4);
+            const __m256i sc_hi32 = _mm256_i32gather_epi32(btabs.flat1024, _mm256_cvtepu16_epi32(_mm256_extracti128_si256(v_idx, 1)), 4);
             const __m256i v_sub_sc  = _mm256_permute4x64_epi64(_mm256_packs_epi32(sc_lo32, sc_hi32), 0xD8);
             const __m256i v_diag_sc = _mm256_add_epi16(v_prev_H, v_sub_sc);
 
@@ -1827,8 +1829,8 @@ inline void exec_exact_packet_avx2_16(const PacketItem* items,
 
             const __m256i v_te    = _mm256_and_si256(v_traw, c_0x1F);
             const __m256i v_idx   = _mm256_or_si256(v_q_off16, v_te);
-            const __m256i sc_lo32 = _mm256_i32gather_epi32(btabs.flat768, _mm256_cvtepu16_epi32(_mm256_castsi256_si128(v_idx)), 4);
-            const __m256i sc_hi32 = _mm256_i32gather_epi32(btabs.flat768, _mm256_cvtepu16_epi32(_mm256_extracti128_si256(v_idx, 1)), 4);
+            const __m256i sc_lo32 = _mm256_i32gather_epi32(btabs.flat1024, _mm256_cvtepu16_epi32(_mm256_castsi256_si128(v_idx)), 4);
+            const __m256i sc_hi32 = _mm256_i32gather_epi32(btabs.flat1024, _mm256_cvtepu16_epi32(_mm256_extracti128_si256(v_idx, 1)), 4);
             const __m256i v_sub_sc  = _mm256_permute4x64_epi64(_mm256_packs_epi32(sc_lo32, sc_hi32), 0xD8);
             const __m256i v_diag_sc = _mm256_add_epi16(v_prev_H, v_sub_sc);
 

@@ -54,6 +54,7 @@ constexpr std::array<uint8_t, 256> make_ascii_to_5bit() noexcept {
         t[static_cast<size_t>('a' + c)] = c;
     }
     t[static_cast<size_t>('*')] = 26u;
+    t[static_cast<size_t>('-')] = 27u;
     return t;
 }
 
@@ -62,15 +63,31 @@ constexpr std::array<char, 32> make_5bit_to_ascii() noexcept {
     for (size_t i = 0; i < 32; ++i) t[i] = 'X';
     for (uint8_t c = 0; c < 26; ++c) t[c] = static_cast<char>('A' + c);
     t[26] = '*';
+    t[27] = '-';
     return t;
 }
 
 alignas(64) constexpr auto kAsciiTo5Bit = make_ascii_to_5bit();
 alignas(64) constexpr auto k5BitToAscii = make_5bit_to_ascii();
 
-bool has_gzip_ext(const std::filesystem::path& p) {
-    const std::string s = p.filename().string();
-    return s.size() >= 3 && s.compare(s.size() - 3, 3, ".gz") == 0;
+bool is_gzip(const std::filesystem::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return in.get() == 0x1f && in.get() == 0x8b;
+}
+
+// Match AAStore's text writer, including leading whitespace and Ctrl-A.
+bool ascii_space(char c) noexcept {
+    return c == ' ' || (c >= '\t' && c <= '\r');
+}
+
+std::pair<std::string_view, std::string_view> split_header(std::string_view header) {
+    while (!header.empty() && ascii_space(header.front())) header.remove_prefix(1);
+    size_t end = 0;
+    while (end < header.size() && !ascii_space(header[end])) ++end;
+    const auto name = header.substr(0, end);
+    header.remove_prefix(end);
+    while (!header.empty() && ascii_space(header.front())) header.remove_prefix(1);
+    return {name, header};
 }
 
 void pread_exact(int fd, void* dst, size_t len, uint64_t off) {
@@ -410,7 +427,7 @@ DistStoreStats DistSeqStore::open_or_ingest(const MpiGrid& grid,
             input_kind = 0;
         } else if (std::filesystem::is_directory(input_path)) {
             input_kind = std::filesystem::exists(input_path / "manifest.txt") ? 1 : 2;
-        } else if (has_gzip_ext(input_path)) {
+        } else if (is_gzip(input_path)) {
             input_kind = 3;
         } else {
             input_kind = 4;
@@ -426,7 +443,10 @@ DistStoreStats DistSeqStore::open_or_ingest(const MpiGrid& grid,
     } else if (input_kind == 2) {
         ingest_from_aastore_slice(grid, input_path, opts);
     } else if (input_kind == 3) {
-        ingest_from_gzip_fasta(grid, input_path, opts);
+        // A compressed stream cannot be revisited by a rank-local header seek.
+        auto stream_opts = opts;
+        stream_opts.load_names = true;
+        ingest_from_gzip_fasta(grid, input_path, stream_opts);
     } else {
         ingest_from_fasta_parallel(grid, input_path, opts);
     }
@@ -735,21 +755,13 @@ void DistSeqStore::ingest_from_fasta_parallel(const MpiGrid& grid,
                     (nl == std::string_view::npos) ? rec_text.substr(1) : rec_text.substr(1, nl - 1);
                 if (!hdr.empty() && hdr.back() == '\r') hdr.remove_suffix(1);
 
-                size_t sp = 0;
-                while (sp < hdr.size() && static_cast<unsigned char>(hdr[sp]) > 32u) ++sp;
-                const std::string_view name = hdr.substr(0, sp);
-                std::string_view desc{};
-                if (sp < hdr.size()) {
-                    size_t ds = (hdr[sp] == '\x01') ? sp : (sp + 1u);
-                    while (ds < hdr.size() && (hdr[ds] == ' ' || hdr[ds] == '\t')) ++ds;
-                    desc = hdr.substr(ds);
-                }
+                const auto [name, desc] = split_header(hdr);
 
                 seq_clean.clear();
                 if (nl != std::string_view::npos) {
                     const std::string_view body = rec_text.substr(nl + 1);
                     for (char ch : body) {
-                        if (static_cast<unsigned char>(ch) > 32u) seq_clean.push_back(ch);
+                        if (!ascii_space(ch)) seq_clean.push_back(ch);
                     }
                 }
 
@@ -857,7 +869,11 @@ void DistSeqStore::ingest_from_gzip_fasta(const MpiGrid& grid,
     std::string carry;
     std::vector<char> rbuf(4ULL << 20);
     std::string seq_clean;
-    uint64_t wave_idx = 0;
+    // Route consecutive chunks to monotonically increasing owners. The
+    // compressed offset is used only for balancing, never for record IDs.
+    const uint64_t bytes_per_rank = grid.rank() == 0
+        ? 1 + std::filesystem::file_size(gz_path) / grid.size() : 1;
+    int owner = 0;
 
     auto append_raw_records = [&](std::string_view text) {
         size_t pos = 0;
@@ -885,20 +901,12 @@ void DistSeqStore::ingest_from_gzip_fasta(const MpiGrid& grid,
             const size_t nl = rec.find('\n');
             std::string_view hdr = (nl == std::string_view::npos) ? rec.substr(1) : rec.substr(1, nl - 1);
             if (!hdr.empty() && hdr.back() == '\r') hdr.remove_suffix(1);
-            size_t hsp = 0;
-            while (hsp < hdr.size() && static_cast<unsigned char>(hdr[hsp]) > 32u) ++hsp;
-            const std::string_view name = hdr.substr(0, hsp);
-            std::string_view desc{};
-            if (hsp < hdr.size()) {
-                size_t ds = (hdr[hsp] == '\x01') ? hsp : (hsp + 1u);
-                while (ds < hdr.size() && (hdr[ds] == ' ' || hdr[ds] == '\t')) ++ds;
-                desc = hdr.substr(ds);
-            }
+            const auto [name, desc] = split_header(hdr);
 
             seq_clean.clear();
             if (nl != std::string_view::npos) {
                 for (char ch : rec.substr(nl + 1)) {
-                    if (static_cast<unsigned char>(ch) > 32u) seq_clean.push_back(ch);
+                    if (!ascii_space(ch)) seq_clean.push_back(ch);
                 }
             }
             const uint32_t len = static_cast<uint32_t>(seq_clean.size());
@@ -933,20 +941,21 @@ void DistSeqStore::ingest_from_gzip_fasta(const MpiGrid& grid,
         uint64_t eof_flag = 0;
 
         if (grid.rank() == 0) {
-            while (carry.size() < (8ULL << 20)) {
+            // Always advance, including when one record exceeds the wave size.
+            do {
                 const int nread = gzread(gz, rbuf.data(), static_cast<unsigned int>(rbuf.size()));
                 if (nread < 0) {
                     int gz_err = Z_OK;
-                    const char* msg = gzerror(gz, &gz_err);
+                    const std::string msg = gzerror(gz, &gz_err);
                     gzclose(gz);
-                    throw std::runtime_error(std::string("Corrupt gzip stream: ") + (msg ? msg : ""));
+                    throw std::runtime_error("Corrupt gzip stream: " + msg);
                 }
                 if (nread == 0) {
                     eof_flag = 1;
                     break;
                 }
                 carry.append(rbuf.data(), static_cast<size_t>(nread));
-            }
+            } while (carry.size() < (8ULL << 20));
 
             size_t cut = carry.size();
             if (!eof_flag) {
@@ -960,11 +969,13 @@ void DistSeqStore::ingest_from_gzip_fasta(const MpiGrid& grid,
                 }
             }
             if (cut > 0) {
-                const int dst = static_cast<int>(wave_idx % static_cast<uint64_t>(grid.size()));
                 payload.assign(carry.data(), cut);
-                send_counts[static_cast<size_t>(dst)] = payload.size();
+                send_counts[owner] = payload.size();
                 carry.erase(0, cut);
-                ++wave_idx;
+                const auto next = gzoffset(gz);
+                if (next >= 0)
+                    owner = std::max(owner, static_cast<int>(std::min<uint64_t>(
+                        grid.size() - 1, static_cast<uint64_t>(next) / bytes_per_rank)));
             }
         }
 
@@ -1473,19 +1484,11 @@ void DistSeqStore::load_headers_from_fasta_slice(size_t threads, bool need_descr
                 }
                 pos = next_rec;
 
-                size_t sp = 0;
-                while (sp < hdr.size() && static_cast<unsigned char>(hdr[sp]) > 32u) ++sp;
-                const std::string_view name = hdr.substr(0, sp);
+                const auto [name, desc] = split_header(hdr);
                 tc.name_chars.insert(tc.name_chars.end(), name.begin(), name.end());
                 tc.rel_name_offs.push_back(tc.name_chars.size());
 
                 if (need_descriptions) {
-                    std::string_view desc{};
-                    if (sp < hdr.size()) {
-                        size_t ds = (hdr[sp] == '\x01') ? sp : (sp + 1u);
-                        while (ds < hdr.size() && (hdr[ds] == ' ' || hdr[ds] == '\t')) ++ds;
-                        desc = hdr.substr(ds);
-                    }
                     tc.desc_chars.insert(tc.desc_chars.end(), desc.begin(), desc.end());
                     tc.rel_desc_offs.push_back(tc.desc_chars.size());
                 }

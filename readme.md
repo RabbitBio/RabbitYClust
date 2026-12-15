@@ -16,12 +16,12 @@ Unlike heuristic-only prefilter pipelines that sacrifice cluster purity or split
   - `--cluster-mode 0` (**Dynamic Graph Set-Cover**, default): Maximizes homologous family consolidation while strictly enforcing pairwise alignment thresholds between every member and its representative.
   - `--cluster-mode 2` (**Longest-First Greedy**): Classic CD-HIT length-ordered greedy representative selection.
   - `--cluster-mode 1` (**Connected Component**): Ultra-fast single-linkage homology basin extraction without intra-basin pairwise partitioning.
-- **Strict Bit-Exact Determinism**: Guarantees byte-for-byte (`SHA-256`) identical `.tsv` and `--rep-fasta` outputs across arbitrary OpenMP thread counts (`-t 1..128+`) in pure OpenMP mode, as well as across MPI rank counts (`P`), SMP node topologies, and `--sharded-output` manifest concatenation in distributed MPI mode.
+- **CPU and MPI output parity** is checked on the raw TSV and representative FASTA, in input order. The default MPI mode runs the same candidate, graph and representative selection code as the CPU path. The separate `--mpi-sharded-engine` has different heuristics.
 - **True `10B–30B` Ultra-Scale Architecture**:
   - **Runtime Dual-Width IDs**: Zero-overhead `32-bit` (`uint32_t`) execution below `4.29B` sequences, automatically promoting to `64-bit` (`uint64_t`) above `4,294,967,294` sequences (or via `--force-64bit`).
   - **`0 B/seq` Paged Radix-Spill Sketching**: Automatically activates 8-lane MSB radix-partitioned disk spill (`--stream-sketch-rows`) when in-memory row buffers would exceed `--memory-limit`, keeping sketch RAM flat regardless of sequence count.
   - **Bounded Memory Lifecycle**: `--memory-limit` strictly bounds sequence preload, MSB radix sort partitions, LSH verified-edge inheritance, compact basin maps, and wave-streamed TSV output.
-- **Zero-MPI-IO SMP & Supercomputer MPI Distributed Engine (`-DYCLUST_ENABLE_MPI=ON`)**:
+- **Zero-MPI-IO SMP & Supercomputer MPI Distributed Engine (`-DYCLUST_ENABLE_MPI=ON`, `--mpi-sharded-engine`)**:
   - **Adaptive SMP Topology + 2D Grid Collectives (`MpiGrid`)**: Automatically detects physical node shared-memory domains (`MPI_COMM_TYPE_SHARED`), uses zero-framing 1-hop direct RDMA `MPI_Alltoallv` across `<= 100+` multi-NUMA compute nodes (`P <= 512` ranks), and switches seamlessly to bounded $\approx \sqrt{P} \times \sqrt{P}$ `col_comm` + `row_comm` 2D relays above `512` ranks (supporting arbitrary/prime rank counts $P$ and automatic `> 1 GiB` 64-bit chunking).
   - **Zero-Extra-RAM `MPI_Win_allocate_shared` Store + Cross-Epoch `RemotePivotCache` + Lazy Headers**: Publishes NUMA-first-touched 5-bit sequence shards in-place into intra-node MPI-3 shared memory (`0` MPI messages and `0` intermediate copies across same-node NUMA ranks), caches up to `~2.1M` (`512 MiB`) hot remote Hub Pivots across LSH epochs, cascade passes, and `BoundaryCheck` so power-law hubs traverse inter-node links once, and defers FASTA/`.aastore`/`.dist_aastore` headers on demand until output writing (`0 B/seq` header RAM during LSH & `FinalCluster`).
   - **Zero-MPI-IO `GridPosixWaveWriter` + `P`-Way Distributed Canopy + Checkpointing**: Completely eliminates `MPI_File_*` (`MPI-IO`) runtime dependency (zero Lustre/GPFS extent-lock thrashing, zero MDS `MPI_File_set_size` stalls, zero ROMIO collective-buffering deadlocks); provides RTS/CTS flow-controlled single-file POSIX wave streaming (`< 128 MiB` scratch) or node/group-leader aggregated `--sharded-output` (`1` sequential POSIX writer per physical node or 2D grid group + ordered `manifest.txt`), `P`-way distributed Canopy Hub deduplication (`--mpi-mega-basin 32768`), and per-cascade `--checkpoint-dir` / `--resume` fault tolerance.
@@ -161,9 +161,24 @@ When clustering billions of sequences on bounded-RAM nodes, point `--tmp-dir` to
   -t 128
 ```
 
-### 5. Distributed Multi-Node & Supercomputer MPI Clustering (`1 – 20,000+` Nodes)
+### 5. MPI clustering and output reproducibility
 
-When built with `-DYCLUST_ENABLE_MPI=ON`, `yclust` runs as a **Zero-MPI-IO `MPI + OpenMP` hybrid engine** supporting up to **`4,194,303` MPI ranks** (`22-bit` shard header × `42-bit` `4.40T` local sequences/rank).
+The default MPI mode preserves ordinary CPU decisions. Ranks ingest contiguous shards, split LSH alignment batches and return each result to its original position. Rank 0 owns the graph, applies the same union and cache updates as the CPU path and runs final clustering. Ranks share packed input where possible. Each rank stores the global lengths and replicates packed shards that it cannot access through shared memory.
+
+**Memory and scale.** Use this mode when the graph fits on the coordinator and the input fits on every host. Treat this as a correctness mode. The original memory-distributed algorithm is available with `--mpi-sharded-engine` for workloads that require distributed graph storage or cascade checkpoints. Its candidate selection and refinement differ from CPU mode. This flag changes the algorithm. It is independent of `--sharded-output`, which only changes how the files are written. No size-based switch changes algorithms automatically.
+
+Run the byte comparison on two builds with `python3 tests/test_mpi_parity.py --cpu build/yclust --mpi build_mpi/yclust --mpirun-args='--oversubscribe --bind-to none'`. Add `--fasta input.fa --output validation` to check a real input and retain all logs and files.
+
+For example, on a two-socket host with 64 physical cores per socket:
+
+```bash
+OMP_PLACES=cores OMP_PROC_BIND=close \
+  mpirun -np 2 --map-by ppr:1:socket:PE=64 --bind-to core \
+  ./build_mpi/yclust easy-cluster -i input.fa -o clusters.tsv \
+  --rep-fasta representatives.fa -s 0.90 --cov 0.80 -t 64
+```
+
+The larger jobs below opt into the original sharded algorithm. Compare their quality and timings separately.
 
 - **4 Supported Input Formats (`-i` auto-detected)**:
   1. **Uncompressed FASTA** (`.fa` / `.fasta` / `.faa`): Rank-0 `stat` broadcast + direct byte-range record-aligned parallel `pread` & 5-bit packing (0 temporary files on shared FS).
@@ -175,7 +190,7 @@ When built with `-DYCLUST_ENABLE_MPI=ON`, `yclust` runs as a **Zero-MPI-IO `MPI 
 ```bash
 # OpenMPI (mpirun, <= 100 nodes): 1 MPI rank per NUMA socket + node-aggregated POSIX sharded output
 mpirun -np <total_numa_ranks> --map-by numa --bind-to numa \
-  ./build_mpi/yclust easy-cluster \
+  ./build_mpi/yclust easy-cluster --mpi-sharded-engine \
   -i nr.fasta \
   -o nr_s90_tsv_dir \
   --rep-fasta nr_s90_reps_dir \
@@ -188,7 +203,7 @@ awk '$1 == "part" { print "nr_s90_tsv_dir/" $5 }' nr_s90_tsv_dir/manifest.txt | 
 
 # Slurm (srun): e.g. 4 NUMA domains/node x 32 physical cores/NUMA across N nodes + pass checkpointing
 srun --nodes=N --ntasks-per-node=4 --cpus-per-task=32 --cpu-bind=ldoms \
-  ./build_mpi/yclust easy-cluster \
+  ./build_mpi/yclust easy-cluster --mpi-sharded-engine \
   -i metaclust_100b.fasta \
   -o metaclust_100b_s50_dir \
   --rep-fasta metaclust_100b_reps_dir \
@@ -205,7 +220,7 @@ mpirun -np 64 --map-by numa --bind-to numa \
   -t 36 --overwrite
 
 mpirun -np 128 --map-by numa --bind-to numa \
-  ./build_mpi/yclust easy-cluster \
+  ./build_mpi/yclust easy-cluster --mpi-sharded-engine \
   -i metaclust_100b.dist_aastore \
   -o metaclust_100b_s70_dir --sharded-output \
   -s 0.70 --cov 0.80 -t 36
@@ -218,7 +233,7 @@ To build a production `ClusteredNR` database aligned with NCBI's `nr_cluster_seq
 ```bash
 # Step 1: Cluster full NCBI nr at 90% identity & 90% length coverage (single-node or multi-node MPI)
 mpirun -np <total_numa_ranks> --map-by numa --bind-to numa \
-  ./build_mpi/yclust easy-cluster \
+  ./build_mpi/yclust easy-cluster --mpi-sharded-engine \
   -i nr.fasta \
   -o nr_s90_c90_dir \
   --sharded-output \
@@ -283,7 +298,8 @@ makeblastdb -in nr_cluster_seq.fasta -dbtype prot -parse_seqids -out nr_cluster_
 | `--mpi-group-size INT` | `0` (auto) | Intra-group size hint for MPI 2D grid collectives (`0` = automatic 1-hop direct RDMA for `P <= 512`, $\lfloor\sqrt{P}\rfloor$ 2D grid for `P > 512`). |
 | `--mpi-shm-size INT` | `0` (auto) | Max intra-node shared-memory (`MPI_Win_allocate_shared`) group size (`0` = automatic hardware SMP node via `MPI_COMM_TYPE_SHARED`). |
 | `--mpi-mega-basin INT` | `32768` | Basin size threshold above which MPI activates `P`-way distributed Hub-Canopy stripping. |
-| `--mpi-round-sync` | `false` | Synchronize Union-Find after every individual LSH round instead of adaptive progressive supersteps. |
+| `--mpi-sharded-engine` | `false` | Opt into distributed graph storage and a separate algorithm. Required for cascade checkpoints. |
+| `--mpi-round-sync` | `false` | Synchronize the sharded algorithm after each round. This alone does not restore CPU equivalence. |
 | `--sharded-output` | `false` | Write node-leader (`P <= 512`) or 2D-group-leader (`P > 512`) aggregated POSIX shard files + `manifest.txt` instead of streaming a single file via Rank 0 (zero `MPI-IO`). |
 | `--checkpoint-dir PATH` | None | Save cascade pass checkpoints (with intra-group buddy-rank mirror) after each pass. |
 | `--resume` | `false` | Resume distributed cascade from the latest valid pass in `--checkpoint-dir`. |

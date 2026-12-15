@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -25,19 +26,34 @@ aastore::BuildStats build_aastore_from_fasta(const std::filesystem::path& fasta_
                                              const std::filesystem::path& store_path,
                                              const aastore::BuildOptions& options);
 
-// High-throughput sequence & metadata provider backed by RabbitAAStore (5-bit packed + SIMD decode).
+// Immutable, thread-safe view of resident sequences in input order. The source must
+// outlive its provider. decode writes exactly length(id) bytes, without a terminator.
+class SequenceSource {
+public:
+    virtual ~SequenceSource() = default;
+    virtual uint64_t size() const noexcept = 0;
+    virtual uint32_t length(uint64_t id) const = 0;
+    virtual void decode(uint64_t id, char* dst) const = 0;
+};
+
+// High-throughput sequence & metadata provider backed by RabbitAAStore or a resident source.
 // Keeps a compact resident `uint16_t lengths_[N]` array (2 bytes/seq = 2 GB per 1B proteins) for
 // 1-ns O(1) length/overhang gating without touching sequence bytes on disk or over the network.
 class SeqProvider {
 public:
     SeqProvider(const std::filesystem::path& aastore_path,
                 const SeqProviderOptions& opts = {});
+    SeqProvider(const SequenceSource& source, size_t threads);
 
     uint64_t num_sequences() const noexcept { return num_seqs_; }
-    uint64_t total_residues() const noexcept { return store_.total_residues(); }
-    uint64_t packed_bytes() const noexcept { return store_.packed_bytes(); }
-    aastore::StorageMode storage_mode() const noexcept { return store_.storage_mode(); }
-    const char* decode_kernel_name() const noexcept { return store_.decode_kernel_name(); }
+    uint64_t total_residues() const noexcept { return store_ ? store_->total_residues() : source_residues_; }
+    uint64_t packed_bytes() const noexcept { return store_ ? store_->packed_bytes() : source_packed_bytes_; }
+    aastore::StorageMode storage_mode() const noexcept {
+        return store_ ? store_->storage_mode() : aastore::StorageMode::FullMemory;
+    }
+    const char* decode_kernel_name() const noexcept {
+        return store_ ? store_->decode_kernel_name() : "resident source";
+    }
 
     // 1-ns O(1) exact sequence length lookup from resident compact table (64-bit clean for 10B..30B+).
     uint32_t length(uint64_t id) const noexcept {
@@ -75,14 +91,18 @@ public:
                           bool input_sorted = false,
                           size_t threads = 1) const;
 
-    const aastore::Store& raw_store() const noexcept { return store_; }
+    // Only file-backed providers expose AAStore metadata such as sequence names.
+    const aastore::Store& raw_store() const { return store_.value(); }
 
 private:
+    void initialize_lengths(size_t threads);
     uint32_t lookup_long_length(uint64_t id) const noexcept;
 
-    aastore::Store store_;
+    std::optional<aastore::Store> store_;
+    const SequenceSource* source_ = nullptr;
+    uint64_t source_residues_ = 0;
+    uint64_t source_packed_bytes_ = 0;
     uint64_t num_seqs_ = 0;
-    size_t default_io_threads_ = 1;
     std::vector<uint16_t> compact_lengths_;
     std::unordered_map<uint64_t, uint32_t> overflow_lengths_;
 };

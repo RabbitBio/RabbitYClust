@@ -1,5 +1,6 @@
 #pragma once
 
+#include "yclust/align/batch_aligner.hpp"
 #include "yclust/cluster/edge_validator.hpp"
 #include "yclust/cluster/greedy_clusterer.hpp"
 #include "yclust/core/profile.hpp"
@@ -14,6 +15,18 @@
 #include <vector>
 
 namespace yclust {
+
+enum class FailSpanMode : uint8_t;
+
+// Only independent pair evaluations may leave the process. Selection, cache
+// updates and union order remain in the common CPU pipeline.
+struct LshBatchExecutor {
+    virtual ~LshBatchExecutor() = default;
+    virtual void evaluate(const AlignPairTask*, AlignPairResult*, size_t,
+                          float, float, CoverageMode, FailSpanMode) = 0;
+    virtual void evaluate(const AlignPairTask64*, AlignPairResult*, size_t,
+                          float, float, CoverageMode, FailSpanMode) = 0;
+};
 
 enum class OutputFormat : uint8_t {
     YClustMemberRep = 0,  // `<member_name>\t<rep_name>`
@@ -59,6 +72,7 @@ struct PipelineOptions {
 
     std::string blacklist_path;
     OutputFormat output_format = OutputFormat::YClustMemberRep;
+    LshBatchExecutor* lsh_executor = nullptr; // borrowed for the duration of the call
 };
 
 struct PipelineStats {

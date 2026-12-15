@@ -282,7 +282,7 @@ void test_2d_grid_and_sharded_sv_uf() {
     if (grid.rank() == 0) fs::remove_all(tmp_fa);
 }
 
-void test_end_to_end_modes_cascade_megabasin_shortfrag_and_ckpt() {
+void test_end_to_end_modes_cascade_megabasin_shortfrag_and_ckpt(const yclust::mpi::DistPipelineOptions& defaults) {
     yclust::mpi::MpiGrid grid(MPI_COMM_WORLD, 2);
     namespace fs = std::filesystem;
     const fs::path work_dir =
@@ -352,7 +352,7 @@ void test_end_to_end_modes_cascade_megabasin_shortfrag_and_ckpt() {
         store_fa.open_or_ingest(grid, fa_path, {2, true, true, false});
         YCLUST_MPI_REQUIRE(store_fa.global_num_sequences() == name_to_seq.size());
 
-        yclust::mpi::DistPipelineOptions dopts{};
+        yclust::mpi::DistPipelineOptions dopts = defaults;
         dopts.base.similarity = 0.90f;
         dopts.base.coverage = 0.80f;
         dopts.base.cluster_mode = yclust::ClusterMode::SetCover;
@@ -400,7 +400,7 @@ void test_end_to_end_modes_cascade_megabasin_shortfrag_and_ckpt() {
         store_dist.open_or_ingest(grid, dist_db_dir, {2, false, true, false});
 
         const fs::path ckpt_dir = work_dir / "ckpt50";
-        yclust::mpi::DistPipelineOptions dopts{};
+        yclust::mpi::DistPipelineOptions dopts = defaults;
         dopts.base.similarity = 0.50f;
         dopts.base.coverage = 0.80f;
         dopts.base.cluster_mode = yclust::ClusterMode::SetCover;
@@ -408,6 +408,7 @@ void test_end_to_end_modes_cascade_megabasin_shortfrag_and_ckpt() {
         dopts.base.verbose = false;
         dopts.mega_basin_threshold = 12;  // Forces 16-member superfamilies through Hub-Canopy Bcast!
         dopts.checkpoint_dir = ckpt_dir.string();
+        dopts.sharded_engine = true;  // Test the checkpoint-capable algorithm explicitly.
 
         std::vector<yclust::GlobalSeqId> rep50;
         const auto st50 = yclust::mpi::DistClusteringPipeline::run_end_to_end(grid, store_dist, dopts, rep50);
@@ -445,7 +446,7 @@ void test_end_to_end_modes_cascade_megabasin_shortfrag_and_ckpt() {
         yclust::mpi::DistSeqStore store_aa;
         store_aa.open_or_ingest(grid, aastore_dir, {2, false, true, false});
 
-        yclust::mpi::DistPipelineOptions dopts{};
+        yclust::mpi::DistPipelineOptions dopts = defaults;
         dopts.base.similarity = 0.90f;
         dopts.base.coverage = 0.80f;
         dopts.base.cov_mode = yclust::CoverageMode::TargetShort;
@@ -477,7 +478,7 @@ void test_end_to_end_modes_cascade_megabasin_shortfrag_and_ckpt() {
             yclust::mpi::DistSeqStore store_w;
             store_w.open_or_ingest(grid, fa_path, {2, false, true, false});
 
-            yclust::mpi::DistPipelineOptions dopts{};
+            yclust::mpi::DistPipelineOptions dopts = defaults;
             dopts.base.similarity = sim_test;
             dopts.base.coverage = 0.80f;
             dopts.base.cluster_mode = yclust::ClusterMode::SetCover;
@@ -592,7 +593,7 @@ void test_end_to_end_modes_cascade_megabasin_shortfrag_and_ckpt() {
                 YCLUST_MPI_REQUIRE(!store_lazy.has_descriptions());
             }
 
-            yclust::mpi::DistPipelineOptions dopts{};
+            yclust::mpi::DistPipelineOptions dopts = defaults;
             dopts.base.similarity = 0.90f;
             dopts.base.coverage = 0.80f;
             dopts.base.cluster_mode = yclust::ClusterMode::SetCover;
@@ -653,7 +654,7 @@ void test_end_to_end_modes_cascade_megabasin_shortfrag_and_ckpt() {
             YCLUST_MPI_REQUIRE(!store_reshard.has_names());
             YCLUST_MPI_REQUIRE(!store_reshard.has_descriptions());
 
-            yclust::mpi::DistPipelineOptions dopts{};
+            yclust::mpi::DistPipelineOptions dopts = defaults;
             dopts.base.similarity = 0.90f;
             dopts.base.coverage = 0.80f;
             dopts.base.cluster_mode = yclust::ClusterMode::SetCover;
@@ -691,7 +692,7 @@ void test_end_to_end_modes_cascade_megabasin_shortfrag_and_ckpt() {
 
             // 6a. `s = 0.90` + node-aligned `--sharded-output` must match `ref_tsv90_bytes` & `ref_repfa90_bytes`!
             {
-                yclust::mpi::DistPipelineOptions dopts{};
+                yclust::mpi::DistPipelineOptions dopts = defaults;
                 dopts.base.similarity = 0.90f;
                 dopts.base.coverage = 0.80f;
                 dopts.base.cluster_mode = yclust::ClusterMode::SetCover;
@@ -726,7 +727,7 @@ void test_end_to_end_modes_cascade_megabasin_shortfrag_and_ckpt() {
             // 6b. Multi-pass `s = 0.50` cascade + `BoundaryCheck` with cross-pass `RemotePivotCache`
             //     must match single-rank `P = 1` byte-for-byte!
             {
-                yclust::mpi::DistPipelineOptions dopts50{};
+                yclust::mpi::DistPipelineOptions dopts50 = defaults;
                 dopts50.base.similarity = 0.50f;
                 dopts50.base.coverage = 0.80f;
                 dopts50.base.cluster_mode = yclust::ClusterMode::SetCover;
@@ -758,7 +759,7 @@ void test_end_to_end_modes_cascade_megabasin_shortfrag_and_ckpt() {
             // 6c. Deep twilight `s = 0.40` (12-AA profile, `band_width = 48`, dual 12-AA spaced-6-mer
             //     consolidation) must achieve 100% Exact-SW purity AND match single-node & `P = 1` byte-for-byte!
             {
-                yclust::mpi::DistPipelineOptions dopts40{};
+                yclust::mpi::DistPipelineOptions dopts40 = defaults;
                 dopts40.base.similarity = 0.40f;
                 dopts40.base.coverage = 0.80f;
                 dopts40.base.cluster_mode = yclust::ClusterMode::SetCover;
@@ -838,7 +839,10 @@ int main(int argc, char* argv[]) {
 
     test_ultra_scale_seed_schedule();
     test_2d_grid_and_sharded_sv_uf();
-    test_end_to_end_modes_cascade_megabasin_shortfrag_and_ckpt();
+    yclust::mpi::DistPipelineOptions options{};
+    test_end_to_end_modes_cascade_megabasin_shortfrag_and_ckpt(options);
+    options.sharded_engine = true;
+    test_end_to_end_modes_cascade_megabasin_shortfrag_and_ckpt(options);
 
     if (session.world_rank() == 0) {
         std::cout << "[PASS] Stage4 MPI Distributed Tests passed on "

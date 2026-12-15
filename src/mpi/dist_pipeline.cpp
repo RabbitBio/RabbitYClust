@@ -6186,7 +6186,7 @@ void run_distributed_mega_hub_rehome(const MpiGrid& grid,
 
 }  // namespace
 
-PipelineStats DistClusteringPipeline::run_end_to_end(
+PipelineStats DistClusteringPipeline::run_sharded(
     const MpiGrid& grid,
     DistSeqStore& store,
     const DistPipelineOptions& opts,
@@ -6502,7 +6502,7 @@ double DistClusteringPipeline::write_cluster_tsv(
         const std::string_view m_name = store.local_name(i);
         const size_t m_len = !m_name.empty() ? m_name.size() : std::to_string(store.global_id_offset() + i).size();
         const std::string_view r_name = rep_name_view(local_rep_of[i]);
-        const size_t r_len = !r_name.empty() ? r_name.size() : std::to_string(local_rep_of[i]).size();
+        const size_t r_len = !r_name.empty() ? r_name.size() : std::to_string(store.canonical_ordinal(local_rep_of[i])).size();
         my_total_bytes += m_len + r_len + 2ULL;
     }
 
@@ -6523,9 +6523,8 @@ double DistClusteringPipeline::write_cluster_tsv(
         wave_buf.clear();
         if (w0 < w1) {
             const size_t wn = w1 - w0;
-            #pragma omp parallel num_threads(nthreads)
-            {
-                const int tid = omp_get_thread_num();
+            #pragma omp parallel for schedule(static) num_threads(nthreads)
+            for (int tid = 0; tid < nthreads; ++tid) {
                 std::string& lb = th_bufs[static_cast<size_t>(tid)];
                 lb.clear();
                 const size_t beg = w0 + (wn * static_cast<size_t>(tid)) / static_cast<size_t>(nthreads);
@@ -6542,7 +6541,7 @@ double DistClusteringPipeline::write_cluster_tsv(
                     std::string_view r_name = rep_name_view(local_rep_of[i]);
                     std::string fallback_r;
                     if (r_name.empty()) {
-                        fallback_r = std::to_string(local_rep_of[i]);
+                        fallback_r = std::to_string(store.canonical_ordinal(local_rep_of[i]));
                         r_name = fallback_r;
                     }
                     if (fmt == OutputFormat::MmseqsRepMember) {
@@ -6632,9 +6631,8 @@ double DistClusteringPipeline::write_rep_fasta(
         wave_buf.clear();
         if (w0 < w1) {
             const size_t wn = w1 - w0;
-            #pragma omp parallel num_threads(nthreads)
-            {
-                const int tid = omp_get_thread_num();
+            #pragma omp parallel for schedule(static) num_threads(nthreads)
+            for (int tid = 0; tid < nthreads; ++tid) {
                 std::string& lb = th_bufs[static_cast<size_t>(tid)];
                 lb.clear();
                 ScratchArena f_arena(1ULL << 20);

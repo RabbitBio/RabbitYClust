@@ -2,6 +2,7 @@
 #include "yclust/align/banded_align.hpp"
 #include "yclust/align/diag_filter.hpp"
 #include "yclust/align/exact_sw.hpp"
+#include "yclust/align/simd_banded_sw.hpp"
 #include "yclust/cluster/edge_validator.hpp"
 #include "yclust/cluster/greedy_clusterer.hpp"
 #include "yclust/cluster/union_find.hpp"
@@ -394,6 +395,10 @@ void test_chained_multi_diag_prefilter_snr() {
 }  // namespace
 
 int main() {
+    // Unmasked AVX2 and AVX-512 gathers also read padded query and target lanes.
+    const auto& scores = yclust::align::detail::simd_blosum_tables().flat1024;
+    static_assert(sizeof(scores) / sizeof(scores[0]) >= (1u << 10));
+    YCLUST_REQUIRE(scores[(31u << 5) | 31u] == 0);
     test_wait_free_union_find();
     test_chained_multi_diag_prefilter_snr();
     test_paralog_bucket_and_greedy_clusterer();

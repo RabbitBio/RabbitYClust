@@ -98,6 +98,7 @@ public:
     uint64_t local_num_sequences() const noexcept { return local_n_; }
     uint64_t global_num_sequences() const noexcept { return global_n_; }
     uint64_t global_id_offset() const noexcept { return global_id_offset_; }
+    const std::vector<uint64_t>& shard_offsets() const noexcept { return shard_global_offsets_; }
     uint64_t local_residues() const noexcept { return local_residues_; }
     uint64_t global_residues() const noexcept { return global_residues_; }
     uint64_t local_packed_bytes() const noexcept {

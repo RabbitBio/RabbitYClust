@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <exception>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -31,7 +32,7 @@ aastore::StoreOptions make_store_opts(const SeqProviderOptions& opts) {
 
 template <typename IdT>
 void fetch_into_arena_impl(const SeqProvider& self,
-                           const aastore::Store& store,
+                           const SequenceSource* source,
                            const IdT* ids,
                            size_t count,
                            ScratchArena& arena,
@@ -45,6 +46,7 @@ void fetch_into_arena_impl(const SeqProvider& self,
     size_t total_chars = 0;
     for (size_t i = 0; i < count; ++i) {
         const uint64_t sid = static_cast<uint64_t>(ids[i]);
+        if (sid >= self.num_sequences()) throw std::out_of_range("sequence id out of range");
         scratch_id_buf[i] = sid;
         total_chars += self.length(sid);
     }
@@ -60,28 +62,58 @@ void fetch_into_arena_impl(const SeqProvider& self,
         cursor += len_i;
     }
 
+    if (source) {
+        for (size_t i = 0; i < count; ++i) {
+            if (!out_views[i].empty()) source->decode(scratch_id_buf[i], out_ptrs[i]);
+        }
+        return;
+    }
     aastore::ReadOptions ro{};
     ro.threads = std::max<size_t>(1, threads);
     ro.input_sorted = input_sorted;
-    store.get_into(scratch_id_buf, out_ptrs, count, ro);
+    self.raw_store().get_into(scratch_id_buf, out_ptrs, count, ro);
 }
 
 }  // namespace
 
 SeqProvider::SeqProvider(const std::filesystem::path& aastore_path,
                          const SeqProviderOptions& opts)
-    : store_(aastore_path, make_store_opts(opts)),
-      num_seqs_(store_.size()),
-      default_io_threads_(std::max<size_t>(1, opts.io_threads)) {
-    compact_lengths_.resize(static_cast<size_t>(num_seqs_));
-    const int nthreads = static_cast<int>(default_io_threads_);
+    : store_(std::in_place, aastore_path, make_store_opts(opts)),
+      num_seqs_(store_->size()) {
+    initialize_lengths(opts.io_threads);
+}
 
-    #pragma omp parallel num_threads(nthreads)
+SeqProvider::SeqProvider(const SequenceSource& source, size_t threads)
+    : source_(&source), num_seqs_(source.size()) {
+    initialize_lengths(threads);
+}
+
+void SeqProvider::initialize_lengths(size_t threads) {
+    compact_lengths_.resize(static_cast<size_t>(num_seqs_));
+    if (num_seqs_ == 0) return;
+    const int nthreads = static_cast<int>(std::max<size_t>(1, threads));
+    uint64_t residues = 0, packed_bytes = 0;
+    std::exception_ptr error;
+
+    #pragma omp parallel num_threads(nthreads) reduction(+:residues,packed_bytes)
     {
+        std::exception_ptr local_error;
         std::vector<std::pair<uint64_t, uint32_t>> local_overflow;
         #pragma omp for schedule(static)
         for (uint64_t i = 0; i < num_seqs_; ++i) {
-            const uint64_t len = store_.sequence_length(i);
+            if (local_error) continue;
+            uint64_t len;
+            try {
+                len = source_ ? source_->length(i) : store_->sequence_length(i);
+            } catch (...) {
+                local_error = std::current_exception();
+                continue;
+            }
+            if (source_) {
+                residues += len;
+                // Each shard record starts on a byte boundary.
+                packed_bytes += (len * 5 + 7) / 8;
+            }
             if (len < kLengthOverflowSentinel) {
                 compact_lengths_[static_cast<size_t>(i)] = static_cast<uint16_t>(len);
             } else {
@@ -89,15 +121,19 @@ SeqProvider::SeqProvider(const std::filesystem::path& aastore_path,
                 local_overflow.emplace_back(i, static_cast<uint32_t>(len));
             }
         }
-        if (!local_overflow.empty()) {
+        if (local_error || !local_overflow.empty()) {
             #pragma omp critical
             {
+                if (local_error && !error) error = local_error;
                 for (const auto& kv : local_overflow) {
                     overflow_lengths_.emplace(kv.first, kv.second);
                 }
             }
         }
     }
+    if (error) std::rethrow_exception(error);
+    source_residues_ = residues;
+    source_packed_bytes_ = packed_bytes;
 }
 
 uint32_t SeqProvider::lookup_long_length(uint64_t id) const noexcept {
@@ -108,9 +144,32 @@ uint32_t SeqProvider::lookup_long_length(uint64_t id) const noexcept {
 aastore::Batch SeqProvider::fetch_range(uint64_t begin_id,
                                         uint64_t end_id,
                                         size_t threads) const {
+    if (source_) {
+        if (begin_id > end_id || end_id > num_seqs_)
+            throw std::out_of_range("invalid sequence range");
+        aastore::Batch batch;
+        const size_t count = static_cast<size_t>(end_id - begin_id);
+        batch.offsets.resize(count);
+        batch.lengths.resize(count);
+        size_t chars = 0;
+        for (size_t i = 0; i < count; ++i) {
+            batch.offsets[i] = chars;
+            batch.lengths[i] = length(begin_id + i);
+            chars += batch.lengths[i];
+        }
+        batch.storage.resize_uninitialized(count ? std::max<size_t>(1, chars) : 0);
+        for (size_t i = 0; i < count; ++i) {
+            if (batch.lengths[i]) source_->decode(begin_id + i, batch.storage.data() + batch.offsets[i]);
+        }
+        batch.stats.full_memory = true;
+        batch.stats.requested_sequences = count;
+        batch.stats.requested_residues = chars;
+        batch.stats.workers = count ? 1 : 0;
+        return batch;
+    }
     aastore::ReadOptions ro{};
     ro.threads = std::max<size_t>(1, threads);
-    return store_.sequential_get(begin_id, end_id, ro);
+    return store_->sequential_get(begin_id, end_id, ro);
 }
 
 void SeqProvider::fetch_into_arena(const uint32_t* ids,
@@ -120,7 +179,7 @@ void SeqProvider::fetch_into_arena(const uint32_t* ids,
                                    std::vector<aastore::SequenceId>& scratch_id_buf,
                                    bool input_sorted,
                                    size_t threads) const {
-    fetch_into_arena_impl(*this, store_, ids, count, arena, out_views, scratch_id_buf, input_sorted, threads);
+    fetch_into_arena_impl(*this, source_, ids, count, arena, out_views, scratch_id_buf, input_sorted, threads);
 }
 
 void SeqProvider::fetch_into_arena(const uint64_t* ids,
@@ -130,7 +189,7 @@ void SeqProvider::fetch_into_arena(const uint64_t* ids,
                                    std::vector<aastore::SequenceId>& scratch_id_buf,
                                    bool input_sorted,
                                    size_t threads) const {
-    fetch_into_arena_impl(*this, store_, ids, count, arena, out_views, scratch_id_buf, input_sorted, threads);
+    fetch_into_arena_impl(*this, source_, ids, count, arena, out_views, scratch_id_buf, input_sorted, threads);
 }
 
 aastore::BuildStats build_aastore_from_fasta(const std::filesystem::path& fasta_or_gz_path,

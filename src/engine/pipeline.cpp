@@ -3121,9 +3121,14 @@ void execute_single_pass(const SeqProvider& provider,
                          cnt <= (2ULL << neg_log2))
                             ? FailSpanMode::RootNegOnly
                             : FailSpanMode::None;
-                    align::align_banded_batch_provider_simd(
-                        provider, wb.tasks.data(), wb.results.data(), cnt,
-                        prof.similarity, prof.coverage, lsh_cov_mode, fmode, nthreads);
+                    if (opts.lsh_executor) {
+                        opts.lsh_executor->evaluate(wb.tasks.data(), wb.results.data(), cnt,
+                            prof.similarity, prof.coverage, lsh_cov_mode, fmode);
+                    } else {
+                        align::align_banded_batch_provider_simd(
+                            provider, wb.tasks.data(), wb.results.data(), cnt,
+                            prof.similarity, prof.coverage, lsh_cov_mode, fmode, nthreads);
+                    }
                 };
 
                 const auto t_pipe0 = std::chrono::steady_clock::now();

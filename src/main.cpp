@@ -15,7 +15,9 @@
 #include "yclust/mpi/mpi_grid.hpp"
 #endif
 
+#include <algorithm>
 #include <chrono>
+#include <omp.h>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
@@ -177,6 +179,7 @@ int main(int argc, char* argv[]) {
     int ez_mpi_shm_size = 0;
     uint32_t ez_mpi_mega_basin = 32768;
     bool ez_mpi_round_sync = false;
+    bool ez_mpi_sharded_engine = false;
     bool ez_sharded_output = false;
     bool ez_force_mpi = false;
     std::string ez_checkpoint_dir;
@@ -225,7 +228,9 @@ int main(int argc, char* argv[]) {
     sub_easy->add_option("--mpi-group-size", ez_mpi_group_size, "MPI 2D grid intra-group size hint (0 = auto)");
     sub_easy->add_option("--mpi-shm-size", ez_mpi_shm_size, "Max intra-node shared-memory group size (0 = auto hardware node)");
     sub_easy->add_option("--mpi-mega-basin", ez_mpi_mega_basin, "Basin size threshold for MPI Hub-Canopy stripping (default 32768)");
-    sub_easy->add_flag("--mpi-round-sync", ez_mpi_round_sync, "Synchronize MPI LSH per round for strict single-node LSH parity");
+    sub_easy->add_flag("--mpi-round-sync", ez_mpi_round_sync, "Synchronize sharded LSH after each round (canonical mode already does this)");
+    sub_easy->add_flag("--mpi-sharded-engine", ez_mpi_sharded_engine,
+        "Use the memory-distributed heuristic instead of CPU-equivalent clustering. Results may differ.");
     sub_easy->add_flag("--sharded-output", ez_sharded_output, "Write 2D-grid group-aggregated POSIX shards (recommended for large clusters)");
     sub_easy->add_option("--checkpoint-dir", ez_checkpoint_dir, "Directory for MPI cascade pass checkpoints");
     sub_easy->add_flag("--resume", ez_resume, "Resume MPI cascade from latest completed pass in --checkpoint-dir");
@@ -434,22 +439,67 @@ int main(int argc, char* argv[]) {
         }
         const auto mode = yclust::parse_coverage_mode(ez_cov_mode);
         const auto cl_mode = yclust::parse_cluster_mode(ez_cluster_mode);
+
+        // Keep algorithm parameters identical across CPU and MPI entry points.
+        // Some work queues partition by the requested OpenMP team size.
+        omp_set_dynamic(0);
+        ez_threads = std::clamp<size_t>(ez_threads, 1, omp_get_thread_limit());
+        yclust::PipelineOptions popts{};
+        popts.similarity = ez_sim;
+        popts.coverage = ez_cov;
+        popts.cov_mode = mode;
+        popts.cluster_mode = cl_mode;
+        popts.min_seq_len = ez_min_len;
+        popts.kmer_weight_override = static_cast<uint8_t>(ez_kmer_weight);
+        popts.alphabet_override = static_cast<uint8_t>(ez_alphabet_size);
+        popts.max_rounds_override = ez_m_override;
+        popts.hashes_per_band_override = ez_r_override;
+        popts.radix_bits = ez_radix_bits;
+        popts.threads = ez_threads;
+        popts.memory_limit_bytes = static_cast<uint64_t>(std::max(0.0, ez_mem_gib) * 1024.0 * 1024.0 * 1024.0);
+        popts.enable_edge_validation = !ez_no_edge_val;
+        popts.enable_final_clustering = !ez_no_final;
+        popts.allow_micro_core_cascade = !ez_no_cascade;
+        popts.enable_rep_consolidation = ez_consolidate_reps;
+        popts.fast_mode = ez_fast;
+        popts.use_gpu = ez_use_gpu;
+        popts.show_progress = !ez_no_progress;
+        popts.force_64bit_ids = ez_force_64bit;
+        popts.stream_sketch_rows = ez_stream_sketch_rows;
+        popts.spill_dir = ez_tmp_dir;
+        popts.enable_lsh_edge_inheritance = !ez_no_edge_inherit;
+        popts.enable_dynamic_graph_set_cover = !ez_no_dyn_setcover;
+        popts.enable_root_neg_cache = !ez_no_root_neg;
+        popts.enable_length_pos_keying = !ez_no_2d_key;
+        popts.enable_hub_tier_index = !ez_no_hub_tiers;
+        popts.enable_boundary_check = !ez_no_boundary_check;
+        popts.blacklist_path = ez_blacklist;
+        popts.output_format = ez_mmseqs_fmt ? yclust::OutputFormat::MmseqsRepMember
+                                            : yclust::OutputFormat::YClustMemberRep;
+        if ((!ez_checkpoint_dir.empty() || ez_resume) && !ez_mpi_sharded_engine) {
+            std::cerr << "MPI cascade checkpoints require --mpi-sharded-engine.\n";
+            return 1;
+        }
+#ifndef YCLUST_HAS_MPI
+        if (ez_mpi_sharded_engine || ez_force_mpi || ez_sharded_output) {
+            std::cerr << "This command requires a build with MPI enabled.\n";
+            return 1;
+        }
+#endif
         const auto t_wall0 = std::chrono::steady_clock::now();
 
 #ifdef YCLUST_HAS_MPI
         const bool run_mpi_easy =
-            mpi_session.world_size() > 1 || ez_force_mpi || ez_sharded_output ||
+            mpi_session.world_size() > 1 || ez_force_mpi || ez_sharded_output || ez_mpi_sharded_engine ||
             (fs::is_directory(ez_in) && fs::exists(fs::path(ez_in) / "manifest.txt"));
         if (run_mpi_easy) {
             yclust::mpi::MpiGrid grid(MPI_COMM_WORLD, ez_mpi_group_size, ez_mpi_shm_size);
-            const bool in_is_gz =
-                ez_in.size() >= 3 && ez_in.compare(ez_in.size() - 3, 3, ".gz") == 0;
             yclust::mpi::DistIngestOptions ing_opts{};
             ing_opts.threads = ez_threads;
             // Defer FASTA / AAStore / DistAAStore sequence headers until output writing so LSH & FinalCluster
             // run with 0 B/seq header RAM across the cluster (streaming .gz loads headers in single pass).
-            ing_opts.load_names = in_is_gz;
-            ing_opts.keep_descriptions = in_is_gz && ez_keep_desc;
+            ing_opts.load_names = false;
+            ing_opts.keep_descriptions = ez_keep_desc;
             ing_opts.verbose = !ez_no_progress;
 
             yclust::mpi::DistSeqStore store;
@@ -464,40 +514,16 @@ int main(int argc, char* argv[]) {
             }
 
             yclust::mpi::DistPipelineOptions dopts{};
-            dopts.base.similarity = ez_sim;
-            dopts.base.coverage = ez_cov;
-            dopts.base.cov_mode = mode;
-            dopts.base.cluster_mode = cl_mode;
-            dopts.base.min_seq_len = ez_min_len;
-            dopts.base.kmer_weight_override = static_cast<uint8_t>(ez_kmer_weight);
-            dopts.base.alphabet_override = static_cast<uint8_t>(ez_alphabet_size);
-            dopts.base.max_rounds_override = ez_m_override;
-            dopts.base.hashes_per_band_override = ez_r_override;
-            dopts.base.radix_bits = ez_radix_bits;
-            dopts.base.threads = ez_threads;
-            dopts.base.memory_limit_bytes =
-                static_cast<uint64_t>(std::max(0.0, ez_mem_gib) * 1024.0 * 1024.0 * 1024.0);
-            dopts.base.enable_edge_validation = !ez_no_edge_val;
-            dopts.base.enable_final_clustering = !ez_no_final;
-            dopts.base.allow_micro_core_cascade = !ez_no_cascade;
-            dopts.base.enable_rep_consolidation = ez_consolidate_reps;
-            dopts.base.fast_mode = ez_fast;
-            dopts.base.use_gpu = ez_use_gpu;
+            dopts.base = popts;
             dopts.base.verbose = (grid.rank() == 0);
-            dopts.base.show_progress = !ez_no_progress && (grid.rank() == 0);
-            dopts.base.enable_lsh_edge_inheritance = !ez_no_edge_inherit;
-            dopts.base.enable_dynamic_graph_set_cover = !ez_no_dyn_setcover;
-            dopts.base.enable_root_neg_cache = !ez_no_root_neg;
-            dopts.base.enable_length_pos_keying = !ez_no_2d_key;
-            dopts.base.enable_hub_tier_index = !ez_no_hub_tiers;
-            dopts.base.enable_boundary_check = !ez_no_boundary_check;
-            dopts.base.blacklist_path = ez_blacklist;
-            dopts.base.output_format = ez_mmseqs_fmt ? yclust::OutputFormat::MmseqsRepMember
-                                                     : yclust::OutputFormat::YClustMemberRep;
+            dopts.base.show_progress = popts.show_progress && grid.rank() == 0;
+            dopts.sharded_engine = ez_mpi_sharded_engine;
             dopts.mpi_group_size = ez_mpi_group_size;
             dopts.mega_basin_threshold = ez_mpi_mega_basin;
             dopts.round_sync_lsh = ez_mpi_round_sync;
-            dopts.keep_descriptions = ez_keep_desc;
+            // As with SeqProvider, preserve stored descriptions when opening an AAStore.
+            dopts.keep_descriptions = ez_keep_desc ||
+                (fs::is_directory(ez_in) && !fs::exists(fs::path(ez_in) / "manifest.txt"));
             dopts.sharded_output = ez_sharded_output;
             dopts.checkpoint_dir = ez_checkpoint_dir;
             dopts.resume = ez_resume;
@@ -514,7 +540,7 @@ int main(int argc, char* argv[]) {
             if (!ez_rep_fasta.empty()) {
                 stats.output_seconds += yclust::mpi::DistClusteringPipeline::write_rep_fasta(
                     grid, store, local_rep_of, ez_rep_fasta, ez_threads,
-                    ez_keep_desc, ez_sharded_output);
+                    dopts.keep_descriptions, ez_sharded_output);
             }
 
             const double wall_sec =
@@ -526,12 +552,14 @@ int main(int argc, char* argv[]) {
                           << "Total Clusters       : " << stats.total_clusters << " (singletons: "
                           << stats.singleton_clusters << ", max_size: " << stats.largest_cluster_size << ")\n"
                           << "SIMD Sketch Time     : " << std::fixed << std::setprecision(3) << stats.sketch_seconds << " s\n"
-                          << "LSH Superstep Time   : " << (stats.lsh_sort_scan_seconds + stats.edge_filter_seconds +
-                                                           stats.edge_align_seconds + stats.grouping_seconds)
+                          << (dopts.sharded_engine ? "LSH Superstep Time   : " : "LSH Grouping Time    : ")
+                          << (dopts.sharded_engine ? stats.lsh_sort_scan_seconds + stats.edge_filter_seconds +
+                              stats.edge_align_seconds + stats.grouping_seconds : stats.grouping_seconds)
                           << " s [Sort/Route=" << stats.lsh_sort_scan_seconds
                           << "s, Pull/Filter=" << stats.edge_filter_seconds
-                          << "s, BandedSW=" << stats.edge_align_seconds
-                          << "s, SV-UF=" << stats.grouping_seconds << "s]\n"
+                          << "s, BandedSW=" << stats.edge_align_seconds;
+                if (dopts.sharded_engine) std::cerr << "s, SV-UF=" << stats.grouping_seconds;
+                std::cerr << "s]\n"
                           << "Final Cluster Time   : " << stats.final_cluster_seconds
                           << " s [BasinGreedy=" << stats.intra_basin_greedy_seconds
                           << "s, BoundaryCheck=" << stats.boundary_check_seconds << "s]\n"
@@ -572,7 +600,7 @@ int main(int argc, char* argv[]) {
         }
 
         yclust::SeqProviderOptions sp_opts{};
-        sp_opts.memory_limit_bytes = static_cast<uint64_t>(std::max(0.0, ez_mem_gib) * 1024.0 * 1024.0 * 1024.0);
+        sp_opts.memory_limit_bytes = popts.memory_limit_bytes;
         sp_opts.io_threads = ez_threads;
         std::error_code ec_nm;
         const uint64_t nm_bytes = fs::exists(db_path / "names.bin", ec_nm)
@@ -582,38 +610,7 @@ int main(int argc, char* argv[]) {
 
         yclust::SeqProvider provider(db_path, sp_opts);
 
-        yclust::PipelineOptions popts{};
-        popts.similarity = ez_sim;
-        popts.coverage = ez_cov;
-        popts.cov_mode = mode;
-        popts.cluster_mode = cl_mode;
-        popts.min_seq_len = ez_min_len;
-        popts.kmer_weight_override = static_cast<uint8_t>(ez_kmer_weight);
-        popts.alphabet_override = static_cast<uint8_t>(ez_alphabet_size);
-        popts.max_rounds_override = ez_m_override;
-        popts.hashes_per_band_override = ez_r_override;
-        popts.radix_bits = ez_radix_bits;
-        popts.threads = ez_threads;
-        popts.memory_limit_bytes = sp_opts.memory_limit_bytes;
-        popts.enable_edge_validation = !ez_no_edge_val;
-        popts.enable_final_clustering = !ez_no_final;
-        popts.allow_micro_core_cascade = !ez_no_cascade;
-        popts.enable_rep_consolidation = ez_consolidate_reps;
-        popts.fast_mode = ez_fast;
-        popts.use_gpu = ez_use_gpu;
-        popts.show_progress = !ez_no_progress;
-        popts.force_64bit_ids = ez_force_64bit;
-        popts.stream_sketch_rows = ez_stream_sketch_rows;
-        popts.spill_dir = ez_tmp_dir.empty() ? db_path.parent_path().string() : ez_tmp_dir;
-        popts.enable_lsh_edge_inheritance = !ez_no_edge_inherit;
-        popts.enable_dynamic_graph_set_cover = !ez_no_dyn_setcover;
-        popts.enable_root_neg_cache = !ez_no_root_neg;
-        popts.enable_length_pos_keying = !ez_no_2d_key;
-        popts.enable_hub_tier_index = !ez_no_hub_tiers;
-        popts.enable_boundary_check = !ez_no_boundary_check;
-        popts.blacklist_path = ez_blacklist;
-        popts.output_format = ez_mmseqs_fmt ? yclust::OutputFormat::MmseqsRepMember
-                                            : yclust::OutputFormat::YClustMemberRep;
+        if (popts.spill_dir.empty()) popts.spill_dir = db_path.parent_path().string();
 
         yclust::DualWidthIdBuffer rep_of;
         auto stats = yclust::ClusteringPipeline::run_end_to_end(provider, popts, rep_of);

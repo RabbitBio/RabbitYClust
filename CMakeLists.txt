@@ -98,6 +98,7 @@ if(YCLUST_ENABLE_MPI)
         src/mpi/dist_store.cpp
         src/mpi/sharded_uf.cpp
         src/mpi/dist_pipeline.cpp
+        src/mpi/canonical_pipeline.cpp
     )
 endif()
 
@@ -213,5 +214,12 @@ if(YCLUST_BUILD_TESTS)
             NAME Stage4MpiDistributedPrimeRank3Test
             COMMAND ${MPIEXEC_EXECUTABLE} --oversubscribe --bind-to none -np 3 $<TARGET_FILE:test_mpi_distributed>
         )
+        find_package(Python3 COMPONENTS Interpreter QUIET)
+        if(Python3_Interpreter_FOUND)
+            add_test(NAME Stage4MpiOutputParity
+                COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mpi_parity.py
+                    --cpu $<TARGET_FILE:yclust> --mpi $<TARGET_FILE:yclust>
+                    --mpirun ${MPIEXEC_EXECUTABLE} "--mpirun-args=--oversubscribe --bind-to none")
+        endif()
     endif()
 endif()
