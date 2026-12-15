@@ -96,6 +96,7 @@ if(YCLUST_ENABLE_MPI)
     list(APPEND YCLUST_CORE_SOURCES
         src/mpi/mpi_grid.cpp
         src/mpi/dist_store.cpp
+        src/mpi/sequence_cache.cpp
         src/mpi/sharded_uf.cpp
         src/mpi/dist_pipeline.cpp
         src/mpi/canonical_pipeline.cpp
@@ -232,6 +233,10 @@ if(YCLUST_BUILD_TESTS)
         if(Python3_Interpreter_FOUND)
             add_test(NAME Stage4MpiOutputParity
                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mpi_parity.py
+                    --cpu $<TARGET_FILE:yclust> --mpi $<TARGET_FILE:yclust>
+                    --mpirun ${MPIEXEC_EXECUTABLE} "--mpirun-args=--oversubscribe --bind-to none")
+            add_test(NAME Stage4MpiSequenceCache
+                COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mpi_cache.py
                     --cpu $<TARGET_FILE:yclust> --mpi $<TARGET_FILE:yclust>
                     --mpirun ${MPIEXEC_EXECUTABLE} "--mpirun-args=--oversubscribe --bind-to none")
         endif()

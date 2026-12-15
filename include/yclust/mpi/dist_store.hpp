@@ -22,6 +22,7 @@ struct DistIngestOptions {
     bool keep_descriptions = false;
     bool load_names = true;
     bool verbose = true;
+    bool publish_shm = true;
 };
 
 struct DistStoreStats {
@@ -41,6 +42,14 @@ struct DistStoreStats {
 // 4. Sharded `.dist_aastore` hierarchical container build & reload (<= 256 files/subdir, MDS-safe at 20,000 nodes).
 class DistSeqStore {
 public:
+    // On-disk ordinal intervals, independent of the current MPI rank layout.
+    struct DiskShard {
+        std::filesystem::path path;
+        uint64_t begin, end, packed_bytes, overflow_count;
+    };
+
+    const std::vector<DiskShard>& disk_shards() const noexcept { return disk_shards_; }
+
     struct ShmOverflowEntry {
         uint64_t local_id;
         uint32_t full_len;
@@ -155,7 +164,8 @@ public:
                                    const SimilarityProfile& prof,
                                    const std::vector<uint64_t>* active_local_ids = nullptr) const;
 
-    // Ensure local sequence names (and optional descriptions) are loaded for output writing.
+    // For a .dist_aastore all ranks participate, even those with no records,
+    // so a failed deferred read is reported before the output collectives.
     void ensure_local_headers_loaded(size_t threads, bool need_descriptions);
 
     std::string_view local_name(uint64_t local_id) const noexcept {
@@ -200,14 +210,14 @@ private:
                                   const DistIngestOptions& opts);
     void ingest_from_fasta_parallel(const MpiGrid& grid,
                                     const std::filesystem::path& fasta_path,
+                                    uint64_t file_size,
                                     const DistIngestOptions& opts);
     void ingest_from_gzip_fasta(const MpiGrid& grid,
                                 const std::filesystem::path& gz_path,
                                 const DistIngestOptions& opts);
 
     void write_shard_binary(const std::filesystem::path& shard_file, bool write_descriptions) const;
-    void read_shard_binary(const std::filesystem::path& shard_file, bool read_headers);
-    void read_shard_headers_only(const std::filesystem::path& shard_file, bool need_descriptions);
+    void read_disk_headers(bool need_descriptions);
     void load_headers_from_fasta_slice(size_t threads, bool need_descriptions);
 
     void bind_local_vector_views() noexcept;
@@ -243,10 +253,12 @@ private:
     std::filesystem::path backing_aastore_path_;
     uint64_t backing_slice_begin_ = 0;
     uint64_t backing_slice_end_ = 0;
-    std::filesystem::path backing_shard_file_;
-    std::filesystem::path backing_dist_dir_;
-    uint64_t backing_dist_g0_ = 0;
-    uint64_t backing_dist_g1_ = 0;
+    struct DiskText {
+        uint64_t names, name_bytes, descriptions, description_bytes;
+    };
+    std::vector<DiskShard> disk_shards_;
+    std::vector<DiskText> disk_text_;
+    MPI_Comm disk_comm_ = MPI_COMM_NULL;  // Borrowed from the grid for deferred reads.
     std::filesystem::path backing_fasta_path_;
     uint64_t backing_fasta_byte_begin_ = 0;
     uint64_t backing_fasta_byte_end_ = 0;

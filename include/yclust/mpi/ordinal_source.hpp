@@ -3,11 +3,14 @@
 #ifdef YCLUST_HAS_MPI
 
 #include "yclust/mpi/dist_store.hpp"
+#include "yclust/mpi/sequence_cache.hpp"
 #include "yclust/store/seq_provider.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -28,6 +31,7 @@ class OrdinalSource final : public SequenceSource {
     std::vector<uint8_t> missing_;
     std::vector<Replica> replicas_;  // Only populated on rank 0.
     mutable std::vector<PulledPackedSeqBatch> batches_;
+    std::unique_ptr<SequenceCache> cache_;
 
     // Send missing shards directly to rank 0. An owner only needs a bounded
     // length buffer. Its packed records already form one contiguous byte range.
@@ -100,23 +104,63 @@ class OrdinalSource final : public SequenceSource {
     }
 
 public:
-    OrdinalSource(const MpiGrid& grid, const DistSeqStore& store)
+    OrdinalSource(const MpiGrid& grid, const DistSeqStore& store, uint64_t budget, bool verbose)
         : grid_(grid), store_(store), offsets_(store.shard_offsets()) {
         if (!needs_pull()) return;
+        const uint64_t local_bytes = store.local_packed_bytes();
+        std::vector<uint64_t> packed(grid.size());
+        MPI_Allgather(&local_bytes, 1, MPI_UINT64_T, packed.data(), 1, MPI_UINT64_T, grid.comm());
+        uint64_t records = 0, bytes = 0;
         missing_.resize(grid.size());
         for (int r = 0; r < grid.size(); ++r) {
             if (offsets_[r] == offsets_[r + 1]) continue;
             const uint8_t* ptr;
             uint32_t len;
-            size_t bytes;
-            missing_[r] = !store_.try_local_or_shm_packed_slice(make_global_id(r, 0), len, ptr, bytes);
+            size_t size;
+            missing_[r] = !store_.try_local_or_shm_packed_slice(make_global_id(r, 0), len, ptr, size);
+            if (missing_[r]) {
+                records += offsets_[r + 1] - offsets_[r];
+                bytes += packed[r];
+                if (!grid.rank()) bytes += 24;  // Final offset and replica padding
+            }
         }
+        // Rank 0 keeps a length and offset per record. A worker can retain
+        // all missing records in a single basin pass, including their GIDs.
+        bytes += records * 12;
+        if (grid.rank()) bytes += records * 8 + ((records + 65535) / 65536) * 8;
+        const uint64_t worst = grid.allreduce_max_u64(bytes);
+        // All ranks must agree on whether the pull collectives are active.
+        if (grid.allreduce_max_u64(worst > budget)) {
+            if (store.disk_shards().empty())
+                throw CollectiveValidationError(
+                    "Remote sequence data and index require up to " + std::to_string(worst) +
+                    " bytes per rank, above --mpi-cache-mib. Build a shared .dist_aastore "
+                    "with MPI makedb --sharded-db and use that directory as input.");
+            cache_ = std::make_unique<SequenceCache>(store.disk_shards(), budget);
+            if (grid.rank() == 0 && verbose)
+                std::cerr << "[MPI] Sequence cache: file, capacity=" << cache_->capacity_bytes()
+                          << " bytes/rank, rank 0 replica avoided=" << bytes
+                          << " bytes, largest remote set=" << worst << " bytes\n";
+            return;
+        }
+        if (grid.rank() == 0 && verbose)
+            std::cerr << "[MPI] Sequence cache: resident, rank 0 replica=" << bytes
+                      << " bytes, largest remote set=" << worst << " bytes\n";
         supply_coordinator();
     }
 
-    // DistSeqStore publishes this flag collectively, including the case where
-    // the node's shared memory budget was insufficient.
-    bool needs_pull() const noexcept { return !store_.all_shards_local_or_shm(); }
+    bool needs_pull() const noexcept { return !cache_ && !store_.all_shards_local_or_shm(); }
+
+    void report_cache(bool verbose) const {
+        if (!cache_) return;
+        const auto stats = cache_->stats();
+        const auto peak = grid_.allreduce_max_u64(stats.resident_pages);
+        const auto reads = grid_.allreduce_sum_u64(stats.reads);
+        const auto bytes = grid_.allreduce_sum_u64(stats.bytes_read);
+        if (grid_.rank() == 0 && verbose)
+            std::cerr << "[MPI] Sequence cache: max pages/rank=" << peak
+                      << ", total fills=" << reads << ", total bytes read=" << bytes << '\n';
+    }
 
     // Collective, including ranks with no work. Call only after all readers of
     // the previous batch have joined. Worker SeqProviders must use lazy lengths.
@@ -165,10 +209,12 @@ public:
     }
     uint64_t size() const noexcept override { return store_.global_num_sequences(); }
     uint32_t length(uint64_t id) const override {
+        if (cache_ && id < size() && missing_[shard_of(global_id(id))]) return cache_->length(id);
         const uint8_t* data;
         return lookup(id, data);
     }
     void decode(uint64_t id, char* dst) const override {
+        if (cache_ && id < size() && missing_[shard_of(global_id(id))]) return cache_->decode(id, dst);
         const uint8_t* data;
         const auto len = lookup(id, data);
         if (len) DistSeqStore::unpack_5bit_sequence(data, len, dst);

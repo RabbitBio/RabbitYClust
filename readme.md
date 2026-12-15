@@ -197,7 +197,34 @@ The union step takes up to 262,144 ordered edges at a time. It reads the ancesto
 
 For FinalCluster, each non-root member goes to its root's owner. Owners reconstruct the original offsets, including skipped singletons, so equal-size basins retain the same scheduling order. Rank 0 receives the descriptors and schedules whole basins. The owners send member lists to the assigned ranks. Later SetCover passes aggregate weights and length bounds by original root ID across ranks, then fetch only the metadata for the assigned members. Each worker returns assignments in bounded batches for in-place updates to the cascade table.
 
-Rank 0 still needs the global assignment table, active IDs, scheduling descriptors, sketches and access to all packed input, including copies outside its shared memory group. Runs that skip FinalCluster still construct the connected-component member index on rank 0. A single large basin must fit on its owner. These constraints still limit multi-node scaling.
+Rank 0 still needs the global length and assignment tables, active IDs, scheduling descriptors, sketches and random access to the packed input. Runs that skip FinalCluster still construct the connected-component member index on rank 0. A single large basin must fit on its owner. These constraints still limit multi-node scaling.
+
+#### Reusing a large database across nodes
+
+Build the database once in a **new directory on storage readable by every rank**. Keep it unchanged through output. The V1 manifest is published after the shards close. The loader checks counts, sizes and sequence offsets. Changing the rank count reads only the intersecting ordinal ranges of each shard, including their deferred names. The archive stores the original input order. When reusing an older archive, verify its provenance and original sequence order separately.
+
+```bash
+# Example for an allocation with one rank per node. Set P and T to fit the allocation.
+mpirun -np "$P" ./build_mpi/yclust makedb --sharded-db \
+  -i /shared/input.fa -o /shared/input.dist_aastore -t "$T"
+
+# Run on the host that will serve as rank 0. Use the same scratch path as the job.
+python3 tools/mpi_cache_plan.py /shared/input.dist_aastore \
+  --ranks "$P" --mpi-cache-mib 4096 --tmp-dir /local/nvme
+
+mpirun -np "$P" ./build_mpi/yclust easy-cluster \
+  -i /shared/input.dist_aastore -o /shared/clusters.tsv \
+  --tmp-dir /local/nvme --mpi-cache-mib 4096 \
+  -s 0.90 --cov 0.80 --cov-mode 0 --cluster-mode 0 -t "$T"
+```
+
+Use `--keep-descriptions` at both build and clustering time if representative FASTA descriptions are needed. Each rank still loads its own compressed slice into RAM. Building the archive skips the extra shared-memory copy. For multiple ranks per node, allow for both heap and shared copies during clustering startup, or use `--mpi-shm-size 1` to disable sharing.
+
+`--mpi-cache-mib` sets the per-rank budget for remote sequence payloads and their indexes in canonical MPI (default 4096 MiB, minimum 1). Local and shared-memory records always take precedence. When the largest possible remote set fits, the coordinator receives its missing shards and workers pull records for each work unit. If any rank would exceed the budget, all ranks use the same read-only file backend. This removes the full replica on rank 0 and the retained worker batches. Convert FASTA, gzip and single-node AAStore inputs to a shared `.dist_aastore` first for this case. Without that backing store a job over budget stops before transferring the replica.
+
+The log identifies the path, the capacity including page metadata, and the total bytes returned by cache reads. Repeated reads can hit the kernel page cache. A small budget can increase random reads substantially on a shared filesystem. Verify bandwidth and output parity on a pilot run before scaling up. `--memory-limit` separately governs the CPU pipeline's logical preload mode and sketch spilling. Neither setting caps process RSS. Local shards, the shard directory, file handles, thread buffers, collective workspaces, graph state, output headers and the kernel page cache have separate costs.
+
+Before a database is available, `python3 tools/mpi_cache_plan.py --sequences 19B --mean-length 300 --ranks 32` gives an illustrative estimate assuming one rank per node. Replace the example mean and rank count. Check rank 0 memory and temporary disk independently. The planner models 64-bit IDs and a full eight-lane spill block. It cannot predict the graph, allocator or filesystem peak.
 
 Use `--mpi-coordinator` as a control to distribute only LSH alignments. The original `--mpi-sharded-engine` is a separate distributed heuristic with its own candidate selection, refinement and checkpoint support. It may produce different clusters. The two switches are mutually exclusive. The independent `--sharded-output` option controls file organization.
 
@@ -218,7 +245,7 @@ The larger jobs below opt into the original sharded algorithm. Compare their qua
   1. **Uncompressed FASTA** (`.fa` / `.fasta` / `.faa`): Rank-0 `stat` broadcast + direct byte-range record-aligned parallel `pread` & 5-bit packing (0 temporary files on shared FS).
   2. **Gzip FASTA** (`.fa.gz` / `.fasta.gz`): Streaming decompression and multi-rank wave distribution.
   3. **Single-Node `.aastore` Directory**: Parallel contiguous `[r*N/P, (r+1)*N/P)` sequential slice loading with lazy header reload.
-  4. **MPI Sharded `.dist_aastore` Directory**: Fastest reload for multi-threshold runs (`1:1` direct binary shard load when `P` matches, or automatic cross-shard re-sharding for arbitrary `P' != P`, skipping headers via `fseeko` until output).
+  4. **MPI Sharded `.dist_aastore` Directory**: Reusable binary shards with range reads for arbitrary rank counts and deferred headers.
 - **Recommended Topology**: Spawn **1 MPI rank per physical NUMA socket** and set `-t` to the physical core count of that NUMA socket (note: `-t` defaults to `1` when omitted to prevent silent thread oversubscription). Pass `--sharded-output` on multi-node clusters so each physical compute node (for `P <= 512`) or 2D grid group (`P > 512`) writes one clean sequential POSIX shard file with `0` cross-node output traffic:
 
 ```bash

@@ -373,8 +373,8 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
     if (grid.rank() == 0 && opts.base.verbose)
         std::cerr << "[MPI] CPU decision order, "
                   << (opts.coordinator || grid.size() == 1 ? "coordinator graph" : "sharded parents, edges and whole basins")
-                  << (store.all_shards_local_or_shm() ? " (shared input)" : " (on-demand worker input)") << '\n';
-    const OrdinalSource source(grid, store);
+                  << (store.all_shards_local_or_shm() ? " (shared input)" : " (partitioned input)") << '\n';
+    const OrdinalSource source(grid, store, opts.sequence_cache_bytes, opts.base.verbose);
     const SeqProvider provider(source, opts.base.threads, grid.rank() != 0, opts.base.memory_limit_bytes);
     DistributedBatches batches(grid, provider, source, opts.base);
     DualWidthIdBuffer representatives;
@@ -402,6 +402,7 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
     static_assert(std::is_trivially_copyable_v<PipelineStats>);
     MPI_Bcast(&stats, sizeof(stats), MPI_BYTE, 0, grid.comm());
     if (grid.size() > 1) batches.report();
+    source.report_cache(opts.base.verbose);
 
     // Convert ordinals only after clustering. Stream the assignment vector to
     // the owners so no other rank needs the full result or a second graph.

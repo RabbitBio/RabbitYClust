@@ -177,6 +177,7 @@ int main(int argc, char* argv[]) {
     bool ez_stream_sketch_rows = false;
     int ez_mpi_group_size = 0;
     int ez_mpi_shm_size = 0;
+    int ez_mpi_cache_mib = 4096;
     uint32_t ez_mpi_mega_basin = 32768;
     bool ez_mpi_round_sync = false;
     bool ez_mpi_sharded_engine = false;
@@ -228,6 +229,9 @@ int main(int argc, char* argv[]) {
     sub_easy->add_flag("--stream-sketch-rows", ez_stream_sketch_rows, "Force 0 B/seq 8-lane radix-spill row-streaming sketch");
     sub_easy->add_option("--mpi-group-size", ez_mpi_group_size, "MPI 2D grid intra-group size hint (0 = auto)");
     sub_easy->add_option("--mpi-shm-size", ez_mpi_shm_size, "Max intra-node shared-memory group size (0 = auto hardware node)");
+    auto* cache_option = sub_easy->add_option("--mpi-cache-mib", ez_mpi_cache_mib,
+        "Remote sequence cache per canonical MPI rank in MiB (default 4096, minimum 1). "
+        "Use a shared .dist_aastore for larger inputs.")->check(CLI::PositiveNumber);
     sub_easy->add_option("--mpi-mega-basin", ez_mpi_mega_basin, "Basin size threshold for MPI Hub-Canopy stripping (default 32768)");
     sub_easy->add_flag("--mpi-round-sync", ez_mpi_round_sync, "Synchronize sharded LSH after each round (canonical mode already does this)");
     sub_easy->add_flag("--mpi-coordinator", ez_mpi_coordinator,
@@ -246,7 +250,7 @@ int main(int argc, char* argv[]) {
         const bool out_has_dist_ext =
             makedb_out.size() >= 13 &&
             makedb_out.compare(makedb_out.size() - 13, 13, ".dist_aastore") == 0;
-        if (makedb_sharded || out_has_dist_ext || mpi_session.world_size() > 1) {
+        if (makedb_sharded || out_has_dist_ext || mpi_session.world_size() > 1) try {
             yclust::mpi::MpiGrid grid(MPI_COMM_WORLD);
             yclust::mpi::DistIngestOptions dopts{};
             dopts.threads = makedb_threads;
@@ -263,6 +267,9 @@ int main(int argc, char* argv[]) {
                           << st.ingest_seconds << " s\n";
             }
             return 0;
+        } catch (const yclust::mpi::CollectiveValidationError& e) {
+            if (mpi_session.world_rank() == 0) std::cerr << "[MPI makedb] " << e.what() << '\n';
+            return 1;
         }
 #endif
         const auto t0 = std::chrono::steady_clock::now();
@@ -480,6 +487,10 @@ int main(int argc, char* argv[]) {
         popts.blacklist_path = ez_blacklist;
         popts.output_format = ez_mmseqs_fmt ? yclust::OutputFormat::MmseqsRepMember
                                             : yclust::OutputFormat::YClustMemberRep;
+        if (cache_option->count() && ez_mpi_sharded_engine) {
+            std::cerr << "--mpi-cache-mib applies only to canonical MPI clustering.\n";
+            return 1;
+        }
         if (ez_mpi_coordinator && ez_mpi_sharded_engine) {
             std::cerr << "--mpi-coordinator and --mpi-sharded-engine select different algorithms.\n";
             return 1;
@@ -489,7 +500,7 @@ int main(int argc, char* argv[]) {
             return 1;
         }
 #ifndef YCLUST_HAS_MPI
-        if (ez_mpi_coordinator || ez_mpi_sharded_engine || ez_force_mpi || ez_sharded_output) {
+        if (ez_mpi_coordinator || ez_mpi_sharded_engine || ez_force_mpi || ez_sharded_output || cache_option->count()) {
             std::cerr << "This command requires a build with MPI enabled.\n";
             return 1;
         }
@@ -498,9 +509,9 @@ int main(int argc, char* argv[]) {
 
 #ifdef YCLUST_HAS_MPI
         const bool run_mpi_easy =
-            mpi_session.world_size() > 1 || ez_mpi_coordinator || ez_force_mpi || ez_sharded_output || ez_mpi_sharded_engine ||
+            mpi_session.world_size() > 1 || ez_mpi_coordinator || ez_force_mpi || ez_sharded_output || ez_mpi_sharded_engine || cache_option->count() ||
             (fs::is_directory(ez_in) && fs::exists(fs::path(ez_in) / "manifest.txt"));
-        if (run_mpi_easy) {
+        if (run_mpi_easy) try {
             yclust::mpi::MpiGrid grid(MPI_COMM_WORLD, ez_mpi_group_size, ez_mpi_shm_size);
             yclust::mpi::DistIngestOptions ing_opts{};
             ing_opts.threads = ez_threads;
@@ -527,6 +538,7 @@ int main(int argc, char* argv[]) {
             dopts.base.show_progress = popts.show_progress && grid.rank() == 0;
             dopts.sharded_engine = ez_mpi_sharded_engine;
             dopts.coordinator = ez_mpi_coordinator;
+            dopts.sequence_cache_bytes = static_cast<uint64_t>(ez_mpi_cache_mib) << 20;
             dopts.mpi_group_size = ez_mpi_group_size;
             dopts.mega_basin_threshold = ez_mpi_mega_basin;
             dopts.round_sync_lsh = ez_mpi_round_sync;
@@ -583,6 +595,9 @@ int main(int argc, char* argv[]) {
                           << "======================================================================\n";
             }
             return 0;
+        } catch (const yclust::mpi::CollectiveValidationError& e) {
+            if (mpi_session.world_rank() == 0) std::cerr << "[MPI easy-cluster] " << e.what() << '\n';
+            return 1;
         }
 #endif
         const bool input_is_db = fs::is_directory(ez_in);

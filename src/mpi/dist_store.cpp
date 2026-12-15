@@ -20,8 +20,13 @@
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <limits>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
+#include <type_traits>
+#include <unordered_set>
+#include <utility>
 
 namespace yclust::mpi {
 
@@ -100,7 +105,7 @@ void pread_exact(int fd, void* dst, size_t len, uint64_t off) {
             if (errno == EINTR) continue;
             throw std::runtime_error(std::string("pread failed: ") + std::strerror(errno));
         }
-        if (r == 0) break;
+        if (r == 0) throw std::runtime_error("Unexpected EOF during pread");
         p += r;
         rem -= static_cast<size_t>(r);
         cur += static_cast<uint64_t>(r);
@@ -109,15 +114,100 @@ void pread_exact(int fd, void* dst, size_t len, uint64_t off) {
 
 void write_exact_fp(FILE* fp, const void* src, size_t bytes, const std::string& path_str) {
     if (bytes == 0) return;
-    if (std::fwrite(src, 1, bytes, fp) != bytes) {
+    if (std::fwrite(src, 1, bytes, fp) != bytes || std::ferror(fp)) {
         throw std::runtime_error("Failed writing shard file: " + path_str);
     }
 }
 
-void read_exact_fp(FILE* fp, void* dst, size_t bytes, const std::string& path_str) {
-    if (bytes == 0) return;
-    if (std::fread(dst, 1, bytes, fp) != bytes) {
-        throw std::runtime_error("Unexpected EOF reading shard file: " + path_str);
+// Run local I/O only. No collective may be called inside work: a peer that
+// failed must meet the others at the error reduction, before their next MPI call.
+template<class Fn>
+void checked_io(MPI_Comm comm, Fn work) {
+    int failed = std::numeric_limits<int>::max();
+    char message[1024]{};
+    try {
+        work();
+    } catch (const std::exception& e) {
+        MPI_Comm_rank(comm, &failed);
+        std::snprintf(message, sizeof(message), "%s", e.what());
+    }
+    int first;
+    MPI_Allreduce(&failed, &first, 1, MPI_INT, MPI_MIN, comm);
+    if (first == std::numeric_limits<int>::max()) return;
+    MPI_Bcast(message, sizeof(message), MPI_CHAR, first, comm);
+    throw CollectiveValidationError(message);
+}
+
+using File = std::unique_ptr<FILE, decltype(&std::fclose)>;
+using DiskShard = DistSeqStore::DiskShard;
+
+File open_shard(const DiskShard& shard) {
+    File file(std::fopen(shard.path.c_str(), "rb"), std::fclose);
+    if (!file) throw std::runtime_error("Cannot open .dist_aastore shard " + shard.path.string());
+    return file;
+}
+
+constexpr uint64_t kHeaderBytes = 9 * sizeof(uint64_t);
+constexpr uint64_t kOverflowBytes = sizeof(uint64_t) + sizeof(uint32_t);
+
+uint64_t overflow_start(const DiskShard& shard) {
+    const uint64_t n = shard.end - shard.begin;
+    return kHeaderBytes + (n + 1) * sizeof(uint64_t) + n * sizeof(uint16_t);
+}
+
+uint64_t packed_start(const DiskShard& shard) {
+    return overflow_start(shard) + shard.overflow_count * kOverflowBytes;
+}
+
+// Each V1 column starts with N+1 offsets. Read only the intersecting offsets
+// into their final slots. Plan the byte ranges before allocating the payload
+// so crossing a shard boundary never reallocates a multi-GiB buffer.
+template<class Byte, class Describe>
+void read_column(const std::vector<DiskShard>& shards, uint64_t first, uint64_t n,
+                 std::vector<uint64_t>& offsets, std::vector<Byte>& payload,
+                 Describe describe, std::vector<uint16_t>* lengths = nullptr) {
+    static_assert(sizeof(Byte) == 1);
+    struct Range { size_t shard; uint64_t file_offset, dest, bytes; };
+    std::vector<Range> ranges;
+    offsets.assign(n + 1, 0);
+    if (lengths) lengths->resize(n);
+    for (size_t i = 0; i < shards.size(); ++i) {
+        const auto& shard = shards[i];
+        const uint64_t lo = std::max(first, shard.begin);
+        const uint64_t hi = std::min(first + n, shard.end);
+        if (lo >= hi) continue;
+        const uint64_t src = lo - shard.begin, count = hi - lo;
+        const uint64_t dst = lo - first, base = offsets[dst];
+        const auto [table, bytes] = describe(i);
+        auto* out = offsets.data() + dst;
+        if (!table) {
+            // Missing optional text column in this shard.
+            std::fill_n(out + 1, count, base);
+            continue;
+        }
+        const auto file = open_shard(shard);
+        const auto index_bytes = (shard.end - shard.begin + 1) * sizeof(uint64_t);
+        pread_exact(fileno(file.get()), out, (count + 1) * sizeof(uint64_t),
+                    table + src * sizeof(uint64_t));
+        if (lengths) {
+            pread_exact(fileno(file.get()), lengths->data() + dst, count * sizeof(uint16_t),
+                        table + index_bytes + src * sizeof(uint16_t));
+        }
+        const auto begin = out[0], end = out[count];
+        if ((!src && begin) || (hi == shard.end && end != bytes) ||
+            begin > end || end > bytes || end - begin > payload.max_size() - base ||
+            !std::is_sorted(out, out + count + 1))
+            throw std::runtime_error("Invalid .dist_aastore column offsets in " + shard.path.string());
+        const uint64_t data = lengths ? packed_start(shard) : table + index_bytes;
+        if (end > begin) ranges.push_back({i, data + begin, base, end - begin});
+        if (begin != base)
+            for (size_t j = 0; j <= count; ++j) out[j] = base + (out[j] - begin);
+    }
+    payload.resize(offsets.back() + (lengths ? 16 : 0));
+    if (lengths) std::fill_n(payload.data() + offsets.back(), 16, 0);
+    for (const auto& range : ranges) {
+        const auto file = open_shard(shards[range.shard]);
+        pread_exact(fileno(file.get()), payload.data() + range.dest, range.bytes, range.file_offset);
     }
 }
 
@@ -404,10 +494,9 @@ DistStoreStats DistSeqStore::open_or_ingest(const MpiGrid& grid,
     backing_aastore_path_.clear();
     backing_slice_begin_ = 0;
     backing_slice_end_ = 0;
-    backing_shard_file_.clear();
-    backing_dist_dir_.clear();
-    backing_dist_g0_ = 0;
-    backing_dist_g1_ = 0;
+    disk_shards_.clear();
+    disk_text_.clear();
+    disk_comm_ = MPI_COMM_NULL;
     backing_fasta_path_.clear();
     backing_fasta_byte_begin_ = 0;
     backing_fasta_byte_end_ = 0;
@@ -422,7 +511,9 @@ DistStoreStats DistSeqStore::open_or_ingest(const MpiGrid& grid,
 
     // Single Rank-0 metadata check + Bcast eliminates P-way concurrent `stat` storm on Lustre/GPFS!
     int input_kind = 0;  // 0=missing, 1=dist_aastore, 2=aastore, 3=gzip_fasta, 4=fasta
-    if (grid.rank() == 0) {
+    uint64_t file_size = 0;
+    checked_io(grid.comm(), [&] {
+        if (grid.rank() != 0) return;
         if (!std::filesystem::exists(input_path)) {
             input_kind = 0;
         } else if (std::filesystem::is_directory(input_path)) {
@@ -431,27 +522,29 @@ DistStoreStats DistSeqStore::open_or_ingest(const MpiGrid& grid,
             input_kind = 3;
         } else {
             input_kind = 4;
+            file_size = std::filesystem::file_size(input_path);
         }
-    }
+    });
     MPI_Bcast(&input_kind, 1, MPI_INT, 0, grid.comm());
     if (input_kind == 0) {
-        throw std::runtime_error("Input path does not exist: " + input_path.string());
+        throw CollectiveValidationError("Input path does not exist: " + input_path.string());
     }
 
     if (input_kind == 1) {
         ingest_from_dist_aastore(grid, input_path, opts);
     } else if (input_kind == 2) {
-        ingest_from_aastore_slice(grid, input_path, opts);
+        checked_io(grid.comm(), [&] { ingest_from_aastore_slice(grid, input_path, opts); });
     } else if (input_kind == 3) {
         // A compressed stream cannot be revisited by a rank-local header seek.
         auto stream_opts = opts;
         stream_opts.load_names = true;
         ingest_from_gzip_fasta(grid, input_path, stream_opts);
     } else {
-        ingest_from_fasta_parallel(grid, input_path, opts);
+        MPI_Bcast(&file_size, 1, MPI_UINT64_T, 0, grid.comm());
+        checked_io(grid.comm(), [&] { ingest_from_fasta_parallel(grid, input_path, file_size, opts); });
     }
     bind_local_vector_views();
-    publish_shm_window(grid, opts.threads);
+    if (opts.publish_shm) publish_shm_window(grid, opts.threads);
 
     global_n_ = grid.allreduce_sum_u64(local_n_);
     global_id_offset_ = grid.exscan_sum_u64(local_n_);
@@ -534,22 +627,13 @@ void DistSeqStore::ingest_from_aastore_slice(const MpiGrid& grid,
 
 void DistSeqStore::ingest_from_fasta_parallel(const MpiGrid& grid,
                                               const std::filesystem::path& fasta_path,
+                                              uint64_t file_size,
                                               const DistIngestOptions& opts) {
-    uint64_t file_size = UINT64_MAX;
-    if (grid.rank() == 0) {
-        struct stat st{};
-        if (::stat(fasta_path.c_str(), &st) == 0) {
-            file_size = static_cast<uint64_t>(st.st_size);
-        }
-    }
-    MPI_Bcast(&file_size, 1, MPI_UINT64_T, 0, grid.comm());
-    if (file_size == UINT64_MAX) {
-        throw std::runtime_error("stat failed on FASTA file: " + fasta_path.string());
-    }
-    const int fd = ::open(fasta_path.c_str(), O_RDONLY);
-    if (fd < 0) {
+    const File file(std::fopen(fasta_path.c_str(), "rb"), std::fclose);
+    if (!file) {
         throw std::runtime_error("open failed on FASTA file: " + fasta_path.string());
     }
+    const int fd = fileno(file.get());
 
     const uint64_t r = static_cast<uint64_t>(grid.rank());
     const uint64_t p = static_cast<uint64_t>(grid.size());
@@ -628,7 +712,6 @@ void DistSeqStore::ingest_from_fasta_parallel(const MpiGrid& grid,
     local_residues_ = 0;
 
     if (rec_begin >= rec_end || rec_begin >= file_size) {
-        ::close(fd);
         packed_data_.resize(16u, 0u);
         return;
     }
@@ -826,13 +909,14 @@ void DistSeqStore::ingest_from_fasta_parallel(const MpiGrid& grid,
         carry.erase(0, valid_end);
     }
 
-    ::close(fd);
     packed_data_.resize(packed_data_.size() + 16u, 0u);
-    packed_data_.shrink_to_fit();
-    seq_byte_offsets_.shrink_to_fit();
-    compact_lengths_.shrink_to_fit();
-    name_offsets_.shrink_to_fit();
-    name_chars_.shrink_to_fit();
+    if (opts.publish_shm) {
+        packed_data_.shrink_to_fit();
+        seq_byte_offsets_.shrink_to_fit();
+        compact_lengths_.shrink_to_fit();
+        name_offsets_.shrink_to_fit();
+        name_chars_.shrink_to_fit();
+    }
 }
 
 void DistSeqStore::ingest_from_gzip_fasta(const MpiGrid& grid,
@@ -853,26 +937,26 @@ void DistSeqStore::ingest_from_gzip_fasta(const MpiGrid& grid,
     local_n_ = 0;
     local_residues_ = 0;
 
-    gzFile gz = nullptr;
-    if (grid.rank() == 0) {
-        gz = gzopen(gz_path.c_str(), "rb");
+    std::unique_ptr<std::remove_pointer_t<gzFile>, decltype(&gzclose)> gz(nullptr, gzclose);
+    uint64_t bytes_per_rank = 1;
+    checked_io(grid.comm(), [&] {
+        if (grid.rank() != 0) return;
+        bytes_per_rank += std::filesystem::file_size(gz_path) / grid.size();
+        gz.reset(gzopen(gz_path.c_str(), "rb"));
         if (!gz) {
             throw std::runtime_error("Failed to open gzip FASTA: " + gz_path.string());
         }
-        if (gzdirect(gz) != 0) {
-            gzclose(gz);
+        if (gzdirect(gz.get()) != 0) {
             throw std::runtime_error("Invalid or uncompressed .gz stream: " + gz_path.string());
         }
-        gzbuffer(gz, 1u << 20);
-    }
+        gzbuffer(gz.get(), 1u << 20);
+    });
 
     std::string carry;
     std::vector<char> rbuf(4ULL << 20);
     std::string seq_clean;
     // Route consecutive chunks to monotonically increasing owners. The
     // compressed offset is used only for balancing, never for record IDs.
-    const uint64_t bytes_per_rank = grid.rank() == 0
-        ? 1 + std::filesystem::file_size(gz_path) / grid.size() : 1;
     int owner = 0;
 
     auto append_raw_records = [&](std::string_view text) {
@@ -940,14 +1024,14 @@ void DistSeqStore::ingest_from_gzip_fasta(const MpiGrid& grid,
         std::string payload;
         uint64_t eof_flag = 0;
 
-        if (grid.rank() == 0) {
+        checked_io(grid.comm(), [&] {
+            if (grid.rank() != 0) return;
             // Always advance, including when one record exceeds the wave size.
             do {
-                const int nread = gzread(gz, rbuf.data(), static_cast<unsigned int>(rbuf.size()));
+                const int nread = gzread(gz.get(), rbuf.data(), static_cast<unsigned int>(rbuf.size()));
                 if (nread < 0) {
                     int gz_err = Z_OK;
-                    const std::string msg = gzerror(gz, &gz_err);
-                    gzclose(gz);
+                    const std::string msg = gzerror(gz.get(), &gz_err);
                     throw std::runtime_error("Corrupt gzip stream: " + msg);
                 }
                 if (nread == 0) {
@@ -972,30 +1056,31 @@ void DistSeqStore::ingest_from_gzip_fasta(const MpiGrid& grid,
                 payload.assign(carry.data(), cut);
                 send_counts[owner] = payload.size();
                 carry.erase(0, cut);
-                const auto next = gzoffset(gz);
+                const auto next = gzoffset(gz.get());
                 if (next >= 0)
                     owner = std::max(owner, static_cast<int>(std::min<uint64_t>(
                         grid.size() - 1, static_cast<uint64_t>(next) / bytes_per_rank)));
             }
-        }
+        });
 
         std::vector<uint8_t> recv_bytes;
         grid.route_2d_variable_bytes(
             send_counts, reinterpret_cast<const uint8_t*>(payload.data()), recv_bytes);
-        if (!recv_bytes.empty()) {
-            append_raw_records(std::string_view(reinterpret_cast<const char*>(recv_bytes.data()), recv_bytes.size()));
-        }
+        checked_io(grid.comm(), [&] {
+            if (!recv_bytes.empty())
+                append_raw_records(std::string_view(reinterpret_cast<const char*>(recv_bytes.data()), recv_bytes.size()));
+        });
 
         const uint64_t done = grid.allreduce_max_u64((grid.rank() == 0 && eof_flag && carry.empty()) ? 1ULL : 0ULL);
         if (done != 0ULL) break;
     }
 
-    if (grid.rank() == 0 && gz != nullptr) {
-        if (gzclose(gz) != Z_OK) {
+    checked_io(grid.comm(), [&] {
+        if (gz && gzclose(gz.release()) != Z_OK) {
             throw std::runtime_error("Corrupt or truncated gzip trailer in: " + gz_path.string());
         }
-    }
-    packed_data_.resize(packed_data_.size() + 16u, 0u);
+        packed_data_.resize(packed_data_.size() + 16u, 0u);
+    });
 }
 
 void DistSeqStore::write_shard_binary(const std::filesystem::path& shard_file, bool write_descriptions) const {
@@ -1003,11 +1088,12 @@ void DistSeqStore::write_shard_binary(const std::filesystem::path& shard_file, b
         std::filesystem::create_directories(shard_file.parent_path());
     }
     const std::string pstr = shard_file.string();
-    FILE* fp = std::fopen(pstr.c_str(), "wb");
+    std::vector<char> iobuf(8ULL << 20);
+    File file(std::fopen(pstr.c_str(), "wb"), std::fclose);
+    FILE* fp = file.get();
     if (!fp) {
         throw std::runtime_error("Failed to create shard file: " + pstr);
     }
-    std::vector<char> iobuf(8ULL << 20);
     std::setvbuf(fp, iobuf.data(), _IOFBF, iobuf.size());
 
     const uint64_t magic = kShardBinaryMagic;
@@ -1044,172 +1130,239 @@ void DistSeqStore::write_shard_binary(const std::filesystem::path& shard_file, b
         write_exact_fp(fp, desc_offsets_.data(), (static_cast<size_t>(local_n_) + 1u) * sizeof(uint64_t), pstr);
         write_exact_fp(fp, desc_chars_.data(), static_cast<size_t>(desc_chars_sz), pstr);
     }
-    std::fclose(fp);
-}
-
-void DistSeqStore::read_shard_binary(const std::filesystem::path& shard_file, bool read_headers) {
-    const std::string pstr = shard_file.string();
-    FILE* fp = std::fopen(pstr.c_str(), "rb");
-    if (!fp) {
-        throw std::runtime_error("Failed to open shard file: " + pstr);
-    }
-    uint64_t magic = 0, packed_sz = 0, ov_cnt = 0;
-    uint64_t has_names_flag = 0, name_chars_sz = 0, has_descs_flag = 0, desc_chars_sz = 0;
-    read_exact_fp(fp, &magic, sizeof(magic), pstr);
-    if (magic != kShardBinaryMagic) {
-        std::fclose(fp);
-        throw std::runtime_error("Invalid .dist_aastore shard magic in: " + pstr);
-    }
-    read_exact_fp(fp, &local_n_, sizeof(local_n_), pstr);
-    read_exact_fp(fp, &local_residues_, sizeof(local_residues_), pstr);
-    read_exact_fp(fp, &packed_sz, sizeof(packed_sz), pstr);
-    read_exact_fp(fp, &ov_cnt, sizeof(ov_cnt), pstr);
-    read_exact_fp(fp, &has_names_flag, sizeof(has_names_flag), pstr);
-    read_exact_fp(fp, &name_chars_sz, sizeof(name_chars_sz), pstr);
-    read_exact_fp(fp, &has_descs_flag, sizeof(has_descs_flag), pstr);
-    read_exact_fp(fp, &desc_chars_sz, sizeof(desc_chars_sz), pstr);
-
-    seq_byte_offsets_.resize(static_cast<size_t>(local_n_) + 1u);
-    compact_lengths_.resize(static_cast<size_t>(local_n_));
-    overflow_lengths_.clear();
-    read_exact_fp(fp, seq_byte_offsets_.data(), seq_byte_offsets_.size() * sizeof(uint64_t), pstr);
-    read_exact_fp(fp, compact_lengths_.data(), compact_lengths_.size() * sizeof(uint16_t), pstr);
-    for (uint64_t k = 0; k < ov_cnt; ++k) {
-        uint64_t lid = 0;
-        uint32_t fl = 0;
-        read_exact_fp(fp, &lid, sizeof(uint64_t), pstr);
-        read_exact_fp(fp, &fl, sizeof(uint32_t), pstr);
-        overflow_lengths_[lid] = fl;
-    }
-
-    packed_data_.assign(static_cast<size_t>(packed_sz) + 16u, 0u);
-    read_exact_fp(fp, packed_data_.data(), static_cast<size_t>(packed_sz), pstr);
-
-    name_offsets_.clear();
-    name_chars_.clear();
-    desc_offsets_.clear();
-    desc_chars_.clear();
-    if (read_headers && has_names_flag) {
-        name_offsets_.resize(static_cast<size_t>(local_n_) + 1u);
-        name_chars_.resize(static_cast<size_t>(name_chars_sz));
-        read_exact_fp(fp, name_offsets_.data(), name_offsets_.size() * sizeof(uint64_t), pstr);
-        read_exact_fp(fp, name_chars_.data(), name_chars_.size(), pstr);
-        if (has_descs_flag) {
-            desc_offsets_.resize(static_cast<size_t>(local_n_) + 1u);
-            desc_chars_.resize(static_cast<size_t>(desc_chars_sz));
-            read_exact_fp(fp, desc_offsets_.data(), desc_offsets_.size() * sizeof(uint64_t), pstr);
-            read_exact_fp(fp, desc_chars_.data(), desc_chars_.size(), pstr);
-        }
-    }
-    std::fclose(fp);
-    backing_shard_file_ = shard_file;
-    bind_local_vector_views();
+    if (std::fclose(file.release()) != 0)
+        throw std::runtime_error("Failed closing shard file " + pstr + ": " + std::strerror(errno));
 }
 
 void DistSeqStore::ingest_from_dist_aastore(const MpiGrid& grid,
                                             const std::filesystem::path& dist_dir,
                                             const DistIngestOptions& opts) {
-    struct ShardMeta {
-        uint64_t count;
-        std::string rel_path;
-    };
-    std::vector<ShardMeta> metas;
-    {
-        std::ifstream ifs(dist_dir / "manifest.txt");
-        if (!ifs) {
-            throw std::runtime_error("Cannot open manifest.txt in: " + dist_dir.string());
+    const MPI_Comm comm = grid.comm();
+    const size_t rank = grid.rank(), ranks = grid.size();
+    // Everyone parses the same manifest. Only rank zero opens the file.
+    std::string manifest;
+    checked_io(comm, [&] {
+        if (rank) return;
+        const auto path = dist_dir / "manifest.txt";
+        const auto bytes = std::filesystem::file_size(path);
+        if (!bytes || bytes > std::numeric_limits<int>::max())
+            throw std::runtime_error("Invalid .dist_aastore manifest size in " + dist_dir.string());
+        manifest.resize(bytes);
+        std::ifstream in(path, std::ios::binary);
+        if (!in.read(manifest.data(), bytes))
+            throw std::runtime_error("Cannot read " + path.string());
+    });
+    int bytes = static_cast<int>(manifest.size());
+    MPI_Bcast(&bytes, 1, MPI_INT, 0, comm);
+    checked_io(comm, [&] { manifest.resize(bytes); });
+    MPI_Bcast(manifest.data(), bytes, MPI_CHAR, 0, comm);
+
+    using Header = std::array<uint64_t, 9>;
+    static_assert(sizeof(Header) == kHeaderBytes);
+    std::vector<Header> headers;
+    uint64_t total = 0, residues = 0;
+    checked_io(comm, [&] {
+        const auto dir = std::filesystem::absolute(dist_dir);
+        const auto invalid = [&] {
+            throw std::runtime_error("Invalid .dist_aastore manifest in " + dir.string());
+        };
+        std::istringstream in(manifest);
+        std::string tag, magic, rel;
+        uint64_t count = 0;
+        if (!(in >> tag >> magic) || tag != "magic" || magic != "YCLUST_DIST_AASTORE_V1" ||
+            !(in >> tag >> count) || tag != "num_shards" || !count || count > kMaxGlobalShards ||
+            !(in >> tag >> total) || tag != "total_sequences" ||
+            !(in >> tag >> residues) || tag != "total_residues") invalid();
+
+        std::unordered_set<std::string> paths;
+        uint64_t begin = 0;
+        for (size_t i = 0; i < count; ++i) {
+            uint64_t index, n;
+            if (!(in >> tag >> index >> n >> rel) || tag != "shard" || index != i ||
+                n > kGlobalLocalMask + 1 || n > total - begin || rel.find('\0') != std::string::npos)
+                invalid();
+            const std::filesystem::path path(rel);
+            if (path.is_absolute() || std::find(path.begin(), path.end(), "..") != path.end())
+                invalid();
+            const auto normalized = path.lexically_normal();
+            if (!normalized.has_filename() || normalized == "." ||
+                !paths.insert(normalized.string()).second) invalid();
+            disk_shards_.push_back({dir / normalized, begin, begin + n, 0, 0});
+            begin += n;
         }
-        std::string tag;
-        while (ifs >> tag) {
-            if (tag == "shard") {
-                int idx = 0;
-                uint64_t cnt = 0;
-                std::string rel;
-                ifs >> idx >> cnt >> rel;
-                (void)idx;
-                metas.push_back(ShardMeta{cnt, rel});
-            } else {
-                std::string rest;
-                std::getline(ifs, rest);
-            }
+        if (begin != total || (in >> tag)) invalid();
+
+        // Exactly one validator per original shard, also for zero-length shards.
+        headers.assign(count, Header{});
+        for (size_t i = rank; i < count; i += ranks) {
+            auto& s = disk_shards_[i];
+            auto& h = headers[i];
+            const auto file = open_shard(s);
+            const int fd = fileno(file.get());
+            pread_exact(fd, h.data(), sizeof(h), 0);
+            const auto bad = [&] {
+                throw std::runtime_error("Invalid .dist_aastore shard header or size in " + s.path.string());
+            };
+            struct stat st{};
+            if (::fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+                h[0] != kShardBinaryMagic || h[1] != s.end - s.begin || h[4] > h[1] ||
+                h[5] > 1 || h[7] > 1 || (!h[5] && h[6]) || (!h[7] && h[8]) ||
+                (!h[1] && (h[2] || h[3] || h[6] || h[8]))) bad();
+            // Check by subtraction so even a corrupted byte count cannot wrap.
+            uint64_t remaining = static_cast<uint64_t>(st.st_size);
+            const auto take = [&](uint64_t size) {
+                if (size > remaining) bad();
+                remaining -= size;
+            };
+            take(overflow_start(s));
+            take(h[4] * kOverflowBytes);
+            take(h[3]);
+            if (h[5]) take((h[1] + 1) * sizeof(uint64_t));
+            take(h[6]);
+            if (h[7]) take((h[1] + 1) * sizeof(uint64_t));
+            take(h[8]);
+            if (remaining) bad();
         }
-    }
-    if (metas.empty()) {
-        throw std::runtime_error("Empty shard manifest in: " + dist_dir.string());
-    }
+    });
+    MPI_Allreduce(MPI_IN_PLACE, headers.data(), static_cast<int>(9 * headers.size()),
+                  MPI_UINT64_T, MPI_MAX, comm);
 
-    // 1:1 Direct Shard Fast Path (`grid.size() == saved_shards`)
-    if (static_cast<int>(metas.size()) == grid.size()) {
-        read_shard_binary(dist_dir / metas[static_cast<size_t>(grid.rank())].rel_path,
-                          opts.load_names || opts.keep_descriptions);
-        return;
-    }
-
-    // Arbitrary-P Re-Sharding Path (`grid.size() != saved_shards`): slice `[g0, g1)` across shard files!
-    uint64_t tot_seqs = 0;
-    for (const auto& m : metas) tot_seqs += m.count;
-    const uint64_t g0 = (static_cast<uint64_t>(grid.rank()) * tot_seqs) / static_cast<uint64_t>(grid.size());
-    const uint64_t g1 = (static_cast<uint64_t>(grid.rank() + 1) * tot_seqs) / static_cast<uint64_t>(grid.size());
-
-    backing_dist_dir_ = dist_dir;
-    backing_dist_g0_ = g0;
-    backing_dist_g1_ = g1;
-
-    seq_byte_offsets_.assign(1, 0ULL);
-    packed_data_.clear();
-    compact_lengths_.clear();
-    overflow_lengths_.clear();
-    name_offsets_.clear();
-    name_chars_.clear();
-    desc_offsets_.clear();
-    desc_chars_.clear();
-    if (opts.load_names) name_offsets_.push_back(0ULL);
-    if (opts.keep_descriptions) desc_offsets_.push_back(0ULL);
-    local_n_ = 0;
-    local_residues_ = 0;
-
-    uint64_t cur_base = 0;
-    for (const auto& m : metas) {
-        const uint64_t s_beg = cur_base;
-        const uint64_t s_end = cur_base + m.count;
-        cur_base = s_end;
-        if (s_end <= g0 || s_beg >= g1) continue;
-
-        DistSeqStore tmp;
-        tmp.read_shard_binary(dist_dir / m.rel_path, opts.load_names || opts.keep_descriptions);
-        const uint64_t take0 = (g0 > s_beg) ? (g0 - s_beg) : 0ULL;
-        const uint64_t take1 = std::min<uint64_t>(m.count, g1 - s_beg);
-        for (uint64_t i = take0; i < take1; ++i) {
-            uint32_t rlen = 0;
-            const uint8_t* ptr = nullptr;
-            size_t b = 0;
-            tmp.packed_slice(i, rlen, ptr, b);
-            const uint64_t lid = local_n_++;
-            local_residues_ += rlen;
-            if (rlen >= kLengthOverflowSentinel) {
-                compact_lengths_.push_back(kLengthOverflowSentinel);
-                overflow_lengths_[lid] = rlen;
-            } else {
-                compact_lengths_.push_back(static_cast<uint16_t>(rlen));
-            }
-            const uint64_t old_off = seq_byte_offsets_.back();
-            packed_data_.resize(static_cast<size_t>(old_off) + b);
-            if (b > 0) std::memcpy(packed_data_.data() + old_off, ptr, b);
-            seq_byte_offsets_.push_back(old_off + b);
-
-            if (opts.load_names) {
-                const std::string_view nm = tmp.local_name(i);
-                name_chars_.insert(name_chars_.end(), nm.begin(), nm.end());
-                name_offsets_.push_back(name_chars_.size());
-            }
-            if (opts.keep_descriptions) {
-                const std::string_view dv = tmp.local_description(i);
-                desc_chars_.insert(desc_chars_.end(), dv.begin(), dv.end());
-                desc_offsets_.push_back(desc_chars_.size());
-            }
+    const bool direct = disk_shards_.size() == ranks;
+    std::vector<uint64_t> boundaries, actual;
+    checked_io(comm, [&] {
+        uint64_t remaining = residues;
+        disk_text_.resize(headers.size());
+        actual.resize(headers.size());
+        for (size_t i = 0; i < headers.size(); ++i) {
+            const auto& h = headers[i];
+            if (h[2] > remaining) throw std::runtime_error("Incorrect .dist_aastore residue count");
+            remaining -= h[2];
+            auto& s = disk_shards_[i];
+            s.packed_bytes = h[3];
+            s.overflow_count = h[4];
+            const auto names = packed_start(s) + h[3];
+            const auto desc = names + (h[5] ? (h[1] + 1) * sizeof(uint64_t) + h[6] : 0);
+            disk_text_[i] = {h[5] ? names : 0, h[6], h[7] ? desc : 0, h[8]};
         }
+        if (remaining) throw std::runtime_error("Incorrect .dist_aastore residue count");
+
+        boundaries.resize(ranks + 1);
+        for (size_t r = 0; r < ranks; ++r)
+            boundaries[r] = direct ? disk_shards_[r].begin
+                                   : total / ranks * r + total % ranks * r / ranks;
+        boundaries.back() = total;
+        global_id_offset_ = boundaries[rank];
+        local_n_ = boundaries[rank + 1] - global_id_offset_;
+        if (local_n_ > kGlobalLocalMask + 1)
+            throw std::runtime_error("Re-sharded .dist_aastore exceeds local ID capacity");
+        read_column(disk_shards_, global_id_offset_, local_n_, seq_byte_offsets_, packed_data_,
+                    [&](size_t i) { return std::make_pair(kHeaderBytes, disk_shards_[i].packed_bytes); },
+                    &compact_lengths_);
+        overflow_lengths_.clear();
+    });
+
+    // V1 writes the overflow map in arbitrary order. Scan it once per file
+    // and route long lengths by ordinal, in bounded global batches. No rank
+    // reads other ranks' packed payload, even when splitting a single file.
+    struct LongLength { uint64_t ordinal; uint32_t length; };
+    constexpr size_t batch = 1u << 17;
+    size_t shard_index = 0;
+    while (shard_index < disk_shards_.size() && !disk_shards_[shard_index].overflow_count)
+        ++shard_index;
+    uint64_t pos = 0;
+    while (shard_index < disk_shards_.size()) {
+        std::vector<LongLength> outgoing, incoming;
+        checked_io(comm, [&] {
+            size_t budget = batch;
+            while (budget && shard_index < disk_shards_.size()) {
+                const auto& s = disk_shards_[shard_index];
+                const size_t take = std::min<uint64_t>(budget, s.overflow_count - pos);
+                if (take && shard_index % ranks == rank) {
+                    const auto file = open_shard(s);
+                    std::vector<uint8_t> data(take * kOverflowBytes);
+                    pread_exact(fileno(file.get()), data.data(), data.size(),
+                                overflow_start(s) + pos * kOverflowBytes);
+                    for (size_t j = 0; j < take; ++j) {
+                        const auto* record = data.data() + j * kOverflowBytes;
+                        uint64_t id;
+                        uint32_t len;
+                        std::memcpy(&id, record, sizeof(id));
+                        std::memcpy(&len, record + sizeof(id), sizeof(len));
+                        if (id >= s.end - s.begin || len < kLengthOverflowSentinel)
+                            throw std::runtime_error("Invalid overflow entry in " + s.path.string());
+                        outgoing.push_back({s.begin + id, len});
+                    }
+                }
+                pos += take;
+                budget -= take;
+                if (pos == s.overflow_count) {
+                    ++shard_index;
+                    pos = 0;
+                }
+            }
+        });
+        if (direct || ranks == 1) {
+            incoming.swap(outgoing);
+        } else {
+            grid.route_2d_pods(outgoing.data(), outgoing.size(), [&](const LongLength& x) {
+                return std::upper_bound(boundaries.begin(), boundaries.end(), x.ordinal)
+                     - boundaries.begin() - 1;
+            }, incoming);
+        }
+        checked_io(comm, [&] {
+            for (const auto& x : incoming) {
+                const uint64_t lid = x.ordinal - global_id_offset_;
+                if (lid >= local_n_ || compact_lengths_[lid] != kLengthOverflowSentinel ||
+                    !overflow_lengths_.emplace(lid, x.length).second)
+                    throw std::runtime_error("Invalid or duplicate .dist_aastore overflow entry");
+            }
+        });
     }
-    packed_data_.resize(packed_data_.size() + 16u, 0u);
+
+    checked_io(comm, [&] {
+        local_residues_ = 0;
+        for (size_t i = 0; i < disk_shards_.size(); ++i) {
+            const auto& s = disk_shards_[i];
+            const uint64_t lo = std::max(global_id_offset_, s.begin);
+            const uint64_t hi = std::min(boundaries[rank + 1], s.end);
+            for (uint64_t j = lo; j < hi; ++j) {
+                const size_t k = j - global_id_offset_;
+                uint32_t len = compact_lengths_[k];
+                if (len == kLengthOverflowSentinel) {
+                    len = lookup_overflow_length(k);
+                    if (!len) throw std::runtime_error("Missing overflow entry in " + s.path.string());
+                }
+                if (seq_byte_offsets_[k + 1] - seq_byte_offsets_[k] != packed_byte_length(len) ||
+                    len > headers[i][2] - actual[i])
+                    throw std::runtime_error("Incorrect .dist_aastore length in " + s.path.string());
+                actual[i] += len;
+            }
+            local_residues_ += actual[i];
+        }
+        if (opts.load_names) read_disk_headers(opts.keep_descriptions);
+    });
+    MPI_Allreduce(MPI_IN_PLACE, actual.data(), static_cast<int>(actual.size()),
+                  MPI_UINT64_T, MPI_SUM, comm);
+    for (size_t i = 0; i < headers.size(); ++i)
+        if (actual[i] != headers[i][2])
+            throw CollectiveValidationError("Incorrect residue count in " + disk_shards_[i].path.string());
+    disk_comm_ = comm;
+}
+
+void DistSeqStore::read_disk_headers(bool need_descriptions) {
+    if (name_offsets_.empty() && std::any_of(disk_text_.begin(), disk_text_.end(),
+                                              [](const DiskText& t) { return t.names != 0; })) {
+        read_column(disk_shards_, global_id_offset_, local_n_, name_offsets_, name_chars_,
+                    [&](size_t i) { return std::make_pair(disk_text_[i].names, disk_text_[i].name_bytes); });
+    }
+    if (need_descriptions && desc_offsets_.empty() &&
+        std::any_of(disk_text_.begin(), disk_text_.end(),
+                    [](const DiskText& t) { return t.descriptions != 0; })) {
+        read_column(disk_shards_, global_id_offset_, local_n_, desc_offsets_, desc_chars_,
+                    [&](size_t i) {
+                        return std::make_pair(disk_text_[i].descriptions, disk_text_[i].description_bytes);
+                    });
+    }
 }
 
 DistStoreStats DistSeqStore::build_dist_aastore(const MpiGrid& grid,
@@ -1218,7 +1371,8 @@ DistStoreStats DistSeqStore::build_dist_aastore(const MpiGrid& grid,
                                                 bool overwrite,
                                                 const DistIngestOptions& opts) {
     const auto t0 = std::chrono::steady_clock::now();
-    if (grid.rank() == 0) {
+    checked_io(grid.comm(), [&] {
+        if (grid.rank() != 0) return;
         if (std::filesystem::exists(dist_out_dir)) {
             if (!overwrite) {
                 throw std::runtime_error("Output .dist_aastore already exists (pass --overwrite): " +
@@ -1233,34 +1387,39 @@ DistStoreStats DistSeqStore::build_dist_aastore(const MpiGrid& grid,
             std::snprintf(gbuf, sizeof(gbuf), "group_%04d", g);
             std::filesystem::create_directories(dist_out_dir / gbuf);
         }
-    }
-    grid.barrier();
+    });
 
     DistIngestOptions build_opts = opts;
     build_opts.load_names = true;
+    build_opts.publish_shm = false;
     DistSeqStore shard;
     DistStoreStats st = shard.open_or_ingest(grid, fasta_input, build_opts);
 
-    const std::string rel = shard_rel_path(grid.rank());
-    shard.write_shard_binary(dist_out_dir / rel, opts.keep_descriptions);
+    checked_io(grid.comm(), [&] {
+        // AAStore input defers names even when load_names was requested.
+        if (!shard.backing_aastore_path_.empty())
+            shard.ensure_local_headers_loaded(opts.threads, opts.keep_descriptions);
+        shard.write_shard_binary(dist_out_dir / shard_rel_path(grid.rank()), opts.keep_descriptions);
+    });
 
-    // Gather per-shard sequence counts onto Rank 0 to write `manifest.txt`
-    std::vector<uint64_t> all_counts(grid.rank() == 0 ? static_cast<size_t>(grid.size()) : 1u, 0ULL);
-    MPI_Gather(&st.local_sequences, 1, MPI_UINT64_T,
-               all_counts.data(), 1, MPI_UINT64_T, 0, grid.comm());
-
-    if (grid.rank() == 0) {
-        std::ofstream ofs(dist_out_dir / "manifest.txt");
+    // Publish the manifest only after every shard and the manifest itself
+    // have closed successfully. open_or_ingest has already gathered counts.
+    checked_io(grid.comm(), [&] {
+        if (grid.rank() != 0) return;
+        const auto tmp = dist_out_dir / "manifest.txt.tmp";
+        std::ofstream ofs(tmp);
         ofs << "magic YCLUST_DIST_AASTORE_V1\n"
             << "num_shards " << grid.size() << "\n"
             << "total_sequences " << st.global_sequences << "\n"
             << "total_residues " << st.global_residues << "\n";
         for (int r = 0; r < grid.size(); ++r) {
-            ofs << "shard " << r << " " << all_counts[static_cast<size_t>(r)]
+            ofs << "shard " << r << " " << (shard.shard_offsets()[r + 1] - shard.shard_offsets()[r])
                 << " " << shard_rel_path(r) << "\n";
         }
-    }
-    grid.barrier();
+        ofs.close();
+        if (!ofs) throw std::runtime_error("Failed writing manifest " + tmp.string());
+        std::filesystem::rename(tmp, dist_out_dir / "manifest.txt");
+    });
     st.ingest_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return st;
 }
@@ -1311,57 +1470,6 @@ double DistSeqStore::measure_global_renyi_h2(const MpiGrid& grid,
         sum_sq += p * p;
     }
     return (sum_sq > 0.0) ? -std::log2(sum_sq) : 3.68;
-}
-
-void DistSeqStore::read_shard_headers_only(const std::filesystem::path& shard_file, bool need_descriptions) {
-    const std::string pstr = shard_file.string();
-    FILE* fp = std::fopen(pstr.c_str(), "rb");
-    if (!fp) {
-        throw std::runtime_error("Failed to open shard file for headers: " + pstr);
-    }
-    uint64_t magic = 0, file_n = 0, file_res = 0, packed_sz = 0, ov_cnt = 0;
-    uint64_t has_names_flag = 0, name_chars_sz = 0, has_descs_flag = 0, desc_chars_sz = 0;
-    read_exact_fp(fp, &magic, sizeof(magic), pstr);
-    if (magic != kShardBinaryMagic) {
-        std::fclose(fp);
-        throw std::runtime_error("Invalid .dist_aastore shard magic in: " + pstr);
-    }
-    read_exact_fp(fp, &file_n, sizeof(file_n), pstr);
-    read_exact_fp(fp, &file_res, sizeof(file_res), pstr);
-    read_exact_fp(fp, &packed_sz, sizeof(packed_sz), pstr);
-    read_exact_fp(fp, &ov_cnt, sizeof(ov_cnt), pstr);
-    read_exact_fp(fp, &has_names_flag, sizeof(has_names_flag), pstr);
-    read_exact_fp(fp, &name_chars_sz, sizeof(name_chars_sz), pstr);
-    read_exact_fp(fp, &has_descs_flag, sizeof(has_descs_flag), pstr);
-    read_exact_fp(fp, &desc_chars_sz, sizeof(desc_chars_sz), pstr);
-
-    const uint64_t skip_bytes =
-        (file_n + 1ULL) * sizeof(uint64_t) +
-        file_n * sizeof(uint16_t) +
-        ov_cnt * (sizeof(uint64_t) + sizeof(uint32_t)) +
-        packed_sz;
-    if (::fseeko(fp, static_cast<off_t>(skip_bytes), SEEK_CUR) != 0) {
-        std::fclose(fp);
-        throw std::runtime_error("fseeko failed reading shard headers: " + pstr);
-    }
-
-    name_offsets_.clear();
-    name_chars_.clear();
-    desc_offsets_.clear();
-    desc_chars_.clear();
-    if (has_names_flag) {
-        name_offsets_.resize(static_cast<size_t>(file_n) + 1u);
-        name_chars_.resize(static_cast<size_t>(name_chars_sz));
-        read_exact_fp(fp, name_offsets_.data(), name_offsets_.size() * sizeof(uint64_t), pstr);
-        read_exact_fp(fp, name_chars_.data(), name_chars_.size(), pstr);
-        if (need_descriptions && has_descs_flag) {
-            desc_offsets_.resize(static_cast<size_t>(file_n) + 1u);
-            desc_chars_.resize(static_cast<size_t>(desc_chars_sz));
-            read_exact_fp(fp, desc_offsets_.data(), desc_offsets_.size() * sizeof(uint64_t), pstr);
-            read_exact_fp(fp, desc_chars_.data(), desc_chars_.size(), pstr);
-        }
-    }
-    std::fclose(fp);
 }
 
 void DistSeqStore::load_headers_from_fasta_slice(size_t threads, bool need_descriptions) {
@@ -1517,70 +1625,12 @@ void DistSeqStore::load_headers_from_fasta_slice(size_t threads, bool need_descr
 }
 
 void DistSeqStore::ensure_local_headers_loaded(size_t threads, bool need_descriptions) {
-    const bool has_backing =
-        !backing_aastore_path_.empty() || !backing_shard_file_.empty() ||
-        !backing_dist_dir_.empty() || !backing_fasta_path_.empty();
+    if (!disk_shards_.empty()) {
+        checked_io(disk_comm_, [&] { read_disk_headers(need_descriptions); });
+        return;
+    }
+    const bool has_backing = !backing_aastore_path_.empty() || !backing_fasta_path_.empty();
     if (!name_offsets_.empty() && (!need_descriptions || !desc_offsets_.empty() || !has_backing)) {
-        return;
-    }
-    if (!backing_shard_file_.empty()) {
-        read_shard_headers_only(backing_shard_file_, need_descriptions);
-        return;
-    }
-    if (!backing_dist_dir_.empty()) {
-        struct ShardMeta {
-            uint64_t count;
-            std::string rel_path;
-        };
-        std::vector<ShardMeta> metas;
-        {
-            std::ifstream ifs(backing_dist_dir_ / "manifest.txt");
-            if (!ifs) {
-                throw std::runtime_error("Cannot open manifest.txt in: " + backing_dist_dir_.string());
-            }
-            std::string tag;
-            while (ifs >> tag) {
-                if (tag == "shard") {
-                    int idx = 0;
-                    uint64_t cnt = 0;
-                    std::string rel;
-                    ifs >> idx >> cnt >> rel;
-                    (void)idx;
-                    metas.push_back(ShardMeta{cnt, rel});
-                } else {
-                    std::string rest;
-                    std::getline(ifs, rest);
-                }
-            }
-        }
-        name_offsets_.assign(1, 0ULL);
-        name_chars_.clear();
-        desc_offsets_.clear();
-        desc_chars_.clear();
-        if (need_descriptions) desc_offsets_.push_back(0ULL);
-        uint64_t cur_base = 0;
-        for (const auto& m : metas) {
-            const uint64_t s_beg = cur_base;
-            const uint64_t s_end = cur_base + m.count;
-            cur_base = s_end;
-            if (s_end <= backing_dist_g0_ || s_beg >= backing_dist_g1_) continue;
-            DistSeqStore tmp;
-            tmp.read_shard_headers_only(backing_dist_dir_ / m.rel_path, need_descriptions);
-            const uint64_t take0 = (backing_dist_g0_ > s_beg) ? (backing_dist_g0_ - s_beg) : 0ULL;
-            const uint64_t take1 = std::min<uint64_t>(m.count, backing_dist_g1_ - s_beg);
-            for (uint64_t i = take0; i < take1; ++i) {
-                const std::string_view nm = tmp.local_name(i);
-                name_chars_.insert(name_chars_.end(), nm.begin(), nm.end());
-                name_offsets_.push_back(name_chars_.size());
-                if (need_descriptions && tmp.has_descriptions()) {
-                    const std::string_view dv = tmp.local_description(i);
-                    desc_chars_.insert(desc_chars_.end(), dv.begin(), dv.end());
-                    desc_offsets_.push_back(desc_chars_.size());
-                } else if (need_descriptions) {
-                    desc_offsets_.push_back(desc_chars_.size());
-                }
-            }
-        }
         return;
     }
     if (!backing_fasta_path_.empty()) {
