@@ -2227,16 +2227,18 @@ void execute_single_pass(const SeqProvider& provider,
     };
     constexpr size_t parent_batch = ParentStore<IdT>::batch;
     const float uf_min_span_ratio =
-        (prof.cov_mode == CoverageMode::TargetShort || prof.cluster_mode == ClusterMode::ConnectedComponent)
+        (!opts.enable_uf_root_length_limit || prof.cov_mode == CoverageMode::TargetShort ||
+         prof.cluster_mode == ClusterMode::ConnectedComponent)
             ? 0.0f
             : ((prof.cluster_mode == ClusterMode::SetCover && prof.cov_mode == CoverageMode::Bidirectional)
                    ? (prof.coverage * prof.coverage * prof.coverage * prof.coverage)
                    : (prof.coverage * prof.coverage));
+    std::atomic<uint64_t> span_rejections{0};
     const auto unite_sub = [&](IdT su, IdT sv) noexcept {
         sub_uf.unite_length_bounded(
             su, sv,
             [&](IdT s) noexcept { return provider.length(map_to_seq_id(s)); },
-            uf_min_span_ratio);
+            uf_min_span_ratio, &span_rejections);
     };
 
     // Map back from `IdT` -> `sub_idx`: use O(1) dense table on small/medium DBs, and 0-Byte `std::lower_bound`
@@ -3654,6 +3656,10 @@ void execute_single_pass(const SeqProvider& provider,
         }
     }
     lsh_bar.finish();
+    if (opts.verbose && !store) {
+        std::cerr << "  [UF] min_root_ratio=" << std::to_string(uf_min_span_ratio)
+                  << ", rejected_by_length=" << span_rejections.load(std::memory_order_relaxed) << '\n';
+    }
 
     // Immediately release LSH transient buffers, spill FDs & Sketch columns (~100 GiB on 707M!) BEFORE FinalCluster!
     row_spill_engine.reset();

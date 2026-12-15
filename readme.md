@@ -341,6 +341,7 @@ makeblastdb -in nr_cluster_seq.fasta -dbtype prot -parse_seqids -out nr_cluster_
 | `--cov FLOAT` | `0.80` | Minimum alignment span coverage in `[0.10, 1.00]`. |
 | `--cov-mode {0,1,2}` | `0` | Coverage definition: `0` = bidirectional (`query` & `rep`), `1` = shorter/member sequence (enables fragment containment absorption), `2` = representative sequence. |
 | `--cluster-mode {0,1,2}` | `0` | `0` = Dynamic Graph Set-Cover (default, highest recall & compactness), `1` = Connected Component (coarse single-linkage), `2` = Longest-First greedy. |
+| `--no-uf-root-length-limit` | off | Experimental. Skip the root length ratio test during basin merging in every cascade pass. Edge validation, longest-root priority and final refinement keep their configured behavior. This can change basin sizes and final assignments. |
 | `-t, --threads INT` | `1` | Number of OpenMP worker threads per process (defaults to `1` to prevent oversubscription). |
 | `--memory-limit FLOAT` | `32.0` | Memory budget in GiB governing sequence preload, MSB radix partitioning, sketch spilling, and LSH edge inheritance. |
 | `--tmp-dir PATH` | Output dir | Scratch directory for temporary `.aastore` creation (when input is FASTA) and radix-spill sketch files. |

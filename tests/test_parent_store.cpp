@@ -1,5 +1,6 @@
 #include "yclust/engine/parent_store.hpp"
 
+#include <atomic>
 #include <cstdlib>
 #include <iostream>
 #include <unordered_map>
@@ -27,6 +28,26 @@ struct MemoryStore final : yclust::ParentStore<IdT> {
     void read_range(uint64_t, IdT*, size_t) override { std::abort(); }
     uint64_t flatten_and_count() override { std::abort(); }
 };
+
+template<class IdT>
+void check_root_length_limit() {
+    // Each adjacent pair has a length ratio above 0.8. The last merge
+    // compares the shortest vertex with the longest root of the chain.
+    auto length = [](IdT i) {
+        constexpr uint32_t lengths[] = {360, 440, 540, 660, 810, 1000, 1000};
+        return lengths[i];
+    };
+    constexpr float limit = .8f * .8f * .8f * .8f;
+    yclust::WaitFreeUnionFindT<IdT> uf(7);
+    std::atomic<uint64_t> rejected{0};
+    for (IdT i = 6; i > 1; --i)
+        require(uf.unite_length_bounded(i, i - 1, length, limit, &rejected), "chain merge failed");
+    require(!uf.unite_length_bounded(1, 0, length, limit, &rejected), "span limit ignored");
+    require(!uf.unite_length_bounded(1, 5, length, limit, &rejected), "redundant merge");
+    require(uf.find(0) == 0 && rejected.load() == 1, "incorrect length rejection count");
+    require(uf.unite_length_bounded(1, 0, length, 0.0f, &rejected), "unbounded merge failed");
+    require(uf.find(0) == 5 && rejected.load() == 1, "root preference changed");
+}
 
 template<class IdT>
 void check() {
@@ -113,6 +134,8 @@ void check() {
 
 int main() {
     omp_set_num_threads(1);
+    check_root_length_limit<uint32_t>();
+    check_root_length_limit<uint64_t>();
     check<uint32_t>();
     check<uint64_t>();
     std::cout << "Parent windows match serial roots, decisions and direct parents.\n";

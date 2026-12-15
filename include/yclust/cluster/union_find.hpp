@@ -110,13 +110,17 @@ public:
     inline bool unite_length_bounded(IdT a,
                                      IdT b,
                                      LenFn&& len_fn,
-                                     float min_span_ratio) noexcept {
+                                     float min_span_ratio,
+                                     std::atomic<uint64_t>* span_rejections = nullptr) noexcept {
         while (true) {
             IdT ra = find(a);
             IdT rb = find(b);
             if (ra == rb) return false;
 
-            if (!order_bounded_roots(ra, rb, len_fn, min_span_ratio)) return false;
+            if (!order_bounded_roots(ra, rb, len_fn, min_span_ratio)) {
+                if (span_rejections) span_rejections->fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
 
             IdT expected = rb;
             if (parent_[rb].compare_exchange_weak(

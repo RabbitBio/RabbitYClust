@@ -108,6 +108,7 @@ int main(int argc, char* argv[]) {
     double cl_mem_gib = 32.0;
     size_t cl_threads = default_threads;
     bool cl_no_edge_val = false;
+    bool cl_no_uf_root_limit = false;
     bool cl_no_final = false;
     bool cl_mmseqs_fmt = false;
     bool cl_fast = false;
@@ -133,6 +134,8 @@ int main(int argc, char* argv[]) {
     sub_cluster->add_option("--memory-limit", cl_mem_gib, "Max sequence preload budget in GiB (default 32)");
     sub_cluster->add_option("-t,--threads", cl_threads, "Number of worker threads (default 1)");
     sub_cluster->add_flag("--no-edge-validate", cl_no_edge_val, "Disable per-round bad-edge breaking");
+    sub_cluster->add_flag("--no-uf-root-length-limit", cl_no_uf_root_limit,
+                          "Disable the UF root length ratio test, keeping edge validation and root priority unchanged");
     sub_cluster->add_flag("-f,--no-final-cluster", cl_no_final, "Disable Phase 4 intra-basin greedy refinement");
     sub_cluster->add_flag("--mmseqs-tsv", cl_mmseqs_fmt, "Output `<rep>\\t<member>` order instead of `<member>\\t<rep>`");
     sub_cluster->add_flag("--fast", cl_fast, "Fast linear O(L) ungapped + 1-shift splice mode for s >= 0.85 (skips banded SW DP)");
@@ -158,6 +161,7 @@ int main(int argc, char* argv[]) {
     double ez_mem_gib = 32.0;
     size_t ez_threads = default_threads;
     bool ez_no_edge_val = false;
+    bool ez_no_uf_root_limit = false;
     bool ez_no_final = false;
     bool ez_no_cascade = false;
     bool ez_consolidate_reps = false;
@@ -210,6 +214,8 @@ int main(int argc, char* argv[]) {
     sub_easy->add_option("--memory-limit", ez_mem_gib, "Max sequence preload budget in GiB (default 32)");
     sub_easy->add_option("-t,--threads", ez_threads, "Number of worker threads per process (default 1)");
     sub_easy->add_flag("--no-edge-validate", ez_no_edge_val, "Disable per-round bad-edge breaking");
+    sub_easy->add_flag("--no-uf-root-length-limit", ez_no_uf_root_limit,
+                       "Disable the UF root length ratio test, keeping edge validation and root priority unchanged");
     sub_easy->add_flag("-f,--no-final-cluster", ez_no_final, "Disable Phase 4 intra-basin greedy refinement");
     sub_easy->add_flag("--no-cascade", ez_no_cascade, "Disable automatic micro-core cascade for s < 0.75");
     sub_easy->add_flag("--consolidate-reps", ez_consolidate_reps, "Run exhaustive sliding-window representative consolidation (for small dereplicated sparse sets)");
@@ -400,6 +406,7 @@ int main(int argc, char* argv[]) {
         popts.threads = cl_threads;
         popts.memory_limit_bytes = sp_opts.memory_limit_bytes;
         popts.enable_edge_validation = !cl_no_edge_val;
+        popts.enable_uf_root_length_limit = !cl_no_uf_root_limit;
         popts.enable_final_clustering = !cl_no_final;
         popts.fast_mode = cl_fast;
         popts.use_gpu = cl_use_gpu;
@@ -469,6 +476,7 @@ int main(int argc, char* argv[]) {
         popts.threads = ez_threads;
         popts.memory_limit_bytes = static_cast<uint64_t>(std::max(0.0, ez_mem_gib) * 1024.0 * 1024.0 * 1024.0);
         popts.enable_edge_validation = !ez_no_edge_val;
+        popts.enable_uf_root_length_limit = !ez_no_uf_root_limit;
         popts.enable_final_clustering = !ez_no_final;
         popts.allow_micro_core_cascade = !ez_no_cascade;
         popts.enable_rep_consolidation = ez_consolidate_reps;

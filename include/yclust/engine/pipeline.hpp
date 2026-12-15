@@ -69,6 +69,7 @@ struct PipelineOptions {
     bool enable_lsh_edge_inheritance = true;
     bool enable_dynamic_graph_set_cover = true;
     bool enable_root_neg_cache = true;
+    bool enable_uf_root_length_limit = true;
     bool enable_length_pos_keying = true;
     bool enable_hub_tier_index = true;
     bool enable_boundary_check = true;

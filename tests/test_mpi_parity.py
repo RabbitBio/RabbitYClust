@@ -140,6 +140,7 @@ def check_options(args, root, fasta):
         (0.40, 0, 2, ["--no-boundary-check", "--no-hub-tiers"]),
         (0.70, 1, 0, ["--no-edge-validate", "--radix-bits", "2"]),
         (0.50, 0, 0, ["--radix-bits", "2", "--force-64bit", "--stream-sketch-rows"]),
+        (0.40, 0, 0, ["--no-uf-root-length-limit"]),
     ]
     for i, (threshold, mode, coverage_mode, flags) in enumerate(cases):
         prefix = "options-{}-".format(i)
