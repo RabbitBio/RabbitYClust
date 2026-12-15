@@ -204,6 +204,10 @@ if(YCLUST_BUILD_TESTS)
     add_test(NAME ClusteredNrPostProcessorTest COMMAND test_clustered_nr)
 
     if(YCLUST_ENABLE_MPI)
+        add_executable(test_ordered_unions tests/test_ordered_unions.cpp)
+        target_link_libraries(test_ordered_unions PRIVATE yclust_core)
+        add_test(NAME OrderedUnionParity
+            COMMAND ${MPIEXEC_EXECUTABLE} --oversubscribe --bind-to none -np 3 $<TARGET_FILE:test_ordered_unions>)
         add_executable(test_mpi_distributed tests/test_mpi_distributed.cpp)
         target_link_libraries(test_mpi_distributed PRIVATE yclust_core)
         add_test(

@@ -1,0 +1,79 @@
+#pragma once
+
+#include "yclust/cluster/union_find.hpp"
+#include "yclust/engine/pipeline.hpp"
+
+#include <algorithm>
+
+namespace yclust {
+
+struct RangeSpan {
+    uint64_t offset;
+    uint32_t length;
+    uint32_t head_count = 0;
+    uint64_t head_offset = 0;
+};
+
+template <typename IdT>
+struct RootMemberPairT {
+    IdT root_id;
+    IdT seq_id;
+};
+
+template <class IdT>
+struct OrderedEdge { IdT u, v; };
+
+struct BasinStats {
+    uint64_t dp = 0;
+    uint64_t fast_stars = 0;
+    uint64_t inherited_edges = 0;
+    double max_ms = 0;
+};
+
+// Basin offsets index the root-sorted members. Members are pass-local
+// indices, while seed edges, subtree metadata keys and assignments always
+// refer to original input ordinals. The CPU and MPI tiers use the same view.
+template <class IdT>
+struct BasinView {
+    const std::vector<RangeSpan>& spans;
+    const std::vector<RootMemberPairT<IdT>>& members;
+    const std::vector<IdT>* active;
+    const IdT* dense_lookup;
+    const CentroidSubtreeMeta* meta;
+    const IdT* meta_ids;
+    size_t meta_count;
+    const NegativePairCache* negatives;
+    std::vector<IdT>& representatives;
+
+    IdT ordinal(IdT i) const noexcept { return active ? (*active)[i] : i; }
+    IdT index(IdT id) const noexcept {
+        if (!active) return id;
+        if (dense_lookup) return dense_lookup[id];
+        return static_cast<IdT>(std::lower_bound(active->begin(), active->end(), id) - active->begin());
+    }
+};
+
+template <class IdT>
+BasinStats refine_basin_tiers(const SeqProvider& provider, const SimilarityProfile& prof,
+                              const PipelineOptions& opts, const BasinView<IdT>& view,
+                              const std::vector<VerifiedEdgeT<IdT>>& edges,
+                              const std::vector<uint64_t>& edge_offsets,
+                              IBatchAligner* gpu_aligner, const std::string& pass_tag,
+                              uint64_t total_basin_seqs);
+
+// Each call is made by the pipeline's main thread. Edge storage and union
+// execution are separate: rejected unions may still supply an inherited edge.
+struct BasinExecutor {
+    static constexpr size_t window = 1u << 18;
+    virtual ~BasinExecutor() = default;
+    virtual void retain(const VerifiedEdge*, size_t) = 0;
+    virtual void retain(const VerifiedEdge64*, size_t) = 0;
+    virtual void unite(WaitFreeUnionFind&, const OrderedEdge<uint32_t>*, size_t, float,
+                       const std::vector<uint32_t>*) = 0;
+    virtual void unite(WaitFreeUnionFind64&, const OrderedEdge<uint64_t>*, size_t, float,
+                       const std::vector<uint64_t>*) = 0;
+    virtual BasinStats refine(const SimilarityProfile&, const BasinView<uint32_t>&) = 0;
+    virtual BasinStats refine(const SimilarityProfile&, const BasinView<uint64_t>&) = 0;
+};
+
+}  // namespace yclust

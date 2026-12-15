@@ -18,14 +18,17 @@ namespace yclust {
 
 enum class FailSpanMode : uint8_t;
 
-// Only independent pair evaluations may leave the process. Selection, cache
-// updates and union order remain in the common CPU pipeline.
+struct BasinExecutor;
+enum class BatchStage : uint8_t { Lsh, Slide, Boundary, MegaHub, Count };
+
+// Decisions are committed by the caller after the results have been restored
+// to their original positions. The executor is only invoked on the main thread.
 struct LshBatchExecutor {
     virtual ~LshBatchExecutor() = default;
     virtual void evaluate(const AlignPairTask*, AlignPairResult*, size_t,
-                          float, float, CoverageMode, FailSpanMode) = 0;
+                          float, float, CoverageMode, FailSpanMode, BatchStage = BatchStage::Lsh) = 0;
     virtual void evaluate(const AlignPairTask64*, AlignPairResult*, size_t,
-                          float, float, CoverageMode, FailSpanMode) = 0;
+                          float, float, CoverageMode, FailSpanMode, BatchStage = BatchStage::Lsh) = 0;
 };
 
 enum class OutputFormat : uint8_t {
@@ -72,6 +75,8 @@ struct PipelineOptions {
 
     std::string blacklist_path;
     OutputFormat output_format = OutputFormat::YClustMemberRep;
+    LshBatchExecutor* refinement_executor = nullptr;
+    BasinExecutor* basin_executor = nullptr;
     LshBatchExecutor* lsh_executor = nullptr; // borrowed for the duration of the call
 };
 

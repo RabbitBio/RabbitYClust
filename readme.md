@@ -163,9 +163,21 @@ When clustering billions of sequences on bounded-RAM nodes, point `--tmp-dir` to
 
 ### 5. MPI clustering and output reproducibility
 
-The default MPI mode preserves ordinary CPU decisions. Ranks ingest contiguous shards, split LSH alignment batches and return each result to its original position. Rank 0 owns the graph, applies the same union and cache updates as the CPU path and runs final clustering. Ranks share packed input where possible. Each rank stores the global lengths and replicates packed shards that it cannot access through shared memory.
+The default CPU-only MPI path uses the ordinary CPU candidate generator and ordering rules. With multiple ranks it splits alignment batches, stores inherited edges in shards and assigns every non-singleton basin to one rank. Workers execute the same three refinement tiers as the CPU path, including inherited identities, subtree weights and the frozen negative cache. The coordinator combines assignments before continuing the cascade.
 
-**Memory and scale.** Use this mode when the graph fits on the coordinator and the input fits on every host. Treat this as a correctness mode. The original memory-distributed algorithm is available with `--mpi-sharded-engine` for workloads that require distributed graph storage or cascade checkpoints. Its candidate selection and refinement differ from CPU mode. This flag changes the algorithm. It is independent of `--sharded-output`, which only changes how the files are written. No size-based switch changes algorithms automatically.
+| Stage | Work done on multiple ranks | State on rank 0 |
+|---|---|---|
+| Input and output | Contiguous input shards and ordered writers | Global sequence access and length table |
+| Sketch and LSH | Eligible banded alignment batches | Sketch generation, candidate selection, sorting and cache updates |
+| Union-Find | Independent groups within ordered windows | Parent vector, short slices, exceptional deep paths and round boundaries |
+| FinalCluster | Whole basins with local seed edges | Root grouping, scheduling and assignment vector |
+| Boundary, Slide and MegaHub | Batched alignments and retries on the in-memory path | Candidate scans, priority resolution and cross-basin updates |
+
+The union step takes at most 262,144 ordered edges per window. It follows existing parent links and groups all connected endpoints before distributing the work. Each group replays its own edges in the original order. A length-bound rejection depends on the current roots, so arbitrary reordering would change some results. The regression test `OrderedUnionParity` checks the actual parent vector after each window, including path halving. Some LSH batches stay on the coordinator when changing SIMD packet boundaries could change root-cache writes.
+
+**Memory and scale.** Workers access shared shards directly and fetch only missing records for their current batch or assigned basins. Rank 0 still requires access to all packed input, including copies of shards outside its shared memory group. Its parent vector, root grouping and cascade metadata scale with the number of active sequences. A single large basin must fit on its owner. The default path has no demonstrated multi-node memory or scaling guarantee. The log lines containing `on workers` count work outside rank 0. The union count covers only windows submitted to the distributed executor.
+
+Use `--mpi-coordinator` as a control to distribute only LSH alignments. The original `--mpi-sharded-engine` is a separate distributed heuristic with its own candidate selection, refinement and checkpoint support. It may produce different clusters. The two switches are mutually exclusive. The independent `--sharded-output` option controls file organization.
 
 Run the byte comparison on two builds with `python3 tests/test_mpi_parity.py --cpu build/yclust --mpi build_mpi/yclust --mpirun-args='--oversubscribe --bind-to none'`. Add `--fasta input.fa --output validation` to check a real input and retain all logs and files.
 
@@ -298,7 +310,8 @@ makeblastdb -in nr_cluster_seq.fasta -dbtype prot -parse_seqids -out nr_cluster_
 | `--mpi-group-size INT` | `0` (auto) | Intra-group size hint for MPI 2D grid collectives (`0` = automatic 1-hop direct RDMA for `P <= 512`, $\lfloor\sqrt{P}\rfloor$ 2D grid for `P > 512`). |
 | `--mpi-shm-size INT` | `0` (auto) | Max intra-node shared-memory (`MPI_Win_allocate_shared`) group size (`0` = automatic hardware SMP node via `MPI_COMM_TYPE_SHARED`). |
 | `--mpi-mega-basin INT` | `32768` | Basin size threshold above which MPI activates `P`-way distributed Hub-Canopy stripping. |
-| `--mpi-sharded-engine` | `false` | Opt into distributed graph storage and a separate algorithm. Required for cascade checkpoints. |
+| `--mpi-coordinator` | `false` | Keep the graph and refinement on rank 0, distributing only eligible LSH alignment batches. |
+| `--mpi-sharded-engine` | `false` | Select the original distributed heuristic. Required for cascade checkpoints. |
 | `--mpi-round-sync` | `false` | Synchronize the sharded algorithm after each round. This alone does not restore CPU equivalence. |
 | `--sharded-output` | `false` | Write node-leader (`P <= 512`) or 2D-group-leader (`P > 512`) aggregated POSIX shard files + `manifest.txt` instead of streaming a single file via Rank 0 (zero `MPI-IO`). |
 | `--checkpoint-dir PATH` | None | Save cascade pass checkpoints (with intra-group buddy-rank mirror) after each pass. |

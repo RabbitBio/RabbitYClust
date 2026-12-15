@@ -43,13 +43,16 @@ class SeqProvider {
 public:
     SeqProvider(const std::filesystem::path& aastore_path,
                 const SeqProviderOptions& opts = {});
-    SeqProvider(const SequenceSource& source, size_t threads);
+    // MPI workers may only have a local view of the current work unit.
+    // In lazy mode there is no global length table or residue/byte total.
+    SeqProvider(const SequenceSource& source, size_t threads, bool lazy_lengths = false,
+                uint64_t logical_preload_bytes = UINT64_MAX);
 
     uint64_t num_sequences() const noexcept { return num_seqs_; }
     uint64_t total_residues() const noexcept { return store_ ? store_->total_residues() : source_residues_; }
     uint64_t packed_bytes() const noexcept { return store_ ? store_->packed_bytes() : source_packed_bytes_; }
     aastore::StorageMode storage_mode() const noexcept {
-        return store_ ? store_->storage_mode() : aastore::StorageMode::FullMemory;
+        return store_ ? store_->storage_mode() : source_storage_mode_;
     }
     const char* decode_kernel_name() const noexcept {
         return store_ ? store_->decode_kernel_name() : "resident source";
@@ -57,11 +60,16 @@ public:
 
     // 1-ns O(1) exact sequence length lookup from resident compact table (64-bit clean for 10B..30B+).
     uint32_t length(uint64_t id) const noexcept {
+        if (compact_lengths_.empty()) return source_->length(id);
         const uint16_t v = compact_lengths_[static_cast<size_t>(id)];
         return (v != kLengthOverflowSentinel) ? static_cast<uint32_t>(v) : lookup_long_length(id);
     }
 
     uint16_t compact_length(uint64_t id) const noexcept {
+        if (compact_lengths_.empty()) {
+            const uint32_t len = source_->length(id);
+            return len < kLengthOverflowSentinel ? static_cast<uint16_t>(len) : kLengthOverflowSentinel;
+        }
         return compact_lengths_[static_cast<size_t>(id)];
     }
 
@@ -100,6 +108,7 @@ private:
 
     std::optional<aastore::Store> store_;
     const SequenceSource* source_ = nullptr;
+    aastore::StorageMode source_storage_mode_ = aastore::StorageMode::FullMemory;
     uint64_t source_residues_ = 0;
     uint64_t source_packed_bytes_ = 0;
     uint64_t num_seqs_ = 0;

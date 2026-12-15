@@ -10,6 +10,7 @@ import hashlib
 import os
 from pathlib import Path
 import random
+import re
 import shlex
 import shutil
 import subprocess
@@ -50,7 +51,7 @@ def sha256(path):
     return h.hexdigest()
 
 
-def run(args, path, fasta, threshold, ranks, forced, extra=()):
+def run(args, path, fasta, threshold, ranks, forced, extra=(), mode=0, coverage_mode=0):
     path.mkdir()
     cmd = [args.cpu]
     if ranks:
@@ -58,8 +59,8 @@ def run(args, path, fasta, threshold, ranks, forced, extra=()):
     outputs = [path / "clusters.tsv", path / "representatives.fa"]
     cmd += ["easy-cluster", "-i", str(fasta), "-o", str(outputs[0]),
             "--rep-fasta", str(outputs[1]), "--tmp-dir", str(path),
-            "-s", str(threshold), "--cov", "0.80", "--cov-mode", "0",
-            "--cluster-mode", "0", "-t", str(args.threads), "--no-progress"]
+            "-s", str(threshold), "--cov", "0.80", "--cov-mode", str(coverage_mode),
+            "--cluster-mode", str(mode), "-t", str(args.threads), "--no-progress"]
     if forced:
         cmd.append("--force-mpi")
     cmd.extend(extra)
@@ -97,6 +98,78 @@ def check_input_order(args, root, fasta):
     if cpu != mpi:
         raise RuntimeError("Compressed input output mismatch in {}".format(root))
     print("Multi-wave gzip, descriptions, non-shared shards and 64-bit IDs match.")
+
+
+def check_large_basins(args, root, fast):
+    """Cross the fast-mode tier cutoff or the full 16,384-member cutoff."""
+    root = root / ("fast-tier" if fast else "full-tier")
+    root.mkdir()
+    count = 280 if fast else 16400
+    rng = random.Random(1049)
+    families = ["".join(rng.choice("ACDEFGHIKLMNPQRSTVWY") for _ in range(113))
+                for _ in range(4)]
+    fasta = root / "large.fa"
+    with fasta.open("w") as f:
+        for i in range(count):
+            for j, seq in enumerate(families):
+                f.write(">family{}_{}\n{}\n".format(j, i, seq))
+    flags = ["--no-cascade"] + (["--fast"] if fast else [])
+    cpu = run(args, root / "large-cpu", fasta, 0.90, 0, False, flags)
+    path = root / "large-mpi"
+    mpi = run(args, path, fasta, 0.90, 2, False, flags + ["--mpi-shm-size", "1"])
+    text = (path / "run.log").read_text()
+    if (cpu != mpi or "max_basin={},".format(count) not in text or
+            "FinalCluster basins on workers: 2 of 4" not in text):
+        raise RuntimeError("Large basin test failed in {}".format(root))
+
+
+def check_options(args, root, fasta):
+    """Exercise pass-local and global IDs, cache-free edges and skipped tiers."""
+    cases = [
+        (0.90, 0, 0, ["--fast"]),
+        (0.70, 0, 0, ["--no-edge-inherit", "--no-cascade", "--memory-limit", "0"]),
+        (0.70, 1, 0, ["--force-64bit"]),
+        (0.50, 2, 0, ["--no-dynamic-setcover", "--stream-sketch-rows"]),
+        (0.50, 2, 1, ["--force-64bit", "--no-cascade"]),
+        (0.40, 0, 2, ["--no-boundary-check", "--no-hub-tiers"]),
+    ]
+    for i, (threshold, mode, coverage_mode, flags) in enumerate(cases):
+        prefix = "options-{}-".format(i)
+        reference = run(args, root / (prefix + "cpu"), fasta, threshold, 0, False,
+                        flags, mode, coverage_mode)
+        actual = run(args, root / (prefix + "mpi"), fasta, threshold, 2, False,
+                     flags + ["--mpi-shm-size", "1"], mode, coverage_mode)
+        if reference != actual:
+            raise RuntimeError("Option parity failed in {} {}".format(root, prefix))
+
+
+def check_basin_execution(args, root, fasta):
+    """A hash comparison alone would pass even if all work stayed on rank 0."""
+    for ranks in (2, 3):
+        if ranks not in args.ranks:
+            continue
+        flags = ["--force-64bit", "--radix-bits", "1", "--mpi-shm-size", "1"]
+        reference = run(args, root / ("reference-" + str(ranks)), fasta, 0.50,
+                        ranks, False, flags + ["--mpi-coordinator"])
+        path = root / ("distributed-" + str(ranks))
+        distributed = run(args, path, fasta, 0.50, ranks, False, flags)
+        if reference != distributed:
+            raise RuntimeError("Coordinator parity failed in {}".format(path))
+        text = (path / "run.log").read_text()
+        for field in ("FinalCluster basins", "Inherited edges", "LSH alignments"):
+            match = re.search(field + r" on workers: (\d+) of (\d+)", text)
+            if not match or not 0 < int(match[1]) <= int(match[2]):
+                raise RuntimeError("No distributed {} in {}".format(field, path))
+    # A single duplicate pair forces both an empty owner and an empty
+    # directory partition. The other records must remain singleton clusters.
+    if 4 in args.ranks:
+        tiny = root / "one-basin.fa"
+        tiny.write_text(">a\nACDEFGHIKLMNPQRSTVWY\n>b\nACDEFGHIKLMNPQRSTVWY\n"
+                        ">c\nGGGGGGGGGGGGGGGGGGGG\n>d\nPPPPPPPPPPPPPPPPPPPP\n")
+        expected = run(args, root / "tiny-cpu", tiny, 0.90, 0, False)
+        actual = run(args, root / "tiny-mpi", tiny, 0.90, 4, False, ["--mpi-shm-size", "1"])
+        if expected != actual:
+            raise RuntimeError("Single basin parity failed in {}".format(root))
 
 
 def main():
@@ -143,8 +216,13 @@ def main():
                     differences.append("{} {}".format(label, ext))
     if differences:
         raise SystemExit("Byte mismatches: {}\nRetained {}".format(", ".join(differences), root))
-    if not args.fasta and 2 in args.ranks:
-        check_input_order(args, root, fasta)
+    if not args.fasta:
+        check_basin_execution(args, root, fasta)
+        if 2 in args.ranks:
+            check_large_basins(args, root, True)
+            check_large_basins(args, root, False)
+            check_options(args, root, fasta)
+            check_input_order(args, root, fasta)
     print("All TSV and representative FASTA hashes match the CPU reference.")
     if not args.output:
         shutil.rmtree(str(root))

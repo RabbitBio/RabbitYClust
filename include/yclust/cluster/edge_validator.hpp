@@ -114,6 +114,10 @@ public:
         return make_entry(u, v, diag);
     }
 
+    uint64_t load_entry(size_t slot) const noexcept {
+        return slots_[slot].load(std::memory_order_relaxed);
+    }
+
     void store_entry(size_t slot, uint64_t fp) noexcept {
         slots_[slot].store(fp, std::memory_order_relaxed);
     }

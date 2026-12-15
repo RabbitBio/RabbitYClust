@@ -132,7 +132,7 @@ public:
         }
     }
 
-    // Direct parent assignment used ONLY after final independent local greedy clustering completes.
+    // Restore a parent snapshot or final assignment under exclusive access.
     inline void assign_final_representative(IdT member_id, IdT rep_id) noexcept {
         parent_[member_id].store(rep_id, std::memory_order_relaxed);
     }

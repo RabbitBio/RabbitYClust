@@ -180,6 +180,7 @@ int main(int argc, char* argv[]) {
     uint32_t ez_mpi_mega_basin = 32768;
     bool ez_mpi_round_sync = false;
     bool ez_mpi_sharded_engine = false;
+    bool ez_mpi_coordinator = false;
     bool ez_sharded_output = false;
     bool ez_force_mpi = false;
     std::string ez_checkpoint_dir;
@@ -229,6 +230,8 @@ int main(int argc, char* argv[]) {
     sub_easy->add_option("--mpi-shm-size", ez_mpi_shm_size, "Max intra-node shared-memory group size (0 = auto hardware node)");
     sub_easy->add_option("--mpi-mega-basin", ez_mpi_mega_basin, "Basin size threshold for MPI Hub-Canopy stripping (default 32768)");
     sub_easy->add_flag("--mpi-round-sync", ez_mpi_round_sync, "Synchronize sharded LSH after each round (canonical mode already does this)");
+    sub_easy->add_flag("--mpi-coordinator", ez_mpi_coordinator,
+        "Reference mode: distribute LSH alignments only and run all graph work on rank 0.");
     sub_easy->add_flag("--mpi-sharded-engine", ez_mpi_sharded_engine,
         "Use the memory-distributed heuristic instead of CPU-equivalent clustering. Results may differ.");
     sub_easy->add_flag("--sharded-output", ez_sharded_output, "Write 2D-grid group-aggregated POSIX shards (recommended for large clusters)");
@@ -444,6 +447,7 @@ int main(int argc, char* argv[]) {
         // Some work queues partition by the requested OpenMP team size.
         omp_set_dynamic(0);
         ez_threads = std::clamp<size_t>(ez_threads, 1, omp_get_thread_limit());
+        omp_set_num_threads(static_cast<int>(ez_threads));
         yclust::PipelineOptions popts{};
         popts.similarity = ez_sim;
         popts.coverage = ez_cov;
@@ -476,12 +480,16 @@ int main(int argc, char* argv[]) {
         popts.blacklist_path = ez_blacklist;
         popts.output_format = ez_mmseqs_fmt ? yclust::OutputFormat::MmseqsRepMember
                                             : yclust::OutputFormat::YClustMemberRep;
+        if (ez_mpi_coordinator && ez_mpi_sharded_engine) {
+            std::cerr << "--mpi-coordinator and --mpi-sharded-engine select different algorithms.\n";
+            return 1;
+        }
         if ((!ez_checkpoint_dir.empty() || ez_resume) && !ez_mpi_sharded_engine) {
             std::cerr << "MPI cascade checkpoints require --mpi-sharded-engine.\n";
             return 1;
         }
 #ifndef YCLUST_HAS_MPI
-        if (ez_mpi_sharded_engine || ez_force_mpi || ez_sharded_output) {
+        if (ez_mpi_coordinator || ez_mpi_sharded_engine || ez_force_mpi || ez_sharded_output) {
             std::cerr << "This command requires a build with MPI enabled.\n";
             return 1;
         }
@@ -490,7 +498,7 @@ int main(int argc, char* argv[]) {
 
 #ifdef YCLUST_HAS_MPI
         const bool run_mpi_easy =
-            mpi_session.world_size() > 1 || ez_force_mpi || ez_sharded_output || ez_mpi_sharded_engine ||
+            mpi_session.world_size() > 1 || ez_mpi_coordinator || ez_force_mpi || ez_sharded_output || ez_mpi_sharded_engine ||
             (fs::is_directory(ez_in) && fs::exists(fs::path(ez_in) / "manifest.txt"));
         if (run_mpi_easy) {
             yclust::mpi::MpiGrid grid(MPI_COMM_WORLD, ez_mpi_group_size, ez_mpi_shm_size);
@@ -518,6 +526,7 @@ int main(int argc, char* argv[]) {
             dopts.base.verbose = (grid.rank() == 0);
             dopts.base.show_progress = popts.show_progress && grid.rank() == 0;
             dopts.sharded_engine = ez_mpi_sharded_engine;
+            dopts.coordinator = ez_mpi_coordinator;
             dopts.mpi_group_size = ez_mpi_group_size;
             dopts.mega_basin_threshold = ez_mpi_mega_basin;
             dopts.round_sync_lsh = ez_mpi_round_sync;

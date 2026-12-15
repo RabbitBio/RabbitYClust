@@ -190,9 +190,8 @@ public:
             }
         } else {
             std::vector<uint64_t> th_cnt(static_cast<size_t>(nt) * p_sz, 0);
-            #pragma omp parallel num_threads(nt)
-            {
-                const int tid = omp_get_thread_num();
+            #pragma omp parallel for schedule(static) num_threads(nt)
+            for (int tid = 0; tid < nt; ++tid) {
                 const size_t beg = (count * static_cast<size_t>(tid)) / static_cast<size_t>(nt);
                 const size_t end = (count * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nt);
                 uint64_t* lc = th_cnt.data() + static_cast<size_t>(tid) * p_sz;
@@ -212,9 +211,8 @@ public:
                 rank_counts[r] = rc;
                 acc += rc;
             }
-            #pragma omp parallel num_threads(nt)
-            {
-                const int tid = omp_get_thread_num();
+            #pragma omp parallel for schedule(static) num_threads(nt)
+            for (int tid = 0; tid < nt; ++tid) {
                 const size_t beg = (count * static_cast<size_t>(tid)) / static_cast<size_t>(nt);
                 const size_t end = (count * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nt);
                 uint64_t* wr = th_off.data() + static_cast<size_t>(tid) * p_sz;

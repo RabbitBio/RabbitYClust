@@ -24,6 +24,7 @@ struct DistPipelineOptions {
     bool sharded_output = false;            // Write 2D-grid group-aggregated POSIX shards instead of single file
     std::string checkpoint_dir;             // Optional cascade pass checkpoint directory
     bool resume = false;                    // Resume from latest valid cascade pass in checkpoint_dir
+    bool coordinator = false;               // Only LSH alignments run on workers
     bool sharded_engine = false;            // Independent distributed heuristic, not CPU-equivalent
 };
 

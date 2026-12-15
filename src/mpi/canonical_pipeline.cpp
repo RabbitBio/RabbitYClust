@@ -1,7 +1,10 @@
 #include "yclust/mpi/dist_pipeline.hpp"
+#include "yclust/mpi/basin_shards.hpp"
+#include "yclust/mpi/ordered_unions.hpp"
 #include "yclust/align/simd_banded_sw.hpp"
 
 #include <algorithm>
+#include <array>
 #include <iostream>
 #include <stdexcept>
 #include <type_traits>
@@ -9,104 +12,10 @@
 namespace yclust::mpi {
 namespace {
 
-// Read by input ordinal even when a shard is empty. All calls from OpenMP
-// workers are local reads. MPI collectives are confined to the calling thread.
-class OrdinalSource final : public SequenceSource {
-    struct Replica {
-        std::vector<uint32_t> lengths;
-        std::vector<uint64_t> offsets;
-        std::vector<uint8_t> packed;
-    };
-    const DistSeqStore& store_;
-    const std::vector<uint64_t>& offsets_;
-    std::vector<Replica> remote_;
-
-    static void broadcast(void* ptr, size_t bytes, int owner, MPI_Comm comm) {
-        auto* p = static_cast<uint8_t*>(ptr);
-        while (bytes) {
-            const int n = static_cast<int>(std::min<size_t>(bytes, 1u << 26));
-            MPI_Bcast(p, n, MPI_BYTE, owner, comm);
-            p += n;
-            bytes -= n;
-        }
-    }
-
-    uint32_t lookup(uint64_t id, const uint8_t*& data) const {
-        const GlobalSeqId gid = global_id(id);
-        const auto& replica = remote_[shard_of(gid)];
-        if (!replica.lengths.empty()) {
-            const size_t i = local_of(gid);
-            data = replica.packed.data() + replica.offsets[i];
-            return replica.lengths[i];
-        }
-        uint32_t len;
-        size_t bytes;
-        if (!store_.try_local_or_shm_packed_slice(gid, len, data, bytes))
-            throw std::logic_error("Canonical sequence shard unavailable");
-        return len;
-    }
-
-public:
-    OrdinalSource(const MpiGrid& grid, const DistSeqStore& store)
-        : store_(store), offsets_(store.shard_offsets()), remote_(grid.size()) {
-        std::vector<int> missing(grid.size(), 0);
-        for (int r = 0; r < grid.size(); ++r) {
-            if (offsets_[r] == offsets_[r + 1]) continue;
-            const uint8_t* ptr;
-            uint32_t len;
-            size_t bytes;
-            missing[r] = !store_.try_local_or_shm_packed_slice(make_global_id(r, 0), len, ptr, bytes);
-        }
-        auto needed = missing;
-        MPI_Allreduce(MPI_IN_PLACE, needed.data(), grid.size(), MPI_INT, MPI_MAX, grid.comm());
-        // Usually every rank can directly read every shard. If a process
-        // cannot, send packed records once, before the parallel stages.
-        for (int r = 0; r < grid.size(); ++r) {
-            if (!needed[r]) continue;
-            const size_t count = offsets_[r + 1] - offsets_[r];
-            Replica temp;
-            Replica& copy = missing[r] ? remote_[r] : temp;
-            copy.lengths.resize(count);
-            if (r == grid.rank()) {
-                for (size_t i = 0; i < count; ++i) copy.lengths[i] = store_.length(i);
-            }
-            broadcast(copy.lengths.data(), count * sizeof(uint32_t), r, grid.comm());
-            copy.offsets.resize(count + 1);
-            for (size_t i = 0; i < count; ++i)
-                copy.offsets[i + 1] = copy.offsets[i] + DistSeqStore::packed_byte_length(copy.lengths[i]);
-            if (r == grid.rank()) {
-                uint32_t len;
-                const uint8_t* data;
-                size_t bytes;
-                store_.packed_slice(0, len, data, bytes);
-                broadcast(const_cast<uint8_t*>(data), copy.offsets.back(), r, grid.comm());
-            } else {
-                copy.packed.resize(copy.offsets.back() + 16);
-                broadcast(copy.packed.data(), copy.offsets.back(), r, grid.comm());
-            }
-        }
-    }
-
-    GlobalSeqId global_id(uint64_t ordinal) const noexcept {
-        const auto end = std::upper_bound(offsets_.begin(), offsets_.end(), ordinal);
-        const auto rank = static_cast<ShardId>(end - offsets_.begin() - 1);
-        return make_global_id(rank, ordinal - offsets_[rank]);
-    }
-    uint64_t size() const noexcept override { return store_.global_num_sequences(); }
-    uint32_t length(uint64_t id) const override {
-        const uint8_t* data;
-        return lookup(id, data);
-    }
-    void decode(uint64_t id, char* dst) const override {
-        const uint8_t* data;
-        const auto len = lookup(id, data);
-        DistSeqStore::unpack_5bit_sequence(data, len, dst);
-    }
-};
-
-// Keep all graph decisions in ClusteringPipeline. Each rank evaluates a
-// disjoint slice of each alignment wave and returns it to the same positions.
-class DistributedBatches final : public LshBatchExecutor {
+// All collectives are driven by the MPI initialization thread. Each
+// instruction names the original ID width, even for an empty worker slice.
+class DistributedBatches final : public LshBatchExecutor, public BasinExecutor {
+    enum class Op : uint8_t { Align, Retain, Unite, Refine, Stop, Fail };
     struct Header {
         int count;
         bool wide;
@@ -114,12 +23,51 @@ class DistributedBatches final : public LshBatchExecutor {
         float cov;
         CoverageMode mode;
         FailSpanMode fail;
+        Op op = Op::Align;
+        BatchStage stage = BatchStage::Lsh;
     };
     const MpiGrid& grid_;
     const SeqProvider& provider_;
+    const OrdinalSource& source_;
+    const PipelineOptions& opts_;
     const int threads_;
+    BasinShards<uint32_t> narrow_;
+    BasinShards<uint64_t> wide_;
     std::vector<int> sizes_, starts_;
-    uint64_t local_evaluations_ = 0;
+    static constexpr size_t stages = static_cast<size_t>(BatchStage::Count);
+    std::array<uint64_t, stages> evaluations_{};
+    uint64_t union_edges_ = 0;
+
+    template<class IdT>
+    BasinShards<IdT>& shards() {
+        if constexpr (sizeof(IdT) == 4) return narrow_;
+        else return wide_;
+    }
+
+    template<class IdT>
+    void graph_command(Op op, size_t n = 0, float ratio = 0) const {
+        Header h{};
+        h.op = op;
+        h.wide = sizeof(IdT) == 8;
+        h.count = static_cast<int>(n);
+        h.cov = ratio;
+        MPI_Bcast(&h, sizeof(h), MPI_BYTE, 0, grid_.comm());
+    }
+
+    template<class IdT>
+    void merge(WaitFreeUnionFindT<IdT>* uf, const OrderedEdge<IdT>* pairs,
+               size_t n, float ratio, const std::vector<IdT>* active) {
+        union_edges_ += commit_ordered_unions(grid_, uf, pairs, n, ratio, [&](IdT i) {
+            return provider_.length(active ? (*active)[i] : i);
+        });
+    }
+
+    template<class IdT>
+    void handle_graph(const Header& h) {
+        if (h.op == Op::Retain) shards<IdT>().retain(nullptr, h.count);
+        else if (h.op == Op::Unite) merge<IdT>(nullptr, nullptr, h.count, h.cov, nullptr);
+        else shards<IdT>().refine(provider_, source_, opts_, nullptr, nullptr);
+    }
 
     template<class Task>
     void exchange(const Header& h, const Task* tasks, AlignPairResult* results) {
@@ -140,10 +88,19 @@ class DistributedBatches final : public LshBatchExecutor {
         MPI_Scatterv(tasks, sizes_.data(), starts_.data(), MPI_BYTE,
                      rank ? static_cast<void*>(mine.data()) : MPI_IN_PLACE,
                      sizes_[rank], MPI_BYTE, 0, grid_.comm());
+        if (source_.needs_pull()) {
+            std::vector<decltype(Task::query_id)> ids;
+            ids.reserve(2 * mine.size());
+            for (const auto& t : mine) {
+                ids.push_back(t.query_id);
+                ids.push_back(t.target_id);
+            }
+            source_.prepare(ids.data(), ids.size());
+        }
         align::align_banded_batch_provider_simd(
             provider_, rank ? mine.data() : tasks, rank ? output.data() : results,
             n, h.sim, h.cov, h.mode, h.fail, threads_);
-        local_evaluations_ += n;
+        evaluations_[static_cast<size_t>(h.stage)] += n;
         layout(sizeof(AlignPairResult));
         MPI_Gatherv(rank ? static_cast<void*>(output.data()) : MPI_IN_PLACE,
                     sizes_[rank], MPI_BYTE, results, sizes_.data(), starts_.data(),
@@ -152,11 +109,11 @@ class DistributedBatches final : public LshBatchExecutor {
 
     template<class Task>
     void dispatch(const Task* tasks, AlignPairResult* results, size_t n,
-                  float sim, float cov, CoverageMode mode, FailSpanMode fail) {
+                  float sim, float cov, CoverageMode mode, FailSpanMode fail, BatchStage stage) {
         while (n) {
             // Counts and byte displacements must fit in MPI's signed int.
             const int count = static_cast<int>(std::min<size_t>(n, 1u << 22));
-            Header h{count, std::is_same_v<Task, AlignPairTask64>, sim, cov, mode, fail};
+            Header h{count, std::is_same_v<Task, AlignPairTask64>, sim, cov, mode, fail, Op::Align, stage};
             MPI_Bcast(&h, sizeof(h), MPI_BYTE, 0, grid_.comm());
             exchange(h, tasks, results);
             tasks += count;
@@ -166,34 +123,84 @@ class DistributedBatches final : public LshBatchExecutor {
     }
 
 public:
-    DistributedBatches(const MpiGrid& grid, const SeqProvider& provider, int threads)
-        : grid_(grid), provider_(provider), threads_(threads),
+    DistributedBatches(const MpiGrid& grid, const SeqProvider& provider,
+                       const OrdinalSource& source, const PipelineOptions& opts)
+        : grid_(grid), provider_(provider), source_(source), opts_(opts),
+          threads_(static_cast<int>(opts.threads)), narrow_(grid), wide_(grid),
           sizes_(grid.size()), starts_(grid.size()) {}
 
     void evaluate(const AlignPairTask* t, AlignPairResult* out, size_t n, float sim,
-                  float cov, CoverageMode mode, FailSpanMode fail) override {
-        dispatch(t, out, n, sim, cov, mode, fail);
+                  float cov, CoverageMode mode, FailSpanMode fail, BatchStage stage) override {
+        dispatch(t, out, n, sim, cov, mode, fail, stage);
     }
     void evaluate(const AlignPairTask64* t, AlignPairResult* out, size_t n, float sim,
-                  float cov, CoverageMode mode, FailSpanMode fail) override {
-        dispatch(t, out, n, sim, cov, mode, fail);
+                  float cov, CoverageMode mode, FailSpanMode fail, BatchStage stage) override {
+        dispatch(t, out, n, sim, cov, mode, fail, stage);
+    }
+    void retain(const VerifiedEdgeT<uint32_t>* data, size_t n) override {
+        graph_command<uint32_t>(Op::Retain, n);
+        shards<uint32_t>().retain(data, n);
+    }
+    void unite(WaitFreeUnionFindT<uint32_t>& uf, const OrderedEdge<uint32_t>* pairs, size_t n,
+               float ratio, const std::vector<uint32_t>* active) override {
+        graph_command<uint32_t>(Op::Unite, n, ratio);
+        merge(&uf, pairs, n, ratio, active);
+    }
+    BasinStats refine(const SimilarityProfile& prof, const BasinView<uint32_t>& view) override {
+        graph_command<uint32_t>(Op::Refine);
+        return shards<uint32_t>().refine(provider_, source_, opts_, &prof, &view);
+    }
+    void retain(const VerifiedEdgeT<uint64_t>* data, size_t n) override {
+        graph_command<uint64_t>(Op::Retain, n);
+        shards<uint64_t>().retain(data, n);
+    }
+    void unite(WaitFreeUnionFindT<uint64_t>& uf, const OrderedEdge<uint64_t>* pairs, size_t n,
+               float ratio, const std::vector<uint64_t>* active) override {
+        graph_command<uint64_t>(Op::Unite, n, ratio);
+        merge(&uf, pairs, n, ratio, active);
+    }
+    BasinStats refine(const SimilarityProfile& prof, const BasinView<uint64_t>& view) override {
+        graph_command<uint64_t>(Op::Refine);
+        return shards<uint64_t>().refine(provider_, source_, opts_, &prof, &view);
     }
     void stop(bool failed) {
         Header h{};
-        h.count = failed ? -1 : 0;
+        h.op = failed ? Op::Fail : Op::Stop;
         MPI_Bcast(&h, sizeof(h), MPI_BYTE, 0, grid_.comm());
     }
     void serve() {
         while (true) {
             Header h{};
             MPI_Bcast(&h, sizeof(h), MPI_BYTE, 0, grid_.comm());
-            if (h.count < 0) throw std::runtime_error("CPU coordinator failed");
-            if (!h.count) return;
+            if (h.op == Op::Fail) throw std::runtime_error("CPU coordinator failed");
+            if (h.op == Op::Stop) return;
+            if (h.op != Op::Align) {
+                if (h.wide) handle_graph<uint64_t>(h);
+                else handle_graph<uint32_t>(h);
+                continue;
+            }
             if (h.wide) exchange<AlignPairTask64>(h, nullptr, nullptr);
             else exchange<AlignPairTask>(h, nullptr, nullptr);
         }
     }
-    uint64_t evaluations() const noexcept { return local_evaluations_; }
+    void report() const {
+        constexpr const char* labels[] = {"LSH alignments", "Slide alignments", "Boundary alignments",
+                                          "MegaHub alignments", "Ordered union edges", "FinalCluster basins",
+                                          "Inherited edges"};
+        std::array<uint64_t, stages + 3> local{}, total{};
+        std::copy(evaluations_.begin(), evaluations_.end(), local.begin());
+        local[stages] = union_edges_;
+        local[stages + 1] = narrow_.assigned + wide_.assigned;
+        local[stages + 2] = narrow_.inherited + wide_.inherited;
+        grid_.allreduce_sum_u64_array(local.data(), total.data(), total.size());
+        if (grid_.rank() == 0 && opts_.verbose) {
+            for (size_t i = 0; i < total.size(); ++i) {
+                if (!total[i] && i) continue;
+                std::cerr << "[MPI] " << labels[i] << " on workers: " << (total[i] - local[i])
+                          << " of " << total[i] << '\n';
+            }
+        }
+    }
 };
 
 }  // namespace
@@ -201,22 +208,31 @@ public:
 PipelineStats DistClusteringPipeline::run_end_to_end(
     const MpiGrid& grid, DistSeqStore& store, const DistPipelineOptions& opts,
     std::vector<GlobalSeqId>& out_local_rep_of) {
+    if (opts.coordinator && opts.sharded_engine)
+        throw std::invalid_argument("Cannot combine the coordinator and sharded engines");
     if (opts.sharded_engine) return run_sharded(grid, store, opts, out_local_rep_of);
     if (!opts.checkpoint_dir.empty() || opts.resume)
         throw std::invalid_argument("MPI cascade checkpoints require --mpi-sharded-engine");
     if (opts.base.use_gpu)
         throw std::invalid_argument("The canonical MPI path is CPU only");
     if (grid.rank() == 0 && opts.base.verbose)
-        std::cerr << "[MPI] CPU decision order, graph state on rank 0, parallel LSH alignments"
-                  << (store.all_shards_local_or_shm() ? " (shared input)" : " (replicated remote input)") << '\n';
+        std::cerr << "[MPI] CPU decision order, "
+                  << (opts.coordinator || grid.size() == 1 ? "coordinator graph" : "sharded edges and whole basins")
+                  << (store.all_shards_local_or_shm() ? " (shared input)" : " (on-demand worker input)") << '\n';
     const OrdinalSource source(grid, store);
-    const SeqProvider provider(source, opts.base.threads);
-    DistributedBatches batches(grid, provider, static_cast<int>(opts.base.threads));
+    const SeqProvider provider(source, opts.base.threads, grid.rank() != 0, opts.base.memory_limit_bytes);
+    DistributedBatches batches(grid, provider, source, opts.base);
     DualWidthIdBuffer representatives;
     PipelineStats stats{};
     if (grid.rank() == 0) {
         auto cpu = opts.base;
-        if (grid.size() > 1) cpu.lsh_executor = &batches;
+        if (grid.size() > 1) {
+            cpu.lsh_executor = &batches;
+            if (!opts.coordinator) {
+                cpu.refinement_executor = &batches;
+                cpu.basin_executor = &batches;
+            }
+        }
         try {
             stats = ClusteringPipeline::run_end_to_end(provider, cpu, representatives);
         } catch (...) {
@@ -230,10 +246,7 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
 
     static_assert(std::is_trivially_copyable_v<PipelineStats>);
     MPI_Bcast(&stats, sizeof(stats), MPI_BYTE, 0, grid.comm());
-    const auto total = grid.allreduce_sum_u64(batches.evaluations());
-    if (grid.rank() == 0 && opts.base.verbose && grid.size() > 1)
-        std::cerr << "[MPI] LSH alignments on workers: " << (total - batches.evaluations())
-                  << " of " << total << '\n';
+    if (grid.size() > 1) batches.report();
 
     // Convert ordinals only after clustering. Stream the assignment vector to
     // the owners so no other rank needs the full result or a second graph.
