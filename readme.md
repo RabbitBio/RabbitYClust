@@ -104,6 +104,20 @@ Build artifacts produced in `build/` (or `build_mpi/`):
   -t 64
 ```
 
+**OpenMP on multiple NUMA nodes.** For a single CPU process, `-t` sets the
+thread budget. For example, on a two-socket allocation with 128 physical
+cores and one hardware thread per core, run
+`OMP_PLACES=cores OMP_PROC_BIND=close ./build/yclust easy-cluster -i proteins.fasta -o clusters.tsv -t 128`.
+The program respects the launcher's affinity. On Linux it samples the actual
+OpenMP team before short, in-memory LSH passes. If the team spans NUMA nodes,
+LSH uses at most the requested count and targets one worker per 16,384 active
+sequences, keeping at least 64 workers when available for the 64 cache stripes.
+The log reports any reduction. A 1M pass can therefore use 64 LSH workers
+while refinement and Slide still use the full 128-thread budget. This affects
+worker scheduling only. Packet layout follows the requested thread count.
+Passes with at least 5M active sequences, streamed sketches, MPI and GPU
+execution retain their existing scheduling.
+
 ### 2. Protein Sequence & Fragment Deduplication (`.fa.gz` -> `--rep-fasta`)
 
 Stream directly from `.fa.gz` without uncompressed temporary files and export a non-redundant representative FASTA (`--rep-fasta`, with optional `--keep-descriptions`):

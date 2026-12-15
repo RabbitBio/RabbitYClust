@@ -7,6 +7,7 @@
 #include "yclust/cluster/greedy_clusterer.hpp"
 #include "yclust/cluster/union_find.hpp"
 #include "yclust/core/profile.hpp"
+#include "yclust/engine/lsh_team.hpp"
 #include "yclust/store/seq_provider.hpp"
 
 #include <chrono>
@@ -58,6 +59,47 @@ std::string mutate_protein(const std::string& base, double mut_rate, int indel_l
         s.erase(100, static_cast<size_t>(indel_len));
     }
     return s;
+}
+
+void test_lsh_team_size() {
+    using yclust::detail::lsh_team_size;
+    YCLUST_REQUIRE(lsh_team_size(1, 2000, true) == 1);
+    YCLUST_REQUIRE(lsh_team_size(64, 1000000, true) == 64);
+    YCLUST_REQUIRE(lsh_team_size(128, 1000000, false) == 128);
+    YCLUST_REQUIRE(lsh_team_size(128, 1000000, true) == 64);
+    YCLUST_REQUIRE(lsh_team_size(128, 64 * 16384 + 1, true) == 65);
+    YCLUST_REQUIRE(lsh_team_size(128, 96 * 16384, true) == 96);
+    YCLUST_REQUIRE(lsh_team_size(128, 128 * 16384, true) == 128);
+    YCLUST_REQUIRE(lsh_team_size(128, UINT64_MAX, true) == 128);
+    YCLUST_REQUIRE(!yclust::detail::spans_numa_nodes(1));
+}
+
+void test_lsh_packet_layout(const yclust::SeqProvider& provider) {
+    // An incomplete last packet and a mix of passing and failing alignments.
+    // The execution team changes but each result, including fail spans, must
+    // still match the original four-thread layout at the same task index.
+    std::vector<yclust::AlignPairTask> tasks;
+    for (uint32_t i = 0; i < 3077; ++i)
+        tasks.push_back({0, 1 + i % 799, static_cast<int16_t>(static_cast<int>(i % 5) - 2), 16});
+    std::vector<yclust::AlignPairResult> ref(tasks.size()), small(tasks.size());
+    using yclust::align::align_banded_batch_provider_simd;
+    for (auto mode : {yclust::FailSpanMode::None, yclust::FailSpanMode::RootNegOnly}) {
+        align_banded_batch_provider_simd(provider, tasks.data(), ref.data(), tasks.size(),
+            .90f, .80f, yclust::CoverageMode::Bidirectional, mode, 4);
+        align_banded_batch_provider_simd(provider, tasks.data(), small.data(), tasks.size(),
+            .90f, .80f, yclust::CoverageMode::Bidirectional, mode, 2, 4);
+        size_t passed = 0;
+        for (size_t i = 0; i < tasks.size(); ++i) {
+            const auto& a = ref[i];
+            const auto& b = small[i];
+            passed += a.passed;
+            YCLUST_REQUIRE(a.passed == b.passed && a.identity == b.identity &&
+                           a.score == b.score && a.matches == b.matches &&
+                           a.aligned_cols == b.aligned_cols && a.escalated == b.escalated &&
+                           a.q_aligned_span == b.q_aligned_span && a.t_aligned_span == b.t_aligned_span);
+        }
+        YCLUST_REQUIRE(passed > 0 && passed < tasks.size());
+    }
 }
 
 void test_wait_free_union_find() {
@@ -126,6 +168,7 @@ void test_paralog_bucket_and_greedy_clusterer() {
 
     yclust::SeqProvider provider(tmp_db, yclust::SeqProviderOptions{64 * 1024 * 1024, 2, false});
     const auto prof90 = yclust::SimilarityProfile::from_similarity(0.90f, 0.80f);
+    test_lsh_packet_layout(provider);
 
     // Construct the 810-item collision bucket
     std::vector<yclust::BucketItem> bucket(all_seqs.size());
@@ -399,6 +442,7 @@ int main() {
     const auto& scores = yclust::align::detail::simd_blosum_tables().flat1024;
     static_assert(sizeof(scores) / sizeof(scores[0]) >= (1u << 10));
     YCLUST_REQUIRE(scores[(31u << 5) | 31u] == 0);
+    test_lsh_team_size();
     test_wait_free_union_find();
     test_chained_multi_diag_prefilter_snr();
     test_paralog_bucket_and_greedy_clusterer();

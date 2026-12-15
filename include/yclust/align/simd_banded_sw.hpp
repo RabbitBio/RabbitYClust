@@ -2594,7 +2594,8 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
                                              float min_cov,
                                              CoverageMode cov_mode,
                                              FailSpanMode fail_mode,
-                                             int nthreads) {
+                                             int nthreads,
+                                             int layout_threads = 0) {
     static_assert(std::is_same_v<IdT, uint32_t> || std::is_same_v<IdT, uint64_t>,
                   "align_banded_batch_provider_simd requires uint32_t or uint64_t IdT");
     constexpr IdT kInvId = invalid_seq_id<IdT>();
@@ -2699,12 +2700,15 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
     std::vector<detail::PacketSpan> packets;
     detail::build_packet_spans(active_simd, packets);
 
+    // Preserve the requested packet grouping when the LSH worker team is
+    // smaller. Repacking can move a tail pair between SIMD and scalar SW.
+    const auto layout = static_cast<size_t>(layout_threads > 0 ? layout_threads : eff_threads);
     constexpr size_t kMaxPktsPerChunk = 8;   // Up to 256 pairs per thread work unit on AVX-512
     constexpr size_t kWavePkts        = 8192; // 262,144 pairs per deduplicated sorted-fetch wave (~120 MiB cap!)
     const size_t pkts_per_chunk =
-        (packets.size() >= static_cast<size_t>(eff_threads) * 128u)
+        (packets.size() >= layout * 128u)
             ? kMaxPktsPerChunk
-            : ((packets.size() >= static_cast<size_t>(eff_threads) * 32u) ? size_t{4} : size_t{2});
+            : ((packets.size() >= layout * 32u) ? size_t{4} : size_t{2});
 
     if (!packets.empty()) {
         if (provider.storage_mode() == aastore::StorageMode::FullMemory) {

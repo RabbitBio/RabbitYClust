@@ -1,5 +1,6 @@
 #include "yclust/engine/pipeline.hpp"
 #include "yclust/engine/basin_executor.hpp"
+#include "yclust/engine/lsh_team.hpp"
 
 #include "ips2ra.hpp"
 #include "yclust/align/banded_align.hpp"
@@ -2181,10 +2182,25 @@ void execute_single_pass(const SeqProvider& provider,
     using AlignTaskId    = AlignPairTaskT<IdT>;
     constexpr IdT kInvId = invalid_seq_id<IdT>();
 
-    const int nthreads = static_cast<int>(std::max<size_t>(1, opts.threads));
+    const int requested_threads = static_cast<int>(std::max<size_t>(1, opts.threads));
     const uint64_t sub_n = active_ids ? active_ids->size() : provider.num_sequences();
     out_active_rep.resize(static_cast<size_t>(sub_n));
     if (sub_n == 0) return;
+
+    // Keep one team size across LSH rounds. Do not change the OpenMP defaults
+    // or the placement selected by the caller. Large, streamed and distributed
+    // passes retain their existing scheduling and cache behavior.
+    const bool local_pass = !opts.lsh_executor && !opts.basin_executor && !opts.refinement_executor &&
+        !opts.use_gpu && !external_gpu_aligner && opts.enable_edge_validation &&
+        !sketch_src.is_block_streamed() && provider.storage_mode() == aastore::StorageMode::FullMemory &&
+        sub_n < 5000000ULL;
+    int nthreads = detail::lsh_team_size(requested_threads, sub_n, local_pass);
+    if (nthreads < requested_threads && !detail::spans_numa_nodes(requested_threads))
+        nthreads = requested_threads;
+    if (opts.verbose && nthreads < requested_threads) {
+        std::cerr << "  [NUMA] LSH threads=" << nthreads << " of " << requested_threads
+                  << " (active sequences=" << sub_n << ")\n";
+    }
 
     const auto map_to_seq_id = [&](uint64_t sub_idx) noexcept -> IdT {
         return active_ids ? (*active_ids)[static_cast<size_t>(sub_idx)]
@@ -2404,9 +2420,9 @@ void execute_single_pass(const SeqProvider& provider,
                                   ? (((round % num_blocks8) * 8u) + (round / num_blocks8))
                                   : (round * r_band);
         if (!use_row_spill_sketch) {
-            sketch_src.load_column(col0, col_buf1.data(), sub_n, opts.threads);
+            sketch_src.load_column(col0, col_buf1.data(), sub_n, nthreads);
             if (r_band >= 2) {
-                sketch_src.load_column(col0 + 1, col_buf2.data(), sub_n, opts.threads);
+                sketch_src.load_column(col0 + 1, col_buf2.data(), sub_n, nthreads);
             }
         }
 
@@ -2823,8 +2839,8 @@ void execute_single_pass(const SeqProvider& provider,
                         }
                         return;
                     }
-                    constexpr size_t kNumStripes = 64;
-                    const size_t stripe_shift = neg_log2 - 6;
+                    constexpr size_t kNumStripes = detail::kCacheStripes;
+                    const size_t stripe_shift = neg_log2 - detail::kCacheStripeBits;
                     #pragma omp parallel for schedule(static, 1) num_threads(nthreads)
                     for (size_t p = 0; p < kNumStripes; ++p) {
                         for (const auto& en : entries) {
@@ -3166,7 +3182,7 @@ void execute_single_pass(const SeqProvider& provider,
                     } else {
                         align::align_banded_batch_provider_simd(
                             provider, wb.tasks.data(), wb.results.data(), cnt,
-                            prof.similarity, prof.coverage, lsh_cov_mode, fmode, nthreads);
+                            prof.similarity, prof.coverage, lsh_cov_mode, fmode, nthreads, requested_threads);
                     }
                 };
 
@@ -3551,6 +3567,7 @@ void execute_single_pass(const SeqProvider& provider,
         std::chrono::steady_clock::now() - t_group_start).count();
 
     // ---- Phase 4: Final Intra-Basin Clustering (Sparse Homology Graph + Dynamic Set-Cover / Greedy) ----
+    nthreads = requested_threads;
     const auto t_final_start = std::chrono::steady_clock::now();
 
     if (!run_final_clustering) {
