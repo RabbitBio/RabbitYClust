@@ -1,4 +1,5 @@
 #include "yclust/mpi/dist_pipeline.hpp"
+#include "yclust/mpi/checked_io.hpp"
 #include "yclust/mpi/basin_shards.hpp"
 #include "yclust/mpi/ordered_unions.hpp"
 #include "yclust/mpi/parent_shards.hpp"
@@ -7,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <type_traits>
 
@@ -375,7 +377,13 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
                   << (opts.coordinator || grid.size() == 1 ? "coordinator graph" : "sharded parents, edges and whole basins")
                   << (store.all_shards_local_or_shm() ? " (shared input)" : " (partitioned input)") << '\n';
     const OrdinalSource source(grid, store, opts.sequence_cache_bytes, opts.base.verbose);
-    const SeqProvider provider(source, opts.base.threads, grid.rank() != 0, opts.base.memory_limit_bytes);
+    // Workers must not block in serve() if rank 0 cannot read a remote
+    // shard or allocate the length table.
+    std::optional<SeqProvider> input;
+    checked_io(grid.comm(), [&] {
+        input.emplace(source, opts.base.threads, grid.rank() != 0, opts.base.memory_limit_bytes);
+    });
+    const auto& provider = *input;
     DistributedBatches batches(grid, provider, source, opts.base);
     DualWidthIdBuffer representatives;
     PipelineStats stats{};

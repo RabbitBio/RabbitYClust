@@ -2,6 +2,7 @@
 
 #ifdef YCLUST_HAS_MPI
 
+#include "yclust/mpi/checked_io.hpp"
 #include "yclust/mpi/dist_store.hpp"
 #include "yclust/mpi/sequence_cache.hpp"
 #include "yclust/store/seq_provider.hpp"
@@ -9,6 +10,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -32,6 +35,16 @@ class OrdinalSource final : public SequenceSource {
     std::vector<Replica> replicas_;  // Only populated on rank 0.
     mutable std::vector<PulledPackedSeqBatch> batches_;
     std::unique_ptr<SequenceCache> cache_;
+
+    // OpenMP readers cannot enter MPI or unwind through a parallel region.
+    // After startup an unreadable record invalidates the job. Exit with the
+    // rank and ordinal so the launcher can stop peers, never substitute data.
+    [[noreturn]] void failed_read(uint64_t id, const std::exception& e) const noexcept {
+        std::fprintf(stderr, "[MPI] rank %d failed reading ordinal %llu: %s\n",
+                     grid_.rank(), static_cast<unsigned long long>(id), e.what());
+        std::fflush(stderr);
+        std::_Exit(EXIT_FAILURE);
+    }
 
     // Send missing shards directly to rank 0. An owner only needs a bounded
     // length buffer. Its packed records already form one contiguous byte range.
@@ -136,7 +149,9 @@ public:
                     "Remote sequence data and index require up to " + std::to_string(worst) +
                     " bytes per rank, above --mpi-cache-mib. Build a shared .dist_aastore "
                     "with MPI makedb --sharded-db and use that directory as input.");
-            cache_ = std::make_unique<SequenceCache>(store.disk_shards(), budget);
+            checked_io(grid.comm(), [&] {
+                cache_ = std::make_unique<SequenceCache>(store.disk_shards(), budget);
+            });
             if (grid.rank() == 0 && verbose)
                 std::cerr << "[MPI] Sequence cache: file, capacity=" << cache_->capacity_bytes()
                           << " bytes/rank, rank 0 replica avoided=" << bytes
@@ -209,12 +224,27 @@ public:
     }
     uint64_t size() const noexcept override { return store_.global_num_sequences(); }
     uint32_t length(uint64_t id) const override {
-        if (cache_ && id < size() && missing_[shard_of(global_id(id))]) return cache_->length(id);
+        if (cache_ && id < size() && missing_[shard_of(global_id(id))]) {
+            try {
+                return cache_->length(id);
+            } catch (const std::exception& e) {
+                // Only rank 0 initializes its length table, before commands
+                // start. SeqProvider propagates errors out of that OMP loop.
+                if (!grid_.rank()) throw;
+                failed_read(id, e);
+            }
+        }
         const uint8_t* data;
         return lookup(id, data);
     }
     void decode(uint64_t id, char* dst) const override {
-        if (cache_ && id < size() && missing_[shard_of(global_id(id))]) return cache_->decode(id, dst);
+        if (cache_ && id < size() && missing_[shard_of(global_id(id))]) {
+            try {
+                return cache_->decode(id, dst);
+            } catch (const std::exception& e) {
+                failed_read(id, e);
+            }
+        }
         const uint8_t* data;
         const auto len = lookup(id, data);
         if (len) DistSeqStore::unpack_5bit_sequence(data, len, dst);

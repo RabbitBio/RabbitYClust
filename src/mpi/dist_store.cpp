@@ -3,6 +3,7 @@
 #ifdef YCLUST_HAS_MPI
 
 #include "aastore/store.hpp"
+#include "yclust/mpi/checked_io.hpp"
 
 #include <fcntl.h>
 #include <omp.h>
@@ -117,25 +118,6 @@ void write_exact_fp(FILE* fp, const void* src, size_t bytes, const std::string& 
     if (std::fwrite(src, 1, bytes, fp) != bytes || std::ferror(fp)) {
         throw std::runtime_error("Failed writing shard file: " + path_str);
     }
-}
-
-// Run local I/O only. No collective may be called inside work: a peer that
-// failed must meet the others at the error reduction, before their next MPI call.
-template<class Fn>
-void checked_io(MPI_Comm comm, Fn work) {
-    int failed = std::numeric_limits<int>::max();
-    char message[1024]{};
-    try {
-        work();
-    } catch (const std::exception& e) {
-        MPI_Comm_rank(comm, &failed);
-        std::snprintf(message, sizeof(message), "%s", e.what());
-    }
-    int first;
-    MPI_Allreduce(&failed, &first, 1, MPI_INT, MPI_MIN, comm);
-    if (first == std::numeric_limits<int>::max()) return;
-    MPI_Bcast(message, sizeof(message), MPI_CHAR, first, comm);
-    throw CollectiveValidationError(message);
 }
 
 using File = std::unique_ptr<FILE, decltype(&std::fclose)>;
@@ -1378,6 +1360,14 @@ DistStoreStats DistSeqStore::build_dist_aastore(const MpiGrid& grid,
                 throw std::runtime_error("Output .dist_aastore already exists (pass --overwrite): " +
                                          dist_out_dir.string());
             }
+            // Check for overlap before removing a previous database.
+            const auto input = std::filesystem::canonical(fasta_input);
+            const auto output = std::filesystem::canonical(dist_out_dir);
+            const auto relative = input.lexically_relative(output);
+            if (output == output.root_path() || relative.empty() || *relative.begin() != ".." ||
+                std::filesystem::equivalent(fasta_input, dist_out_dir))
+                throw std::runtime_error("Refusing to overwrite an input path or its parent: " +
+                                         dist_out_dir.string());
             std::filesystem::remove_all(dist_out_dir);
         }
         std::filesystem::create_directories(dist_out_dir);

@@ -99,7 +99,31 @@ def main():
                                     env=env, stdout=log, stderr=subprocess.STDOUT, timeout=20)
         if not failed.returncode or expected not in logfile.read_text(errors="replace"):
             raise RuntimeError("Expected controlled failure in {}".format(logfile))
-    print("Both cache paths match the CPU reference. Truncated and over-budget inputs rejected.")
+    # Rank 0 can read its own shard, but its mount is missing the other
+    # two. Owners validate their own files before the length-table pass.
+    partial = root / "partial.dist_aastore"
+    partial.mkdir()
+    shutil.copy(db / "manifest.txt", partial)
+    (partial / shards[0]).parent.mkdir(parents=True)
+    (partial / shards[0]).symlink_to(db / shards[0])
+    shared = [args.mpi, "easy-cluster", "-o", str(root / "partial.tsv"),
+              "--mpi-shm-size", "1", "--mpi-cache-mib", "1", "-t", str(args.threads), "-i"]
+    split = launcher[:-3] + ["-np", "1"] + shared + [str(partial), ":", "-np", "2"] + shared + [str(db)]
+    logfile = root / "partial.log"
+    with logfile.open("w") as log:
+        failed = subprocess.run(split, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=20)
+    if not failed.returncode or "rank 0: " + str(partial) not in logfile.read_text(errors="replace"):
+        raise RuntimeError("Expected a collective cache initialization failure in {}".format(logfile))
+
+    # Exercise overwrite protection only on a disposable copy.
+    before = (broken / "manifest.txt").read_bytes()
+    with (root / "overwrite.log").open("w") as log:
+        failed = subprocess.run(launcher + ["makedb", "-i", str(broken), "-o", str(broken),
+                                            "--overwrite", "--sharded-db"],
+                                env=env, stdout=log, stderr=subprocess.STDOUT, timeout=20)
+    if not failed.returncode or (broken / "manifest.txt").read_bytes() != before:
+        raise RuntimeError("Input database was overwritten")
+    print("Both cache paths match CPU. Bad inputs, incomplete mounts and overlapping paths rejected.")
     if not args.output:
         shutil.rmtree(str(root))
 

@@ -209,6 +209,9 @@ if(YCLUST_BUILD_TESTS)
     add_test(NAME ClusteredNrPostProcessorTest COMMAND test_clustered_nr)
 
     if(YCLUST_ENABLE_MPI)
+        add_executable(test_sequence_cache tests/test_sequence_cache.cpp)
+        target_link_libraries(test_sequence_cache PRIVATE yclust_core)
+        add_test(NAME SequenceCacheLargeOffsets COMMAND test_sequence_cache)
         add_executable(test_ordered_unions tests/test_ordered_unions.cpp)
         target_link_libraries(test_ordered_unions PRIVATE yclust_core)
         add_test(NAME OrderedUnionParity
