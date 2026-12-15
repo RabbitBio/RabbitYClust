@@ -40,6 +40,25 @@ void check(const yclust::mpi::MpiGrid& grid) {
         return lengths.at(i);
     };
     auto apply = [&](const std::vector<Edge>& edges, float ratio, bool require_worker = false) {
+        std::vector<IdT> shared;
+        if (root && !edges.empty()) {
+            shared.resize(count);
+            for (size_t i = 0; i < count; ++i) shared[i] = expected->direct_parent(i);
+            yclust::detail::ParentWindow<IdT> w;
+            if (yclust::mpi::stage_shared_window(shared.data(), edges.data(), edges.size(), w)) {
+                for (size_t i = 0; i < edges.size(); ++i)
+                    w.local.unite_length_bounded(w.slots[2*i], w.slots[2*i+1],
+                        [&](IdT slot) { return length(w.ids.at(slot)); }, ratio);
+                for (size_t i = 0; i < w.ids.size(); ++i)
+                    shared[w.ids[i]] = w.ids.at(w.local.direct_parent(i));
+            } else {
+                for (const auto& edge : edges) {
+                    auto a = yclust::detail::shared_root<true>(shared.data(), edge.u);
+                    auto b = yclust::detail::shared_root<true>(shared.data(), edge.v);
+                    if (a != b && UF::order_bounded_roots(a, b, length, ratio)) shared[b] = a;
+                }
+            }
+        }
         const auto local = yclust::mpi::commit_ordered_unions<IdT>(
             grid, actual.get(), root ? edges.data() : nullptr, edges.size(), ratio, length);
         const auto total = grid.allreduce_sum_u64(local);
@@ -52,6 +71,8 @@ void check(const yclust::mpi::MpiGrid& grid) {
         for (IdT i = 0; i < count; ++i)
             require(expected->direct_parent(i) == actual->direct_parent(i),
                     "direct parent differs from serial bounded union");
+        for (size_t i = 0; i < shared.size(); ++i)
+            require(shared[i] == expected->direct_parent(i), "shared window changed the direct parent");
     };
 
     apply({}, 0.5f);

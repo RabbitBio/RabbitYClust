@@ -2,11 +2,13 @@
 
 #include "yclust/engine/basin_executor.hpp"
 #include "yclust/mpi/ordinal_source.hpp"
+#include "yclust/mpi/member_shards.hpp"
+#include "yclust/mpi/subtree_shards.hpp"
 #include "ips2ra.hpp"
 
+#include <iostream>
 #include <memory>
 #include <numeric>
-#include <queue>
 
 namespace yclust::mpi {
 
@@ -21,79 +23,38 @@ class BasinShards {
 
     int shard(IdT id) const noexcept { return static_cast<int>(id % grid_.size()); }
 
-    template<class T>
-    void transfer(std::vector<T>& data, int from, int to) const {
-        static_assert(std::is_trivially_copyable_v<T>);
-        if (from == to) return;
-        const bool send = grid_.rank() == from;
-        const auto bytes = data.size() * sizeof(T);
-        MpiGrid::sendrecv_bytes(grid_.comm(), send ? to : MPI_PROC_NULL,
-                                data.data(), send ? bytes : 0, send ? MPI_PROC_NULL : from,
-                                data.data(), send ? 0 : bytes);
-    }
+    MemberShards<IdT> index_;
 
-    // The input spans are already largest first. Each rank must receive a
-    // subsequence in this order, otherwise the tier cutoffs would be wrong.
-    void distribute(const BasinView<IdT>* root, bool weighted, std::vector<RangeSpan>& spans,
-                    std::vector<IdT>& ids, std::vector<CentroidSubtreeMeta>& meta) const {
-        const int rank = grid_.rank();
-        std::vector<std::vector<size_t>> plan;
-        if (root) {
-            using Load = std::pair<uint64_t, int>;
-            std::priority_queue<Load, std::vector<Load>, std::greater<Load>> queue;
-            plan.resize(grid_.size());
-            for (int r = 0; r < grid_.size(); ++r) queue.emplace(0, r);
-            for (size_t b = 0; b < root->spans.size(); ++b) {
-                auto [load, r] = queue.top();
-                queue.pop();
-                plan[r].push_back(b);
-                queue.emplace(load + root->spans[b].length, r);
+    // Return assignments in bounded chunks. The owner sends original IDs, so
+    // the coordinator never needs to translate them through a global inverse.
+    void collect(const BasinView<IdT>* root, const std::vector<IdT>& ids,
+                 const std::vector<IdT>& reps, int threads) const {
+        constexpr size_t batch = 1u << 18;
+        std::vector<IdT> keys, values;
+        for (int r = 0; r < grid_.size(); ++r) {
+            if (!root && grid_.rank() != r) continue;
+            uint64_t n = ids.size();
+            if (r) {
+                if (root) MPI_Recv(&n, 1, MPI_UINT64_T, r, 3601, grid_.comm(), MPI_STATUS_IGNORE);
+                else MPI_Send(&n, 1, MPI_UINT64_T, 0, 3601, grid_.comm());
             }
-        }
-        // Pack at most one destination at a time. Keep rank zero's slice last.
-        for (int r = grid_.size() - 1; r >= 0; --r) {
-            if (rank && rank != r) continue;
-            uint64_t sizes[2] = {};
-            if (root) {
-                sizes[0] = plan[r].size();
-                for (size_t b : plan[r]) sizes[1] += root->spans[b].length;
-                if (r) MPI_Send(sizes, 2, MPI_UINT64_T, r, 3600, grid_.comm());
-            } else {
-                MPI_Recv(sizes, 2, MPI_UINT64_T, 0, 3600, grid_.comm(), MPI_STATUS_IGNORE);
-            }
-            std::vector<uint32_t> lengths(sizes[0]);
-            ids.resize(sizes[1]);
-            if (weighted) meta.resize(sizes[1]);
-            if (root) {
-                size_t i = 0, j = 0;
-                for (size_t b : plan[r]) {
-                    const auto span = root->spans[b];
-                    lengths[j++] = span.length;
-                    for (size_t k = 0; k < span.length; ++k, ++i) {
-                        const auto id = root->ordinal(root->members[span.offset + k].seq_id);
-                        ids[i] = id;
-                        if (!weighted) continue;
-                        if (!root->meta_ids) {
-                            meta[i] = root->meta[id];
-                        } else if (root->active && root->meta_ids == root->active->data()) {
-                            meta[i] = root->meta[root->members[span.offset + k].seq_id];
-                        } else {
-                            const auto* begin = root->meta_ids;
-                            const auto* end = begin + root->meta_count;
-                            const auto* it = std::lower_bound(begin, end, id);
-                            meta[i] = it != end && *it == id ? root->meta[it - begin] : CentroidSubtreeMeta{};
-                        }
-                    }
+            for (size_t first = 0; first < n; first += batch) {
+                const auto count = std::min<size_t>(batch, n-first);
+                if (r) {
+                    const auto exchange = [&](const auto& input, auto& buffer) {
+                        if (root) buffer.resize(count);
+                        MpiGrid::sendrecv_bytes(grid_.comm(), root ? MPI_PROC_NULL : 0,
+                            root ? nullptr : input.data()+first, root ? 0 : count*sizeof(IdT),
+                            root ? r : MPI_PROC_NULL, buffer.data(), root ? count*sizeof(IdT) : 0);
+                    };
+                    exchange(ids, keys);
+                    exchange(reps, values);
                 }
-            }
-            transfer(lengths, 0, r);
-            transfer(ids, 0, r);
-            transfer(meta, 0, r);
-            if (rank == r) {
-                uint64_t offset = 0;
-                for (auto n : lengths) {
-                    spans.push_back({offset, n});
-                    offset += n;
+                if (root) {
+                    const auto* id = r ? keys.data() : ids.data()+first;
+                    const auto* rep = r ? values.data() : reps.data()+first;
+                    #pragma omp parallel for schedule(static) num_threads(threads) if(count >= 65536)
+                    for (size_t i = 0; i < count; ++i) root->representatives[id[i]] = rep[i];
                 }
             }
         }
@@ -171,7 +132,12 @@ class BasinShards {
 public:
     uint64_t assigned = 0;
     uint64_t inherited = 0;
-    explicit BasinShards(const MpiGrid& grid) : grid_(grid) {}
+    explicit BasinShards(const MpiGrid& grid) : grid_(grid), index_(grid) {}
+
+    void group(const ParentShards<IdT>& parents, const std::vector<IdT>* active,
+               std::vector<RangeSpan>* output, int threads) {
+        index_.group(parents, active, output, threads);
+    }
 
     void retain(const Edge* data, size_t n) {
         std::vector<Edge> received;
@@ -191,7 +157,8 @@ public:
         static_assert(std::is_trivially_copyable_v<Settings>);
         if (root) {
             settings = {*profile, root->negatives ? root->negatives->log2_slots() : 0,
-                        root->meta != nullptr, opts.enable_dynamic_graph_set_cover, opts.enable_hub_tier_index};
+                        root->active && profile->cluster_mode == ClusterMode::SetCover,
+                        opts.enable_dynamic_graph_set_cover, opts.enable_hub_tier_index};
         }
         MPI_Bcast(&settings, sizeof(settings), MPI_BYTE, 0, grid_.comm());
         auto local = opts;
@@ -200,12 +167,15 @@ public:
         local.show_progress = false;
         std::vector<RangeSpan> spans;
         std::vector<IdT> ids;
-        std::vector<CentroidSubtreeMeta> meta;
-        distribute(root, settings.weighted, spans, ids, meta);
-        assigned += spans.size();
         const int threads = static_cast<int>(opts.threads);
+        index_.distribute(root ? &root->spans : nullptr, spans, ids, threads);
+        assigned += spans.size();
+        const auto peak = grid_.allreduce_max_u64(ids.size());
+        if (root && opts.verbose)
+            std::cerr << "[MPI] Basin members on rank 0: " << ids.size()
+                      << " (max per rank " << peak << ")\n";
         std::vector<RootMemberPairT<IdT>> members(ids.size());
-        std::vector<IdT> sorted(ids.size()), basin_of(ids.size());
+        std::vector<IdT> sorted(ids.size());
         {
             // Sort the metadata keys, leaving the member order of every
             // basin intact, including ties from the original root sort.
@@ -213,26 +183,30 @@ public:
             std::iota(order.begin(), order.end(), IdT{0});
             if (order.size() > 1)
                 ips2ra::parallel::sort(order.begin(), order.end(), [&](IdT i) { return ids[i]; }, threads);
-            std::vector<CentroidSubtreeMeta> weights(meta.size());
             for (size_t i = 0; i < order.size(); ++i) {
                 const auto j = order[i];
                 sorted[i] = ids[j];
                 members[j].seq_id = static_cast<IdT>(i);
-                if (settings.weighted) weights[i] = meta[j];
             }
-            meta.swap(weights);
+        }
+        std::vector<IdT>().swap(ids);
+        std::vector<IdT> basin_of(sorted.size());
+        {
             for (size_t b = 0; b < spans.size(); ++b) {
                 const auto sp = spans[b];
                 for (size_t j = 0; j < sp.length; ++j)
                     basin_of[members[sp.offset + j].seq_id] = static_cast<IdT>(b);
             }
         }
-        std::vector<IdT>().swap(ids);
         std::vector<Edge> edges;
         std::vector<uint64_t> offsets(spans.size() + 1, 0);
         partition_edges(sorted, basin_of, edges, offsets, threads);
         std::vector<IdT>().swap(basin_of);
         inherited += edges.size();
+        std::vector<CentroidSubtreeMeta> meta;
+        if (settings.weighted)
+            meta = build_subtree_shards<IdT>(grid_, provider, root ? &root->representatives : nullptr,
+                                             sorted, threads);
         source.prepare(sorted.data(), root ? 0 : sorted.size());
         const auto cache = sync_cache(root ? root->negatives : nullptr, settings.bits);
         std::vector<IdT> reps = sorted;
@@ -242,28 +216,15 @@ public:
         const auto work = refine_basin_tiers(provider, settings.profile, local, view, edges, offsets,
                                              nullptr, "", sorted.size());
 
-        // Singletons keep the CPU initialization. No rank needs a global
-        // assignment vector except the caller continuing the cascade.
-        for (int r = 0; r < grid_.size(); ++r) {
-            if (!root && grid_.rank() != r) continue;
-            if (r) {
-                uint64_t n = sorted.size();
-                if (root) {
-                    MPI_Recv(&n, 1, MPI_UINT64_T, r, 3601, grid_.comm(), MPI_STATUS_IGNORE);
-                    sorted.resize(n);
-                    reps.resize(n);
-                } else {
-                    MPI_Send(&n, 1, MPI_UINT64_T, 0, 3601, grid_.comm());
-                }
-                transfer(sorted, r, 0);
-                transfer(reps, r, 0);
-            }
-            if (root) {
-                #pragma omp parallel for schedule(static) num_threads(threads)
-                for (size_t i = 0; i < sorted.size(); ++i)
-                    root->representatives[root->index(sorted[i])] = reps[i];
-            }
+        // After all previous-pass weights are consumed, only surviving roots
+        // change. A singleton in a later pass already points to itself.
+        if (root && !root->active) {
+            root->representatives.resize(provider.num_sequences());
+            #pragma omp parallel for schedule(static) num_threads(threads)
+            for (size_t i = 0; i < root->representatives.size(); ++i)
+                root->representatives[i] = static_cast<IdT>(i);
         }
+        collect(root, sorted, reps, threads);
         uint64_t send[] = {work.dp, work.fast_stars, work.inherited_edges};
         uint64_t sum[3];
         grid_.allreduce_sum_u64_array(send, sum, 3);

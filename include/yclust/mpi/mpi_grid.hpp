@@ -21,6 +21,12 @@
 
 namespace yclust::mpi {
 
+// Signal only after every participant has taken the same error branch.
+// The canonical command loop can then receive the coordinator's stop command.
+struct CollectiveValidationError : std::logic_error {
+    using std::logic_error::logic_error;
+};
+
 // RAII MPI lifecycle helper: initializes MPI_THREAD_FUNNELED only if MPI is not yet initialized.
 class MpiSession {
 public:

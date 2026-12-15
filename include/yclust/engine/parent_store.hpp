@@ -21,6 +21,9 @@ struct ParentStore {
     virtual void write(const IdT* ids, const IdT* parents, size_t n) = 0;
     virtual void read_range(uint64_t start, IdT* parents, size_t n) = 0;
     virtual uint64_t flatten_and_count() = 0;
+    // When all owners share an addressable window, rank zero has exclusive
+    // access between collective resets and round-end flatten operations.
+    virtual IdT* shared_data() noexcept { return nullptr; }
 
     // A later radix partition can inspect direct parents. Replay the CPU
     // path-halving writes in request order when those writes are observable.
@@ -28,6 +31,20 @@ struct ParentStore {
 };
 
 namespace detail {
+
+// Shared lookups are either parallel and read-only, or serial in CPU order.
+// Only the latter can change a path that a later radix partition observes.
+template<bool Halve, class IdT>
+inline IdT shared_root(IdT* parents, IdT x) noexcept {
+    for (;;) {
+        const IdT p = parents[x];
+        if (p == x) return x;
+        const IdT gp = parents[p];
+        if (p == gp) return p;
+        if constexpr (Halve) parents[x] = gp;
+        x = gp;
+    }
+}
 
 // Compact a bounded set of requests and all ancestors without mutating them.
 // Sorted IDs preserve the smaller-ID tie breaker for equal-length roots.

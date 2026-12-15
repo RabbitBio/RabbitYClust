@@ -149,6 +149,10 @@ def check_options(args, root, fasta):
                      flags + ["--mpi-shm-size", "1"], mode, coverage_mode)
         if reference != actual:
             raise RuntimeError("Option parity failed in {} {}".format(root, prefix))
+        shared = run(args, root / (prefix + "shared"), fasta, threshold, 2, False,
+                     flags, mode, coverage_mode)
+        if reference != shared:
+            raise RuntimeError("Shared option parity failed in {} {}".format(root, prefix))
 
 
 def check_basin_execution(args, root, fasta):

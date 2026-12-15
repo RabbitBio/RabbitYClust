@@ -216,6 +216,8 @@ if(YCLUST_BUILD_TESTS)
         target_link_libraries(test_parent_shards PRIVATE yclust_core)
         add_test(NAME ParentShardParity
             COMMAND ${MPIEXEC_EXECUTABLE} --oversubscribe --bind-to none -np 3 $<TARGET_FILE:test_parent_shards>)
+        add_test(NAME ParentShardSharedParity
+            COMMAND ${MPIEXEC_EXECUTABLE} --oversubscribe --bind-to none -np 3 $<TARGET_FILE:test_parent_shards> --auto-shm)
         add_executable(test_mpi_distributed tests/test_mpi_distributed.cpp)
         target_link_libraries(test_mpi_distributed PRIVATE yclust_core)
         add_test(

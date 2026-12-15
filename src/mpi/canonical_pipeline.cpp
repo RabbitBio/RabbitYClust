@@ -17,7 +17,7 @@ namespace {
 // instruction names the original ID width, even for an empty worker slice.
 class DistributedBatches final : public LshBatchExecutor, public BasinExecutor {
     enum class Op : uint8_t {
-        Align, Retain, Unite, Refine, Stop, Fail, Reset, Read, Write, Range, Flatten
+        Align, Retain, Unite, Refine, Stop, Fail, Reset, Read, Write, Range, Flatten, Group
     };
     struct Header {
         int count;
@@ -41,36 +41,48 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor {
     static constexpr size_t stages = static_cast<size_t>(BatchStage::Count);
     std::array<uint64_t, stages> evaluations_{};
     uint64_t union_edges_ = 0;
+    double merge_seconds_ = 0;
 
     template<class IdT>
     class Parents final : public ParentStore<IdT> {
         const DistributedBatches& batches_;
         ParentShards<IdT> data_;
     public:
+        double flatten_seconds = 0;
+        uint64_t query_ids = 0, range_ids = 0, updated_ids = 0;
         Parents(const DistributedBatches& batches, const MpiGrid& grid)
             : batches_(batches), data_(grid) {}
+        IdT* shared_data() noexcept override { return data_.shared_data(); }
+        const ParentShards<IdT>& shards() const noexcept { return data_; }
         void reset(uint64_t n) override {
             batches_.graph_command<IdT>(Op::Reset, 0, 0, n);
             data_.reset(n);
             if (n && batches_.opts_.verbose)
                 std::cerr << "[MPI] Parent shard on rank 0: " << data_.local_size()
-                          << " of " << n << " (" << sizeof(IdT) << " bytes/ID)\n";
+                          << " of " << n << " (" << sizeof(IdT) << " bytes/ID)"
+                          << (data_.shared() ? " shared window\n" : " message exchange\n");
         }
         void read(const IdT* ids, IdT* out, size_t n) override {
+            query_ids += n;
             batches_.graph_command<IdT>(Op::Read, n);
             data_.read(ids, out, n);
         }
         void write(const IdT* ids, const IdT* values, size_t n) override {
+            updated_ids += n;
             batches_.graph_command<IdT>(Op::Write, n);
             data_.write(ids, values, n);
         }
         void read_range(uint64_t start, IdT* out, size_t n) override {
+            range_ids += n;
             batches_.graph_command<IdT>(Op::Range, n, 0, start);
             data_.read_range(start, out, n);
         }
         uint64_t flatten_and_count() override {
+            const double start = MPI_Wtime();
             batches_.graph_command<IdT>(Op::Flatten);
-            return data_.flatten_and_count();
+            const auto result = data_.flatten_and_count();
+            flatten_seconds += MPI_Wtime() - start;
+            return result;
         }
         void serve(const Header& h) {
             switch (h.op) {
@@ -109,16 +121,23 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor {
         if (!n) return;
         auto& store = parents(IdT{});
         const auto length = [&](IdT id) { return provider_.length(active ? (*active)[id] : id); };
+        IdT* const shared = store.shared_data();
         {
             // Stage only this ordered window. The persistent forest stays on
             // the owners, including when a short slice is processed locally.
-            std::vector<IdT> keys(2*n);
-            for (size_t i = 0; i < n; ++i) {
-                keys[2*i] = pairs[i].u;
-                keys[2*i+1] = pairs[i].v;
-            }
             detail::ParentWindow<IdT> w;
-            if (w.load(store, keys.data(), keys.size())) {
+            bool staged = false;
+            if (shared) {
+                if (n >= 4096) staged = stage_shared_window(shared, pairs, n, w);
+            } else {
+                std::vector<IdT> keys(2*n);
+                for (size_t i = 0; i < n; ++i) {
+                    keys[2*i] = pairs[i].u;
+                    keys[2*i+1] = pairs[i].v;
+                }
+                staged = w.load(store, keys.data(), keys.size());
+            }
+            if (staged) {
                 const auto len = [&](IdT i) { return length(w.ids[i]); };
                 if (n < 4096) {
                     for (size_t i = 0; i < n; ++i)
@@ -129,9 +148,23 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor {
                     graph_command<IdT>(Op::Unite, n, ratio);
                     union_edges_ += commit_ordered_unions(grid_, &w.local, local.data(), n, ratio, len);
                 }
-                w.commit(store);
+                if (shared) {
+                    for (size_t i = 0; i < w.ids.size(); ++i) {
+                        const IdT p = w.ids[w.local.direct_parent(i)];
+                        if (p != shared[w.ids[i]]) shared[w.ids[i]] = p;
+                    }
+                } else w.commit(store);
                 return;
             }
+        }
+        if (shared) {
+            for (size_t i = 0; i < n; ++i) {
+                IdT u = detail::shared_root<true>(shared, pairs[i].u);
+                IdT v = detail::shared_root<true>(shared, pairs[i].v);
+                if (u != v && WaitFreeUnionFindT<IdT>::order_bounded_roots(u, v, length, ratio))
+                    shared[v] = u;
+            }
+            return;
         }
         // Split in order if a deep ancestor closure exceeds scratch space.
         if (n > 1) {
@@ -157,11 +190,11 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor {
             // every rank together. Keep workers in the command loop for the
             // coordinator's Fail broadcast instead of leaving MPI early.
             try {
-                parents(IdT{}).serve(h);
-            } catch (const std::logic_error&) {
-                Header failed{};
-                MPI_Bcast(&failed, sizeof(failed), MPI_BYTE, 0, grid_.comm());
-                throw;
+                if (h.op == Op::Group)
+                    shards<IdT>().group(parents(IdT{}).shards(), nullptr, nullptr, threads_);
+                else parents(IdT{}).serve(h);
+            } catch (const std::logic_error& err) {
+                throw CollectiveValidationError(err.what());
             }
         }
     }
@@ -228,6 +261,14 @@ public:
 
     Parents<uint32_t>& parents(uint32_t) override { return parents32_; }
     Parents<uint64_t>& parents(uint64_t) override { return parents64_; }
+    void group(const std::vector<uint32_t>* active, std::vector<RangeSpan>& out) override {
+        graph_command<uint32_t>(Op::Group);
+        narrow_.group(parents32_.shards(), active, &out, threads_);
+    }
+    void group(const std::vector<uint64_t>* active, std::vector<RangeSpan>& out) override {
+        graph_command<uint64_t>(Op::Group);
+        wide_.group(parents64_.shards(), active, &out, threads_);
+    }
 
     void evaluate(const AlignPairTask* t, AlignPairResult* out, size_t n, float sim,
                   float cov, CoverageMode mode, FailSpanMode fail, BatchStage stage) override {
@@ -243,7 +284,9 @@ public:
     }
     void unite(const OrderedEdge<uint32_t>* pairs, size_t n,
                float ratio, const std::vector<uint32_t>* active) override {
+        const double start = MPI_Wtime();
         merge(pairs, n, ratio, active);
+        merge_seconds_ += MPI_Wtime() - start;
     }
     BasinStats refine(const SimilarityProfile& prof, const BasinView<uint32_t>& view) override {
         graph_command<uint32_t>(Op::Refine);
@@ -255,7 +298,9 @@ public:
     }
     void unite(const OrderedEdge<uint64_t>* pairs, size_t n,
                float ratio, const std::vector<uint64_t>* active) override {
+        const double start = MPI_Wtime();
         merge(pairs, n, ratio, active);
+        merge_seconds_ += MPI_Wtime() - start;
     }
     BasinStats refine(const SimilarityProfile& prof, const BasinView<uint64_t>& view) override {
         graph_command<uint64_t>(Op::Refine);
@@ -272,13 +317,18 @@ public:
             MPI_Bcast(&h, sizeof(h), MPI_BYTE, 0, grid_.comm());
             if (h.op == Op::Fail) throw std::runtime_error("CPU coordinator failed");
             if (h.op == Op::Stop) return;
-            if (h.op != Op::Align) {
-                if (h.wide) handle_graph<uint64_t>(h);
-                else handle_graph<uint32_t>(h);
-                continue;
+            try {
+                if (h.op != Op::Align) {
+                    if (h.wide) handle_graph<uint64_t>(h);
+                    else handle_graph<uint32_t>(h);
+                } else if (h.wide) exchange<AlignPairTask64>(h, nullptr, nullptr);
+                else exchange<AlignPairTask>(h, nullptr, nullptr);
+            } catch (const CollectiveValidationError&) {
+                // Rank zero unwinds to stop(true), so receive the final header.
+                Header failed{};
+                MPI_Bcast(&failed, sizeof(failed), MPI_BYTE, 0, grid_.comm());
+                throw;
             }
-            if (h.wide) exchange<AlignPairTask64>(h, nullptr, nullptr);
-            else exchange<AlignPairTask>(h, nullptr, nullptr);
         }
     }
     void report() const {
@@ -292,6 +342,13 @@ public:
         local[stages + 2] = narrow_.inherited + wide_.inherited;
         grid_.allreduce_sum_u64_array(local.data(), total.data(), total.size());
         if (grid_.rank() == 0 && opts_.verbose) {
+            if (parents32_.flatten_seconds + parents64_.flatten_seconds > 0) {
+                std::cerr << "[MPI] Parent operations: merge=" << merge_seconds_
+                          << " s flatten=" << parents32_.flatten_seconds + parents64_.flatten_seconds
+                          << " s exchanged IDs (read/range/write)=" << parents32_.query_ids + parents64_.query_ids
+                          << "/" << parents32_.range_ids + parents64_.range_ids
+                          << "/" << parents32_.updated_ids + parents64_.updated_ids << '\n';
+            }
             for (size_t i = 0; i < total.size(); ++i) {
                 if (!total[i] && i) continue;
                 std::cerr << "[MPI] " << labels[i] << " on workers: " << (total[i] - local[i])

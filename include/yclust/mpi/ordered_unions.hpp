@@ -5,6 +5,7 @@
 #include "yclust/cluster/union_find.hpp"
 #include "yclust/engine/basin_executor.hpp"
 #include "yclust/mpi/mpi_grid.hpp"
+#include "ips2ra.hpp"
 
 #include <algorithm>
 #include <array>
@@ -14,6 +15,45 @@
 #include <vector>
 
 namespace yclust::mpi {
+
+// Direct addressing makes a short ancestor walk cheaper than building a
+// hash table. Sort once to number the endpoints and every intermediate parent
+// in increasing ID order. Deep paths fall back to the bounded serial walk.
+template<class IdT>
+bool stage_shared_window(const IdT* shared, const OrderedEdge<IdT>* edges, size_t n,
+                         detail::ParentWindow<IdT>& w) {
+    struct Ref { IdT id; uint32_t slot, parent; };
+    const size_t limit = std::min(8*n + 1024, 4*ParentStore<IdT>::batch);
+    std::vector<Ref> nodes;
+    nodes.reserve(2*n);
+    for (uint32_t i = 0; i < n; ++i) {
+        nodes.push_back({edges[i].u, 2*i, 2*i});
+        nodes.push_back({edges[i].v, 2*i+1, 2*i+1});
+    }
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        const IdT p = shared[nodes[i].id];
+        if (p == nodes[i].id) continue;
+        if (nodes.size() == limit) return false;
+        const auto j = static_cast<uint32_t>(nodes.size());
+        nodes[i].parent = j;
+        nodes.push_back({p, j, j});
+    }
+    ips2ra::sort(nodes.begin(), nodes.end(), [](const Ref& x) { return x.id; });
+    w.slots.resize(nodes.size());
+    uint32_t count = 0;
+    for (const Ref x : nodes) {
+        if (!count || nodes[count-1].id != x.id) nodes[count++] = x;
+        w.slots[x.slot] = count-1;
+    }
+    w.ids.resize(count);
+    w.local.reset(count, 1);
+    for (uint32_t i = 0; i < count; ++i) {
+        w.ids[i] = nodes[i].id;
+        w.local.assign_final_representative(i, w.slots[nodes[i].parent]);
+    }
+    w.slots.resize(2*n);
+    return true;
+}
 
 // Collective on a compact, ordered window. Only rank zero has the input edges,
 // length lookup and window-local UF. The return value counts work, not merges.
@@ -126,7 +166,8 @@ uint64_t commit_ordered_unions(const MpiGrid& grid, WaitFreeUnionFindT<IdT>* uf,
                  coordinator ? MPI_IN_PLACE : static_cast<void*>(payload.data()),
                  words, MPI_UINT32_T, 0, grid.comm());
     if (vertices) {
-        WaitFreeUnionFindT<uint32_t> local(vertices);
+        WaitFreeUnionFindT<uint32_t> local;
+        local.reset(vertices, 1);
         for (int i = 0; i < vertices; ++i)
             local.assign_final_representative(i, payload[2 * i]);
         const auto len = [&](uint32_t i) { return payload[2 * i + 1]; };

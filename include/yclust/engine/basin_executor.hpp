@@ -71,6 +71,10 @@ struct BasinExecutor {
     virtual void retain(const VerifiedEdge64*, size_t) = 0;
     virtual ParentStore<uint32_t>& parents(uint32_t) = 0;
     virtual ParentStore<uint64_t>& parents(uint64_t) = 0;
+    // Build only the schedule on rank zero. Member lists stay with the
+    // corresponding root owners until whole basins have been assigned.
+    virtual void group(const std::vector<uint32_t>*, std::vector<RangeSpan>&) = 0;
+    virtual void group(const std::vector<uint64_t>*, std::vector<RangeSpan>&) = 0;
     virtual void unite(const OrderedEdge<uint32_t>*, size_t, float,
                        const std::vector<uint32_t>*) = 0;
     virtual void unite(const OrderedEdge<uint64_t>*, size_t, float,

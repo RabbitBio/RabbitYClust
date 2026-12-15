@@ -8,10 +8,16 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
+#include <new>
 #include <numeric>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
+
+#ifdef __linux__
+#include <sys/statvfs.h>
+#endif
 
 namespace yclust::mpi {
 
@@ -24,6 +30,8 @@ class ParentShards {
     const MpiGrid& grid_;
     uint64_t total_ = 0, base_ = 0, extra_ = 0, first_ = 0;
     std::vector<IdT> parents_;
+    MPI_Win window_ = MPI_WIN_NULL;
+    IdT* shared_ = nullptr;
 
     static MPI_Datatype datatype() noexcept {
         return sizeof(IdT) == 4 ? MPI_UINT32_T : MPI_UINT64_T;
@@ -44,6 +52,135 @@ class ParentShards {
         if (n > batch_limit) throw std::length_error("Parent shard batch too large");
     }
 
+    // A successful shared mapping can still fault on first touch when the
+    // backing tmpfs is full. Leave space for MPI control and alignment pages.
+    bool has_shared_space() const noexcept {
+#ifdef __linux__
+        struct statvfs fs{};
+        if (::statvfs("/dev/shm", &fs) != 0 || !fs.f_frsize) return false;
+        const uint64_t bytes = total_ * sizeof(IdT);
+        const uint64_t reserve = (1ULL << 20) + 4096ULL * grid_.size() + bytes / 16;
+        return (bytes + reserve - 1) / fs.f_frsize < fs.f_bavail;
+#else
+        return true;
+#endif
+    }
+
+    // Called collectively, also when unwinding after the worker Fail command.
+    // The passive-target epoch spans the lifetime of the published mapping.
+    void release_window() noexcept {
+        if (window_ == MPI_WIN_NULL) return;
+        int finalized = 0;
+        MPI_Finalized(&finalized);
+        if (!finalized) {
+            MPI_Win_sync(window_);
+            MPI_Barrier(grid_.shm_comm());
+            MPI_Win_unlock_all(window_);
+            MPI_Win_free(&window_);
+        }
+        window_ = MPI_WIN_NULL;
+        shared_ = nullptr;
+    }
+
+    void publish() const {
+        MPI_Win_sync(window_);
+        MPI_Barrier(grid_.shm_comm());
+        MPI_Win_sync(window_);
+    }
+
+    bool try_shared(size_t count) {
+        if (!total_ || grid_.shm_size() != grid_.size() ||
+            total_ > std::numeric_limits<MPI_Aint>::max() / sizeof(IdT) ||
+            total_ > std::numeric_limits<std::ptrdiff_t>::max() / sizeof(IdT))
+            return false;
+        if (grid_.allreduce_max_u64(!has_shared_space())) return false;
+
+        // Keep allocation errors local to this operation. Default MPI shared
+        // allocation requests contiguous segments in communicator rank order.
+        MPI_Comm allocation = MPI_COMM_NULL;
+        MPI_Comm_dup(grid_.shm_comm(), &allocation);
+        MPI_Comm_set_errhandler(allocation, MPI_ERRORS_RETURN);
+        MPI_Win candidate = MPI_WIN_NULL;
+        void* mine = nullptr;
+        const int rc = MPI_Win_allocate_shared(static_cast<MPI_Aint>(count * sizeof(IdT)),
+            sizeof(IdT), MPI_INFO_NULL, allocation, &mine, &candidate);
+        MPI_Comm_free(&allocation);
+        if (grid_.allreduce_max_u64(rc != MPI_SUCCESS || candidate == MPI_WIN_NULL))
+            return false;
+
+        MPI_Win_set_errhandler(candidate, MPI_ERRORS_RETURN);
+        int *model = nullptr, found = 0;
+        bool usable = MPI_Win_get_attr(candidate, MPI_WIN_MODEL, &model, &found) == MPI_SUCCESS &&
+                      found && model && *model == MPI_WIN_UNIFIED;
+        IdT* base = nullptr;
+        for (int r = 0; usable && r < grid_.size(); ++r) {
+            const uint64_t offset = begin(r);
+            if (offset == total_) break;  // Empty trailing ranks can have null bases.
+            MPI_Aint bytes = 0;
+            int unit = 0;
+            void* peer = nullptr;
+            const int status = MPI_Win_shared_query(candidate, r, &bytes, &unit, &peer);
+            if (!r) base = static_cast<IdT*>(peer);
+            const auto addr = reinterpret_cast<uintptr_t>(peer);
+            const auto origin = reinterpret_cast<uintptr_t>(base);
+            usable = status == MPI_SUCCESS && grid_.shm_to_world_rank(r) == r && peer &&
+                     (r != grid_.rank() || peer == mine) && unit == sizeof(IdT) &&
+                     bytes == static_cast<MPI_Aint>((begin(r + 1) - offset) * sizeof(IdT)) &&
+                     addr % alignof(IdT) == 0 && addr >= origin && addr - origin == offset * sizeof(IdT);
+        }
+        if (grid_.allreduce_max_u64(!usable)) {
+            MPI_Win_free(&candidate);
+            return false;
+        }
+        const bool locked = MPI_Win_lock_all(MPI_MODE_NOCHECK, candidate) == MPI_SUCCESS;
+        if (grid_.allreduce_max_u64(!locked)) {
+            if (locked) MPI_Win_unlock_all(candidate);
+            MPI_Win_free(&candidate);
+            return false;
+        }
+        window_ = candidate;
+        shared_ = base;
+        // First touch each local segment on its owner, including rank zero.
+        #pragma omp parallel for schedule(static) if(count >= 65536)
+        for (size_t i = 0; i < count; ++i) shared_[first_ + i] = static_cast<IdT>(first_ + i);
+        publish();
+        return true;
+    }
+
+    uint64_t flatten_shared() {
+        const size_t count = local_size();
+        std::unique_ptr<IdT[]> next(count ? new (std::nothrow) IdT[count] : nullptr);
+        // Rank zero may have modified arbitrary remote parents directly since
+        // the preceding command. Publish them before the first snapshot read.
+        MPI_Win_sync(window_);
+        if (grid_.allreduce_max_u64(count && !next))
+            throw std::length_error("Cannot allocate parent shard scratch");
+        MPI_Win_sync(window_);
+        IdT* local = shared_ + first_;
+        for (int step = 0; step <= std::numeric_limits<IdT>::digits; ++step) {
+            uint64_t changed = 0, roots = 0;
+            #pragma omp parallel for schedule(static) reduction(+:changed,roots) if(count >= 65536)
+            for (size_t i = 0; i < count; ++i) {
+                const IdT p = local[i];
+                const IdT gp = shared_[p];
+                next[i] = gp;
+                roots += p == first_ + i;
+                changed += gp != p;
+            }
+            // Every reader must finish before any owner overwrites its slice.
+            // Reduce the count with this rendezvous to avoid a second round.
+            const uint64_t send[2] = {changed, roots};
+            uint64_t total[2]{};
+            MPI_Win_sync(window_);
+            MPI_Allreduce(send, total, 2, MPI_UINT64_T, MPI_SUM, grid_.comm());
+            MPI_Win_sync(window_);
+            if (!total[0]) return total[1];
+            if (changed) std::copy_n(next.get(), count, local);
+            publish();
+        }
+        throw std::logic_error("Shared parent pointer jumping did not converge");
+    }
+
     // A write sends (id, value) pairs. A read sends one id per slot, including
     // repeated ids, and keeps a permutation for the replies on rank zero.
     template<bool Write>
@@ -53,6 +190,25 @@ class ParentShards {
         constexpr int stride = Write ? 2 : 1;
         const bool root = grid_.rank() == 0;
         const int ranks = grid_.size();
+        if (shared_) {
+            // Only the coordinator touches the mapping between flatten calls.
+            // Keep collective error reporting for callers using the batch API.
+            int valid = 1;
+            if (root) {
+                valid = ids && (Write ? in : out);
+                for (size_t i = 0; valid && i < n; ++i)
+                    valid = ids[i] < total_ && (!Write || in[i] < total_);
+            }
+            MPI_Bcast(&valid, 1, MPI_INT, 0, grid_.comm());
+            if (!valid) throw std::out_of_range("Invalid parent shard request");
+            if (root) {
+                for (size_t i = 0; i < n; ++i) {
+                    if constexpr (Write) shared_[ids[i]] = in[i];
+                    else out[i] = shared_[ids[i]];
+                }
+            }
+            return;
+        }
         std::vector<int> counts, starts, slots;
         std::vector<IdT> packed;
         if (root) {
@@ -135,10 +291,19 @@ class ParentShards {
 
 public:
     explicit ParentShards(const MpiGrid& grid) : grid_(grid) {}
+    ParentShards(const ParentShards&) = delete;
+    ParentShards& operator=(const ParentShards&) = delete;
+    ~ParentShards() { release_window(); }
+
+    bool shared() const noexcept { return shared_ != nullptr; }
+    // Valid through the next collective reset. Only rank zero may access the
+    // mapping outside reset/flatten, and its writes must end before flatten.
+    IdT* shared_data() noexcept { return shared_; }
 
     void reset(uint64_t n) {
         if (n && n - 1 > std::numeric_limits<IdT>::max())
             throw std::length_error("Pass exceeds parent ID width");
+        release_window();
         total_ = n;
         base_ = n / grid_.size();
         extra_ = n % grid_.size();
@@ -147,11 +312,17 @@ public:
         if (begin(1) > parents_.max_size())
             throw std::length_error("Parent shard exceeds vector capacity");
         std::vector<IdT>().swap(parents_);
+        if (try_shared(static_cast<size_t>(count))) return;
         parents_.resize(static_cast<size_t>(count));
         std::iota(parents_.begin(), parents_.end(), first_);
     }
 
-    size_t local_size() const noexcept { return parents_.size(); }
+    size_t local_size() const noexcept {
+        return static_cast<size_t>(begin(grid_.rank() + 1) - first_);
+    }
+    uint64_t begin_id(int rank) const noexcept { return begin(rank); }
+    int owner_of(IdT id) const noexcept { return owner(id); }
+    const IdT* local_data() const noexcept { return shared_ ? shared_ + first_ : parents_.data(); }
 
     void read(const IdT* ids, IdT* values, size_t n) {
         transfer<false>(ids, values, nullptr, n);
@@ -167,6 +338,10 @@ public:
         if (start > total_ || n > total_ - start)
             throw std::out_of_range("Parent range exceeds pass");
         if (!n) return;
+        if (shared_) {
+            if (!grid_.rank()) std::copy_n(shared_ + start, n, values);
+            return;
+        }
         const uint64_t end = start + n;
         std::vector<int> counts, offsets;
         if (!grid_.rank()) {
@@ -192,6 +367,7 @@ public:
     // answer other ranks until the last shard has exhausted its local batch.
     uint64_t flatten_and_count() {
         if (!total_) return 0;
+        if (shared_) return flatten_shared();
         struct Ref { IdT parent; size_t index; };
         constexpr size_t block = 1u << 17;
         const uint64_t end = first_ + parents_.size();

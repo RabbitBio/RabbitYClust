@@ -2184,8 +2184,10 @@ void execute_single_pass(const SeqProvider& provider,
 
     const int requested_threads = static_cast<int>(std::max<size_t>(1, opts.threads));
     const uint64_t sub_n = active_ids ? active_ids->size() : provider.num_sequences();
-    out_active_rep.resize(static_cast<size_t>(sub_n));
-    if (sub_n == 0) return;
+    if (sub_n == 0) {
+        if (!active_ids || !opts.basin_executor) out_active_rep.clear();
+        return;
+    }
 
     // Keep one team size across LSH rounds. Do not change the OpenMP defaults
     // or the placement selected by the caller. Large, streamed and distributed
@@ -2209,9 +2211,20 @@ void execute_single_pass(const SeqProvider& provider,
 
     // Union-Find indexed over `sub_idx in [0..sub_n-1]`, rooted at longest sequence with `[cov^2 * L, L]` span bound
     // (widened to `cov^4 * L` in bidirectional SetCover mode so 2-hop `[cov*C, C/cov]` stars stay in one basin!)
-    auto* parents = opts.basin_executor ? &opts.basin_executor->parents(IdT{}) : nullptr;
-    WaitFreeUnionFindT<IdT> sub_uf(parents ? 0 : sub_n);
-    if (parents) parents->reset(sub_n);
+    auto* store = opts.basin_executor ? &opts.basin_executor->parents(IdT{}) : nullptr;
+    WaitFreeUnionFindT<IdT> sub_uf(store ? 0 : sub_n);
+    if (store) store->reset(sub_n);
+    IdT* const shared = store ? store->shared_data() : nullptr;
+    auto* const parents = shared ? nullptr : store;  // Only remote owners need packing.
+    const auto parent_at = [&](IdT i) noexcept {
+        return shared ? shared[i] : sub_uf.direct_parent(i);
+    };
+    const auto find_read = [&](IdT i) noexcept {
+        return shared ? detail::shared_root<false>(shared, i) : sub_uf.find(i);
+    };
+    const auto find_ordered = [&](IdT i) noexcept {
+        return shared ? detail::shared_root<true>(shared, i) : sub_uf.find(i);
+    };
     constexpr size_t parent_batch = ParentStore<IdT>::batch;
     const float uf_min_span_ratio =
         (prof.cov_mode == CoverageMode::TargetShort || prof.cluster_mode == ClusterMode::ConnectedComponent)
@@ -2330,7 +2343,7 @@ void execute_single_pass(const SeqProvider& provider,
             for (size_t i = 0; i < count; ++i) {
                 auto& e = sort_entries[offset+i];
                 if (!parents) {
-                    e.hash_key = sub_uf.find(e.seq_id);
+                    e.hash_key = find_ordered(e.seq_id);
                 } else {
                     ids.push_back(e.seq_id);
                     dest.push_back(&e);
@@ -2555,7 +2568,7 @@ void execute_single_pass(const SeqProvider& provider,
                         uint32_t kept = 0;
                         for (uint32_t k = 0; k < cb.length; ++k) {
                             const IdT idx = beg[k].seq_id;
-                            const IdT r = parents ? static_cast<IdT>(beg[k].hash_key) : sub_uf.direct_parent(idx);
+                            const IdT r = parents ? static_cast<IdT>(beg[k].hash_key) : parent_at(idx);
                             bool drop = false;
                             if (r != idx &&
                                 provider.length(map_to_seq_id(r)) >= provider.length(map_to_seq_id(idx))) {
@@ -2608,7 +2621,7 @@ void execute_single_pass(const SeqProvider& provider,
                     if (hkey == UINT64_MAX) return false;
                     if (radix_bits > 0 && ((hkey >> part_shift) != part)) return false;
 
-                    if (round > 0 && !parents && same_bucket_parent(idx, sub_uf.direct_parent(idx), hkey))
+                    if (round > 0 && !parents && same_bucket_parent(idx, parent_at(idx), hkey))
                         return false;
                     out_hkey = hkey;
                     return true;
@@ -2745,7 +2758,7 @@ void execute_single_pass(const SeqProvider& provider,
                         IdT best_root = kInvId;
                         for (uint32_t k = p_cnt; k < sp.length; ++k) {
                             const auto& se = sort_entries[sp.offset + k];
-                            const IdT r = parents ? static_cast<IdT>(se.hash_key) : sub_uf.direct_parent(se.seq_id);
+                            const IdT r = parents ? static_cast<IdT>(se.hash_key) : parent_at(se.seq_id);
                             bool dup_r = false;
                             for (uint32_t c = 0; c < p_cnt; ++c) {
                                 if (chosen_roots[c] == r) { dup_r = true; break; }
@@ -2830,7 +2843,7 @@ void execute_single_pass(const SeqProvider& provider,
             };
 
             if (!opts.enable_edge_validation) {
-                if (parents) {
+                if (store) {
                     std::vector<OrderedEdge<IdT>> edges;
                     const auto flush = [&] {
                         if (!edges.empty()) opts.basin_executor->unite(edges.data(), edges.size(),
@@ -3198,7 +3211,7 @@ void execute_single_pass(const SeqProvider& provider,
                                 if (keys.empty()) return;
                                 values.resize(keys.size());
                                 if (parents) parents->roots(keys.data(), values.data(), keys.size(), preserve_paths);
-                                else for (size_t i = 0; i < keys.size(); ++i) values[i] = sub_uf.find(keys[i]);
+                                else for (size_t i = 0; i < keys.size(); ++i) values[i] = find_ordered(keys[i]);
                                 for (size_t i = 0; i < tasks.size(); ++i)
                                     record_roots(neg_slots, tasks[i], values[2*i], values[2*i+1]);
                                 tasks.clear();
@@ -3216,8 +3229,8 @@ void execute_single_pass(const SeqProvider& provider,
                         } else {
                             const auto collect_local = [&](auto& slots, size_t k) {
                                 collect_negative(slots, k, [&](IdT u, IdT v) {
-                                    const IdT ru = sub_uf.find(u);
-                                    const IdT rv = sub_uf.find(v);
+                                    const IdT ru = find_read(u);
+                                    const IdT rv = find_read(v);
                                     record_roots(slots, k, ru, rv);
                                 });
                             };
@@ -3309,7 +3322,7 @@ void execute_single_pass(const SeqProvider& provider,
                                 const IdT real_seq_id = map_to_seq_id(sub_idx);
                                 bucket_items[h] = BucketItemId{
                                     real_seq_id,
-                                    cached ? static_cast<IdT>(se.hash_key) : sub_uf.find(sub_idx),
+                                    cached ? static_cast<IdT>(se.hash_key) : find_read(sub_idx),
                                     provider.compact_length(real_seq_id),
                                     se.pos16};
                             }
@@ -3319,7 +3332,7 @@ void execute_single_pass(const SeqProvider& provider,
                                 const IdT real_seq_id = map_to_seq_id(sub_idx);
                                 bucket_items[hc + k] = BucketItemId{
                                     real_seq_id,
-                                    cached ? static_cast<IdT>(se.hash_key) : sub_uf.find(sub_idx),
+                                    cached ? static_cast<IdT>(se.hash_key) : find_read(sub_idx),
                                     provider.compact_length(real_seq_id),
                                     se.pos16};
                             }
@@ -3576,8 +3589,8 @@ void execute_single_pass(const SeqProvider& provider,
             row_spill_engine->release_lane(round & 7u);
         }
 
-        if (!parents) sub_uf.flatten_all(nthreads);
-        const uint64_t cur_components = parents ? parents->flatten_and_count() : sub_uf.count_sets(nthreads);
+        if (!store) sub_uf.flatten_all(nthreads);
+        const uint64_t cur_components = store ? store->flatten_and_count() : sub_uf.count_sets(nthreads);
         const uint64_t newly_merged = (prev_components >= cur_components)
                                           ? (prev_components - cur_components)
                                           : 0;
@@ -3673,14 +3686,15 @@ void execute_single_pass(const SeqProvider& provider,
             #pragma omp parallel for schedule(static) num_threads(nthreads)
             for (size_t i = 0; i < n; ++i) {
                 const IdT idx = static_cast<IdT>(start+i);
-                pairs[idx] = RootMemberPair{parents ? block[i] : sub_uf.direct_parent(idx), idx};
+                pairs[idx] = RootMemberPair{parents ? block[i] : parent_at(idx), idx};
                 if (init_reps) out_active_rep[idx] = map_to_seq_id(idx);
             }
         }
-        if (parents) parents->reset(0);
+        if (store) store->reset(0);
     };
 
     if (!run_final_clustering) {
+        out_active_rep.resize(static_cast<size_t>(sub_n));
         std::vector<VerEdgeId>().swap(lsh_verified_edges);
         std::vector<RootMemberPair> pairs(static_cast<size_t>(sub_n));
         fill_members(pairs, false);
@@ -3802,30 +3816,31 @@ void execute_single_pass(const SeqProvider& provider,
     }
 
     flush_retained();
-    // Group active items by Union-Find component root
-    std::vector<RootMemberPair> root_pairs(static_cast<size_t>(sub_n));
-    fill_members(root_pairs, true);
-
-    ips2ra::parallel::sort(
-        root_pairs.begin(),
-        root_pairs.end(),
-        [](const RootMemberPair& p) noexcept { return p.root_id; },
-        nthreads);
-
+    std::vector<RootMemberPair> root_pairs;
     std::vector<RangeSpan> basins;
-    collect_runs_ge2(
-        root_pairs,
-        [](const RootMemberPair& p) noexcept { return p.root_id; },
-        basins);
-
-    sort_range_spans_desc_deterministic(basins, root_pairs.size(), nthreads);
+    if (store) {
+        // MPI returns assignments by original ordinal. No longer need the
+        // inverse lookup or a full root/member vector on the coordinator.
+        std::vector<IdT>().swap(global_to_sub);
+        opts.basin_executor->group(active_ids, basins);
+        store->reset(0);
+    } else {
+        out_active_rep.resize(static_cast<size_t>(sub_n));
+        root_pairs.resize(static_cast<size_t>(sub_n));
+        fill_members(root_pairs, true);
+        ips2ra::parallel::sort(
+            root_pairs.begin(), root_pairs.end(),
+            [](const RootMemberPair& p) noexcept { return p.root_id; }, nthreads);
+        collect_runs_ge2(root_pairs, [](const RootMemberPair& p) noexcept { return p.root_id; }, basins);
+    }
+    sort_range_spans_desc_deterministic(basins, sub_n, nthreads);
 
     // Partition LSH `VerifiedEdgeT<IdT>`s into contiguous per-basin slices `basin_edges[basin_edge_off[bi] .. bi+1]`!
     // Uses `IdT` (`uint32_t` / `uint64_t`) basin indices and switches from dense `O(sub_n)` lookup to a compact
     // sorted `(root_id, basin_idx)` table at `sub_n >= 200M`, eliminating `120..240 GiB` dense root tables at 10B..30B!
     std::vector<VerEdgeId> basin_edges;
     std::vector<uint64_t> basin_edge_off(opts.basin_executor ? 0 : basins.size() + 1, 0);
-    if (!parents && !basins.empty() && !lsh_verified_edges.empty()) {
+    if (!store && !basins.empty() && !lsh_verified_edges.empty()) {
         const bool use_compact_root_map = (sub_n >= 200000000ULL);
         std::vector<IdT> root_to_basin;
         struct RootBasinEntry {
@@ -3964,7 +3979,7 @@ void execute_single_pass(const SeqProvider& provider,
     }
 
     sub_uf.reset(0, 1);
-    const BasinView<IdT> view{basins, root_pairs, active_ids, use_dense_g2s ? global_to_sub.data() : nullptr,
+    const BasinView<IdT> view{basins, root_pairs, active_ids, global_to_sub.empty() ? nullptr : global_to_sub.data(),
                               subtree_meta, subtree_sorted_ids, subtree_sorted_cnt, neg_cache.get(), out_active_rep};
     const auto metrics = opts.basin_executor
         ? opts.basin_executor->refine(prof, view)
@@ -6537,12 +6552,9 @@ PipelineStats run_end_to_end_impl(
         }
 
         const int nthreads = static_cast<int>(std::max<size_t>(1, opts.threads));
-        // `direct_parent[id]` stores the immediate 1-hop representative that absorbed `id`
-        std::vector<IdT> direct_parent(static_cast<size_t>(total_n));
-        #pragma omp parallel for schedule(static) num_threads(nthreads)
-        for (uint64_t i = 0; i < total_n; ++i) {
-            direct_parent[static_cast<size_t>(i)] = static_cast<IdT>(i);
-        }
+        // Stage zero supplies every entry. No identity copy is needed while
+        // its sketch and LSH work buffers are live.
+        std::vector<IdT> direct_parent;
 
         std::vector<IdT> active_reps;  // empty on stage 0 -> full [0..total_n)
 
@@ -6622,11 +6634,17 @@ PipelineStats run_end_to_end_impl(
                 }
                 direct_parent = std::move(stg_rep_sub);
             } else {
+                // Active representatives still point to themselves. Once all
+                // subtree metadata has been read, the MPI owners can return
+                // only non-singletons directly into the original-ID table.
+                const bool scatter_in_place = stg_opts.basin_executor && stg_opts.enable_final_clustering &&
+                                              cluster_mode_runs_final(stg_prof.cluster_mode);
+                auto& assignments = scatter_in_place ? direct_parent : stg_rep_sub;
                 // Build exact subtree weight & [min_len, max_len] bounds for active centroids (`8 B/entry`);
                 // at ultra-scale (`total_n >= 200M`), index compactly over `active_reps[0..cur_n)` instead of `total_n`!
                 const bool compact_sub_meta = (total_n >= 200000000ULL);
                 std::vector<CentroidSubtreeMeta> cur_sub_meta;
-                if (stg_prof.cluster_mode == ClusterMode::SetCover && cur_n > 0) {
+                if (!scatter_in_place && stg_prof.cluster_mode == ClusterMode::SetCover && cur_n > 0) {
                     const size_t meta_sz = static_cast<size_t>(compact_sub_meta ? cur_n : total_n);
                     cur_sub_meta.resize(meta_sz);
                     #pragma omp parallel for schedule(static) num_threads(nthreads)
@@ -6678,7 +6696,7 @@ PipelineStats run_end_to_end_impl(
                     StreamingBlockSketchSource<IdT> src(
                         provider, &active_reps, stg_prof, sb, &stats.sketch_seconds);
                     execute_single_pass<IdT>(
-                        provider, src, stg_prof, stg_opts, &active_reps, stg_rep_sub, stats,
+                        provider, src, stg_prof, stg_opts, &active_reps, assignments, stats,
                         is_last, pass_tag, shared_gpu.get(), sub_meta_ptr, sub_sorted_ptr, sub_sorted_cnt);
                 } else {
                     double sk_sec = 0.0;
@@ -6691,33 +6709,29 @@ PipelineStats run_end_to_end_impl(
                     {
                         MemorySketchSource src(mat);
                         execute_single_pass<IdT>(
-                            provider, src, stg_prof, stg_opts, &active_reps, stg_rep_sub, stats,
+                            provider, src, stg_prof, stg_opts, &active_reps, assignments, stats,
                             is_last, pass_tag, shared_gpu.get(), sub_meta_ptr, sub_sorted_ptr, sub_sorted_cnt);
                     }
                 }
-                #pragma omp parallel for schedule(static) num_threads(nthreads)
-                for (size_t idx = 0; idx < active_reps.size(); ++idx) {
-                    direct_parent[static_cast<size_t>(active_reps[idx])] = stg_rep_sub[idx];
+                if (!scatter_in_place) {
+                    #pragma omp parallel for schedule(static) num_threads(nthreads)
+                    for (size_t idx = 0; idx < active_reps.size(); ++idx)
+                        direct_parent[static_cast<size_t>(active_reps[idx])] = stg_rep_sub[idx];
                 }
             }
 
             if (!is_last) {
-                std::vector<IdT> next_reps;
-                next_reps.reserve(static_cast<size_t>(cur_n * 3 / 4 + 1));
                 if (si == 0) {
+                    active_reps.reserve(static_cast<size_t>(cur_n));
                     for (uint64_t i = 0; i < total_n; ++i) {
                         if (direct_parent[static_cast<size_t>(i)] == static_cast<IdT>(i)) {
-                            next_reps.push_back(static_cast<IdT>(i));
+                            active_reps.push_back(static_cast<IdT>(i));
                         }
                     }
                 } else {
-                    for (IdT id : active_reps) {
-                        if (direct_parent[static_cast<size_t>(id)] == id) {
-                            next_reps.push_back(id);
-                        }
-                    }
+                    active_reps.erase(std::remove_if(active_reps.begin(), active_reps.end(),
+                        [&](IdT id) { return direct_parent[id] != id; }), active_reps.end());
                 }
-                active_reps = std::move(next_reps);
             }
         }
         std::vector<IdT>().swap(active_reps);

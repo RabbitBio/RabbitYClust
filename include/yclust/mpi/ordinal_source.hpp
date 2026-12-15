@@ -139,7 +139,7 @@ public:
             requests.erase(std::unique(requests.begin(), requests.end()), requests.end());
         }
         const uint64_t max_count = grid_.allreduce_max_u64(invalid ? UINT64_MAX : requests.size());
-        if (max_count == UINT64_MAX) throw std::out_of_range("Invalid worker sequence request");
+        if (max_count == UINT64_MAX) throw CollectiveValidationError("Invalid worker sequence request");
 
         // Limit temporary relay/owner buffers per exchange. The retained
         // batches contain only the unique remote records of this work unit.
