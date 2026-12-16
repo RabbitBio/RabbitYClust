@@ -385,7 +385,8 @@ class ParallelSorter {
         std::vector<typename Cfg::key_type> differing_bits(thread_pool_.numThreads());
         // Vector to store whether stripes of the input are sorted (used
         // in function function parallelGetLevels).
-        std::vector<bool> sorted_store(thread_pool_.numThreads());
+        // Avoid concurrent read-modify-write of packed bits by different workers.
+        std::vector<unsigned char> sorted_store(thread_pool_.numThreads());
 
         thread_pool_(
                 [this, &primary_sorter, &shared, &differing_bits, &sorted_store, begin,

@@ -55,8 +55,10 @@ std::pair<int, typename Cfg::difference_type> Sorter<Cfg>::saveMargins(int last_
     diff_t tail = bucket_start_[last_bucket];
     const diff_t end = Cfg::alignToNextBlock(tail);
 
-    // Don't need to do anything if there is no overlap, or we are in the overflow case
-    if (tail == end || end >= (end_ - begin_)) return {-1, 0};
+    // A block ending exactly at the array boundary is written in-place
+    // (see swapBlock). Its tail must be saved before a neighbour overwrites
+    // it in writeMargins. Only a partial final block uses overflow storage.
+    if (tail == end || end > (end_ - begin_)) return {-1, 0};
 
     // Find bucket this last block belongs to
     {

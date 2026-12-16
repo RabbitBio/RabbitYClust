@@ -88,7 +88,7 @@ class Sorter {
     std::pair<int, int> sampleLevels(iterator begin, iterator end);
     std::pair<int, int> parallelGetLevels(iterator begin, iterator end,
                                           std::vector<key_type>& tmp,
-                                          std::vector<bool>& sorted_tmp, int id,
+                                          std::vector<unsigned char>& sorted_tmp, int id,
                                           int num_threads);
     std::pair<int, int> sequentialGetLevels(iterator begin, iterator end);
 

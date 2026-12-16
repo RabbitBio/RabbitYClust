@@ -99,7 +99,7 @@ template <class Cfg>
 std::pair<int, int> Sorter<Cfg>::parallelGetLevels(const iterator begin,
                                                    const iterator end,
                                                    std::vector<key_type>& tmp,
-                                                   std::vector<bool>& sorted_tmp, int id,
+                                                   std::vector<unsigned char>& sorted_tmp, int id,
                                                    int num_threads) {
     assert(tmp.size() == num_threads);
     assert(sorted_tmp.size() == num_threads);
@@ -108,7 +108,7 @@ std::pair<int, int> Sorter<Cfg>::parallelGetLevels(const iterator begin,
 
     const auto n = end - begin;
     const auto stripe = (n + num_threads - 1) / num_threads;
-    const auto stripe_begin = begin + stripe * id;
+    const auto stripe_begin = begin + std::min(n, stripe * id);
     const auto stripe_end = begin + std::min(n, stripe * (id + 1));
 
     const typename Cfg::Extractor& extractor = local_.classifier.getExtractor();
@@ -123,7 +123,9 @@ std::pair<int, int> Sorter<Cfg>::parallelGetLevels(const iterator begin,
         // As last element is not smaller than first element,
         // test for sorted input (input is not reverse sorted).
 
-        bool my_sorted = true;
+        // Include the pair crossing each stripe boundary in the global check.
+        bool my_sorted = stripe_begin == begin ||
+                         extractor(*(stripe_begin - 1)) <= extractor(*stripe_begin);
         iterator it = stripe_begin;
         for (; (it + 1) != stripe_end; ++it) {
             differing_bits |= ref ^ extractor(*it);
@@ -153,7 +155,7 @@ std::pair<int, int> Sorter<Cfg>::parallelGetLevels(const iterator begin,
 
     if (id == 0) {
         const bool all_sorted = std::all_of(sorted_tmp.begin(), sorted_tmp.end(),
-                                            [](const bool& a) { return a; });
+                                            [](unsigned char a) { return a != 0; });
 
         if (all_sorted) { return {0, 0}; }
 

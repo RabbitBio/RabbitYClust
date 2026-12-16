@@ -188,6 +188,10 @@ if(YCLUST_BUILD_TESTS)
     target_link_libraries(test_stage0 PRIVATE yclust_core)
     add_test(NAME Stage0CoreAndAuditorTest COMMAND test_stage0)
 
+    add_executable(test_sort_margins tests/test_sort_margins.cpp)
+    target_link_libraries(test_sort_margins PRIVATE yclust_core)
+    add_test(NAME ParallelSortMargins COMMAND test_sort_margins)
+
     add_executable(test_stage1 tests/test_stage1.cpp)
     target_link_libraries(test_stage1 PRIVATE yclust_core)
     add_test(NAME Stage1StoreAndSketcherTest COMMAND test_stage1)
