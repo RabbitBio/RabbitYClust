@@ -291,6 +291,8 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor, 
         static_assert(std::is_trivially_copyable_v<Task> && std::is_trivially_copyable_v<AlignPairResult>);
         const int ranks = grid_.size();
         const int rank = grid_.rank();
+        auto meter = grid_.metrics().scope(h.stage == BatchStage::Lsh
+            ? MetricStage::CoordinatorDP : MetricStage::Refinement);
         const auto layout = [&](int width) {
             for (int r = 0; r < ranks; ++r) {
                 const int begin = h.count / ranks * r + std::min(r, h.count % ranks);
@@ -302,9 +304,16 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor, 
         const int n = sizes_[rank] / sizeof(Task);
         std::vector<Task> mine(rank ? n : 0);
         std::vector<AlignPairResult> output(rank ? n : 0);
-        MPI_Scatterv(tasks, sizes_.data(), starts_.data(), MPI_BYTE,
-                     rank ? static_cast<void*>(mine.data()) : MPI_IN_PLACE,
-                     sizes_[rank], MPI_BYTE, 0, grid_.comm());
+        const size_t remote = rank ? n : h.count - n;
+        meter.add_work(n);
+        meter.add_bytes(remote * (rank ? sizeof(AlignPairResult) : sizeof(Task)),
+                        remote * (rank ? sizeof(Task) : sizeof(AlignPairResult)));
+        {
+            auto call = grid_.metrics().mpi();
+            MPI_Scatterv(tasks, sizes_.data(), starts_.data(), MPI_BYTE,
+                         rank ? static_cast<void*>(mine.data()) : MPI_IN_PLACE,
+                         sizes_[rank], MPI_BYTE, 0, grid_.comm());
+        }
         if (source_.needs_pull()) {
             std::vector<decltype(Task::query_id)> ids;
             ids.reserve(2 * mine.size());
@@ -319,6 +328,7 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor, 
             n, h.sim, h.cov, h.mode, h.fail, threads_);
         evaluations_[static_cast<size_t>(h.stage)] += n;
         layout(sizeof(AlignPairResult));
+        auto call = grid_.metrics().mpi();
         MPI_Gatherv(rank ? static_cast<void*>(output.data()) : MPI_IN_PLACE,
                     sizes_[rank], MPI_BYTE, results, sizes_.data(), starts_.data(),
                     MPI_BYTE, 0, grid_.comm());
@@ -452,7 +462,11 @@ public:
     void serve() {
         while (true) {
             Header h{};
-            MPI_Bcast(&h, sizeof(h), MPI_BYTE, 0, grid_.comm());
+            {
+                auto wait = grid_.metrics().scope(MetricStage::CommandWait);
+                auto call = grid_.metrics().mpi();
+                MPI_Bcast(&h, sizeof(h), MPI_BYTE, 0, grid_.comm());
+            }
             if (h.op == Op::Fail) throw std::runtime_error("CPU coordinator failed");
             if (h.op == Op::Stop) return;
             try {
@@ -477,8 +491,13 @@ public:
         constexpr const char* labels[] = {"LSH alignments", "Slide alignments", "Boundary alignments",
                                           "MegaHub alignments", "Ordered union edges", "FinalCluster basins",
                                           "Inherited edges", "Sketch rows", "LSH buckets"};
-        std::array<uint64_t, stages + 5> local{}, total{};
+        constexpr size_t extra = stages + 5;
+        std::array<uint64_t, extra + 3> local{}, total{};
         std::copy(evaluations_.begin(), evaluations_.end(), local.begin());
+        local[extra] = front32_.local_dp + front64_.local_dp;
+        local[extra+1] = front32_.local_passed + front64_.local_passed;
+        local[extra+2] = front32_.gathered_dp + front64_.gathered_dp;
+        local[static_cast<size_t>(BatchStage::Lsh)] += local[extra];
         local[stages] = union_edges_ + front32_.connected + front64_.connected;
         local[stages + 1] = narrow_.assigned + wide_.assigned;
         local[stages + 2] = narrow_.inherited + wide_.inherited;
@@ -494,7 +513,12 @@ public:
                           << "/" << parents32_.range_ids + parents64_.range_ids
                           << "/" << parents32_.updated_ids + parents64_.updated_ids << '\n';
             }
-            for (size_t i = 0; i < total.size(); ++i) {
+            if (partitioned_) {
+                std::cerr << "[MPI] Bucket DP: local_waves=" << front32_.local_waves + front64_.local_waves
+                          << " local_tasks=" << total[extra] << " local_passed=" << total[extra+1]
+                          << " replay_tasks=" << total[extra+2] << '\n';
+            }
+            for (size_t i = 0; i < extra; ++i) {
                 if (!total[i] && i) continue;
                 const char* label = i == stages && opts_.component_mode == ComponentMode::ConnectedComponents
                     ? "CC edges" : labels[i];
@@ -521,6 +545,7 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
         std::cerr << "[MPI] CPU decision order, "
                   << (opts.coordinator || grid.size() == 1 ? "coordinator graph" : "sharded parents, edges and whole basins")
                   << (store.all_shards_local_or_shm() ? " (shared input)" : " (partitioned input)") << '\n';
+    if (grid.size() > 1) grid.metrics().start(opts.base.verbose);
     const OrdinalSource source(grid, store, opts.sequence_cache_bytes, opts.base.verbose);
     // The distributed frontend carries exact lengths on the input and
     // bucket shards. Avoid a second, global compact-length table on rank 0.
@@ -581,15 +606,19 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
         };
         if (stats.used_64bit_ids) convert(batches.cascade(uint64_t{}).local());
         else convert(batches.cascade(uint32_t{}).local());
+        grid.metrics().report(grid.comm());
         return stats;
     }
 
     // Convert ordinals only after clustering. Stream the assignment vector to
     // the owners so no other rank needs the full result or a second graph.
-    out_local_rep_of.resize(store.local_num_sequences());
     const auto& offsets = store.shard_offsets();
     constexpr size_t chunk = 1u << 20;
     std::vector<GlobalSeqId> buffer;
+    checked_io(grid.comm(), [&] {
+        out_local_rep_of.resize(store.local_num_sequences());
+        if (!grid.rank()) buffer.reserve(std::min<uint64_t>(chunk, store.global_num_sequences()));
+    });
     for (int r = 0; r < grid.size(); ++r) {
         const size_t count = offsets[r + 1] - offsets[r];
         for (size_t base = 0; base < count; base += chunk) {
@@ -606,6 +635,7 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
             }
         }
     }
+    if (grid.size() > 1) grid.metrics().report(grid.comm());
     return stats;
 }
 

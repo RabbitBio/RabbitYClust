@@ -115,6 +115,7 @@ class CascadeShards final : public CascadeStore<IdT> {
     }
 
     void range(uint64_t base, IdT* out, size_t n, bool boundary = false, IdT* roots = nullptr) {
+        auto meter = grid_.metrics().scope(MetricStage::Cascade);
         const auto& offsets = boundary ? multi_offsets_ : input_.shard_offsets();
         if (offsets.empty() || base > offsets.back() || n > offsets.back() - base)
             throw CollectiveValidationError("Invalid cascade range");
@@ -127,11 +128,19 @@ class CascadeShards final : public CascadeStore<IdT> {
         const int m = lens[grid_.rank()];
         const auto first = offsets[grid_.rank()];
         const auto* ptr = m ? (boundary ? multi_ : direct_).data() + (std::max(base, first)-first) : nullptr;
-        MPI_Gatherv(ptr, m, type(), out, lens.data(), pos.data(), type(), 0, grid_.comm());
+        const auto remote = (grid_.rank() ? m : n-m) * sizeof(IdT) * (boundary ? 2 : 1);
+        meter.add_bytes(grid_.rank() ? remote : 0, grid_.rank() ? 0 : remote);
+        {
+            auto call = grid_.metrics().mpi();
+            MPI_Gatherv(ptr, m, type(), out, lens.data(), pos.data(), type(), 0, grid_.comm());
+        }
         if (!boundary) return;
         std::vector<IdT> local(m);
         for (int i = 0; i < m; ++i) local[i] = direct_[ptr[i]-start_];
-        MPI_Gatherv(local.data(), m, type(), roots, lens.data(), pos.data(), type(), 0, grid_.comm());
+        {
+            auto call = grid_.metrics().mpi();
+            MPI_Gatherv(local.data(), m, type(), roots, lens.data(), pos.data(), type(), 0, grid_.comm());
+        }
         if (base+n == offsets.back()) {
             std::vector<IdT>().swap(multi_);
             multi_offsets_.clear();
@@ -139,6 +148,7 @@ class CascadeShards final : public CascadeStore<IdT> {
     }
 
     void compact(bool weighted) {
+        auto meter = grid_.metrics().scope(MetricStage::Cascade);
         ++passes_;
         if (weighted) {
             if (!metadata_) metadata_.emplace(grid_, input_, threads_);
@@ -154,6 +164,7 @@ class CascadeShards final : public CascadeStore<IdT> {
             active_.erase(std::remove_if(active_.begin(), active_.end(),
                 [&](IdT id) { return direct_[id-start_] != id; }), active_.end());
         }
+        meter.add_work(active_.size());
         subset_ = true;
         first_ = grid_.exscan_sum_u64(active_.size());
         active_count_ = grid_.allreduce_sum_u64(active_.size());
@@ -187,6 +198,7 @@ class CascadeShards final : public CascadeStore<IdT> {
     // the original direct parent differs from the final root. Earlier blocks
     // may already be shortened, but can never change that terminal root.
     uint64_t finish_chain(bool boundary) {
+        auto meter = grid_.metrics().scope(MetricStage::Cascade);
         metadata_.reset();
         std::vector<IdT>().swap(active_);
         std::vector<IdT>().swap(prefix_);
@@ -237,6 +249,7 @@ class CascadeShards final : public CascadeStore<IdT> {
     }
 
     uint64_t components(PipelineStats& stats, bool last) {
+        auto meter = grid_.metrics().scope(MetricStage::Cascade);
         identity();
         const auto n = parents_.local_size();
         const auto first = parents_.begin_id(grid_.rank());

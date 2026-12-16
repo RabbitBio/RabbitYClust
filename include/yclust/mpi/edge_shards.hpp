@@ -7,6 +7,7 @@
 #include "ips2ra.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <new>
@@ -20,10 +21,14 @@ struct BucketEdgeCommit {
     bool fallback = false;
 };
 
+// The large single-band path commits ungapped edges before aligned ones.
+// Only the former has a pre-sort duplicate removal step on the CPU.
+enum class BucketCommitMode { CoordinatorPrefix, Ungapped, Aligned };
+
 // A complete collision bucket belongs to one worker, including the shared
 // pivots of its slices. No other worker can produce this pair in this wave.
 template<class IdT>
-void dedup_bucket_edges(std::vector<VerifiedEdgeT<IdT>>& edges, int threads) {
+size_t dedup_bucket_edges(std::vector<VerifiedEdgeT<IdT>>& edges, int threads) {
     using Edge = VerifiedEdgeT<IdT>;
     for (auto& e : edges)
         if (e.v < e.u) std::swap(e.u, e.v);
@@ -49,15 +54,108 @@ void dedup_bucket_edges(std::vector<VerifiedEdgeT<IdT>>& edges, int threads) {
             return a.u != b.u ? a.u < b.u : a.v < b.v;
         });
     }
-    size_t count = 0;
+    size_t count = 0, self = 0;
+    IdT last_self = invalid_seq_id<IdT>();
     for (const auto& e : edges) {
-        if (e.u == e.v) continue;
+        if (e.u == e.v) {
+            self += e.u != last_self;
+            last_self = e.u;
+            continue;
+        }
         if (count && edges[count-1].u == e.u && edges[count-1].v == e.v)
             edges[count-1].id_q15 = std::max(edges[count-1].id_q15, e.id_q15);
         else
             edges[count++] = e;
     }
     edges.resize(count);
+    // The reference sort counts distinct self pairs before skipping them
+    // at commit. They never occupy a slot in the actual inheritance budget.
+    return count + self;
+}
+
+namespace edge_detail {
+
+// Match the 16 delta bins in apply_deterministic_unions. The last bin
+// includes every delta for which the 16-bit packed key saturates.
+inline size_t delta_bin(uint32_t d) noexcept {
+    if (d < 4) return d;
+    if (d < 8) return 4 + (d-4)/2;
+    if (d < 16) return 6 + (d-8)/4;
+    if (d < 32) return 8 + (d-16)/8;
+    if (d < 64) return 10 + (d-32)/16;
+    if (d < 128) return 12 + (d-64)/32;
+    return d < 256 ? 14 : 15;
+}
+
+template<class IdT>
+uint32_t delta(const SeqProvider& provider, const VerifiedEdgeT<IdT>& edge) {
+    const uint32_t a = provider.length(edge.u);
+    const uint32_t b = provider.length(edge.v);
+    return a > b ? a-b : b-a;
+}
+
+} // namespace edge_detail
+
+// Partition each rank's unique edges into retained and CC-only regions.
+// A bounded histogram finds the global cutoff one radix digit at a time.
+// Equal keys cannot cross ranks because both endpoints share a single
+// collision bucket. Only the crossing wave needs this selection.
+template<class IdT>
+size_t partition_inherited_edges(const MpiGrid& grid, const SeqProvider& provider,
+                                std::vector<VerifiedEdgeT<IdT>>& edges, uint64_t wanted,
+                                const std::array<uint64_t,16>& sort_sizes, int threads) {
+    if (!wanted) return 0;
+    std::vector<uint32_t> delta(edges.size());
+    #pragma omp parallel for schedule(static) num_threads(threads) if(edges.size() >= 16384)
+    for (size_t i = 0; i < edges.size(); ++i) delta[i] = edge_detail::delta(provider, edges[i]);
+
+    // [0, first) is already selected. [first, last) contains the remaining
+    // candidates matching the cutoff prefix. All ranks refine the same
+    // prefix, even when their local candidate range is empty.
+    size_t first = 0, last = edges.size();
+    const auto exchange = [&](size_t a, size_t b) {
+        std::swap(edges[a], edges[b]);
+        std::swap(delta[a], delta[b]);
+    };
+    uint64_t prefix = 0;
+    const auto select = [&](int bytes, auto field) {
+        prefix = 0;
+        for (int shift = (bytes-1)*8; shift >= 0; shift -= 8) {
+            const auto digit = [&](size_t i) { return static_cast<uint8_t>(field(i) >> shift); };
+            uint64_t local[256]{}, global[256];
+            #pragma omp parallel for schedule(static) num_threads(threads) if(last-first >= 65536) reduction(+:local[:256])
+            for (size_t i = first; i < last; ++i) ++local[digit(i)];
+            grid.allreduce_sum_u64_array(local, global, 256);
+            size_t pivot = 0;
+            while (pivot < 256 && wanted > global[pivot]) wanted -= global[pivot++];
+            if (pivot == 256) throw CollectiveValidationError("Invalid inherited edge prefix size");
+            prefix = (prefix << 8) | pivot;
+            if (local[pivot] != last-first) {
+                size_t i = first;
+                while (i < last) {
+                    const auto d = digit(i);
+                    if (d < pivot) exchange(first++, i++);
+                    else if (d > pivot) exchange(i, --last);
+                    else ++i;
+                }
+            }
+            if (wanted == global[pivot]) return true;
+        }
+        return false;
+    };
+
+    // A short CPU sort orders by exact (delta, u, v). A long one first
+    // sorts by (clipped delta, low32(u), low16(v)), then by the exact key.
+    // Each clipped delta belongs to exactly one sort range in either case.
+    const auto u = [&](size_t i) { return edges[i].u; };
+    const auto v = [&](size_t i) { return edges[i].v; };
+    if (select(2, [&](size_t i) { return std::min(delta[i], 65535u); })) return last;
+    const uint32_t clipped = static_cast<uint32_t>(prefix);
+    if (sort_sizes[edge_detail::delta_bin(clipped)] >= 16384 &&
+        (select(4, u) || select(2, v))) return last;
+    if (clipped == 65535u && select(4, [&](size_t i) { return delta[i]; })) return last;
+    if (select(sizeof(IdT), u) || select(sizeof(IdT), v)) return last;
+    throw CollectiveValidationError("Duplicate inherited edge on different bucket owners");
 }
 
 // All ranks enter, including those with no accepted edges. Only rank zero
@@ -68,7 +166,8 @@ BucketEdgeCommit commit_bucket_edges(const MpiGrid& grid, ComponentShards<IdT>& 
                                      BasinShards<IdT>& basins, const SeqProvider& provider,
                                      const DistSeqStore& input, const std::vector<IdT>* active,
                                      std::vector<VerifiedEdgeT<IdT>>& edges, uint64_t remaining,
-                                     int threads, Lookup&& index) try {
+                                     int threads, Lookup&& index,
+                                     BucketCommitMode mode = BucketCommitMode::CoordinatorPrefix) try {
     const uint64_t local[] = {edges.size(), !grid.rank() && active, grid.rank() ? 0 : remaining};
     uint64_t global[3];
     grid.allreduce_sum_u64_array(local, global, 3);
@@ -76,18 +175,36 @@ BucketEdgeCommit commit_bucket_edges(const MpiGrid& grid, ComponentShards<IdT>& 
     const bool subset = global[1] != 0;
     remaining = global[2];
 
-    // If the cap cuts through this wave, the CPU's exact global sort order
-    // determines its prefix. Leave the original inputs and both stores intact
-    // for the caller to replay. Only allocate a copy when the cap may bind.
+    // Above the CPU binning threshold, the sort method depends on each
+    // bin's *raw* count. Count those edges before dropping any duplicates.
     const bool possible_cut = remaining && global[0] > remaining;
+    const bool coordinator = mode == BucketCommitMode::CoordinatorPrefix;
+    const bool binned = !coordinator && possible_cut && global[0] >= 16777216ULL;
+    uint64_t bins[16]{};
+    if (binned) {
+        #pragma omp parallel for schedule(static) num_threads(threads) if(edges.size() >= 16384) reduction(+:bins[:16])
+        for (size_t i = 0; i < edges.size(); ++i)
+            ++bins[edge_detail::delta_bin(edge_detail::delta(provider, edges[i]))];
+    }
+
+    // Keep raw inputs for the coordinator only on the legacy replay path.
     std::vector<VerifiedEdgeT<IdT>> scratch;
-    if (possible_cut) scratch = edges;
-    auto& normalized = possible_cut ? scratch : edges;
-    dedup_bucket_edges(normalized, threads);
+    const bool replay = possible_cut && coordinator;
+    if (replay) scratch = edges;
+    auto& normalized = replay ? scratch : edges;
+    const size_t unique = dedup_bucket_edges(normalized, threads);
     const uint64_t total = grid.allreduce_sum_u64(normalized.size());
-    if (remaining && total > remaining) return {0, 0, true};
-    if (possible_cut) edges = std::move(scratch);
+    if (replay && total > remaining) return {0, 0, true};
+    if (replay) edges = std::move(scratch);
     if (!total) return {};
+
+    size_t keep = edges.size();
+    if (remaining && total > remaining) {
+        std::array<uint64_t,16> sort_sizes;
+        if (binned) grid.allreduce_sum_u64_array(bins, sort_sizes.data(), sort_sizes.size());
+        else sort_sizes.fill(mode == BucketCommitMode::Ungapped ? grid.allreduce_sum_u64(unique) : global[0]);
+        keep = partition_inherited_edges(grid, provider, edges, remaining, sort_sizes, threads);
+    }
 
     // Stripe the conceptual concatenation by window number. A worker sends
     // floor(local/windows) per window, plus one for its consecutive remainder
@@ -119,10 +236,10 @@ BucketEdgeCommit commit_bucket_edges(const MpiGrid& grid, ComponentShards<IdT>& 
         if (subset && grid.allreduce_max_u64(failed))
             throw CollectiveValidationError("Missing active ID for a verified bucket edge");
         result.local_count += cc.connect_local(pairs, length, subset ? nullptr : &input);
-        if (remaining) basins.retain_local(slice, n, threads);
+        if (remaining) basins.retain_local(slice, first < keep ? std::min(n, keep-first) : 0, threads);
         first += n;
     }
-    result.retained = remaining ? total : 0;
+    result.retained = std::min(remaining, total);
     return result;
 } catch (const std::bad_alloc&) {
     std::fprintf(stderr, "[MPI] rank %d cannot allocate bucket edge scratch\n", grid.rank());

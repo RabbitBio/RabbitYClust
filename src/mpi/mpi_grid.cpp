@@ -5,7 +5,13 @@
 #include "ips2ra.hpp"
 
 #include <cmath>
+#include <cstdio>
+#include <iomanip>
+#include <iostream>
+#include <new>
 #include <numeric>
+#include <sstream>
+#include <sys/resource.h>
 
 namespace yclust::mpi {
 
@@ -238,24 +244,98 @@ MpiGrid::~MpiGrid() {
     }
 }
 
+void PipelineMetrics::report(MPI_Comm comm) try {
+    if (active_) switch_to(nullptr);
+    struct rusage usage{};
+    if (getrusage(RUSAGE_SELF, &usage) == 0) {
+        local_.rss_kib = static_cast<uint64_t>(usage.ru_maxrss);
+#ifdef __APPLE__
+        local_.rss_kib /= 1024;
+#endif
+    }
+
+    // One fixed-size record per rank. Include ranks with no local work in
+    // both timing and load distributions, even for very skewed partitions.
+    static_assert(std::is_trivially_copyable_v<Snapshot>);
+    int rank, size;
+    MPI_Comm_rank(comm, &rank);
+    MPI_Comm_size(comm, &size);
+    std::vector<Snapshot> all(rank == 0 ? size : 0);
+    MPI_Gather(&local_, sizeof(Snapshot), MPI_BYTE, all.data(), sizeof(Snapshot), MPI_BYTE, 0, comm);
+    if (rank || !print_) return;
+
+    constexpr const char* names[] = {
+        "Sketch", "Partition", "Filter", "LocalDP", "CoordinatorDP", "Commit",
+        "Cascade", "Basin", "Refinement", "CommandWait", "Other"
+    };
+    static_assert(sizeof(names)/sizeof(*names) == static_cast<size_t>(MetricStage::Count));
+    std::ostringstream out;
+    out << "[MPI metrics] peak_rss_kib_by_rank=";
+    for (int r = 0; r < size; ++r) out << (r ? "," : "") << all[r].rss_kib;
+    out << "\n[MPI metrics] bytes count instrumented inter-rank payloads including relay hops."
+           " MPI seconds include transfer and blocking in timed calls. Stage times exclude nested stages.\n"
+        << std::fixed << std::setprecision(6);
+    std::vector<double> times(size);
+    for (size_t i = 0; i < local_.stages.size(); ++i) {
+        uint64_t work = 0, sent = 0, received = 0;
+        Sample peak{};
+        for (int r = 0; r < size; ++r) {
+            const auto& sample = all[r].stages[i];
+            work += sample.work;
+            sent += sample.sent;
+            received += sample.received;
+            peak.work = std::max(peak.work, sample.work);
+            peak.max_batch = std::max(peak.max_batch, sample.max_batch);
+            peak.sent = std::max(peak.sent, sample.sent);
+            peak.received = std::max(peak.received, sample.received);
+            peak.mpi = std::max(peak.mpi, sample.mpi);
+            times[r] = sample.elapsed;
+        }
+        std::sort(times.begin(), times.end());
+        if (!work && !sent && !received && !times.back()) continue;
+        const auto& root = local_.stages[i];
+        out << "[MPI metrics] stage=" << names[i]
+            << " work=" << work << " max_work=" << peak.work
+            << " max_batch_work=" << peak.max_batch
+            << " work_max_mean=" << (work ? double(peak.work)*size/work : 0.0)
+            << " max_s=" << times.back()
+            << " median_s=" << (times[(size-1)/2] + times[size/2]) * 0.5
+            << " max_mpi_s=" << peak.mpi
+            << " sent_bytes=" << sent << " recv_bytes=" << received
+            << " max_sent_bytes=" << peak.sent << " max_recv_bytes=" << peak.received
+            << " rank0_work=" << root.work << " rank0_sent_bytes=" << root.sent
+            << " rank0_recv_bytes=" << root.received << '\n';
+    }
+    std::cerr << out.str();
+} catch (const std::bad_alloc&) {
+    // Peers may already have entered the report or the next collective.
+    std::fprintf(stderr, "[MPI] Cannot allocate pipeline metrics report\n");
+    MPI_Abort(comm, 1);
+    throw;
+}
+
 void MpiGrid::barrier() const {
+    const auto clock = metrics_.mpi();
     MPI_Barrier(base_comm_);
 }
 
 uint64_t MpiGrid::allreduce_sum_u64(uint64_t val) const {
     uint64_t out = 0;
+    const auto clock = metrics_.mpi();
     MPI_Allreduce(&val, &out, 1, MPI_UINT64_T, MPI_SUM, base_comm_);
     return out;
 }
 
 uint64_t MpiGrid::allreduce_max_u64(uint64_t val) const {
     uint64_t out = 0;
+    const auto clock = metrics_.mpi();
     MPI_Allreduce(&val, &out, 1, MPI_UINT64_T, MPI_MAX, base_comm_);
     return out;
 }
 
 double MpiGrid::allreduce_max_f64(double val) const {
     double out = 0.0;
+    const auto clock = metrics_.mpi();
     MPI_Allreduce(&val, &out, 1, MPI_DOUBLE, MPI_MAX, base_comm_);
     return out;
 }
@@ -264,12 +344,14 @@ void MpiGrid::allreduce_sum_u64_array(const uint64_t* send_vals,
                                       uint64_t* recv_vals,
                                       size_t count) const {
     if (count == 0) return;
+    const auto clock = metrics_.mpi();
     MPI_Allreduce(send_vals, recv_vals, static_cast<int>(count), MPI_UINT64_T, MPI_SUM, base_comm_);
 }
 
 uint64_t MpiGrid::exscan_sum_u64(uint64_t val) const {
     if (size_ <= 1) return 0ULL;
     uint64_t prefix = 0ULL;
+    const auto clock = metrics_.mpi();
     MPI_Exscan(&val, &prefix, 1, MPI_UINT64_T, MPI_SUM, base_comm_);
     return (rank_ == 0) ? 0ULL : prefix;
 }
@@ -278,15 +360,19 @@ void MpiGrid::exchange_comm_bytes(MPI_Comm sub_comm,
                                   const std::vector<uint64_t>& send_counts,
                                   const uint8_t* send_buf,
                                   std::vector<uint64_t>& out_recv_counts,
-                                  std::vector<uint8_t>& out_recv_buf) {
+                                  std::vector<uint8_t>& out_recv_buf,
+                                  PipelineMetrics* metrics) {
     int csize = 1;
     int crank = 0;
     MPI_Comm_size(sub_comm, &csize);
     MPI_Comm_rank(sub_comm, &crank);
 
     out_recv_counts.assign(static_cast<size_t>(csize), 0ULL);
-    MPI_Alltoall(send_counts.data(), 1, MPI_UINT64_T,
-                 out_recv_counts.data(), 1, MPI_UINT64_T, sub_comm);
+    {
+        const PipelineMetrics::MpiCall clock(metrics);
+        MPI_Alltoall(send_counts.data(), 1, MPI_UINT64_T,
+                     out_recv_counts.data(), 1, MPI_UINT64_T, sub_comm);
+    }
 
     uint64_t total_send = 0;
     uint64_t total_recv = 0;
@@ -296,7 +382,14 @@ void MpiGrid::exchange_comm_bytes(MPI_Comm sub_comm,
     }
     const uint64_t local_max = std::max(total_send, total_recv);
     uint64_t global_max = 0;
-    MPI_Allreduce(&local_max, &global_max, 1, MPI_UINT64_T, MPI_MAX, sub_comm);
+    // Count remote payload once per hop, including relay headers. Do this
+    // before the chunking decision so the >1 GiB path has identical semantics.
+    if (metrics)
+        metrics->add_bytes(total_send - send_counts[crank], total_recv - out_recv_counts[crank]);
+    {
+        const PipelineMetrics::MpiCall clock(metrics);
+        MPI_Allreduce(&local_max, &global_max, 1, MPI_UINT64_T, MPI_MAX, sub_comm);
+    }
 
     out_recv_buf.resize(static_cast<size_t>(total_recv));
     if (global_max == 0) return;
@@ -318,6 +411,7 @@ void MpiGrid::exchange_comm_bytes(MPI_Comm sub_comm,
             r_acc += rc[static_cast<size_t>(i)];
         }
         static const uint8_t kDummy = 0;
+        const PipelineMetrics::MpiCall clock(metrics);
         MPI_Alltoallv(
             send_buf ? send_buf : &kDummy, sc.data(), sd.data(), MPI_BYTE,
             out_recv_buf.empty() ? nullptr : out_recv_buf.data(), rc.data(), rd.data(), MPI_BYTE,
@@ -351,6 +445,7 @@ void MpiGrid::exchange_comm_bytes(MPI_Comm sub_comm,
     reqs.reserve(static_cast<size_t>(csize) * 2);
     int wave_tag = 4200;
     while (true) {
+        const PipelineMetrics::MpiCall clock(metrics);
         reqs.clear();
         for (int p = 0; p < csize; ++p) {
             const size_t sp = static_cast<size_t>(p);
@@ -410,7 +505,7 @@ void MpiGrid::route_2d_variable_bytes(const std::vector<uint64_t>& send_counts_p
     // `col_comm_` rank `0 .. size_-1` == world rank `0 .. size_-1`, avoiding 4 intermediate buffer copies!
     if (num_groups_ == 1 && rem_groups_ == 0) {
         std::vector<uint64_t> recv_counts;
-        exchange_comm_bytes(col_comm_, send_counts_per_rank, send_buf, recv_counts, out_recv_buf);
+        exchange_comm_bytes(col_comm_, send_counts_per_rank, send_buf, recv_counts, out_recv_buf, &metrics_);
         return;
     }
 
@@ -466,7 +561,7 @@ void MpiGrid::route_2d_variable_bytes(const std::vector<uint64_t>& send_counts_p
 
     std::vector<uint64_t> col_recv_counts;
     std::vector<uint8_t> hop1_recv;
-    exchange_comm_bytes(col_comm_, col_send_counts, col_send_buf.data(), col_recv_counts, hop1_recv);
+    exchange_comm_bytes(col_comm_, col_send_counts, col_send_buf.data(), col_recv_counts, hop1_recv, &metrics_);
     std::vector<uint8_t>().swap(col_send_buf);
 
     // Separate frames already at `rank_` (intra-group direct hits) vs frames needing `row_comm_` Hop 2
@@ -514,7 +609,7 @@ void MpiGrid::route_2d_variable_bytes(const std::vector<uint64_t>& send_counts_p
             }
         }
         std::vector<uint64_t> row_recv_counts;
-        exchange_comm_bytes(row_comm_, row_send_counts, row_send_buf.data(), row_recv_counts, hop2_recv);
+        exchange_comm_bytes(row_comm_, row_send_counts, row_send_buf.data(), row_recv_counts, hop2_recv, &metrics_);
     }
 
     // ---- Hop 3: Ragged tail-lane handoff (ONLY active inside groups `my_grp_ < rem_groups_`) ----
@@ -553,6 +648,8 @@ void MpiGrid::route_2d_variable_bytes(const std::vector<uint64_t>& send_counts_p
                 }
                 cur += static_cast<size_t>(hdr.payload_bytes);
             }
+            metrics_.add_bytes(tail_bytes, 0);
+            const auto clock = metrics_.mpi();
             MPI_Send(&tail_bytes, 1, MPI_UINT64_T, tail_lane, 3099, col_comm_);
             if (tail_bytes > 0) {
                 sendrecv_large_bytes(col_comm_, my_lane_,
@@ -561,9 +658,14 @@ void MpiGrid::route_2d_variable_bytes(const std::vector<uint64_t>& send_counts_p
             }
         } else if (my_lane_ == tail_lane) {
             uint64_t tail_bytes = 0;
-            MPI_Recv(&tail_bytes, 1, MPI_UINT64_T, via_lane, 3099, col_comm_, MPI_STATUS_IGNORE);
+            {
+                const auto clock = metrics_.mpi();
+                MPI_Recv(&tail_bytes, 1, MPI_UINT64_T, via_lane, 3099, col_comm_, MPI_STATUS_IGNORE);
+            }
+            metrics_.add_bytes(0, tail_bytes);
             tail_recv_payload.resize(static_cast<size_t>(tail_bytes));
             if (tail_bytes > 0) {
+                const auto clock = metrics_.mpi();
                 sendrecv_large_bytes(col_comm_, my_lane_,
                                      MPI_PROC_NULL, nullptr, 0,
                                      via_lane, tail_recv_payload.data(), tail_bytes);
@@ -695,7 +797,7 @@ void MpiGrid::pull_5bit_sequences(const GlobalSeqId* sorted_unique_req_gids,
 
         std::vector<uint64_t> req_recv_bytes;
         std::vector<uint8_t> req_recv_buf;
-        exchange_comm_bytes(col_comm_, req_send_bytes, req_send_buf.data(), req_recv_bytes, req_recv_buf);
+        exchange_comm_bytes(col_comm_, req_send_bytes, req_send_buf.data(), req_recv_bytes, req_recv_buf, &metrics_);
         std::vector<uint8_t>().swap(req_send_buf);
 
         #pragma pack(push, 1)
@@ -755,7 +857,7 @@ void MpiGrid::pull_5bit_sequences(const GlobalSeqId* sorted_unique_req_gids,
 
         std::vector<uint64_t> resp_recv_bytes;
         std::vector<uint8_t> resp_recv_buf;
-        exchange_comm_bytes(col_comm_, resp_send_bytes, resp_send_buf.data(), resp_recv_bytes, resp_recv_buf);
+        exchange_comm_bytes(col_comm_, resp_send_bytes, resp_send_buf.data(), resp_recv_bytes, resp_recv_buf, &metrics_);
         std::vector<uint8_t>().swap(resp_send_buf);
 
         std::vector<size_t> rem_payload_offs(req_count, 0u);
@@ -847,7 +949,7 @@ void MpiGrid::pull_5bit_sequences(const GlobalSeqId* sorted_unique_req_gids,
 
     std::vector<uint64_t> s1_recv_counts;
     std::vector<uint8_t> s1_recv_buf;
-    exchange_comm_bytes(col_comm_, s1_send_counts, s1_send_buf.data(), s1_recv_counts, s1_recv_buf);
+    exchange_comm_bytes(col_comm_, s1_send_counts, s1_send_buf.data(), s1_recv_counts, s1_recv_buf, &metrics_);
     std::vector<uint8_t>().swap(s1_send_buf);
 
     // Relay lane deduplicates identical `GlobalSeqId`s across all `my_grp_size_` ranks in its group!
@@ -1033,7 +1135,7 @@ void MpiGrid::pull_5bit_sequences(const GlobalSeqId* sorted_unique_req_gids,
 
     std::vector<uint64_t> s3_recv_counts;
     std::vector<uint8_t> s3_recv_buf;
-    exchange_comm_bytes(col_comm_, s3_send_counts, s3_send_buf.data(), s3_recv_counts, s3_recv_buf);
+    exchange_comm_bytes(col_comm_, s3_send_counts, s3_send_buf.data(), s3_recv_counts, s3_recv_buf, &metrics_);
     std::vector<uint8_t>().swap(s3_send_buf);
 
     // Index remotely pulled frames by `gid` and merge with 0-byte local hits into `out_batch`!

@@ -108,12 +108,41 @@ def check_rounds(reference, distributed, require_rounds=True):
     return [line for _, line in rounds]
 
 
+def check_dp_metrics(text, rounds, log):
+    """Account separately for local raw tasks and waves replayed on rank zero."""
+    match = re.search(r"Bucket DP: local_waves=(\d+) local_tasks=(\d+) local_passed=(\d+) replay_tasks=(\d+)", text)
+    if not match:
+        raise RuntimeError("Missing bucket DP accounting in {}".format(log))
+    waves, local, passed, replay = map(int, match.groups())
+    total = sum(int(re.search(r"\bdp=(\d+)", r)[1]) for r in rounds)
+    if passed > local or local > total or local + replay < total or (not waves and local):
+        raise RuntimeError("Inconsistent DP counts in {}".format(log))
+    rss = re.search(r"peak_rss_kib_by_rank=([0-9,]+)", text)
+    ranks = int(re.search(r"MPI Summary \((\d+) ranks", text)[1])
+    if not rss or len(rss[1].split(",")) != ranks:
+        raise RuntimeError("Missing per-rank memory statistics in {}".format(log))
+    stages = {}
+    for line in text.splitlines():
+        if not line.startswith("[MPI metrics] stage="):
+            continue
+        fields = dict(t.split("=") for t in line.split()[2:])
+        stages[fields["stage"]] = fields
+        if fields["sent_bytes"] != fields["recv_bytes"]:
+            raise RuntimeError("Unbalanced MPI traffic in {}: {}".format(log, line))
+    if int(stages.get("LocalDP", {}).get("work", 0)) != local:
+        raise RuntimeError("Mismatched local DP work in {}".format(log))
+    return waves, local, passed, replay
+
+
 def check_lsh(reference, distributed, require_buckets=True):
     rounds = check_rounds(reference, distributed)
     log = distributed / "run.log"
     text = log.read_text(errors="replace")
     passes = list(map(int, re.findall(r"Parent shard on rank 0: \d+ of (\d+)", text)))
     rows = sum(passes)
+    waves, _, _, _ = check_dp_metrics(text, rounds, log)
+    if waves and max(passes) < 50000000:
+        raise RuntimeError("Raw DP used on a small pass in {}".format(log))
     assignments = re.findall(r"Assignment shard on rank 0: (\d+) of (\d+)", text)
     active = re.findall(r"Active shard on rank 0: (\d+) of (\d+)", text)
     if (not passes or len(assignments) != 1 or int(assignments[0][1]) != passes[0]
@@ -323,8 +352,7 @@ def check_basin_execution(args, root, fasta):
             raise RuntimeError("Single basin parity failed in {}".format(root))
 
 
-def check_multi_wave(args, root):
-    """Run two rounds with four waves each and observable negative-cache hits."""
+def wave_input(root, count):
     # Production uses four waves only from 5M rows and 32,768 collision buckets.
     # Short records keep the row count high without adding DP work. Identical
     # copies join across ranks, while partial matches can fail in both rounds.
@@ -335,12 +363,39 @@ def check_multi_wave(args, root):
     with fasta.open("w") as out:
         for i, seq in enumerate(families):
             out.write(">a{}\n{}\n".format(i, seq))
-        for i in range(5000000 - 3 * len(families)):
+        for i in range(count - 3 * len(families)):
             out.write(">{}\nA\n".format(i))
         for i, seq in enumerate(families):
             out.write(">b{}\n{}\n>c{}\n{}{}\n".format(
                 i, seq, i, seq[:34], "".join(rng.choices(alphabet, k=30))))
 
+    return fasta
+
+
+def check_local_dp(args, root):
+    """Opt-in large regression. Both passes must use real owner-local DP."""
+    # The prepass removes 196,608 duplicates, leaving the threshold exactly.
+    fasta = wave_input(root, 50000000 + 196608)
+    flags = ["--force-64bit", "-m", "2", "-r", "1", "-k", "8", "--alphabet-size", "20"]
+    cpu, mpi = root / "cpu", root / "mpi"
+    reference = run(args, cpu, fasta, 0.70, 0, False, flags)
+    actual = run(args, mpi, fasta, 0.70, 4, False, flags + ["--mpi-shm-size", "1"])
+    if reference != actual:
+        raise RuntimeError("Local DP output mismatch in {}".format(root))
+    rounds = check_lsh(cpu, mpi)
+    log = mpi / "run.log"
+    text = log.read_text(errors="replace")
+    waves, tasks, passed, replay = check_dp_metrics(text, rounds, log)
+    if (not tasks or not passed or replay or waves < len(rounds) or
+            not re.search(r"Active shard on rank 0: \d+ of 50000000\b", text) or
+            "stage=CoordinatorDP " in text):
+        raise RuntimeError("Expected uncollected DP tasks on both passes in {}".format(log))
+    print("Owner-local DP across both passes matches the CPU rounds, TSV and FASTA.")
+
+
+def check_multi_wave(args, root):
+    """Run two rounds with four waves each and observable negative-cache hits."""
+    fasta = wave_input(root, 5000000)
     flags = ["--no-cascade", "--no-final-cluster", "-m", "2", "-k", "8", "--alphabet-size", "20"]
     cpu, mpi = root / "cpu", root / "mpi"
     reference = run(args, cpu, fasta, 0.70, 0, False, flags)
@@ -366,7 +421,10 @@ def main():
     parser.add_argument("--thresholds", type=float, nargs="+", default=[0.90, 0.70, 0.50, 0.40])
     parser.add_argument("--fasta", type=Path, help="Use this FASTA instead of the fixture")
     parser.add_argument("--output", type=Path, help="Keep each run in a new directory here")
-    parser.add_argument("--multi-wave-only", action="store_true",
+    large = parser.add_mutually_exclusive_group()
+    large.add_argument("--local-dp-only", action="store_true",
+                       help="Run only the 50M active-row, four-rank owner-local DP regression")
+    large.add_argument("--multi-wave-only", action="store_true",
                         help="Run only the 5M-row, two-rank cache parity test")
     args = parser.parse_args()
     if not args.cpu:
@@ -377,15 +435,15 @@ def main():
         parser.error("Thresholds must be between 0.4 and 1")
     if args.fasta and not args.fasta.is_file():
         parser.error("Expected a FASTA file")
-    if args.multi_wave_only and args.fasta:
-        parser.error("--multi-wave-only requires its synthetic FASTA")
+    if (args.multi_wave_only or args.local_dp_only) and args.fasta:
+        parser.error("Large regressions require their synthetic FASTA")
     if args.output:
         args.output.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix="yclust-parity-",
                                 dir=str(args.output) if args.output else None)).resolve()
     print("Run directory:", root, flush=True)
-    if args.multi_wave_only:
-        check_multi_wave(args, root)
+    if args.multi_wave_only or args.local_dp_only:
+        (check_local_dp if args.local_dp_only else check_multi_wave)(args, root)
         if not args.output:
             shutil.rmtree(str(root))
         return

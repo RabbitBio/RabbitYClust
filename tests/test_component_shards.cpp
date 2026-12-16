@@ -3,6 +3,7 @@
 #include "yclust/mpi/edge_shards.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
@@ -173,6 +174,76 @@ bool check(const yclust::mpi::MpiGrid& grid, bool shared) {
 }
 
 template<class IdT>
+void check_edge_prefix(const yclust::mpi::MpiGrid& grid) {
+    using Edge = yclust::VerifiedEdgeT<IdT>;
+    struct Source final : yclust::SequenceSource {
+        uint64_t size() const noexcept override { return (1ULL << 32) + 131075; }
+        uint32_t length(uint64_t id) const override {
+            switch (id) {
+            case 4: case 6: case 65537: return 101;
+            case 34: return 65635;
+            case 33: return 70100;
+            case 65568: return 80100;
+            case 32: return UINT32_MAX - 1;
+            default: return 100;
+            }
+        }
+        void decode(uint64_t, char*) const override { std::abort(); }
+    } source;
+    const yclust::SeqProvider provider(source, 1, true);
+    // Use the score as an independent label. The first four pairs have
+    // delta zero, the next three delta one, the last four delta >= 65535.
+    std::vector<Edge> all{{1,5,1}, {1,65538,2}, {1,131074,3}, {2,3,4},
+                          {3,4,5}, {3,6,6}, {3,65537,7},
+                          {3,34,8}, {2,33,9}, {1,65568,10}, {1,32,11}};
+    if constexpr (sizeof(IdT) == 8) {
+        // Both packed ordinal fields collide with scores 2 and 3.
+        all.push_back({(1ULL << 32) + 1, (1ULL << 32) + 65538, 12});
+    }
+    std::vector<Edge> local;
+    for (const auto& e : all) {
+        // Leave the coordinator empty in the three-rank test.
+        if (grid.rank() == grid.size() - 1 - e.id_q15 % std::min(grid.size(), 2))
+            local.push_back(e);
+    }
+    std::reverse(local.begin(), local.end());
+    std::array<uint64_t, 16> sort_sizes{};
+    const auto check_cutoffs = [&](std::vector<int> order) {
+        // Score 12 exists only in the wide case.
+        if constexpr (sizeof(IdT) == 4)
+            order.erase(std::find(order.begin(), order.end(), 12));
+        for (size_t wanted = 1; wanted < all.size(); ++wanted) {
+            auto edges = local;
+            const auto keep = yclust::mpi::partition_inherited_edges(
+                grid, provider, edges, wanted, sort_sizes, 2);
+            require(keep <= edges.size() && edges.size() == local.size(), "invalid local cutoff");
+            require(grid.allreduce_sum_u64(keep) == wanted, "global inheritance prefix size");
+            std::array<bool, 13> seen{};
+            for (size_t i = 0; i < edges.size(); ++i) {
+                const auto& e = edges[i];
+                require(e.id_q15 && e.id_q15 <= all.size() && !seen[e.id_q15], "corrupted prefix");
+                seen[e.id_q15] = true;
+                const auto& original = all[e.id_q15 - 1];
+                require(e.u == original.u && e.v == original.v, "changed inherited edge");
+                const auto end = order.begin() + wanted;
+                const bool expected = std::find(order.begin(), end, e.id_q15) != end;
+                require((i < keep) == expected, "wrong side of CPU inheritance cutoff");
+            }
+        }
+    };
+    // Simulate the CPU's sort-size transitions without allocating 16M edges.
+    sort_sizes.fill(16383);
+    check_cutoffs({1,2,3,4,12, 5,6,7, 8,9,10,11});
+    sort_sizes.fill(16384);
+    check_cutoffs({2,3,12,1,4, 7,5,6, 10,11,9,8});
+    sort_sizes.fill(0);
+    sort_sizes[0] = 16384;
+    sort_sizes[1] = 16383;
+    sort_sizes[15] = (1ULL << 24) - sort_sizes[0] - sort_sizes[1];
+    check_cutoffs({2,3,12,1,4, 5,6,7, 10,11,9,8});
+}
+
+template<class IdT>
 void check_bucket_commits(const yclust::mpi::MpiGrid& grid) {
     using Edge = yclust::VerifiedEdgeT<IdT>;
     // Sparse input ordinals, including values above 2^32, without a dense
@@ -222,6 +293,20 @@ void check_bucket_commits(const yclust::mpi::MpiGrid& grid) {
     require(!mine || (edges.size() == mine + 2 && edges.front().v == real(0)),
             "fallback changed raw edges");
     require(parents.flatten_and_count() == n, "fallback committed a partial window");
+
+    // Direct commits must use both CC windows even when the budget drops
+    // the sole edge to the longest sequence (the winner at pass ID 4).
+    using Mode = yclust::mpi::BucketCommitMode;
+    auto direct = edges;
+    const auto capped = yclust::mpi::commit_bucket_edges<IdT>(
+        grid, cc, basins, provider, unused, root ? &active : nullptr, direct,
+        root ? n-3 : 0, 2, index, Mode::Aligned);
+    require(!capped.fallback && capped.retained == n-3 && capped.local_count == mine,
+            "distributed cap changed the number of connected edges");
+    require(parents.flatten_and_count() == 2, "capped commit omitted a CC edge");
+    parents.reset(n);
+    cc.reset();
+
     const auto all = commit(n-2);
     require(!all.fallback && all.local_count == mine && all.retained == n-2,
             "incorrect deduplicated edge counts");
@@ -247,6 +332,27 @@ void check_bucket_commits(const yclust::mpi::MpiGrid& grid) {
     }
     require(grid.allreduce_sum_u64(rejected) == static_cast<uint64_t>(grid.size()),
             "missing active ID was not rejected collectively");
+
+    // Exactly 16384 raw edges but just two unique pairs. The aligned
+    // batch uses the packed key. Ungapped edges deduplicate before sorting.
+    for (const auto mode : {Mode::Aligned, Mode::Ungapped}) {
+        parents.reset(n);
+        cc.reset();
+        edges.clear();
+        if (grid.rank() == grid.size() - 1) {
+            edges.assign(16383, Edge{real(1), real(0), 100});
+            edges.push_back({real(0), real(32768), 900});
+        }
+        const auto result = yclust::mpi::commit_bucket_edges<IdT>(
+            grid, cc, basins, provider, unused, root ? &active : nullptr, edges,
+            root ? 1 : 0, 2, index, mode);
+        require(!result.fallback && result.retained == 1, "distributed prefix fallback");
+        if (!edges.empty()) {
+            const auto expected = real(mode == Mode::Aligned ? 32768 : 1);
+            require(edges.size() == 2 && edges.front().v == expected, "wrong raw count at cutoff");
+        }
+        require(parents.flatten_and_count() == n-2, "CC lost the second pair");
+    }
 }
 
 }  // namespace
@@ -261,6 +367,8 @@ int main(int argc, char** argv) {
         if (!grid.rank()) std::cout << "Shared windows unavailable, skipping shared CC test.\n";
         return 77;
     }
+    check_edge_prefix<uint32_t>(grid);
+    check_edge_prefix<uint64_t>(grid);
     check_bucket_commits<uint32_t>(grid);
     check_bucket_commits<uint64_t>(grid);
     if (!grid.rank()) std::cout << "Distributed connected components match graph traversal.\n";

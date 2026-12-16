@@ -137,6 +137,7 @@ public:
 
     void group(const ParentShards<IdT>& parents, const std::vector<IdT>* active,
                std::vector<RangeSpan>* output, int threads, bool local_active = false) {
+        auto meter = grid_.metrics().scope(MetricStage::Basin);
         index_.group(parents, active, output, threads, local_active);
     }
 
@@ -154,6 +155,7 @@ public:
     BasinStats refine(const SeqProvider& provider, const OrdinalSource& source,
                       const PipelineOptions& opts, const SimilarityProfile* profile,
                       const BasinView<IdT>* root, CascadeShards<IdT>* cascade = nullptr) {
+        auto meter = grid_.metrics().scope(MetricStage::Basin);
         struct Settings {
             SimilarityProfile profile;
             size_t bits;
@@ -175,6 +177,7 @@ public:
         const int threads = static_cast<int>(opts.threads);
         index_.distribute(root ? &root->spans : nullptr, spans, ids, threads);
         assigned += spans.size();
+        meter.add_work(ids.size());
         const auto peak = grid_.allreduce_max_u64(ids.size());
         if (root && opts.verbose)
             std::cerr << "[MPI] Basin members on rank 0: " << ids.size()

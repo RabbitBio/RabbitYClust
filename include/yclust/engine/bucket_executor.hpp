@@ -13,6 +13,17 @@ struct BucketPlan {
     bool streamed, row_spill, blacklist;
 };
 
+// This is the CPU's existing raw-task path. Decide per pass using the
+// global active count so dropping below the threshold restores cache replay.
+inline constexpr bool raw_lsh_wave(uint64_t active, uint32_t band, size_t waves) noexcept {
+    return active >= 50000000ULL && band == 1 && waves == 1;
+}
+
+inline CoverageMode lsh_alignment_coverage(const SimilarityProfile& profile) noexcept {
+    return profile.cluster_mode == ClusterMode::ConnectedComponent
+        ? profile.cov_mode : CoverageMode::Bidirectional;
+}
+
 struct BucketCounts {
     uint64_t collisions = 0, large = 0, spans = 0;
     uint32_t largest = 0;
@@ -26,6 +37,7 @@ struct FilteredWave {
     EdgeValidationStats& stats;
     uint64_t remaining;
     size_t& retained;
+    double& alignment_seconds;
 };
 
 // One invocation per logical wave. Pair and component negatives are frozen

@@ -2415,10 +2415,7 @@ void execute_single_pass(const SeqProvider& provider,
         lsh_verified_edges.reserve(opts.basin_executor ? std::min<size_t>(BasinExecutor::window, init_res) : init_res);
     }
 
-    const CoverageMode lsh_cov_mode =
-        (prof.cluster_mode == ClusterMode::ConnectedComponent)
-            ? prof.cov_mode
-            : CoverageMode::Bidirectional;
+    const CoverageMode lsh_cov_mode = lsh_alignment_coverage(prof);
 
     std::unique_ptr<IBatchAligner> owned_gpu_aligner;
     IBatchAligner* gpu_aligner =
@@ -3279,7 +3276,7 @@ void execute_single_pass(const SeqProvider& provider,
                         buckets->filter(w, num_waves, neg_cache.get(), root_neg_cache.get(),
                             FilteredWave<IdT>{cur_buf.tasks, thread_ungapped[0],
                                               distributed_updates, round_vst,
-                                              remaining, flushed_edges});
+                                              remaining, flushed_edges, align_only_wall_s});
                     } else {
                         const size_t wave_buckets = (w < nb) ? ((nb - 1 - w) / num_waves + 1) : 0;
                         const bool flat = part == 0 && w == 0;
@@ -3456,7 +3453,7 @@ void execute_single_pass(const SeqProvider& provider,
                         }
                         // On >=50M single-band (`r_band == 1`) rounds, intra-round task duplicate rate is <0.1%
                         // (empirically 0.09% on 707M), whereas sorting 312M..648M KeyedTasks costs 7.5..15.6 GiB & ~30s/round!
-                        if (!(sub_n >= 50000000ULL && r_band == 1 && num_waves == 1)) {
+                        if (!raw_lsh_wave(sub_n, r_band, num_waves)) {
                             dedup_align_tasks(cur_buf.tasks, filter_threads);
                         }
                         round_vst.pairs_banded_dp += cur_buf.tasks.size();

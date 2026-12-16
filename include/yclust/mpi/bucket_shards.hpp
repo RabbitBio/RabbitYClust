@@ -2,6 +2,7 @@
 
 #ifdef YCLUST_HAS_MPI
 
+#include "yclust/align/simd_banded_sw.hpp"
 #include "yclust/engine/bucket_executor.hpp"
 #include "yclust/engine/bucket_slices.hpp"
 #include "yclust/mpi/edge_shards.hpp"
@@ -226,17 +227,24 @@ class BucketShards {
             }
             const auto rank = grid_.rank();
             const auto first = std::max(base, offsets[rank]) - offsets[rank];
+            const uint64_t remote = rank ? sizes[rank] : (end-base)*sizeof(T) - sizes[0];
+            grid_.metrics().add_bytes(rank ? remote : 0, rank ? 0 : remote);
+            auto call = grid_.metrics().mpi();
             MPI_Gatherv(sizes[rank] ? mine.data()+first : nullptr, sizes[rank], MPI_BYTE,
                         out ? out->data()+base : nullptr, sizes.data(), starts.data(),
                         MPI_BYTE, 0, grid_.comm());
         }
     }
 
-    BucketEdgeCommit commit(std::vector<Edge>& edges, uint64_t remaining) {
+    using Inverse = std::vector<std::pair<IdT,IdT>>;
+
+    BucketEdgeCommit commit(std::vector<Edge>& edges, uint64_t remaining,
+                            Inverse& inverse, BucketCommitMode mode) {
+        auto meter = grid_.metrics().scope(MetricStage::Commit);
+        const double start = MPI_Wtime();
         // The global input-to-active inverse can be enormous. Only endpoints
         // from this worker's own collision buckets need a translation.
-        std::vector<std::pair<IdT,IdT>> inverse;
-        if (subset_ && !edges.empty()) {
+        if (subset_ && !edges.empty() && inverse.empty()) {
             for (const auto& s : spans_) {
                 const auto add = [&](size_t pos, size_t n) {
                     for (size_t j = pos; j < pos+n; ++j)
@@ -256,12 +264,65 @@ class BucketShards {
             if (it == inverse.end() || it->first != real) throw std::logic_error("Missing bucket ordinal");
             return it->second;
         };
-        return commit_bucket_edges(grid_, components_, basins_, provider_, source_.input_shards(),
-                                   active_, edges, remaining, threads_, index);
+        auto result = commit_bucket_edges(grid_, components_, basins_, provider_, source_.input_shards(),
+                                          active_, edges, remaining, threads_, index, mode);
+        connected += result.local_count;
+        meter.add_work(result.local_count);
+        merge_seconds += MPI_Wtime() - start;
+        return result;
+    }
+
+    // Each pair belongs to one complete bucket. Keep the original direction,
+    // diagonal and multiplicity for DP. collect() already prepared all ordinals.
+    // DP returns only accepted edges. Both CC commits wait until the entire
+    // wave has been evaluated against the same component snapshot.
+    void align_local(std::vector<std::vector<Task>>& lists, std::vector<Edge>& passed,
+                     EdgeValidationStats& stats) {
+        auto meter = grid_.metrics().scope(MetricStage::LocalDP);
+        const auto& p = plan_.profile;
+        const auto before = passed.size();
+        const auto pending = std::accumulate(lists.begin(), lists.end(), size_t{0},
+            [](size_t n, const auto& v) { return n + v.size(); });
+        if (!pending) return;
+        meter.add_work(pending);
+        local_dp += pending;
+        stats.pairs_banded_dp += pending;
+        constexpr size_t tile = 1u << 18;
+        std::vector<Task> batch;
+        std::vector<AlignPairResult> results;
+        batch.reserve(std::min(tile, pending));
+        const auto run = [&] {
+            const auto n = batch.size();
+            if (!n) return;
+            results.resize(n);
+            align::align_banded_batch_provider_simd(provider_, batch.data(), results.data(), n,
+                p.similarity, p.coverage, lsh_alignment_coverage(p), FailSpanMode::None, threads_);
+            for (size_t i = 0; i < n; ++i) {
+                if (!results[i].passed) continue;
+                const auto& t = batch[i];
+                passed.push_back({t.query_id, t.target_id, pack_identity_q15(results[i].identity), 0});
+            }
+            batch.clear();
+        };
+        for (auto& list : lists) {
+            for (size_t offset = 0; offset < list.size();) {
+                const size_t n = std::min(tile - batch.size(), list.size() - offset);
+                batch.insert(batch.end(), list.begin()+offset, list.begin()+offset+n);
+                offset += n;
+                if (batch.size() == tile) run();
+            }
+            list.clear();
+        }
+        run();
+        const size_t hits = passed.size() - before;
+        local_passed += hits;
+        stats.pairs_banded_accepted += hits;
+        stats.validated_edges += hits;
     }
 
 public:
     uint64_t rows = 0, filtered = 0, connected = 0;
+    uint64_t local_waves = 0, local_dp = 0, local_passed = 0, gathered_dp = 0;
     double merge_seconds = 0;
 
     BucketShards(const MpiGrid& grid, const SeqProvider& provider, const OrdinalSource& source,
@@ -283,6 +344,7 @@ public:
     }
 
     double begin(const BucketPlan* plan, const std::vector<IdT>* active, bool local_active = false) {
+        auto meter = grid_.metrics().scope(MetricStage::Sketch);
         static_assert(std::is_trivially_copyable_v<BucketPlan>);
         if (plan) plan_ = *plan;
         MPI_Bcast(&plan_, sizeof(plan_), MPI_BYTE, 0, grid_.comm());
@@ -297,13 +359,16 @@ public:
             has_parent_active_ = true;
         }
         rows += sketch_.local_rows();
+        meter.add_work(sketch_.local_rows());
         checked_io(grid_.comm(), [&] { work_.resize(threads_); });
         initial_time_ = grid_.allreduce_max_f64(sketch_.seconds());
         return initial_time_;
     }
 
     BucketCounts partition(uint32_t round, uint32_t part) try {
+        auto meter = grid_.metrics().scope(MetricStage::Partition);
         sketch_.partition(round, part, entries_);
+        meter.add_work(entries_.size());
         return group(round, part);
     } catch (const std::bad_alloc&) {
         std::fprintf(stderr, "[MPI] rank %d cannot allocate LSH partition scratch\n", grid_.rank());
@@ -313,11 +378,13 @@ public:
 
     void filter(unsigned wave, unsigned waves, NegativePairCache* neg, RootPairNegCache* root_neg,
                 FilteredWave<IdT>* out) try {
+        auto meter = grid_.metrics().scope(MetricStage::Filter);
         std::vector<BucketItemT<IdT>> items;
         std::vector<RangeSpan> ranges;
         std::vector<uint32_t> order;
         collect(wave, waves, items, ranges, order);
         filtered += ranges.size();
+        meter.add_work(ranges.size());
         cache_.prepare(items, ranges, plan_.profile, provider_, neg, root_neg);
         AnchorEdgeValidatorT<IdT> validator(plan_.profile, provider_, cache_.pairs(), cache_.roots());
         std::vector<std::vector<Edge>> edges(threads_);
@@ -327,29 +394,52 @@ public:
             ws.defer_neg_cache_writes = cache_.pairs() != nullptr;
             ws.deferred_neg_updates.clear();
         }
-        #pragma omp parallel num_threads(threads_)
-        {
-            const int t = omp_get_thread_num();
-            auto& ws = work_[t];
-            std::vector<Edge> accepted;
-            EdgeValidationStats stats{};
-            #pragma omp for schedule(dynamic, 8)
-            for (size_t i = 0; i < ranges.size(); ++i) {
-                const auto s = ranges[i];
-                accepted.clear();
-                ws.cur_bucket_ord = order[i];
-                ws.cur_local_neg_seq = 0;
-                const auto before = tasks[t].size();
-                stats += validator.collect_gpu_tasks(items.data()+s.offset, s.length, ws, accepted, tasks[t]);
-                stats.pairs_banded_dp -= tasks[t].size()-before;
-                edges[t].insert(edges[t].end(), accepted.begin(), accepted.end());
+        const bool direct = raw_lsh_wave(plan_.active, plan_.band, waves) &&
+                            !cache_.pairs() && !cache_.roots();
+        std::vector<Edge> aligned;
+        // Bound the pending task lists by processing contiguous whole spans.
+        // The number of batches is local. No collective or CC update can run
+        // inside this loop, including on ranks with an empty partition.
+        constexpr size_t max_items = 1u << 19;
+        for (size_t begin = 0; begin < ranges.size();) {
+            size_t end = ranges.size();
+            if (direct) {
+                end = begin + 1;
+                while (end < ranges.size() &&
+                       ranges[end].offset + ranges[end].length - ranges[begin].offset <= max_items)
+                    ++end;
             }
-            #pragma omp critical
-            local += stats;
+            #pragma omp parallel num_threads(threads_)
+            {
+                const int t = omp_get_thread_num();
+                auto& ws = work_[t];
+                std::vector<Edge> accepted;
+                EdgeValidationStats stats{};
+                #pragma omp for schedule(dynamic, 8)
+                for (size_t i = begin; i < end; ++i) {
+                    const auto s = ranges[i];
+                    accepted.clear();
+                    ws.cur_bucket_ord = order[i];
+                    ws.cur_local_neg_seq = 0;
+                    const auto before = tasks[t].size();
+                    stats += validator.collect_gpu_tasks(items.data()+s.offset, s.length, ws, accepted, tasks[t]);
+                    stats.pairs_banded_dp -= tasks[t].size()-before;
+                    edges[t].insert(edges[t].end(), accepted.begin(), accepted.end());
+                }
+                #pragma omp critical
+                local += stats;
+            }
+            if (direct) {
+                const double start = MPI_Wtime();
+                align_local(tasks, aligned, local);
+                if (out) out->alignment_seconds += MPI_Wtime() - start;
+            }
+            begin = end;
         }
-        std::vector<EdgeValidationStats> stats(out ? grid_.size() : 0);
-        MPI_Gather(&local, sizeof(local), MPI_BYTE, stats.data(), sizeof(local), MPI_BYTE, 0, grid_.comm());
-        if (out) for (const auto& s : stats) out->stats += s;
+        if (direct) std::vector<std::vector<Task>>().swap(tasks);
+        std::vector<BucketItemT<IdT>>().swap(items);
+        std::vector<RangeSpan>().swap(ranges);
+        std::vector<uint32_t>().swap(order);
 
         const auto join = [&](auto& dst, auto&& get) {
             size_t n = 0;
@@ -358,20 +448,38 @@ public:
             for (int t = 0; t < threads_; ++t) {
                 auto& src = get(t);
                 dst.insert(dst.end(), src.begin(), src.end());
-                src.clear();
+                std::decay_t<decltype(src)>().swap(src);
             }
         };
         std::vector<Edge> accepted;
         join(accepted, [&](int t) -> auto& { return edges[t]; });
-        const double start = MPI_Wtime();
-        const auto result = commit(accepted, out ? out->remaining : 0);
+        const auto remaining = out ? out->remaining : 0;
+        Inverse inverse;
+        const auto result = commit(accepted, remaining, inverse, direct
+            ? BucketCommitMode::Ungapped : BucketCommitMode::CoordinatorPrefix);
         if (result.fallback) gather(accepted, out ? &out->accepted : nullptr);
-        connected += result.local_count;
-        merge_seconds += MPI_Wtime() - start;
         if (out) out->retained += result.retained;
-        std::vector<Task> pending;
-        join(pending, [&](int t) -> auto& { return tasks[t]; });
-        gather(pending, out ? &out->tasks : nullptr);
+        if (direct) {
+            ++local_waves;
+            const double start = MPI_Wtime();
+            std::vector<Edge>().swap(accepted);
+            // All ranks commit, including empty workers. Preserve priority of
+            // the ungapped prefix over DP edges when the global budget binds.
+            const auto dp = commit(aligned, out ? remaining - result.retained : 0,
+                                   inverse, BucketCommitMode::Aligned);
+            if (out) {
+                out->retained += dp.retained;
+                out->alignment_seconds += MPI_Wtime() - start;
+            }
+        } else {
+            std::vector<Task> pending;
+            join(pending, [&](int t) -> auto& { return tasks[t]; });
+            gathered_dp += pending.size();
+            gather(pending, out ? &out->tasks : nullptr);
+        }
+        std::vector<EdgeValidationStats> stats(out ? grid_.size() : 0);
+        MPI_Gather(&local, sizeof(local), MPI_BYTE, stats.data(), sizeof(local), MPI_BYTE, 0, grid_.comm());
+        if (out) for (const auto& s : stats) out->stats += s;
         if (cache_.pairs()) {
             uint64_t n = 0;
             for (const auto& ws : work_) n += ws.deferred_neg_updates.size();

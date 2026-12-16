@@ -4,6 +4,7 @@
 
 #include "yclust/core/arena.hpp"
 #include "yclust/core/types.hpp"
+#include "yclust/mpi/pipeline_metrics.hpp"
 
 #include <mpi.h>
 #include <omp.h>
@@ -89,6 +90,7 @@ public:
     MPI_Comm col_comm() const noexcept { return col_comm_; }
     MPI_Comm row_comm() const noexcept { return row_comm_; }
     MPI_Comm shm_comm() const noexcept { return shm_comm_; }
+    PipelineMetrics& metrics() const noexcept { return metrics_; }
 
     int rank() const noexcept { return rank_; }
     int size() const noexcept { return size_; }
@@ -149,7 +151,8 @@ public:
                                     const std::vector<uint64_t>& send_counts,
                                     const uint8_t* send_buf,
                                     std::vector<uint64_t>& out_recv_counts,
-                                    std::vector<uint8_t>& out_recv_buf);
+                                    std::vector<uint8_t>& out_recv_buf,
+                                    PipelineMetrics* metrics = nullptr);
 
     // Route variable-length pre-bucketed payloads `send_buf` (`send_counts[dst_rank]` bytes for `dst_rank in 0..P-1`)
     // across all `P` ranks using strictly 2D sub-communicators (`col_comm_` -> `row_comm_` -> tail handoff).
@@ -288,6 +291,7 @@ private:
     bool shm_ranks_contiguous_ = true;
     std::vector<int> shm_to_world_;
     std::vector<int> world_to_shm_;
+    mutable PipelineMetrics metrics_;
 };
 
 }  // namespace yclust::mpi
