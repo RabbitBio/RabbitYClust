@@ -36,6 +36,9 @@ enum class OutputFormat : uint8_t {
     MmseqsRepMember = 1   // `<rep_name>\t<member_name>` (drop-in compatible with MMseqs2 TSV tools)
 };
 
+// Component construction precedes the refinement selected by ClusterMode.
+enum class ComponentMode : uint8_t { ConnectedComponents, OrderedUnion };
+
 struct PipelineOptions {
     float similarity = 0.90f;
     float coverage = 0.80f;
@@ -65,11 +68,13 @@ struct PipelineOptions {
     bool stream_sketch_rows = false;        // Force 0 B/seq 8-lane paged radix-spill sketch (auto when 72*N > budget)
     std::string spill_dir;                  // Scratch directory for auto-unlinked spill files (empty = DB parent dir)
 
+    ComponentMode component_mode = ComponentMode::ConnectedComponents;
+    bool enable_uf_root_length_limit = false; // Only applies to OrderedUnion.
+
     // Core SOTA engine toggles (enabled by default; configurable for controlled ablations)
     bool enable_lsh_edge_inheritance = true;
     bool enable_dynamic_graph_set_cover = true;
     bool enable_root_neg_cache = true;
-    bool enable_uf_root_length_limit = true;
     bool enable_length_pos_keying = true;
     bool enable_hub_tier_index = true;
     bool enable_boundary_check = true;

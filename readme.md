@@ -16,7 +16,7 @@ Unlike heuristic-only prefilter pipelines that sacrifice cluster purity or split
   - `--cluster-mode 0` (**Dynamic Graph Set-Cover**, default): Maximizes homologous family consolidation while strictly enforcing pairwise alignment thresholds between every member and its representative.
   - `--cluster-mode 2` (**Longest-First Greedy**): Classic CD-HIT length-ordered greedy representative selection.
   - `--cluster-mode 1` (**Connected Component**): Ultra-fast single-linkage homology basin extraction without intra-basin pairwise partitioning.
-- **CPU and MPI output parity** is checked on the raw TSV and representative FASTA, in input order. The default MPI mode runs the same candidate, graph and representative selection code as the CPU path. The separate `--mpi-sharded-engine` has different heuristics.
+- **CPU and MPI output parity** is checked on the raw TSV and representative FASTA, in input order. The default CPU and MPI paths use the same candidate and representative selection rules and deterministic connected components. The separate `--mpi-sharded-engine` has different heuristics.
 - **True `10B–30B` Ultra-Scale Architecture**:
   - **Runtime Dual-Width IDs**: Zero-overhead `32-bit` (`uint32_t`) execution below `4.29B` sequences, automatically promoting to `64-bit` (`uint64_t`) above `4,294,967,294` sequences (or via `--force-64bit`).
   - **`0 B/seq` Paged Radix-Spill Sketching**: Automatically activates 8-lane MSB radix-partitioned disk spill (`--stream-sketch-rows`) when in-memory row buffers would exceed `--memory-limit`, keeping sketch RAM flat regardless of sequence count.
@@ -175,25 +175,37 @@ When clustering billions of sequences on bounded-RAM nodes, point `--tmp-dir` to
   -t 128
 ```
 
-### 5. MPI clustering and output reproducibility
+### 5. Component construction and MPI reproducibility
 
-The default CPU-only MPI path uses the ordinary CPU candidate generator and ordering rules. With multiple ranks it splits alignment batches, shards the pass-local Union-Find parents and inherited edges, and assigns each non-singleton basin to one rank. Workers execute the same three refinement tiers as the CPU path, including inherited identities, subtree weights and the frozen negative cache. The coordinator combines assignments before continuing the cascade.
+`cluster` and `easy-cluster` build homology basins from accepted edges before selecting the final representatives. By default, connected components (CC) use every accepted edge without checking the relative lengths of the current roots. Edge validation and Set-Cover refinement remain enabled. The `--cluster-mode` option independently selects the refinement policy. In particular, `--cluster-mode 1` returns coarse components and skips intra-basin refinement.
+
+| Flags for either subcommand | Basin construction | Root length test |
+|---|---|---|
+| Default, or `--no-uf-root-length-limit` alone | Deterministic CC | Off |
+| `--ordered-uf` | Previous ordered Union-Find | Previous mode-dependent test |
+| `--ordered-uf --no-uf-root-length-limit` | Previous ordered Union-Find | Off |
+
+Use `--ordered-uf` to reproduce the previous default. The ordered test compares the shorter and longer root lengths at each merge. It already skips the test for `--cov-mode 1` or `--cluster-mode 1`. To reproduce a previous ablation that used `--no-uf-root-length-limit`, pass both flags. Changing the construction method can change basin membership and the final TSV. The `[UF]` log identifies the selected mode and effective length ratio for each pass.
+
+The default CPU-only MPI path uses the ordinary CPU candidate generator. With multiple ranks it splits alignment batches, shards the pass-local parents and inherited edges, and assigns each non-singleton basin to one rank. Workers execute the same three refinement tiers as the CPU path, including inherited identities, subtree weights and the frozen negative cache. The coordinator combines assignments before continuing the cascade.
 
 | Stage | Work done on multiple ranks | State on rank 0 |
 |---|---|---|
 | Input and output | Contiguous input shards and ordered writers | Global sequence access and length table |
 | Sketch and LSH | Eligible banded alignment batches | Sketch generation, candidate selection, sorting and cache updates |
-| Union-Find | Contiguous parent shards, independent groups within each window, round-end pointer jumping | One local shard, bounded windows, short slices and ordered writeback |
+| Components | Contiguous parent shards, edge processing and round-end pointer jumping | One local shard and bounded edge batches |
 | FinalCluster | Grouping by root, cascade subtree metadata, whole basins and seed edges | One descriptor per non-singleton basin, scheduling and the assignment vector |
 | Boundary, Slide and MegaHub | Batched alignments and retries on the in-memory path | Candidate scans, priority resolution and cross-basin updates |
 
-Each rank owns a contiguous range of active IDs. When all ranks share a contiguous MPI window with the unified memory model, the coordinator reads the parents directly. Other ranks access the window only during initialization and collective flattening. Across memory groups, or if the mapping is unavailable, the coordinator requests batches of IDs. The `Parent shard on rank 0` log line identifies the path. `--mpi-shm-size 1` exercises the message path on a single host.
+Each rank owns a contiguous range of active IDs. When all ranks share a contiguous MPI window with the unified memory model, the coordinator reads the parents directly. Across memory groups, or if the mapping is unavailable, the coordinator requests batches of IDs. The `Parent shard on rank 0` log line identifies the path. `--mpi-shm-size 1` exercises the message path on a single host.
 
-When subsequent radix partitions can observe path halving, both CPU and MPI perform those lookups in logical bucket and task order. The last partition can read roots without updating paths because all ranks flatten their shards at the round boundary. Some LSH batches stay on the coordinator when changing SIMD packet boundaries could change root-cache writes.
+**Default CC.** Each component uses the longest active sequence as its root, breaking length ties by the smallest active ID. This priority gives a unique root for a given edge set. The final representative can change during refinement. The local CPU path links roots with atomic updates. MPI distributes windows of up to 262,144 accepted edges. Each worker proposes links from lower-priority roots to higher-priority roots. The owner of each source root chooses the highest-priority target, and workers retry unresolved edges until their endpoints meet. This lets multiple ranks process edges from the same component. The `CC edges on workers` log counts edges assigned outside rank 0, excluding retries.
 
-The union step takes up to 262,144 ordered edges at a time. It reads the ancestor paths, sorts the distinct IDs to preserve equal-length ties, and distributes independent groups. Each group replays its edges in order. A rejected merge may still shorten a path. Changed direct parents go back to their owners before the next window. If the ancestor set exceeds the window budget, the coordinator splits the window in order and can follow a single deep path one hop at a time. The tests `ParentWindowParity`, `OrderedUnionParity` and `ParentShardParity` check direct parents, bounded decisions and distributed flattening.
+The next validation wave sees completed components. Later radix partitions read canonical root labels regardless of the intermediate tree shape. The global inheritance budget and order still determine which edges pass to FinalCluster. With multiple radix partitions this can give different results from the former unbounded Union-Find, which read immediate parents.
 
-**Memory and scale.** For N active sequences on P ranks, the persistent parent array has at most ceil(N/P) IDs per rank. Flattening uses a second local shard temporarily. Shared pages may appear in the resident memory totals of multiple processes. The log lines containing `on workers` count work outside rank 0. The union count covers only windows submitted to the distributed executor.
+**Ordered Union-Find control.** With `--ordered-uf`, the coordinator processes up to 262,144 edges at a time. It reads the ancestor paths, sorts the distinct IDs to preserve equal-length ties, and distributes independent groups. Each group replays its edges in order. A rejected merge may still shorten a path. Later radix partitions can observe these direct parents, so the CPU and MPI paths preserve the logical order of the relevant lookups. Changed parents go back to their owners before the next window. If the ancestor set exceeds the window budget, the coordinator splits the window in order and can follow a single deep path one hop at a time.
+
+**Memory and scale.** For N active sequences on P ranks, the persistent parent array has at most ceil(N/P) IDs per rank. CC also uses one 32-bit priority per local vertex. The initial pass obtains lengths directly from the input shards. Later passes use the coordinator's active ID map to distribute lengths in blocks. Flattening uses a second local parent shard temporarily. Shared pages may appear in the resident memory totals of multiple processes. The ordered union count covers only windows submitted to the distributed executor.
 
 For FinalCluster, each non-root member goes to its root's owner. Owners reconstruct the original offsets, including skipped singletons, so equal-size basins retain the same scheduling order. Rank 0 receives the descriptors and schedules whole basins. The owners send member lists to the assigned ranks. Later SetCover passes aggregate weights and length bounds by original root ID across ranks, then fetch only the metadata for the assigned members. Each worker returns assignments in bounded batches for in-place updates to the cascade table.
 
@@ -226,7 +238,7 @@ The log identifies the path, the capacity including page metadata, and the total
 
 Before a database is available, `python3 tools/mpi_cache_plan.py --sequences 19B --mean-length 300 --ranks 32` gives an illustrative estimate assuming one rank per node. Replace the example mean and rank count. Check rank 0 memory and temporary disk independently. The planner models 64-bit IDs and a full eight-lane spill block. It cannot predict the graph, allocator or filesystem peak.
 
-Use `--mpi-coordinator` as a control to distribute only LSH alignments. The original `--mpi-sharded-engine` is a separate distributed heuristic with its own candidate selection, refinement and checkpoint support. It may produce different clusters. The two switches are mutually exclusive. The independent `--sharded-output` option controls file organization.
+Use `--mpi-coordinator` as a control to distribute only LSH alignments. The original `--mpi-sharded-engine` is a separate distributed heuristic with its own candidate selection, refinement and checkpoint support. It may produce different clusters and cannot be combined with `--mpi-coordinator`, `--ordered-uf` or `--no-uf-root-length-limit`. The independent `--sharded-output` option controls file organization.
 
 Run the byte comparison on two builds with `python3 tests/test_mpi_parity.py --cpu build/yclust --mpi build_mpi/yclust --mpirun-args='--oversubscribe --bind-to none'`. Add `--fasta input.fa --output validation` to check a real input and retain all logs and files.
 
@@ -341,7 +353,8 @@ makeblastdb -in nr_cluster_seq.fasta -dbtype prot -parse_seqids -out nr_cluster_
 | `--cov FLOAT` | `0.80` | Minimum alignment span coverage in `[0.10, 1.00]`. |
 | `--cov-mode {0,1,2}` | `0` | Coverage definition: `0` = bidirectional (`query` & `rep`), `1` = shorter/member sequence (enables fragment containment absorption), `2` = representative sequence. |
 | `--cluster-mode {0,1,2}` | `0` | `0` = Dynamic Graph Set-Cover (default, highest recall & compactness), `1` = Connected Component (coarse single-linkage), `2` = Longest-First greedy. |
-| `--no-uf-root-length-limit` | off | Experimental. Skip the root length ratio test during basin merging in every cascade pass. Edge validation, longest-root priority and final refinement keep their configured behavior. This can change basin sizes and final assignments. |
+| `--ordered-uf` | `false` | Select the previous ordered Union-Find and its mode-dependent root length test. The default uses deterministic connected components. |
+| `--no-uf-root-length-limit` | `false` | Disable the root length test in `--ordered-uf`. The default component algorithm already skips this test. |
 | `-t, --threads INT` | `1` | Number of OpenMP worker threads per process (defaults to `1` to prevent oversubscription). |
 | `--memory-limit FLOAT` | `32.0` | Memory budget in GiB governing sequence preload, MSB radix partitioning, sketch spilling, and LSH edge inheritance. |
 | `--tmp-dir PATH` | Output dir | Scratch directory for temporary `.aastore` creation (when input is FASTA) and radix-spill sketch files. |

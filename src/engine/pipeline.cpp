@@ -2209,8 +2209,9 @@ void execute_single_pass(const SeqProvider& provider,
                           : static_cast<IdT>(sub_idx);
     };
 
-    // Union-Find indexed over `sub_idx in [0..sub_n-1]`, rooted at longest sequence with `[cov^2 * L, L]` span bound
-    // (widened to `cov^4 * L` in bidirectional SetCover mode so 2-hop `[cov*C, C/cov]` stars stay in one basin!)
+    // Components are indexed by pass-local ID. Only the legacy ordered
+    // engine can reject a validated edge based on the two current roots.
+    const bool cc = opts.component_mode == ComponentMode::ConnectedComponents;
     auto* store = opts.basin_executor ? &opts.basin_executor->parents(IdT{}) : nullptr;
     WaitFreeUnionFindT<IdT> sub_uf(store ? 0 : sub_n);
     if (store) store->reset(sub_n);
@@ -2227,7 +2228,7 @@ void execute_single_pass(const SeqProvider& provider,
     };
     constexpr size_t parent_batch = ParentStore<IdT>::batch;
     const float uf_min_span_ratio =
-        (!opts.enable_uf_root_length_limit || prof.cov_mode == CoverageMode::TargetShort ||
+        (cc || !opts.enable_uf_root_length_limit || prof.cov_mode == CoverageMode::TargetShort ||
          prof.cluster_mode == ClusterMode::ConnectedComponent)
             ? 0.0f
             : ((prof.cluster_mode == ClusterMode::SetCover && prof.cov_mode == CoverageMode::Bidirectional)
@@ -2531,9 +2532,13 @@ void execute_single_pass(const SeqProvider& provider,
         uint32_t round_max_bucket = 0;
 
         for (uint32_t part = 0; part < num_partitions; ++part) {
-            // Later partitions inspect immediate parents. In this case both
-            // engines must replay observable find writes in the same order.
-            const bool preserve_paths = part + 1 < num_partitions;
+            // In CC mode only component labels are observable. At the start
+            // of each round the previous forest has already been flattened.
+            const bool need_roots = cc && part != 0;
+            const bool preserve_paths = !cc && part + 1 < num_partitions;
+            const auto pruning_label = [&](IdT id) noexcept {
+                return need_roots ? find_read(id) : parent_at(id);
+            };
             if (use_row_spill_sketch) {
                 row_spill_engine->load_partition(round, part, sort_entries, nthreads);
                 if (sort_entries.size() < 2) {
@@ -2557,7 +2562,7 @@ void execute_single_pass(const SeqProvider& provider,
                 // Restore canonical ascending `seq_id` order inside each collision bucket and apply
                 // exact zero-allocation same-bucket `direct_parent` pruning (`r_hkey == hkey`)!
                 if (parents && round > 0)
-                    cache_parents(0, 1, collision_buckets.size(), true, false);
+                    cache_parents(0, 1, collision_buckets.size(), !need_roots, false);
                 #pragma omp parallel for schedule(dynamic, 64) num_threads(nthreads)
                 for (size_t bi = 0; bi < collision_buckets.size(); ++bi) {
                     auto& cb = collision_buckets[bi];
@@ -2570,7 +2575,7 @@ void execute_single_pass(const SeqProvider& provider,
                         uint32_t kept = 0;
                         for (uint32_t k = 0; k < cb.length; ++k) {
                             const IdT idx = beg[k].seq_id;
-                            const IdT r = parents ? static_cast<IdT>(beg[k].hash_key) : parent_at(idx);
+                            const IdT r = parents ? static_cast<IdT>(beg[k].hash_key) : pruning_label(idx);
                             bool drop = false;
                             if (r != idx &&
                                 provider.length(map_to_seq_id(r)) >= provider.length(map_to_seq_id(idx))) {
@@ -2623,7 +2628,7 @@ void execute_single_pass(const SeqProvider& provider,
                     if (hkey == UINT64_MAX) return false;
                     if (radix_bits > 0 && ((hkey >> part_shift) != part)) return false;
 
-                    if (round > 0 && !parents && same_bucket_parent(idx, parent_at(idx), hkey))
+                    if (round > 0 && !parents && same_bucket_parent(idx, pruning_label(idx), hkey))
                         return false;
                     out_hkey = hkey;
                     return true;
@@ -2677,9 +2682,11 @@ void execute_single_pass(const SeqProvider& provider,
                         ids.resize(n);
                         for (size_t i = 0; i < n; ++i) ids[i] = sort_entries[start+i].seq_id;
                         const auto span = static_cast<uint64_t>(ids.back()) - ids.front() + 1;
-                        const bool dense = span <= 2*n;
+                        const bool dense = !need_roots && span <= 2*n;
                         direct.resize(dense ? span : n);
-                        if (dense)
+                        if (need_roots)
+                            parents->roots(ids.data(), direct.data(), n, false);
+                        else if (dense)
                             parents->read_range(ids.front(), direct.data(), span);
                         else
                             parents->read(ids.data(), direct.data(), n);
@@ -2748,7 +2755,7 @@ void execute_single_pass(const SeqProvider& provider,
                 }
                 std::vector<RangeSpan> expanded;
                 expanded.reserve(collision_buckets.size() + num_super * 8);
-                if (parents) cache_parents(0, 1, num_super, true, false);
+                if (parents) cache_parents(0, 1, num_super, !need_roots, false);
                 for (size_t bi = 0; bi < num_super; ++bi) {
                     const RangeSpan sp = collision_buckets[bi];
                     uint32_t p_cnt = 0;
@@ -2760,7 +2767,7 @@ void execute_single_pass(const SeqProvider& provider,
                         IdT best_root = kInvId;
                         for (uint32_t k = p_cnt; k < sp.length; ++k) {
                             const auto& se = sort_entries[sp.offset + k];
-                            const IdT r = parents ? static_cast<IdT>(se.hash_key) : parent_at(se.seq_id);
+                            const IdT r = parents ? static_cast<IdT>(se.hash_key) : pruning_label(se.seq_id);
                             bool dup_r = false;
                             for (uint32_t c = 0; c < p_cnt; ++c) {
                                 if (chosen_roots[c] == r) { dup_r = true; break; }
@@ -2969,7 +2976,7 @@ void execute_single_pass(const SeqProvider& provider,
 
                 auto sort_edge_range_deterministic = [&](VerEdgeId* ptr, size_t len) {
                     if (len < 2) return;
-                    if (len >= 16384 && nthreads > 1) {
+                    if (len >= 16384 && (cc || nthreads > 1)) {
                         struct KeyedVerEdge {
                             uint64_t key;
                             VerEdgeId e;
@@ -3018,10 +3025,18 @@ void execute_single_pass(const SeqProvider& provider,
                     }
                 };
 
-                auto commit_sorted_edge_slice = [&](const VerEdgeId* ptr, size_t len) {
-                    // A window can be split across ranks only at independent
-                    // components of the current roots. Short slices also need
-                    // to fetch and update the persistent parent shards.
+                auto commit_edge_slice = [&](const VerEdgeId* ptr, size_t len) {
+                    // Local CC uses monotone atomic links. The set of edges
+                    // retained for FinalCluster still follows the global order.
+                    if (cc && !store) {
+                        #pragma omp parallel for schedule(static) num_threads(nthreads) if(len >= 16384)
+                        for (size_t k = 0; k < len; ++k) {
+                            const auto& e = ptr[k];
+                            if (e.u != e.v) unite_sub(lookup_sub_idx(e.u), lookup_sub_idx(e.v));
+                        }
+                        if (!collect_verified_edges || flushed_edges + lsh_verified_edges.size() >= max_verified_edges)
+                            return;
+                    }
                     std::vector<OrderedEdge<IdT>> ordered;
                     const bool split = opts.basin_executor != nullptr;
                     if (split) ordered.reserve(std::min(len, BasinExecutor::window));
@@ -3041,13 +3056,11 @@ void execute_single_pass(const SeqProvider& provider,
                         prev_u = ve.u;
                         prev_v = ve.v;
                         has_prev = true;
-                        const IdT su = lookup_sub_idx(ve.u);
-                        const IdT sv = lookup_sub_idx(ve.v);
                         if (split) {
-                            ordered.push_back({su, sv});
+                            ordered.push_back({lookup_sub_idx(ve.u), lookup_sub_idx(ve.v)});
                             if (ordered.size() == BasinExecutor::window) commit();
-                        } else {
-                            unite_sub(su, sv);
+                        } else if (!cc) {
+                            unite_sub(lookup_sub_idx(ve.u), lookup_sub_idx(ve.v));
                         }
                         if (collect_verified_edges && flushed_edges + lsh_verified_edges.size() < max_verified_edges) {
                             lsh_verified_edges.push_back(ve);
@@ -3059,6 +3072,11 @@ void execute_single_pass(const SeqProvider& provider,
 
                 auto apply_deterministic_unions = [&](std::vector<VerEdgeId>& edges) {
                     if (edges.empty()) return;
+                    if (cc && (!collect_verified_edges ||
+                               flushed_edges + lsh_verified_edges.size() >= max_verified_edges)) {
+                        commit_edge_slice(edges.data(), edges.size());
+                        return;
+                    }
 
                     // Ultra-scale memory-bounded deterministic path (`>= 16M` accepted edges on `>= 50M` datasets,
                     // e.g. 286M ungapped edges in 707M Round 0): partition into 16 ascending `|len(u) - len(v)|`
@@ -3124,13 +3142,13 @@ void execute_single_pass(const SeqProvider& provider,
                             const size_t b_hi = bin_off[b + 1];
                             if (b_lo == b_hi) continue;
                             sort_edge_range_deterministic(bucketed.data() + b_lo, b_hi - b_lo);
-                            commit_sorted_edge_slice(bucketed.data() + b_lo, b_hi - b_lo);
+                            commit_edge_slice(bucketed.data() + b_lo, b_hi - b_lo);
                         }
                         return;
                     }
 
                     sort_edge_range_deterministic(edges.data(), edges.size());
-                    commit_sorted_edge_slice(edges.data(), edges.size());
+                    commit_edge_slice(edges.data(), edges.size());
                 };
 
                 auto apply_wave_results = [&](WaveBuf& wb) {
@@ -3362,7 +3380,8 @@ void execute_single_pass(const SeqProvider& provider,
                     for (const auto& v : thread_ungapped) wave_ungapped_cnt += v.size();
                     if (wave_ungapped_cnt > 0) {
                         std::vector<VerEdgeId> all_ungapped;
-                        if (sub_n >= 50000000ULL && wave_ungapped_cnt >= 16777216ULL && filter_threads > 1) {
+                        if (sub_n >= 50000000ULL && wave_ungapped_cnt >= 16777216ULL &&
+                            (cc || filter_threads > 1)) {
                             // Parallel prefix-sum scatter directly into 16-bucket deterministic `apply_deterministic_unions`
                             std::vector<size_t> ug_off(static_cast<size_t>(filter_threads + 1), 0);
                             for (int t = 0; t < filter_threads; ++t) {
@@ -3656,9 +3675,12 @@ void execute_single_pass(const SeqProvider& provider,
         }
     }
     lsh_bar.finish();
-    if (opts.verbose && !store) {
+    if (opts.verbose) {
         std::cerr << "  [UF] min_root_ratio=" << std::to_string(uf_min_span_ratio)
-                  << ", rejected_by_length=" << span_rejections.load(std::memory_order_relaxed) << '\n';
+                  << ", rejected_by_length=";
+        if (store && uf_min_span_ratio > 0) std::cerr << "unavailable";
+        else std::cerr << span_rejections.load(std::memory_order_relaxed);
+        std::cerr << ", mode=" << (cc ? "cc" : "ordered-uf") << '\n';
     }
 
     // Immediately release LSH transient buffers, spill FDs & Sketch columns (~100 GiB on 707M!) BEFORE FinalCluster!

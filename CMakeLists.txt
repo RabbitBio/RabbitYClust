@@ -216,6 +216,14 @@ if(YCLUST_BUILD_TESTS)
         target_link_libraries(test_ordered_unions PRIVATE yclust_core)
         add_test(NAME OrderedUnionParity
             COMMAND ${MPIEXEC_EXECUTABLE} --oversubscribe --bind-to none -np 3 $<TARGET_FILE:test_ordered_unions>)
+        add_executable(test_component_shards tests/test_component_shards.cpp)
+        target_link_libraries(test_component_shards PRIVATE yclust_core)
+        add_test(NAME ComponentShardParity
+            COMMAND ${MPIEXEC_EXECUTABLE} --oversubscribe --bind-to none -np 3 $<TARGET_FILE:test_component_shards>)
+        add_test(NAME ComponentShardSharedParity
+            COMMAND ${MPIEXEC_EXECUTABLE} --oversubscribe --bind-to none -np 3 $<TARGET_FILE:test_component_shards> --auto-shm)
+        set_tests_properties(ComponentShardSharedParity PROPERTIES SKIP_RETURN_CODE 77)
+        set_tests_properties(ComponentShardParity ComponentShardSharedParity PROPERTIES TIMEOUT 120)
         add_executable(test_parent_shards tests/test_parent_shards.cpp)
         target_link_libraries(test_parent_shards PRIVATE yclust_core)
         add_test(NAME ParentShardParity

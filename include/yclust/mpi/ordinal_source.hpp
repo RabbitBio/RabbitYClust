@@ -223,6 +223,7 @@ public:
         return make_global_id(rank, ordinal - offsets_[rank]);
     }
     uint64_t size() const noexcept override { return store_.global_num_sequences(); }
+    const DistSeqStore& input_shards() const noexcept { return store_; }
     uint32_t length(uint64_t id) const override {
         if (cache_ && id < size() && missing_[shard_of(global_id(id))]) {
             try {

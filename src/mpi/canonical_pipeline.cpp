@@ -1,5 +1,6 @@
 #include "yclust/mpi/dist_pipeline.hpp"
 #include "yclust/mpi/checked_io.hpp"
+#include "yclust/mpi/component_shards.hpp"
 #include "yclust/mpi/basin_shards.hpp"
 #include "yclust/mpi/ordered_unions.hpp"
 #include "yclust/mpi/parent_shards.hpp"
@@ -19,7 +20,7 @@ namespace {
 // instruction names the original ID width, even for an empty worker slice.
 class DistributedBatches final : public LshBatchExecutor, public BasinExecutor {
     enum class Op : uint8_t {
-        Align, Retain, Unite, Refine, Stop, Fail, Reset, Read, Write, Range, Flatten, Group
+        Align, Retain, Unite, Connect, Refine, Stop, Fail, Reset, Read, Write, Range, Flatten, Group
     };
     struct Header {
         int count;
@@ -50,14 +51,16 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor {
         const DistributedBatches& batches_;
         ParentShards<IdT> data_;
     public:
+        ComponentShards<IdT> components;
         double flatten_seconds = 0;
         uint64_t query_ids = 0, range_ids = 0, updated_ids = 0;
         Parents(const DistributedBatches& batches, const MpiGrid& grid)
-            : batches_(batches), data_(grid) {}
+            : batches_(batches), data_(grid), components(grid, data_) {}
         IdT* shared_data() noexcept override { return data_.shared_data(); }
         const ParentShards<IdT>& shards() const noexcept { return data_; }
         void reset(uint64_t n) override {
             batches_.graph_command<IdT>(Op::Reset, 0, 0, n);
+            components.reset();
             data_.reset(n);
             if (n && batches_.opts_.verbose)
                 std::cerr << "[MPI] Parent shard on rank 0: " << data_.local_size()
@@ -88,7 +91,7 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor {
         }
         void serve(const Header& h) {
             switch (h.op) {
-            case Op::Reset: data_.reset(h.offset); break;
+            case Op::Reset: components.reset(); data_.reset(h.offset); break;
             case Op::Read: data_.read(nullptr, nullptr, h.count); break;
             case Op::Write: data_.write(nullptr, nullptr, h.count); break;
             case Op::Range: data_.read_range(h.offset, nullptr, h.count); break;
@@ -123,6 +126,12 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor {
         if (!n) return;
         auto& store = parents(IdT{});
         const auto length = [&](IdT id) { return provider_.length(active ? (*active)[id] : id); };
+        if (opts_.component_mode == ComponentMode::ConnectedComponents) {
+            graph_command<IdT>(Op::Connect, n, 0, active == nullptr);
+            union_edges_ += store.components.connect(pairs, n, length,
+                                                      active ? nullptr : &source_.input_shards());
+            return;
+        }
         IdT* const shared = store.shared_data();
         {
             // Stage only this ordered window. The persistent forest stays on
@@ -183,6 +192,9 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor {
     template<class IdT>
     void handle_graph(const Header& h) {
         if (h.op == Op::Retain) shards<IdT>().retain(nullptr, h.count);
+        else if (h.op == Op::Connect)
+            union_edges_ += parents(IdT{}).components.connect(nullptr, h.count, [](IdT) { return 0u; },
+                                                               h.offset ? &source_.input_shards() : nullptr);
         else if (h.op == Op::Unite)
             union_edges_ += commit_ordered_unions<IdT>(grid_, nullptr, nullptr, h.count, h.cov,
                                                        [](IdT) { return 0u; });
@@ -353,7 +365,9 @@ public:
             }
             for (size_t i = 0; i < total.size(); ++i) {
                 if (!total[i] && i) continue;
-                std::cerr << "[MPI] " << labels[i] << " on workers: " << (total[i] - local[i])
+                const char* label = i == stages && opts_.component_mode == ComponentMode::ConnectedComponents
+                    ? "CC edges" : labels[i];
+                std::cerr << "[MPI] " << label << " on workers: " << (total[i] - local[i])
                           << " of " << total[i] << '\n';
             }
         }

@@ -129,6 +129,43 @@ def check_large_basins(args, root, fast):
         raise RuntimeError("Large basin test failed in {}".format(root))
 
 
+def check_component_path(log, flags):
+    """The same output can result from both algorithms on a small fixture."""
+    mode = "ordered-uf" if "--ordered-uf" in flags else "cc"
+    limited = mode == "ordered-uf" and "--no-uf-root-length-limit" not in flags
+    passes = re.findall(r"\[UF\] min_root_ratio=([\d.]+).*?mode=([\w-]+)", log.read_text())
+    if not passes or any(actual != mode or (float(ratio) > 0) != limited
+                         for ratio, actual in passes):
+        raise RuntimeError("Unexpected component mode or root length test in {}".format(log))
+
+
+def check_component_flags(args, root, fasta):
+    """Exercise the precomputed-sketch command and reject ignored legacy options."""
+    db, sketch = str(root / "input.aastore"), str(root / "input.sketch")
+    threads = ["-t", str(args.threads)]
+    env = dict(os.environ, OMP_NUM_THREADS=str(args.threads), CUDA_VISIBLE_DEVICES="")
+    with (root / "build-sketch.log").open("w") as out:
+        for cmd in (["makedb", "-i", str(fasta), "-o", db],
+                    ["sketch", "-i", db, "-o", sketch, "--no-progress"]):
+            subprocess.run([args.cpu] + cmd + threads, env=env, stdout=out,
+                           stderr=subprocess.STDOUT, check=True)
+    for i, flags in enumerate([[], ["--ordered-uf"], ["--ordered-uf", "--no-uf-root-length-limit"]]):
+        base = root / ("precomputed-" + str(i))
+        cmd = [args.cpu, "cluster", "-i", db, "-S", sketch,
+               "-o", str(base.with_suffix(".tsv")), "--no-progress"] + threads + flags
+        log = base.with_suffix(".log")
+        with log.open("w") as out:
+            subprocess.run(cmd, env=env, stdout=out, stderr=subprocess.STDOUT, check=True)
+        check_component_path(log, flags)
+
+    for flag in ("--ordered-uf", "--no-uf-root-length-limit"):
+        cmd = [args.mpi, "easy-cluster", "-i", str(fasta), "-o", str(root / "invalid.tsv"),
+               "--mpi-sharded-engine", flag]
+        result = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if not result.returncode or b"--mpi-sharded-engine does not support" not in result.stdout:
+            raise RuntimeError("Expected --mpi-sharded-engine to reject {}".format(flag))
+
+
 def check_options(args, root, fasta):
     """Exercise pass-local and global IDs, cache-free edges and skipped tiers."""
     cases = [
@@ -141,6 +178,8 @@ def check_options(args, root, fasta):
         (0.70, 1, 0, ["--no-edge-validate", "--radix-bits", "2"]),
         (0.50, 0, 0, ["--radix-bits", "2", "--force-64bit", "--stream-sketch-rows"]),
         (0.40, 0, 0, ["--no-uf-root-length-limit"]),
+        (0.40, 0, 0, ["--ordered-uf"]),
+        (0.40, 0, 0, ["--ordered-uf", "--no-uf-root-length-limit"]),
     ]
     for i, (threshold, mode, coverage_mode, flags) in enumerate(cases):
         prefix = "options-{}-".format(i)
@@ -154,6 +193,8 @@ def check_options(args, root, fasta):
                      flags, mode, coverage_mode)
         if reference != shared:
             raise RuntimeError("Shared option parity failed in {} {}".format(root, prefix))
+        for suffix in ("cpu", "mpi", "shared"):
+            check_component_path(root / (prefix + suffix) / "run.log", flags)
 
 
 def check_basin_execution(args, root, fasta):
@@ -169,7 +210,7 @@ def check_basin_execution(args, root, fasta):
         if reference != distributed:
             raise RuntimeError("Coordinator parity failed in {}".format(path))
         text = (path / "run.log").read_text()
-        for field in ("FinalCluster basins", "Inherited edges", "LSH alignments"):
+        for field in ("CC edges", "FinalCluster basins", "Inherited edges", "LSH alignments"):
             match = re.search(field + r" on workers: (\d+) of (\d+)", text)
             if not match or not 0 < int(match[1]) <= int(match[2]):
                 raise RuntimeError("No distributed {} in {}".format(field, path))
@@ -230,6 +271,7 @@ def main():
     if differences:
         raise SystemExit("Byte mismatches: {}\nRetained {}".format(", ".join(differences), root))
     if not args.fasta:
+        check_component_flags(args, root, fasta)
         check_basin_execution(args, root, fasta)
         if 2 in args.ranks:
             check_large_basins(args, root, True)

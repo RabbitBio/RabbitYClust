@@ -21,10 +21,15 @@
 
 namespace yclust::mpi {
 
+template<class IdT> class ComponentShards;
+
 // Direct parents are pass-local ordinals. Every rank enters the same operations
 // on its MPI thread. Only rank zero supplies the caller's ID and value arrays.
 template<class IdT>
 class ParentShards {
+    // Collective CC rounds write only the owner's slice, then publish it
+    // before the coordinator resumes shared-memory label lookups.
+    friend class ComponentShards<IdT>;
     static_assert(std::is_same_v<IdT, uint32_t> || std::is_same_v<IdT, uint64_t>);
     static constexpr int batch_limit = 1 << 20;
     const MpiGrid& grid_;
@@ -297,7 +302,7 @@ public:
 
     bool shared() const noexcept { return shared_ != nullptr; }
     // Valid through the next collective reset. Only rank zero may access the
-    // mapping outside reset/flatten, and its writes must end before flatten.
+    // mapping outside collective reset, CC and flatten operations.
     IdT* shared_data() noexcept { return shared_; }
 
     void reset(uint64_t n) {
