@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import tempfile
 
-from test_mpi_parity import run
+from test_mpi_parity import check_lsh, run
 
 
 def fixture(path):
@@ -82,6 +82,7 @@ def main():
                     raise RuntimeError("Cache budget or eviction check failed in {}".format(path))
             if hashes != reference:
                 raise RuntimeError("TSV or representative FASTA differs from CPU in {}".format(path))
+            check_lsh(root / "cpu", path)
             print(path.name, "TSV", hashes[0], "FASTA", hashes[1], flush=True)
 
     # A truncated remote shard must fail without leaving peers stuck in collectives.

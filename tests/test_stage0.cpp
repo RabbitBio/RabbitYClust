@@ -8,6 +8,7 @@
 #include "yclust/core/profile.hpp"
 #include "yclust/core/simd.hpp"
 #include "yclust/core/types.hpp"
+#include "yclust/engine/basin_executor.hpp"
 
 #include <cmath>
 #include <cstdlib>
@@ -27,6 +28,19 @@
     } while (0)
 
 namespace {
+
+void test_range_span_width() {
+    const uint64_t start = uint64_t{1} << 36;
+    const auto span = yclust::RangeSpan::checked(start, UINT32_MAX);
+    YCLUST_REQUIRE(span.offset == start && span.length == UINT32_MAX);
+    bool rejected = false;
+    try {
+        yclust::RangeSpan::checked(start, uint64_t{1} << 32);
+    } catch (const std::length_error&) {
+        rejected = true;
+    }
+    YCLUST_REQUIRE(rejected);
+}
 
 void test_types_and_packed_sketch() {
     using namespace yclust;
@@ -637,6 +651,7 @@ void test_deep_twilight_s40_profile_and_ultrawide_diag_filter() {
 }  // namespace
 
 int main() {
+    test_range_span_width();
     test_types_and_packed_sketch();
     test_arena();
     test_simd_seed_and_minhash();

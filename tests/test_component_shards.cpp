@@ -1,5 +1,6 @@
 #include "yclust/engine/basin_executor.hpp"
 #include "yclust/mpi/component_shards.hpp"
+#include "yclust/mpi/edge_shards.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -171,6 +172,83 @@ bool check(const yclust::mpi::MpiGrid& grid, bool shared) {
     return true;
 }
 
+template<class IdT>
+void check_bucket_commits(const yclust::mpi::MpiGrid& grid) {
+    using Edge = yclust::VerifiedEdgeT<IdT>;
+    // Sparse input ordinals, including values above 2^32, without a dense
+    // length table. Only the coordinator has the active-to-input vector.
+    constexpr IdT base = static_cast<IdT>(sizeof(IdT) == 8 ? (1ULL << 33) + 7 : 7);
+    constexpr IdT n = yclust::BasinExecutor::window + 3;
+    struct Source final : yclust::SequenceSource {
+        uint64_t size() const noexcept override { return base + 2*n; }
+        uint32_t length(uint64_t id) const override { return id == base + 8 ? 70001 : 70000; }
+        void decode(uint64_t, char*) const override { std::abort(); }
+    } source;
+    const yclust::SeqProvider provider(source, 1, true);
+    const yclust::mpi::DistSeqStore unused;
+    yclust::mpi::ParentShards<IdT> parents(grid);
+    yclust::mpi::ComponentShards<IdT> cc(grid, parents);
+    yclust::mpi::BasinShards<IdT> basins(grid);
+    parents.reset(n);
+    cc.reset();
+    const auto real = [](IdT i) -> IdT { return base + 2*i; };
+    const auto index = [](IdT id) -> IdT {
+        if (id < base || (id - base) % 2) throw std::out_of_range("Unknown ordinal");
+        return (id - base) / 2;
+    };
+    const bool root = grid.rank() == 0;
+    std::vector<IdT> active;
+    if (root)
+        for (IdT i = 0; i < n; ++i) active.push_back(real(i));
+    std::vector<Edge> edges;
+    auto commit = [&](uint64_t remaining) {
+        return yclust::mpi::commit_bucket_edges<IdT>(grid, cc, basins, provider, unused,
+            root ? &active : nullptr, edges, root ? remaining : 0, 2, index);
+    };
+    require(!commit(1).fallback, "empty distributed window");
+
+    // Two senders together exceed the global window. Other ranks serve
+    // parent requests even though they have no local pairs.
+    for (IdT i = 1; i < n-1; ++i)
+        if (int(i % std::min(grid.size(), 2)) == grid.rank())
+            edges.push_back({real(i), real(0), 1100});
+    const auto mine = edges.size();
+    if (mine) {
+        edges.push_back({real(0), edges[0].u, 1200});
+        edges.push_back({real(0), real(0), 1300});
+    }
+    const auto cut = commit(n-3);
+    require(cut.fallback && !cut.local_count && !cut.retained, "missing prefix fallback");
+    require(!mine || (edges.size() == mine + 2 && edges.front().v == real(0)),
+            "fallback changed raw edges");
+    require(parents.flatten_and_count() == n, "fallback committed a partial window");
+    const auto all = commit(n-2);
+    require(!all.fallback && all.local_count == mine && all.retained == n-2,
+            "incorrect deduplicated edge counts");
+    require(edges.size() == mine && (!mine || (edges.front().u == real(0) &&
+            edges.front().id_q15 == 1200)), "incorrect edge direction or identity");
+    require(parents.flatten_and_count() == 2, "missing edge after distributed window split");
+
+    edges.clear();
+    if (grid.rank() + 1 == grid.size()) edges.push_back({real(1), real(n-1), 503});
+    const auto none = commit(0);
+    require(!none.fallback && !none.retained && none.local_count == edges.size(),
+            "exhausted budget skipped CC or retained extra edges");
+    require(parents.flatten_and_count() == 1, "missing final bridge");
+    for (size_t i = 0; i < parents.local_size(); ++i)
+        require(parents.local_data()[i] == 4, "incorrect connected component priority");
+
+    if (!edges.empty()) edges.front().v = base + 1;
+    bool rejected = false;
+    try {
+        commit(0);
+    } catch (const yclust::mpi::CollectiveValidationError&) {
+        rejected = true;
+    }
+    require(grid.allreduce_sum_u64(rejected) == static_cast<uint64_t>(grid.size()),
+            "missing active ID was not rejected collectively");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -183,5 +261,7 @@ int main(int argc, char** argv) {
         if (!grid.rank()) std::cout << "Shared windows unavailable, skipping shared CC test.\n";
         return 77;
     }
+    check_bucket_commits<uint32_t>(grid);
+    check_bucket_commits<uint64_t>(grid);
     if (!grid.rank()) std::cout << "Distributed connected components match graph traversal.\n";
 }

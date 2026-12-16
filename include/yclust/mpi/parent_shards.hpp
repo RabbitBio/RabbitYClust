@@ -329,6 +329,65 @@ public:
     int owner_of(IdT id) const noexcept { return owner(id); }
     const IdT* local_data() const noexcept { return shared_ ? shared_ + first_ : parents_.data(); }
 
+    // Collective read-only walk for independently routed LSH buckets.
+    // No writer is active between the start and end of a wave. Empty ranks
+    // continue serving requests. resolve_remote expects IDs in owner order.
+    void resolve_labels(std::vector<IdT>& labels, bool flat, int threads) const {
+        if (shared_) {
+            #pragma omp parallel for schedule(static) num_threads(threads) if(labels.size() >= 16384)
+            for (size_t i = 0; i < labels.size(); ++i) {
+                IdT id = labels[i];
+                if (flat) id = shared_[id];
+                else while (shared_[id] != id) id = shared_[id];
+                labels[i] = id;
+            }
+            return;
+        }
+        struct Ref { IdT id; uint32_t slot; };
+        std::vector<Ref> refs;
+        std::vector<IdT> queries;
+        std::vector<uint32_t> walk;
+        const auto peak = grid_.allreduce_max_u64(labels.size());
+        for (size_t start = 0; start < peak; start += batch_limit) {
+            const auto count = start < labels.size() ? std::min<size_t>(batch_limit, labels.size()-start) : 0;
+            walk.resize(count);
+            std::iota(walk.begin(), walk.end(), 0u);
+            for (;;) {
+                refs.clear();
+                for (const auto slot : walk) {
+                    auto& id = labels[start + slot];
+                    if (flat && id >= first_ && id - first_ < parents_.size()) {
+                        id = parents_[id-first_];
+                        continue;
+                    }
+                    while (id >= first_ && id - first_ < parents_.size()) {
+                        const IdT p = parents_[id-first_];
+                        if (p == id) break;
+                        id = p;
+                    }
+                    if (id < first_ || id - first_ >= parents_.size()) {
+                        refs.push_back({id, slot});
+                    }
+                }
+                if (!grid_.allreduce_max_u64(refs.size())) break;
+                std::sort(refs.begin(), refs.end(), [](const Ref& a, const Ref& b) { return a.id < b.id; });
+                queries.clear();
+                for (const auto& r : refs)
+                    if (queries.empty() || queries.back() != r.id) queries.push_back(r.id);
+                resolve_remote(queries);
+                walk.clear();
+                size_t k = 0;
+                for (size_t i = 0; i < refs.size(); ++i) {
+                    const auto r = refs[i];
+                    if (i && r.id != refs[i-1].id) ++k;
+                    labels[start+r.slot] = queries[k];
+                    if (!flat && queries[k] != r.id) walk.push_back(r.slot);
+                }
+                if (flat) break;
+            }
+        }
+    }
+
     void read(const IdT* ids, IdT* values, size_t n) {
         transfer<false>(ids, values, nullptr, n);
     }

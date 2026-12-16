@@ -51,7 +51,7 @@ def sha256(path):
     return h.hexdigest()
 
 
-def run(args, path, fasta, threshold, ranks, forced, extra=(), mode=0, coverage_mode=0):
+def run(args, path, fasta, threshold, ranks, forced, extra=(), mode=0, coverage_mode=0, coverage="0.80"):
     path.mkdir()
     cmd = [args.cpu]
     if ranks:
@@ -59,7 +59,7 @@ def run(args, path, fasta, threshold, ranks, forced, extra=(), mode=0, coverage_
     outputs = [path / "clusters.tsv", path / "representatives.fa"]
     cmd += ["easy-cluster", "-i", str(fasta), "-o", str(outputs[0]),
             "--rep-fasta", str(outputs[1]), "--tmp-dir", str(path),
-            "-s", str(threshold), "--cov", "0.80", "--cov-mode", str(coverage_mode),
+            "-s", str(threshold), "--cov", str(coverage), "--cov-mode", str(coverage_mode),
             "--cluster-mode", str(mode), "-t", str(args.threads), "--no-progress"]
     if forced:
         cmd.append("--force-mpi")
@@ -88,6 +88,45 @@ def run(args, path, fasta, threshold, ranks, forced, extra=(), mode=0, coverage_
     return [sha256(p) for p in outputs]
 
 
+def check_rounds(reference, distributed, require_rounds=True):
+    """Compare work before FinalCluster can mask differences in candidate filtering."""
+    log = distributed / "run.log"
+    text = log.read_text(errors="replace")
+    expected = (reference / "run.log").read_text(errors="replace")
+    # Drop per-round wall time, retaining the full bucket, cache, DP and CC counters.
+    pattern = r"\[Round\s+(\d+)\]\s+(buckets=.*? -> components=\d+)"
+    rounds = re.findall(pattern, expected)
+    actual = re.findall(pattern, text)
+    if (require_rounds and not rounds) or rounds != actual:
+        for i, (left, right) in enumerate(zip(rounds, actual)):
+            if left != right:
+                raise RuntimeError("LSH round {} differs in {}\nCPU {}\nMPI {}".format(
+                    i, log, left, right))
+        raise RuntimeError("Expected {} LSH rounds, got {} in {}".format(
+            len(rounds), len(actual), log))
+
+    return [line for _, line in rounds]
+
+
+def check_lsh(reference, distributed, require_buckets=True):
+    rounds = check_rounds(reference, distributed)
+    log = distributed / "run.log"
+    text = log.read_text(errors="replace")
+    rows = sum(map(int, re.findall(r"Parent shard on rank 0: \d+ of (\d+)", text)))
+    for field in ("Sketch rows", "LSH buckets"):
+        match = re.search(r"\[MPI\] " + field + r" on workers: (\d+) of (\d+)", text)
+        if not match:
+            raise RuntimeError("Missing {} evidence in {}".format(field, log))
+        workers, total = map(int, match.groups())
+        if field == "Sketch rows" and total != rows:
+            raise RuntimeError("Sketched {} rows for {} active sequences in {}".format(
+                total, rows, log))
+        # A handful of very large buckets may all hash to rank zero.
+        if workers > total or (not workers and (field != "LSH buckets" or require_buckets)):
+            raise RuntimeError("Unexpected worker count for {} in {}".format(field, log))
+    return rounds
+
+
 def check_input_order(args, root, fasta):
     """Cross the gzip wave boundary more than twice, with a partial last wave."""
     compressed = root / "many-waves.fa.gz"
@@ -103,6 +142,7 @@ def check_input_order(args, root, fasta):
               flags + ["--mpi-shm-size", "1"])
     if cpu != mpi:
         raise RuntimeError("Compressed input output mismatch in {}".format(root))
+    check_lsh(root / "gzip-cpu", root / "gzip-mpi")
     print("Multi-wave gzip, descriptions, non-shared shards and 64-bit IDs match.")
 
 
@@ -119,7 +159,7 @@ def check_large_basins(args, root, fast):
         for i in range(count):
             for j, seq in enumerate(families):
                 f.write(">family{}_{}\n{}\n".format(j, i, seq))
-    flags = ["--no-cascade"] + (["--fast"] if fast else [])
+    flags = ["--no-cascade"] + (["--fast"] if fast else ["--radix-bits", "2"])
     cpu = run(args, root / "large-cpu", fasta, 0.90, 0, False, flags)
     path = root / "large-mpi"
     mpi = run(args, path, fasta, 0.90, 2, False, flags + ["--mpi-shm-size", "1"])
@@ -127,6 +167,9 @@ def check_large_basins(args, root, fast):
     if (cpu != mpi or "max_basin={},".format(count) not in text or
             "FinalCluster basins on workers: 2 of 4" not in text):
         raise RuntimeError("Large basin test failed in {}".format(root))
+    rounds = check_lsh(root / "large-cpu", path, require_buckets=False)
+    if not fast and "max={},".format(count) not in rounds[0]:
+        raise RuntimeError("Missing cross-shard super-bucket in {}".format(path))
 
 
 def check_component_path(log, flags):
@@ -168,6 +211,12 @@ def check_component_flags(args, root, fasta):
 
 def check_options(args, root, fasta):
     """Exercise pass-local and global IDs, cache-free edges and skipped tiers."""
+    blacklist = root / "blacklist.txt"
+    with blacklist.open("w") as out:
+        for line in fasta.read_text().splitlines():
+            if not line.startswith(">"):
+                for pos in range(0, len(line) - 7, 3):
+                    out.write(line[pos:pos + 8] + "\n")
     cases = [
         (0.90, 0, 0, ["--fast"]),
         (0.70, 0, 0, ["--no-edge-inherit", "--no-cascade", "--memory-limit", "0"]),
@@ -177,6 +226,11 @@ def check_options(args, root, fasta):
         (0.40, 0, 2, ["--no-boundary-check", "--no-hub-tiers"]),
         (0.70, 1, 0, ["--no-edge-validate", "--radix-bits", "2"]),
         (0.50, 0, 0, ["--radix-bits", "2", "--force-64bit", "--stream-sketch-rows"]),
+        (0.70, 0, 0, ["--no-cascade", "--radix-bits", "2", "--band-size", "2", "-m", "18"]),
+        # The final band mixes columns 15 and 16 across streamed eight-column blocks.
+        (0.90, 0, 0, ["--stream-sketch-rows", "--band-size", "3", "-m", "18",
+                      "-k", "8", "--alphabet-size", "20", "--no-2d-keying",
+                      "--blacklist", str(blacklist)]),
         (0.40, 0, 0, ["--no-uf-root-length-limit"]),
         (0.40, 0, 0, ["--ordered-uf"]),
         (0.40, 0, 0, ["--ordered-uf", "--no-uf-root-length-limit"]),
@@ -195,6 +249,28 @@ def check_options(args, root, fasta):
             raise RuntimeError("Shared option parity failed in {} {}".format(root, prefix))
         for suffix in ("cpu", "mpi", "shared"):
             check_component_path(root / (prefix + suffix) / "run.log", flags)
+        if "--ordered-uf" in flags or "--no-edge-validate" in flags:
+            continue
+        cpu_path = root / (prefix + "cpu")
+        band = int(flags[flags.index("--band-size") + 1]) if "--band-size" in flags else 1
+        if (band == 1 and "--stream-sketch-rows" in flags and
+                "RowSpill Sketch" not in (cpu_path / "run.log").read_text()):
+            raise RuntimeError("Row-spill fixture did not spill in {}".format(cpu_path))
+        for suffix in ("mpi", "shared"):
+            rounds = check_lsh(cpu_path, root / (prefix + suffix))
+            if band > 1 and len(rounds) != int(flags[flags.index("-m") + 1]) // band:
+                raise RuntimeError("Unexpected number of bands in {}".format(cpu_path))
+
+
+    # Exact coverage gives a zero-width logarithmic length bin. Also cross
+    # a block boundary with a non-divisor band stride on streamed input.
+    for label, flags in [("exact", []), ("exact-stream", ["--stream-sketch-rows"]),
+                         ("exact-band", ["--stream-sketch-rows", "--band-size", "5", "-m", "25"])]:
+        cpu, mpi = root / (label + "-cpu"), root / (label + "-mpi")
+        reference = run(args, cpu, fasta, 0.90, 0, False, flags, coverage=1.0)
+        if run(args, mpi, fasta, 0.90, 2, False, flags, coverage=1.0) != reference:
+            raise RuntimeError("Exact-coverage output mismatch in {}".format(mpi))
+        check_lsh(cpu, mpi)
 
 
 def check_basin_execution(args, root, fasta):
@@ -209,6 +285,7 @@ def check_basin_execution(args, root, fasta):
         distributed = run(args, path, fasta, 0.50, ranks, False, flags)
         if reference != distributed:
             raise RuntimeError("Coordinator parity failed in {}".format(path))
+        check_lsh(root / ("reference-" + str(ranks)), path)
         text = (path / "run.log").read_text()
         for field in ("CC edges", "FinalCluster basins", "Inherited edges", "LSH alignments"):
             match = re.search(field + r" on workers: (\d+) of (\d+)", text)
@@ -226,9 +303,40 @@ def check_basin_execution(args, root, fasta):
             raise RuntimeError("Single basin parity failed in {}".format(root))
 
 
+def check_multi_wave(args, root):
+    """Run two rounds with four waves each and observable negative-cache hits."""
+    # Production uses four waves only from 5M rows and 32,768 collision buckets.
+    # Short records keep the row count high without adding DP work. Identical
+    # copies join across ranks, while partial matches can fail in both rounds.
+    rng = random.Random(27381)
+    alphabet = "ACDEFGHIKLMNPQRSTVWY"
+    families = ["".join(rng.choices(alphabet, k=64)) for _ in range(196608)]
+    fasta = root / "waves.fa"
+    with fasta.open("w") as out:
+        for i, seq in enumerate(families):
+            out.write(">a{}\n{}\n".format(i, seq))
+        for i in range(5000000 - 3 * len(families)):
+            out.write(">{}\nA\n".format(i))
+        for i, seq in enumerate(families):
+            out.write(">b{}\n{}\n>c{}\n{}{}\n".format(
+                i, seq, i, seq[:34], "".join(rng.choices(alphabet, k=30))))
+
+    flags = ["--no-cascade", "--no-final-cluster", "-m", "2", "-k", "8", "--alphabet-size", "20"]
+    cpu, mpi = root / "cpu", root / "mpi"
+    reference = run(args, cpu, fasta, 0.70, 0, False, flags)
+    actual = run(args, mpi, fasta, 0.70, 2, False, flags + ["--mpi-shm-size", "1"])
+    if reference != actual:
+        raise RuntimeError("Multi-wave output mismatch in {}".format(root))
+    rounds = check_lsh(cpu, mpi)
+    if (len(rounds) != 2 or any(int(re.search(r"buckets=(\d+)", r)[1]) < 32768 for r in rounds)
+            or not re.search(r"neg_hit=[1-9]", rounds[1])):
+        raise RuntimeError("Multi-wave cache path not exercised in {}".format(root))
+    print("Multi-wave counts, TSV and representative FASTA match the CPU reference.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cpu", required=True, help="Reference yclust executable")
+    parser.add_argument("--cpu", help="Separate CPU reference (defaults to --mpi without mpirun)")
     parser.add_argument("--mpi", required=True, help="MPI-enabled yclust executable")
     parser.add_argument("--mpirun", default="mpirun")
     parser.add_argument("--mpirun-args", default="", help="Extra launcher flags, shell quoted")
@@ -238,18 +346,29 @@ def main():
     parser.add_argument("--thresholds", type=float, nargs="+", default=[0.90, 0.70, 0.50, 0.40])
     parser.add_argument("--fasta", type=Path, help="Use this FASTA instead of the fixture")
     parser.add_argument("--output", type=Path, help="Keep each run in a new directory here")
+    parser.add_argument("--multi-wave-only", action="store_true",
+                        help="Run only the 5M-row, two-rank cache parity test")
     args = parser.parse_args()
+    if not args.cpu:
+        args.cpu = args.mpi
     if args.threads < 1 or min(args.ranks) < 1:
         parser.error("Threads and ranks must be positive")
     if not all(0.4 <= s <= 1 for s in args.thresholds):
         parser.error("Thresholds must be between 0.4 and 1")
     if args.fasta and not args.fasta.is_file():
         parser.error("Expected a FASTA file")
+    if args.multi_wave_only and args.fasta:
+        parser.error("--multi-wave-only requires its synthetic FASTA")
     if args.output:
         args.output.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix="yclust-parity-",
                                 dir=str(args.output) if args.output else None)).resolve()
     print("Run directory:", root, flush=True)
+    if args.multi_wave_only:
+        check_multi_wave(args, root)
+        if not args.output:
+            shutil.rmtree(str(root))
+        return
     if args.fasta:
         fasta = args.fasta.resolve()
     else:
@@ -264,6 +383,13 @@ def main():
             hashes = run(args, root / label, fasta, threshold, ranks, forced)
             if not ranks:
                 reference = hashes
+                cpu_path = root / label
+            elif ranks > 1 and not args.fasta:
+                check_lsh(cpu_path, root / label)
+            else:
+                # A caller-supplied input can have no collision buckets or
+                # bypass LSH altogether. Compare every round that did run.
+                check_rounds(cpu_path, root / label, require_rounds=False)
             print(label, "TSV", hashes[0], "FASTA", hashes[1], flush=True)
             for ext, actual, expected in zip(("TSV", "FASTA"), hashes, reference):
                 if actual != expected:

@@ -5,6 +5,7 @@
 #include "yclust/engine/pipeline.hpp"
 
 #include <algorithm>
+#include <stdexcept>
 
 namespace yclust {
 
@@ -13,6 +14,13 @@ struct RangeSpan {
     uint32_t length;
     uint32_t head_count = 0;
     uint64_t head_offset = 0;
+
+    // A wide input ordinal does not imply a wide bucket or basin count.
+    // Reject an unsupported run before truncation can discard its members.
+    static RangeSpan checked(uint64_t start, uint64_t count) {
+        if (count > UINT32_MAX) throw std::length_error("Run exceeds RangeSpan width");
+        return {start, static_cast<uint32_t>(count)};
+    }
 };
 
 template <typename IdT>

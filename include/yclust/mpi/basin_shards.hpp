@@ -140,9 +140,13 @@ public:
     }
 
     void retain(const Edge* data, size_t n) {
+        retain_local(data, grid_.rank() ? 0 : n, 1);
+    }
+
+    // Edges are already on bucket workers, keyed by original input ordinals.
+    void retain_local(const Edge* data, size_t n, int threads) {
         std::vector<Edge> received;
-        grid_.route_2d_pods(data, grid_.rank() ? 0 : n,
-            [&](const Edge& e) { return shard(e.v); }, received);
+        grid_.route_2d_pods(data, n, [&](const Edge& e) { return shard(e.v); }, received, threads);
         retained_.insert(retained_.end(), received.begin(), received.end());
     }
 

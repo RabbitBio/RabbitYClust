@@ -84,10 +84,10 @@ SeqProvider::SeqProvider(const std::filesystem::path& aastore_path,
 }
 
 SeqProvider::SeqProvider(const SequenceSource& source, size_t threads, bool lazy_lengths,
-                         uint64_t logical_preload_bytes)
+                         uint64_t logical_preload_bytes, uint64_t residues)
     : source_(&source), num_seqs_(source.size()) {
-    if (lazy_lengths) return;
-    initialize_lengths(threads);
+    if (lazy_lengths) source_residues_ = residues;
+    else initialize_lengths(threads);
     // Some CPU stages (including MegaHub) depend on the logical AAStore
     // preload mode. AAStore packs the concatenated stream, unlike MPI shards
     // whose individual sequences start on byte boundaries.

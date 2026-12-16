@@ -187,17 +187,21 @@ When clustering billions of sequences on bounded-RAM nodes, point `--tmp-dir` to
 
 Use `--ordered-uf` to reproduce the previous default. The ordered test compares the shorter and longer root lengths at each merge. It already skips the test for `--cov-mode 1` or `--cluster-mode 1`. To reproduce a previous ablation that used `--no-uf-root-length-limit`, pass both flags. Changing the construction method can change basin membership and the final TSV. The `[UF]` log identifies the selected mode and effective length ratio for each pass.
 
-The default CPU-only MPI path uses the ordinary CPU candidate generator. With multiple ranks it splits alignment batches, shards the pass-local parents and inherited edges, and assigns each non-singleton basin to one rank. Workers execute the same three refinement tiers as the CPU path, including inherited identities, subtree weights and the frozen negative cache. The coordinator combines assignments before continuing the cascade.
+Default CPU-only MPI uses the same sketch schedule, bucket validation rules, deterministic connected components (CC) and refinement tiers as OpenMP. With multiple ranks and edge validation enabled, each input owner sketches its active records. Each hash-range owner constructs complete buckets and filters candidates. Rank 0 drives the pass and wave boundaries. The ordered Union-Find control and runs with edge validation disabled keep the coordinator's bucket generator.
 
 | Stage | Work done on multiple ranks | State on rank 0 |
 |---|---|---|
-| Input and output | Contiguous input shards and ordered writers | Global sequence access and length table |
-| Sketch and LSH | Eligible banded alignment batches | Sketch generation, candidate selection, sorting and cache updates |
-| Components | Contiguous parent shards, edge processing and round-end pointer jumping | One local shard and bounded edge batches |
+| Input and output | Contiguous input shards, local lengths and ordered writers | Global ordinal directory and random sequence access |
+| Sketch and LSH | Active subsets, sketch columns, bucket routing, pivot selection, filtering and eligible banded alignment batches | Profile, global DP task deduplication and negative cache replay |
+| Components | Contiguous parent shards, accepted edges and round-end pointer jumping | One local shard, inheritance budget and SW result batches |
 | FinalCluster | Grouping by root, cascade subtree metadata, whole basins and seed edges | One descriptor per non-singleton basin, scheduling and the assignment vector |
 | Boundary, Slide and MegaHub | Batched alignments and retries on the in-memory path | Candidate scans, priority resolution and cross-basin updates |
 
-Each rank owns a contiguous range of active IDs. When all ranks share a contiguous MPI window with the unified memory model, the coordinator reads the parents directly. Across memory groups, or if the mapping is unavailable, the coordinator requests batches of IDs. The `Parent shard on rank 0` log line identifies the path. `--mpi-shm-size 1` exercises the message path on a single host.
+**Bucket ownership.** The global active count determines the sketch layout, length and position phases, partition count and validation waves. Each partition routes records by contiguous ranges of the full band key. Each bucket owner sorts by active ID and selects the common pivots before splitting very large buckets. A prefix sum of counts by original bucket length reconstructs the OpenMP work order without gathering the bucket contents. The `Sketch rows on workers` and `LSH buckets on workers` lines count active rows per pass and validation spans after splitting.
+
+Each rank owns a contiguous range of parent labels. The `Parent shard on rank 0` line identifies the shared or message path. Bucket owners resolve parent labels in a shared MPI window or exchange batches of requests with the owners. Use `--mpi-shm-size 1` to exercise the message path on a single host.
+
+**Cache consistency.** Workers consult a frozen snapshot during a validation wave. On one shared-memory node they share a read-only copy when space permits. Otherwise they request matching negative-cache entries in batches. Rank 0 replays deferred updates by global bucket position and local update number. DP deduplication and the cache update limit apply to the whole wave. A layout-sensitive SIMD batch stays on rank 0 when regrouping could affect a later cache decision.
 
 **Default CC.** Each component uses the longest active sequence as its root, breaking length ties by the smallest active ID. This priority gives a unique root for a given edge set. The final representative can change during refinement. The local CPU path links roots with atomic updates. MPI distributes windows of up to 262,144 accepted edges. Each worker proposes links from lower-priority roots to higher-priority roots. The owner of each source root chooses the highest-priority target, and workers retry unresolved edges until their endpoints meet. This lets multiple ranks process edges from the same component. The `CC edges on workers` log counts edges assigned outside rank 0, excluding retries.
 
@@ -209,7 +213,7 @@ The next validation wave sees completed components. Later radix partitions read 
 
 For FinalCluster, each non-root member goes to its root's owner. Owners reconstruct the original offsets, including skipped singletons, so equal-size basins retain the same scheduling order. Rank 0 receives the descriptors and schedules whole basins. The owners send member lists to the assigned ranks. Later SetCover passes aggregate weights and length bounds by original root ID across ranks, then fetch only the metadata for the assigned members. Each worker returns assignments in bounded batches for in-place updates to the cascade table.
 
-Rank 0 still needs the global length and assignment tables, active IDs, scheduling descriptors, sketches and random access to the packed input. Runs that skip FinalCluster still construct the connected-component member index on rank 0. A single large basin must fit on its owner. These constraints still limit multi-node scaling.
+Default validated CC avoids a global sketch matrix and a second compact length table on rank 0. Cascade transitions still maintain the global active and assignment vectors there. Rank 0 also holds the DP work list for a wave, ordered cache updates and scheduling descriptors. Ungapped accepted edges normally go directly from bucket owners to CC and inheritance shards. When the global inheritance limit cuts through a batch, rank 0 replays the original sort and truncation for that batch. A single large bucket or basin must fit on its owner. Runs that skip FinalCluster still construct the component member index on rank 0.
 
 #### Reusing a large database across nodes
 
@@ -240,7 +244,9 @@ Before a database is available, `python3 tools/mpi_cache_plan.py --sequences 19B
 
 Use `--mpi-coordinator` as a control to distribute only LSH alignments. The original `--mpi-sharded-engine` is a separate distributed heuristic with its own candidate selection, refinement and checkpoint support. It may produce different clusters and cannot be combined with `--mpi-coordinator`, `--ordered-uf` or `--no-uf-root-length-limit`. The independent `--sharded-output` option controls file organization.
 
-Run the byte comparison on two builds with `python3 tests/test_mpi_parity.py --cpu build/yclust --mpi build_mpi/yclust --mpirun-args='--oversubscribe --bind-to none'`. Add `--fasta input.fa --output validation` to check a real input and retain all logs and files.
+Run `python3 tests/test_mpi_parity.py --cpu build/yclust --mpi build_mpi/yclust --mpirun-args='--oversubscribe --bind-to none'` to compare the two builds. Add `--fasta input.fa --output validation` to retain logs and files for a real input. The test checks per-round counters and SHA-256 digests of the raw TSV and representative FASTA, including record order. Use `--multi-wave-only` separately for the synthetic 5M-row cache test. The CTest target `ParallelSortMargins` checks for lost or repeated records at parallel sort block boundaries.
+
+A single unsplit bucket or basin is limited to 4,294,967,295 records by its 32-bit count even when sequence IDs use 64 bits. The default CPU and distributed paths reject larger groups before casting their sizes.
 
 For example, on a two-socket host with 64 physical cores per socket:
 

@@ -1,0 +1,387 @@
+#pragma once
+
+#ifdef YCLUST_HAS_MPI
+
+#include "yclust/engine/bucket_executor.hpp"
+#include "yclust/engine/bucket_slices.hpp"
+#include "yclust/mpi/edge_shards.hpp"
+#include "yclust/mpi/neg_shards.hpp"
+#include "yclust/mpi/sketch_shards.hpp"
+
+#include <omp.h>
+#include <climits>
+#include <numeric>
+#include <type_traits>
+
+namespace yclust::mpi {
+
+// Sketch owners route disjoint contiguous ranges of the 48-bit key space.
+// A rank never materializes a remote bucket. Only the global logical position
+// of each validation span is needed to reproduce the CPU's wave schedule.
+template<class IdT>
+class BucketShards {
+    using Entry = typename SketchShards<IdT>::Entry;
+    using Task = AlignPairTaskT<IdT>;
+    using Edge = VerifiedEdgeT<IdT>;
+    using Update = DeferredNegCacheUpdateT<IdT>;
+    static constexpr auto limit = yclust::detail::max_unsplit_bucket;
+    const MpiGrid& grid_;
+    const SeqProvider& provider_;
+    const OrdinalSource& source_;
+    const ParentShards<IdT>& parents_;
+    ComponentShards<IdT>& components_;
+    BasinShards<IdT>& basins_;
+    int threads_;
+    BucketPlan plan_{};
+    const std::vector<IdT>* active_ = nullptr;
+    bool subset_ = false;
+    SketchShards<IdT> sketch_;
+    NegShards<IdT> cache_;
+    std::vector<Entry> entries_;
+    std::vector<RangeSpan> spans_;
+    std::vector<uint64_t> ordinals_;
+    std::vector<EdgeValidatorWorkspaceT<IdT>> work_;
+    double initial_time_ = 0;
+
+    // Range ownership makes (descending length, increasing rank, local
+    // offset) identical to the CPU's (descending length, absolute offset).
+    // Use prefix sums of span counts, including head-expanded super buckets.
+    // Only distinct lengths above 4096 need a sparse histogram.
+    uint64_t number_spans(const std::vector<uint32_t>& lengths, uint32_t largest) {
+        std::vector<uint32_t> sizes;
+        if (largest > limit) {
+            for (auto n : lengths) if (n > limit) sizes.push_back(n);
+            std::sort(sizes.begin(), sizes.end());
+            sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
+            const uint64_t total = grid_.allreduce_sum_u64(sizes.size());
+            if (total > INT_MAX) throw CollectiveValidationError("Too many distinct super bucket lengths");
+            std::vector<int> counts(grid_.size()), offsets(grid_.size());
+            int count = static_cast<int>(sizes.size());
+            MPI_Allgather(&count, 1, MPI_INT, counts.data(), 1, MPI_INT, grid_.comm());
+            std::exclusive_scan(counts.begin(), counts.end(), offsets.begin(), 0);
+            std::vector<uint32_t> all(total);
+            MPI_Allgatherv(sizes.data(), count, MPI_UINT32_T, all.data(), counts.data(),
+                           offsets.data(), MPI_UINT32_T, grid_.comm());
+            std::sort(all.begin(), all.end());
+            all.erase(std::unique(all.begin(), all.end()), all.end());
+            sizes.swap(all);
+        }
+        const auto bin = [&](uint32_t n) -> size_t {
+            if (n <= limit) return n;
+            return limit + 1 + (std::lower_bound(sizes.begin(), sizes.end(), n) - sizes.begin());
+        };
+        const size_t bins = std::min(largest, limit) + 1 + sizes.size();
+        std::vector<uint64_t> mine(bins), totals(bins), next(bins);
+        for (auto n : lengths) ++mine[bin(n)];
+        grid_.allreduce_sum_u64_array(mine.data(), totals.data(), bins);
+        MPI_Exscan(mine.data(), next.data(), static_cast<int>(bins), MPI_UINT64_T, MPI_SUM, grid_.comm());
+        if (!grid_.rank()) std::fill(next.begin(), next.end(), 0);
+        uint64_t off = 0;
+        for (size_t i = bins; i-- > 0;) {
+            next[i] += off;
+            off += totals[i];
+        }
+        ordinals_.resize(lengths.size());
+        for (size_t i = 0; i < lengths.size(); ++i) ordinals_[i] = next[bin(lengths[i])]++;
+        return off;
+    }
+
+    // Ignore singletons before requesting labels. An item is pruned iff its
+    // current root belongs to this exact bucket and is at least as long.
+    BucketCounts group(uint32_t round, uint32_t part) {
+        spans_.clear();
+        size_t used = 0;
+        bool oversized = false;
+        for (size_t i = 0; i < entries_.size();) {
+            size_t j = i + 1;
+            while (j < entries_.size() && entries_[j].key == entries_[i].key) ++j;
+            if (j - i >= 2) {
+                if (j - i > UINT32_MAX) {
+                    oversized = true;
+                    break;
+                }
+                spans_.push_back({used, static_cast<uint32_t>(j-i)});
+                if (used != i)
+                    std::move(entries_.begin()+i, entries_.begin()+j, entries_.begin()+used);
+                used += j-i;
+            }
+            i = j;
+        }
+        if (plan_.active > UINT32_MAX && grid_.allreduce_max_u64(oversized))
+            throw CollectiveValidationError("LSH bucket exceeds RangeSpan width");
+        entries_.resize(used);
+        std::vector<IdT> labels(used);
+        #pragma omp parallel for schedule(static) num_threads(threads_) if(used >= 16384)
+        for (size_t i = 0; i < used; ++i) labels[i] = entries_[i].sub;
+        if (round || part) parents_.resolve_labels(labels, part == 0, threads_);
+        #pragma omp parallel for schedule(dynamic,256) num_threads(threads_) if(spans_.size() >= 4096)
+        for (size_t b = 0; b < spans_.size(); ++b) {
+            auto& s = spans_[b];
+            auto* first = entries_.data() + s.offset;
+            // Keep the sorted input intact until all root membership tests finish.
+            for (uint32_t k = 0; k < s.length; ++k) {
+                const IdT root = labels[s.offset+k];
+                first[k].key = root;
+                if (!round || root == first[k].sub) continue;
+                const auto it = std::lower_bound(first, first+s.length, root,
+                    [](const Entry& e, IdT id) { return e.sub < id; });
+                if (it != first+s.length && it->sub == root && it->length >= first[k].length)
+                    first[k].key = UINT64_MAX;
+            }
+            if (round) s.length = std::remove_if(first, first+s.length,
+                [](const Entry& e) { return e.key == UINT64_MAX; }) - first;
+        }
+        std::vector<IdT>().swap(labels);
+        std::vector<RangeSpan> raw;
+        raw.swap(spans_);
+        spans_.reserve(raw.size());
+        std::vector<uint32_t> lengths;
+        lengths.reserve(raw.size());
+        BucketCounts local{};
+        for (const auto s : raw) {
+            if (s.length < 2) continue;
+            ++local.collisions;
+            local.largest = std::max(local.largest, s.length);
+            local.large += s.length > 128;
+            if (s.length > limit) {
+                yclust::detail::slice_bucket(s, entries_.data()+s.offset,
+                    [](const Entry& e) { return static_cast<IdT>(e.key); },
+                    [](const Entry& e) { return e.real; },
+                    [](const Entry& e) { return e.length; }, spans_);
+            } else spans_.push_back(s);
+            lengths.resize(spans_.size(), s.length);
+        }
+        const uint64_t in[] = {local.collisions, local.large};
+        uint64_t totals[2]{};
+        grid_.allreduce_sum_u64_array(in, totals, 2);
+        const auto largest = static_cast<uint32_t>(grid_.allreduce_max_u64(local.largest));
+        return {totals[0], totals[1], number_spans(lengths, largest), largest};
+    }
+
+    // Rebuild only the requested wave. The preceding wave may have changed
+    // labels even for buckets owned by another rank.
+    void collect(unsigned wave, unsigned waves, std::vector<BucketItemT<IdT>>& items,
+                 std::vector<RangeSpan>& ranges, std::vector<uint32_t>& order) {
+        std::vector<IdT> ids;
+        const bool pull = source_.needs_pull();
+        size_t count = 0;
+        for (size_t i = 0; i < spans_.size(); ++i) {
+            if (ordinals_[i] % waves != wave) continue;
+            const auto s = spans_[i];
+            ranges.push_back({count, s.head_count + s.length});
+            order.push_back(static_cast<uint32_t>(ordinals_[i] / waves));
+            count += s.head_count + s.length;
+        }
+        items.reserve(count);
+        if (pull) ids.reserve(count);
+        std::vector<IdT> roots;
+        if (wave) roots.reserve(count);
+        const auto append = [&](uint64_t offset, uint32_t n) {
+            for (uint32_t k = 0; k < n; ++k) {
+                const auto& e = entries_[offset+k];
+                items.push_back({e.real, static_cast<IdT>(e.key),
+                    static_cast<uint16_t>(std::min<uint32_t>(kLengthOverflowSentinel, e.length)), e.pos});
+                if (wave) roots.push_back(e.sub);
+                if (pull) ids.push_back(e.real);
+            }
+        };
+        for (size_t i = 0; i < spans_.size(); ++i) {
+            if (ordinals_[i] % waves != wave) continue;
+            const auto s = spans_[i];
+            append(s.head_offset, s.head_count);
+            append(s.offset, s.length);
+        }
+        if (wave) {
+            parents_.resolve_labels(roots, false, threads_);
+            for (size_t i = 0; i < items.size(); ++i) items[i].prior_root = roots[i];
+        }
+        if (pull) source_.prepare(ids.data(), ids.size());
+    }
+
+    // The reference DP deduplication and negative replay depend on the
+    // complete wave. Chunk by *global* byte offset to fit MPI int counts.
+    template<class T>
+    void gather(const std::vector<T>& mine, std::vector<T>* out) {
+        static_assert(std::is_trivially_copyable_v<T>);
+        const uint64_t count = mine.size();
+        std::vector<uint64_t> offsets(grid_.size()+1);
+        MPI_Allgather(&count, 1, MPI_UINT64_T, offsets.data()+1, 1, MPI_UINT64_T, grid_.comm());
+        std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
+        if (!offsets.back()) {
+            if (out) out->clear();
+            return;
+        }
+        checked_io(grid_.comm(), [&] { if (out) out->resize(offsets.back()); });
+        constexpr uint64_t window = (1ULL << 29) / sizeof(T);
+        std::vector<int> sizes(grid_.size()), starts(grid_.size());
+        for (uint64_t base = 0; base < offsets.back(); base += window) {
+            const uint64_t end = std::min(base+window, offsets.back());
+            for (int r = 0; r < grid_.size(); ++r) {
+                const auto lo = std::clamp(offsets[r], base, end);
+                const auto hi = std::clamp(offsets[r+1], base, end);
+                sizes[r] = static_cast<int>((hi-lo) * sizeof(T));
+                starts[r] = static_cast<int>((lo-base) * sizeof(T));
+            }
+            const auto rank = grid_.rank();
+            const auto first = std::max(base, offsets[rank]) - offsets[rank];
+            MPI_Gatherv(sizes[rank] ? mine.data()+first : nullptr, sizes[rank], MPI_BYTE,
+                        out ? out->data()+base : nullptr, sizes.data(), starts.data(),
+                        MPI_BYTE, 0, grid_.comm());
+        }
+    }
+
+    BucketEdgeCommit commit(std::vector<Edge>& edges, uint64_t remaining) {
+        // The global input-to-active inverse can be enormous. Only endpoints
+        // from this worker's own collision buckets need a translation.
+        std::vector<std::pair<IdT,IdT>> inverse;
+        if (subset_ && !edges.empty()) {
+            for (const auto& s : spans_) {
+                const auto add = [&](size_t pos, size_t n) {
+                    for (size_t j = pos; j < pos+n; ++j)
+                        inverse.emplace_back(entries_[j].real, entries_[j].sub);
+                };
+                if (s.head_count && s.offset == s.head_offset + s.head_count)
+                    add(s.head_offset, s.head_count);
+                add(s.offset, s.length);
+            }
+            if (inverse.size() > 1)
+                ips2ra::parallel::sort(inverse.begin(), inverse.end(),
+                    [](const auto& p) { return p.first; }, threads_);
+        }
+        const auto index = [&](IdT real) {
+            const auto it = std::lower_bound(inverse.begin(), inverse.end(), real,
+                [](const auto& p, IdT id) { return p.first < id; });
+            if (it == inverse.end() || it->first != real) throw std::logic_error("Missing bucket ordinal");
+            return it->second;
+        };
+        return commit_bucket_edges(grid_, components_, basins_, provider_, source_.input_shards(),
+                                   active_, edges, remaining, threads_, index);
+    }
+
+public:
+    uint64_t rows = 0, filtered = 0, connected = 0;
+    double merge_seconds = 0;
+
+    BucketShards(const MpiGrid& grid, const SeqProvider& provider, const OrdinalSource& source,
+                 const PipelineOptions& opts, const ParentShards<IdT>& parents,
+                 ComponentShards<IdT>& components, BasinShards<IdT>& basins)
+        : grid_(grid), provider_(provider), source_(source), parents_(parents),
+          components_(components), basins_(basins), threads_(static_cast<int>(opts.threads)),
+          sketch_(grid, source, opts), cache_(grid) {}
+
+    double begin(const BucketPlan* plan, const std::vector<IdT>* active) {
+        static_assert(std::is_trivially_copyable_v<BucketPlan>);
+        if (plan) plan_ = *plan;
+        MPI_Bcast(&plan_, sizeof(plan_), MPI_BYTE, 0, grid_.comm());
+        active_ = active;
+        subset_ = active != nullptr;
+        MPI_Bcast(&subset_, 1, MPI_C_BOOL, 0, grid_.comm());
+        sketch_.begin(plan_.profile, active, plan_.active, plan_.columns, plan_.band,
+                      plan_.radix_bits, plan_.streamed, plan_.row_spill, plan_.blacklist);
+        rows += sketch_.local_rows();
+        checked_io(grid_.comm(), [&] { work_.resize(threads_); });
+        initial_time_ = grid_.allreduce_max_f64(sketch_.seconds());
+        return initial_time_;
+    }
+
+    BucketCounts partition(uint32_t round, uint32_t part) try {
+        sketch_.partition(round, part, entries_);
+        return group(round, part);
+    } catch (const std::bad_alloc&) {
+        std::fprintf(stderr, "[MPI] rank %d cannot allocate LSH partition scratch\n", grid_.rank());
+        MPI_Abort(grid_.comm(), 1);
+        throw;
+    }
+
+    void filter(unsigned wave, unsigned waves, NegativePairCache* neg, RootPairNegCache* root_neg,
+                FilteredWave<IdT>* out) try {
+        std::vector<BucketItemT<IdT>> items;
+        std::vector<RangeSpan> ranges;
+        std::vector<uint32_t> order;
+        collect(wave, waves, items, ranges, order);
+        filtered += ranges.size();
+        cache_.prepare(items, ranges, plan_.profile, provider_, neg, root_neg);
+        AnchorEdgeValidatorT<IdT> validator(plan_.profile, provider_, cache_.pairs(), cache_.roots());
+        std::vector<std::vector<Edge>> edges(threads_);
+        std::vector<std::vector<Task>> tasks(threads_);
+        EdgeValidationStats local{};
+        for (auto& ws : work_) {
+            ws.defer_neg_cache_writes = cache_.pairs() != nullptr;
+            ws.deferred_neg_updates.clear();
+        }
+        #pragma omp parallel num_threads(threads_)
+        {
+            const int t = omp_get_thread_num();
+            auto& ws = work_[t];
+            std::vector<Edge> accepted;
+            EdgeValidationStats stats{};
+            #pragma omp for schedule(dynamic, 8)
+            for (size_t i = 0; i < ranges.size(); ++i) {
+                const auto s = ranges[i];
+                accepted.clear();
+                ws.cur_bucket_ord = order[i];
+                ws.cur_local_neg_seq = 0;
+                const auto before = tasks[t].size();
+                stats += validator.collect_gpu_tasks(items.data()+s.offset, s.length, ws, accepted, tasks[t]);
+                stats.pairs_banded_dp -= tasks[t].size()-before;
+                edges[t].insert(edges[t].end(), accepted.begin(), accepted.end());
+            }
+            #pragma omp critical
+            local += stats;
+        }
+        std::vector<EdgeValidationStats> stats(out ? grid_.size() : 0);
+        MPI_Gather(&local, sizeof(local), MPI_BYTE, stats.data(), sizeof(local), MPI_BYTE, 0, grid_.comm());
+        if (out) for (const auto& s : stats) out->stats += s;
+
+        const auto join = [&](auto& dst, auto&& get) {
+            size_t n = 0;
+            for (int t = 0; t < threads_; ++t) n += get(t).size();
+            dst.reserve(n);
+            for (int t = 0; t < threads_; ++t) {
+                auto& src = get(t);
+                dst.insert(dst.end(), src.begin(), src.end());
+                src.clear();
+            }
+        };
+        std::vector<Edge> accepted;
+        join(accepted, [&](int t) -> auto& { return edges[t]; });
+        const double start = MPI_Wtime();
+        const auto result = commit(accepted, out ? out->remaining : 0);
+        if (result.fallback) gather(accepted, out ? &out->accepted : nullptr);
+        connected += result.local_count;
+        merge_seconds += MPI_Wtime() - start;
+        if (out) out->retained += result.retained;
+        std::vector<Task> pending;
+        join(pending, [&](int t) -> auto& { return tasks[t]; });
+        gather(pending, out ? &out->tasks : nullptr);
+        if (cache_.pairs()) {
+            uint64_t n = 0;
+            for (const auto& ws : work_) n += ws.deferred_neg_updates.size();
+            // Match the CPU's all-or-nothing cap before allocating any
+            // global replay buffer. Never apply a per-rank prefix.
+            if (grid_.allreduce_sum_u64(n) <= (2ULL << cache_.pairs()->log2_slots())) {
+                std::vector<Update> deferred;
+                join(deferred, [&](int t) -> auto& { return work_[t].deferred_neg_updates; });
+                gather(deferred, out ? &out->deferred : nullptr);
+            } else if (out) out->deferred.clear();
+        }
+    } catch (const std::bad_alloc&) {
+        std::fprintf(stderr, "[MPI] rank %d cannot allocate LSH wave scratch\n", grid_.rank());
+        MPI_Abort(grid_.comm(), 1);
+        throw;
+    }
+
+    double finish() {
+        const auto seconds = grid_.allreduce_max_f64(sketch_.seconds()) - initial_time_;
+        sketch_.clear();
+        active_ = nullptr;
+        std::vector<Entry>().swap(entries_);
+        std::vector<RangeSpan>().swap(spans_);
+        std::vector<uint64_t>().swap(ordinals_);
+        std::vector<EdgeValidatorWorkspaceT<IdT>>().swap(work_);
+        return seconds;
+    }
+};
+
+}  // namespace yclust::mpi
+#endif  // YCLUST_HAS_MPI

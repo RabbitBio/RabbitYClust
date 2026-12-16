@@ -8,17 +8,12 @@
 namespace yclust {
 
 template <typename IdT>
-EdgeValidationStats AnchorEdgeValidatorT<IdT>::validate_bucket(
-    const BucketItemT<IdT>* items,
-    size_t count,
-    EdgeValidatorWorkspaceT<IdT>& ws,
-    std::vector<std::pair<IdT, IdT>>& out_edges) const {
+bool AnchorEdgeValidatorT<IdT>::select_representatives(
+    const BucketItemT<IdT>* items, size_t count, std::vector<BucketItemT<IdT>>& dedup,
+    std::vector<IdT>& roots) const {
     using Item = BucketItemT<IdT>;
     constexpr IdT kInvId = invalid_seq_id<IdT>();
-    EdgeValidationStats st{};
-    if (count <= 1) return st;
-    ++st.buckets_seen;
-
+    if (count <= 1) return false;
     const IdT first_root = items[0].prior_root;
     bool all_same_root = true;
     for (size_t i = 1; i < count; ++i) {
@@ -28,46 +23,64 @@ EdgeValidationStats AnchorEdgeValidatorT<IdT>::validate_bucket(
         }
     }
     if (all_same_root) {
-        ++st.buckets_same_root_skipped;
-        return st;
+        return false;
     }
 
-    ws.dedup_items.assign(items, items + count);
-    std::sort(ws.dedup_items.begin(), ws.dedup_items.end(), [&](const Item& a, const Item& b) {
+    dedup.assign(items, items + count);
+    std::sort(dedup.begin(), dedup.end(), [&](const Item& a, const Item& b) {
         if (a.prior_root != b.prior_root) return a.prior_root < b.prior_root;
-        const uint32_t la = provider_.length(a.seq_id);
-        const uint32_t lb = provider_.length(b.seq_id);
+        const uint32_t la = a.length(provider_);
+        const uint32_t lb = b.length(provider_);
         return (la != lb) ? (la > lb) : (a.seq_id < b.seq_id);
     });
 
-    ws.group_orig_root.clear();
+    roots.clear();
     size_t write_idx = 0;
     IdT cur_r = kInvId;
     size_t cur_r_cnt = 0;
     uint32_t num_prior_groups = 0;
-    for (size_t i = 0; i < ws.dedup_items.size(); ++i) {
-        if (ws.dedup_items[i].prior_root != cur_r) {
-            cur_r = ws.dedup_items[i].prior_root;
-            ws.group_orig_root.push_back(cur_r);
+    for (size_t i = 0; i < dedup.size(); ++i) {
+        if (dedup[i].prior_root != cur_r) {
+            cur_r = dedup[i].prior_root;
+            roots.push_back(cur_r);
             cur_r_cnt = 0;
             ++num_prior_groups;
         }
         if (cur_r_cnt < kMaxRepsPerPriorRoot) {
-            Item it = ws.dedup_items[i];
+            Item it = dedup[i];
             it.prior_root = static_cast<IdT>(num_prior_groups - 1);
-            ws.dedup_items[write_idx++] = it;
+            dedup[write_idx++] = it;
             ++cur_r_cnt;
         }
     }
-    ws.dedup_items.resize(write_idx);
-    const size_t m = ws.dedup_items.size();
-    if (m <= 1 || num_prior_groups <= 1) return st;
+    dedup.resize(write_idx);
+    const size_t m = dedup.size();
+    if (m <= 1 || num_prior_groups <= 1) return false;
 
-    std::sort(ws.dedup_items.begin(), ws.dedup_items.end(), [&](const Item& a, const Item& b) {
-        const uint32_t la = provider_.length(a.seq_id);
-        const uint32_t lb = provider_.length(b.seq_id);
+    std::sort(dedup.begin(), dedup.end(), [&](const Item& a, const Item& b) {
+        const uint32_t la = a.length(provider_);
+        const uint32_t lb = b.length(provider_);
         return (la != lb) ? (la > lb) : (a.seq_id < b.seq_id);
     });
+    return true;
+}
+
+template <typename IdT>
+EdgeValidationStats AnchorEdgeValidatorT<IdT>::validate_bucket(
+    const BucketItemT<IdT>* items,
+    size_t count,
+    EdgeValidatorWorkspaceT<IdT>& ws,
+    std::vector<std::pair<IdT, IdT>>& out_edges) const {
+    EdgeValidationStats st{};
+    if (count <= 1) return st;
+    ++st.buckets_seen;
+
+    if (!select_representatives(items, count, ws.dedup_items, ws.group_orig_root)) {
+        ++st.buckets_same_root_skipped;
+        return st;
+    }
+    const auto num_prior_groups = static_cast<uint32_t>(ws.group_orig_root.size());
+    const size_t m = ws.dedup_items.size();
 
     const CoverageMode basin_cov_mode =
         (profile_.cluster_mode == ClusterMode::ConnectedComponent)
@@ -76,10 +89,10 @@ EdgeValidationStats AnchorEdgeValidatorT<IdT>::validate_bucket(
     bool any_viable_pair = false;
     const size_t scan_pivots = std::min<size_t>(m, kMaxPivotsPerBucket);
     for (size_t i = 0; i < scan_pivots && !any_viable_pair; ++i) {
-        const uint32_t len_i = provider_.length(ws.dedup_items[i].seq_id);
+        const uint32_t len_i = ws.dedup_items[i].length(provider_);
         for (size_t j = i + 1; j < m; ++j) {
             if (ws.dedup_items[i].prior_root == ws.dedup_items[j].prior_root) continue;
-            const uint32_t len_j = provider_.length(ws.dedup_items[j].seq_id);
+            const uint32_t len_j = ws.dedup_items[j].length(provider_);
             if (!pass_length_gate(len_i, len_j, profile_.coverage, basin_cov_mode)) continue;
             const uint32_t max_l = std::max(len_i, len_j);
             const uint32_t slack = static_cast<uint32_t>(profile_.max_indel_ratio * static_cast<float>(max_l)) + 4u;
@@ -105,7 +118,7 @@ EdgeValidationStats AnchorEdgeValidatorT<IdT>::validate_bucket(
     ws.settled.assign(m, 0);
     for (size_t i = 0; i < m; ++i) {
         ws.fetch_ids[i] = ws.dedup_items[i].seq_id;
-        total_seq_bytes += provider_.length(ws.dedup_items[i].seq_id);
+        total_seq_bytes += ws.dedup_items[i].length(provider_);
     }
     auto local_find = [&](uint32_t g) noexcept -> uint32_t {
         while (ws.local_uf[g] != g) {
@@ -341,63 +354,20 @@ EdgeValidationStats AnchorEdgeValidatorT<IdT>::collect_gpu_tasks(
     EdgeValidatorWorkspaceT<IdT>& ws,
     std::vector<VerifiedEdgeT<IdT>>& out_ungapped_edges,
     std::vector<AlignPairTaskT<IdT>>& out_gpu_tasks) const {
-    using Item = BucketItemT<IdT>;
     using Edge = VerifiedEdgeT<IdT>;
     using Task = AlignPairTaskT<IdT>;
-    constexpr IdT kInvId = invalid_seq_id<IdT>();
+    const bool defer = ws.defer_neg_cache_writes || (neg_cache_ && neg_cache_->read_only()) ||
+                       (root_neg_cache_ && root_neg_cache_->read_only());
     EdgeValidationStats st{};
     if (count <= 1) return st;
     ++st.buckets_seen;
 
-    const IdT first_root = items[0].prior_root;
-    bool all_same_root = true;
-    for (size_t i = 1; i < count; ++i) {
-        if (items[i].prior_root != first_root) {
-            all_same_root = false;
-            break;
-        }
-    }
-    if (all_same_root) {
+    if (!select_representatives(items, count, ws.dedup_items, ws.group_orig_root)) {
         ++st.buckets_same_root_skipped;
         return st;
     }
-
-    ws.dedup_items.assign(items, items + count);
-    std::sort(ws.dedup_items.begin(), ws.dedup_items.end(), [&](const Item& a, const Item& b) {
-        if (a.prior_root != b.prior_root) return a.prior_root < b.prior_root;
-        const uint32_t la = provider_.length(a.seq_id);
-        const uint32_t lb = provider_.length(b.seq_id);
-        return (la != lb) ? (la > lb) : (a.seq_id < b.seq_id);
-    });
-
-    ws.group_orig_root.clear();
-    size_t write_idx = 0;
-    IdT cur_r = kInvId;
-    size_t cur_r_cnt = 0;
-    uint32_t num_prior_groups = 0;
-    for (size_t i = 0; i < ws.dedup_items.size(); ++i) {
-        if (ws.dedup_items[i].prior_root != cur_r) {
-            cur_r = ws.dedup_items[i].prior_root;
-            ws.group_orig_root.push_back(cur_r);
-            cur_r_cnt = 0;
-            ++num_prior_groups;
-        }
-        if (cur_r_cnt < kMaxRepsPerPriorRoot) {
-            Item it = ws.dedup_items[i];
-            it.prior_root = static_cast<IdT>(num_prior_groups - 1);
-            ws.dedup_items[write_idx++] = it;
-            ++cur_r_cnt;
-        }
-    }
-    ws.dedup_items.resize(write_idx);
+    const auto num_prior_groups = static_cast<uint32_t>(ws.group_orig_root.size());
     const size_t m = ws.dedup_items.size();
-    if (m <= 1 || num_prior_groups <= 1) return st;
-
-    std::sort(ws.dedup_items.begin(), ws.dedup_items.end(), [&](const Item& a, const Item& b) {
-        const uint32_t la = provider_.length(a.seq_id);
-        const uint32_t lb = provider_.length(b.seq_id);
-        return (la != lb) ? (la > lb) : (a.seq_id < b.seq_id);
-    });
 
     const CoverageMode basin_cov_mode =
         (profile_.cluster_mode == ClusterMode::ConnectedComponent)
@@ -406,10 +376,10 @@ EdgeValidationStats AnchorEdgeValidatorT<IdT>::collect_gpu_tasks(
     bool any_viable_pair = false;
     const size_t scan_pivots = std::min<size_t>(m, kMaxPivotsPerBucket);
     for (size_t i = 0; i < scan_pivots && !any_viable_pair; ++i) {
-        const uint32_t len_i = provider_.length(ws.dedup_items[i].seq_id);
+        const uint32_t len_i = ws.dedup_items[i].length(provider_);
         for (size_t j = i + 1; j < m; ++j) {
             if (ws.dedup_items[i].prior_root == ws.dedup_items[j].prior_root) continue;
-            const uint32_t len_j = provider_.length(ws.dedup_items[j].seq_id);
+            const uint32_t len_j = ws.dedup_items[j].length(provider_);
             if (!pass_length_gate(len_i, len_j, profile_.coverage, basin_cov_mode)) continue;
             const uint32_t slack = static_cast<uint32_t>(profile_.max_indel_ratio * static_cast<float>(len_i)) + 4u;
             if (pass_geometric_overhang(len_i, ws.dedup_items[i].pos16,
@@ -433,7 +403,7 @@ EdgeValidationStats AnchorEdgeValidatorT<IdT>::collect_gpu_tasks(
     ws.settled.assign(m, 0);
     for (size_t i = 0; i < m; ++i) {
         ws.fetch_ids[i] = ws.dedup_items[i].seq_id;
-        total_seq_bytes += provider_.length(ws.dedup_items[i].seq_id);
+        total_seq_bytes += ws.dedup_items[i].length(provider_);
     }
     auto local_find = [&](uint32_t g) noexcept -> uint32_t {
         while (ws.local_uf[g] != g) {
@@ -584,7 +554,7 @@ EdgeValidationStats AnchorEdgeValidatorT<IdT>::collect_gpu_tasks(
                 if (diag_eval.decision == align::DiagDecision::Reject) {
                     ++st.pairs_diag_rejected;
                     if (neg_cache_ != nullptr) {
-                        if (ws.defer_neg_cache_writes) {
+                        if (defer) {
                             const uint64_t ord = (static_cast<uint64_t>(ws.cur_bucket_ord) << 32) |
                                                  static_cast<uint64_t>(ws.cur_local_neg_seq++);
                             ws.deferred_neg_updates.push_back(
@@ -616,7 +586,7 @@ EdgeValidationStats AnchorEdgeValidatorT<IdT>::collect_gpu_tasks(
                 } else {
                     ++st.pairs_diag_rejected;
                     if (exact_pos && neg_cache_ != nullptr) {
-                        if (ws.defer_neg_cache_writes) {
+                        if (defer) {
                             const uint64_t ord = (static_cast<uint64_t>(ws.cur_bucket_ord) << 32) |
                                                  static_cast<uint64_t>(ws.cur_local_neg_seq++);
                             ws.deferred_neg_updates.push_back(
@@ -631,7 +601,7 @@ EdgeValidationStats AnchorEdgeValidatorT<IdT>::collect_gpu_tasks(
                             static_cast<float>(fs.t_aligned_span) / static_cast<float>(len_j));
                         if (fs.identity < basin_prof.similarity - 0.22f ||
                             min_c < basin_prof.coverage - 0.22f) {
-                            if (ws.defer_neg_cache_writes && orig_ri != orig_rj) {
+                            if (defer && orig_ri != orig_rj) {
                                 const uint64_t ord = (static_cast<uint64_t>(ws.cur_bucket_ord) << 32) |
                                                      static_cast<uint64_t>(ws.cur_local_neg_seq++);
                                 ws.deferred_neg_updates.push_back(

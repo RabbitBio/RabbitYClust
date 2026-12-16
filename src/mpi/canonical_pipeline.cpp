@@ -2,6 +2,7 @@
 #include "yclust/mpi/checked_io.hpp"
 #include "yclust/mpi/component_shards.hpp"
 #include "yclust/mpi/basin_shards.hpp"
+#include "yclust/mpi/bucket_shards.hpp"
 #include "yclust/mpi/ordered_unions.hpp"
 #include "yclust/mpi/parent_shards.hpp"
 #include "yclust/align/simd_banded_sw.hpp"
@@ -18,9 +19,10 @@ namespace {
 
 // All collectives are driven by the MPI initialization thread. Each
 // instruction names the original ID width, even for an empty worker slice.
-class DistributedBatches final : public LshBatchExecutor, public BasinExecutor {
+class DistributedBatches final : public LshBatchExecutor, public BasinExecutor, public BucketExecutor {
     enum class Op : uint8_t {
-        Align, Retain, Unite, Connect, Refine, Stop, Fail, Reset, Read, Write, Range, Flatten, Group
+        Align, Retain, Unite, Connect, Refine, Stop, Fail, Reset, Read, Write, Range, Flatten, Group,
+        BeginBuckets, Partition, Filter, FinishBuckets
     };
     struct Header {
         int count;
@@ -102,6 +104,27 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor {
     };
     Parents<uint32_t> parents32_;
     Parents<uint64_t> parents64_;
+    BucketShards<uint32_t> front32_;
+    BucketShards<uint64_t> front64_;
+    bool wide_buckets_ = false;
+
+    template<class IdT>
+    auto& front() {
+        if constexpr (sizeof(IdT) == 4) return front32_;
+        else return front64_;
+    }
+
+    template<class IdT>
+    void bucket_command(const Header& h) {
+        auto& work = front<IdT>();
+        switch (h.op) {
+        case Op::BeginBuckets: work.begin(nullptr, nullptr); break;
+        case Op::Partition: work.partition(h.offset, h.count); break;
+        case Op::Filter: work.filter(h.count, h.offset, nullptr, nullptr, nullptr); break;
+        case Op::FinishBuckets: work.finish(); break;
+        default: throw std::logic_error("Invalid bucket command");
+        }
+    }
 
     template<class IdT>
     BasinShards<IdT>& shards() {
@@ -191,7 +214,10 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor {
 
     template<class IdT>
     void handle_graph(const Header& h) {
-        if (h.op == Op::Retain) shards<IdT>().retain(nullptr, h.count);
+        if (h.op == Op::BeginBuckets || h.op == Op::Partition ||
+            h.op == Op::Filter || h.op == Op::FinishBuckets)
+            bucket_command<IdT>(h);
+        else if (h.op == Op::Retain) shards<IdT>().retain(nullptr, h.count);
         else if (h.op == Op::Connect)
             union_edges_ += parents(IdT{}).components.connect(nullptr, h.count, [](IdT) { return 0u; },
                                                                h.offset ? &source_.input_shards() : nullptr);
@@ -271,7 +297,46 @@ public:
                        const OrdinalSource& source, const PipelineOptions& opts)
         : grid_(grid), provider_(provider), source_(source), opts_(opts),
           threads_(static_cast<int>(opts.threads)), narrow_(grid), wide_(grid),
-          sizes_(grid.size()), starts_(grid.size()), parents32_(*this, grid), parents64_(*this, grid) {}
+          sizes_(grid.size()), starts_(grid.size()), parents32_(*this, grid), parents64_(*this, grid),
+          front32_(grid, provider, source, opts, parents32_.shards(), parents32_.components, narrow_),
+          front64_(grid, provider, source, opts, parents64_.shards(), parents64_.components, wide_) {}
+
+    double begin(const BucketPlan& plan, const std::vector<uint32_t>* active) override {
+        wide_buckets_ = false;
+        graph_command<uint32_t>(Op::BeginBuckets);
+        return front32_.begin(&plan, active);
+    }
+    double begin(const BucketPlan& plan, const std::vector<uint64_t>* active) override {
+        wide_buckets_ = true;
+        graph_command<uint64_t>(Op::BeginBuckets);
+        return front64_.begin(&plan, active);
+    }
+    BucketCounts partition(uint32_t round, uint32_t part) override {
+        if (wide_buckets_) {
+            graph_command<uint64_t>(Op::Partition, part, 0, round);
+            return front64_.partition(round, part);
+        }
+        graph_command<uint32_t>(Op::Partition, part, 0, round);
+        return front32_.partition(round, part);
+    }
+    void filter(unsigned wave, unsigned waves, NegativePairCache* neg, RootPairNegCache* roots,
+                FilteredWave<uint32_t> out) override {
+        graph_command<uint32_t>(Op::Filter, wave, 0, waves);
+        front32_.filter(wave, waves, neg, roots, &out);
+    }
+    void filter(unsigned wave, unsigned waves, NegativePairCache* neg, RootPairNegCache* roots,
+                FilteredWave<uint64_t> out) override {
+        graph_command<uint64_t>(Op::Filter, wave, 0, waves);
+        front64_.filter(wave, waves, neg, roots, &out);
+    }
+    double finish() override {
+        if (wide_buckets_) {
+            graph_command<uint64_t>(Op::FinishBuckets);
+            return front64_.finish();
+        }
+        graph_command<uint32_t>(Op::FinishBuckets);
+        return front32_.finish();
+    }
 
     Parents<uint32_t>& parents(uint32_t) override { return parents32_; }
     Parents<uint64_t>& parents(uint64_t) override { return parents64_; }
@@ -348,16 +413,19 @@ public:
     void report() const {
         constexpr const char* labels[] = {"LSH alignments", "Slide alignments", "Boundary alignments",
                                           "MegaHub alignments", "Ordered union edges", "FinalCluster basins",
-                                          "Inherited edges"};
-        std::array<uint64_t, stages + 3> local{}, total{};
+                                          "Inherited edges", "Sketch rows", "LSH buckets"};
+        std::array<uint64_t, stages + 5> local{}, total{};
         std::copy(evaluations_.begin(), evaluations_.end(), local.begin());
-        local[stages] = union_edges_;
+        local[stages] = union_edges_ + front32_.connected + front64_.connected;
         local[stages + 1] = narrow_.assigned + wide_.assigned;
         local[stages + 2] = narrow_.inherited + wide_.inherited;
+        local[stages + 3] = front32_.rows + front64_.rows;
+        local[stages + 4] = front32_.filtered + front64_.filtered;
         grid_.allreduce_sum_u64_array(local.data(), total.data(), total.size());
         if (grid_.rank() == 0 && opts_.verbose) {
             if (parents32_.flatten_seconds + parents64_.flatten_seconds > 0) {
-                std::cerr << "[MPI] Parent operations: merge=" << merge_seconds_
+                std::cerr << "[MPI] Parent operations: merge="
+                          << merge_seconds_ + front32_.merge_seconds + front64_.merge_seconds
                           << " s flatten=" << parents32_.flatten_seconds + parents64_.flatten_seconds
                           << " s exchanged IDs (read/range/write)=" << parents32_.query_ids + parents64_.query_ids
                           << "/" << parents32_.range_ids + parents64_.range_ids
@@ -391,11 +459,14 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
                   << (opts.coordinator || grid.size() == 1 ? "coordinator graph" : "sharded parents, edges and whole basins")
                   << (store.all_shards_local_or_shm() ? " (shared input)" : " (partitioned input)") << '\n';
     const OrdinalSource source(grid, store, opts.sequence_cache_bytes, opts.base.verbose);
-    // Workers must not block in serve() if rank 0 cannot read a remote
-    // shard or allocate the length table.
+    // The distributed frontend carries exact lengths on the input and
+    // bucket shards. Avoid a second, global compact-length table on rank 0.
+    const bool distributed = grid.size() > 1 && !opts.coordinator && opts.base.enable_edge_validation &&
+                             opts.base.component_mode == ComponentMode::ConnectedComponents;
     std::optional<SeqProvider> input;
     checked_io(grid.comm(), [&] {
-        input.emplace(source, opts.base.threads, grid.rank() != 0, opts.base.memory_limit_bytes);
+        input.emplace(source, opts.base.threads, distributed || grid.rank() != 0,
+                      opts.base.memory_limit_bytes, store.global_residues());
     });
     const auto& provider = *input;
     DistributedBatches batches(grid, provider, source, opts.base);
@@ -403,6 +474,7 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
     PipelineStats stats{};
     if (grid.rank() == 0) {
         auto cpu = opts.base;
+        if (distributed) cpu.bucket_executor = &batches;
         if (grid.size() > 1) {
             cpu.lsh_executor = &batches;
             if (!opts.coordinator) {

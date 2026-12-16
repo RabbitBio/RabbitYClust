@@ -1,5 +1,8 @@
 #include "yclust/engine/pipeline.hpp"
 #include "yclust/engine/basin_executor.hpp"
+#include "yclust/engine/bucket_executor.hpp"
+#include "yclust/engine/bucket_slices.hpp"
+#include "yclust/engine/sketch_round.hpp"
 #include "yclust/engine/lsh_team.hpp"
 
 #include "ips2ra.hpp"
@@ -1564,16 +1567,14 @@ void collect_runs_ge2(const std::vector<T>& sorted_vec,
         if (k != cur_key) {
             const size_t len = i - start;
             if (len >= 2) {
-                out_runs.push_back(RangeSpan{static_cast<uint64_t>(start),
-                                             static_cast<uint32_t>(len)});
+                out_runs.push_back(RangeSpan::checked(start, len));
             }
             start = i;
             cur_key = k;
         }
     }
     if (n - start >= 2) {
-        out_runs.push_back(RangeSpan{static_cast<uint64_t>(start),
-                                     static_cast<uint32_t>(n - start)});
+        out_runs.push_back(RangeSpan::checked(start, n - start));
     }
 }
 
@@ -1676,16 +1677,16 @@ public:
                                const std::vector<IdT>* active_ids,
                                const SimilarityProfile& prof,
                                const SketchBuildOptions& sb_opts,
-                               double* sketch_sec_accum)
+                               double* sketch_sec_accum, bool streamed = true)
         : provider_(provider),
           active_ids_(active_ids),
           sketcher_(prof, sb_opts),
           show_progress_(sb_opts.show_progress),
           progress_label_(sb_opts.progress_label),
-          sketch_sec_accum_(sketch_sec_accum) {}
+          sketch_sec_accum_(sketch_sec_accum), streamed_(streamed) {}
 
     uint32_t num_hashes() const noexcept override { return sketcher_.num_hashes(); }
-    bool is_block_streamed() const noexcept override { return true; }
+    bool is_block_streamed() const noexcept override { return streamed_; }
     const KHFSketcher* raw_sketcher() const noexcept override { return &sketcher_; }
     const std::string& progress_label() const noexcept override { return progress_label_; }
     double* sketch_sec_accum() const noexcept override { return sketch_sec_accum_; }
@@ -1791,6 +1792,7 @@ private:
     bool show_progress_ = false;
     std::string progress_label_;
     double* sketch_sec_accum_ = nullptr;
+    bool streamed_;  // MPI reuses the layout metadata without allocating root columns.
     mutable uint32_t cached_block_idx_ = UINT32_MAX;
     mutable std::array<std::vector<PackedSketch>, 8> block_cols_;
 };
@@ -1929,20 +1931,10 @@ private:
             fds_[l] = fd;
         }
 
-        const bool use_length_key = opts_.enable_length_pos_keying &&
-                                    (prof_.cov_mode != CoverageMode::TargetShort && prof_.coverage >= 0.50f);
-        const bool use_rel_pos_key = (use_length_key && prof_.coverage >= 0.75f && sub_n_ >= 250000);
-        const double half_log_bin = use_length_key ? -std::log(static_cast<double>(prof_.coverage)) : 1.0;
-        const double full_log_bin = 2.0 * half_log_bin;
-
-        double log_phase[8] = {};
-        uint32_t pos_phase[8] = {};
-        for (uint32_t l = 0; l < lanes_in_blk; ++l) {
-            const uint32_t r = r_base + l;
-            const uint32_t p4 = (r + b_idx) & 3u;
-            log_phase[l] = (p4 & 1u) ? half_log_bin : 0.0;
-            pos_phase[l] = (p4 >> 1u) & 1u;
-        }
+        std::array<SketchRoundKey, 8> rules;
+        for (uint32_t l = 0; l < lanes_in_blk; ++l)
+            rules[l] = SketchRoundKey(prof_, sub_n_, sketcher_.num_hashes(), 1, r_base + l,
+                                      true, opts_.enable_length_pos_keying);
 
         const uint32_t num_blks = std::max<uint32_t>(1u, sketcher_.num_hashes() / 8u);
         const std::string lbl = (label_.empty() ? std::string("Sketch") : label_) +
@@ -1961,25 +1953,11 @@ private:
             alignas(64) PackedSketch sk8[8];
 
             auto emit_seq_sk8 = [&](uint64_t sidx, uint32_t slen, const PackedSketch* sk) noexcept {
-                const double log_s = use_length_key ? std::log(static_cast<double>(std::max<uint32_t>(1u, slen))) : 0.0;
-                const uint32_t safe_len = std::max<uint32_t>(1u, slen);
+                const double log_s = rules[0].use_length ? std::log(static_cast<double>(std::max(1u, slen))) : 0.0;
                 for (uint32_t l = 0; l < lanes_in_blk; ++l) {
-                    const PackedSketch sk1 = sk[l];
-                    if (sk1.empty()) continue;
-                    uint64_t hkey = sk1.hash48();
-                    const uint16_t p16 = sk1.pos16();
-                    if (use_length_key) {
-                        const uint64_t lbin = static_cast<uint64_t>((log_s + log_phase[l]) / full_log_bin);
-                        uint64_t geo_tag = lbin + 1ULL;
-                        if (use_rel_pos_key && p16 < PackedSketch::kPosOverflow) {
-                            const uint32_t qpos = std::min<uint32_t>(3u, (static_cast<uint32_t>(p16) * 4u) / safe_len);
-                            const uint32_t pbin = (qpos + pos_phase[l]) >> 1u;
-                            geo_tag = (geo_tag << 3u) | pbin;
-                        }
-                        hkey = simd::murmur3_fmix64(hkey, geo_tag * 0x9E3779B97F4A7C15ULL) >> 16;
-                    }
+                    const uint64_t hkey = rules[l].key_with_log(sk[l], {}, slen, log_s);
                     if (hkey == UINT64_MAX) continue;
-                    raw_lanes[l].push_back(Entry{hkey, static_cast<IdT>(sidx), p16, 0u});
+                    raw_lanes[l].push_back(Entry{hkey, static_cast<IdT>(sidx), sk[l].pos16(), 0u});
                 }
             };
 
@@ -2292,7 +2270,8 @@ void execute_single_pass(const SeqProvider& provider,
 
     std::vector<PackedSketch> col_buf1;
     std::vector<PackedSketch> col_buf2;
-    if (!use_row_spill_sketch) {
+    auto* buckets = opts.bucket_executor;
+    if (!buckets && !use_row_spill_sketch) {
         col_buf1.resize(static_cast<size_t>(sub_n));
         if (r_band >= 2) col_buf2.resize(static_cast<size_t>(sub_n));
     }
@@ -2315,7 +2294,11 @@ void execute_single_pass(const SeqProvider& provider,
     const uint32_t part_shift = 48u - radix_bits;
 
     std::unique_ptr<RowSpillBlockSketcher<IdT>> row_spill_engine;
-    if (use_row_spill_sketch) {
+    if (buckets) {
+        stats_accum.sketch_seconds += buckets->begin(
+            {prof, sub_n, avail_cols, r_band, radix_bits, sketch_src.is_block_streamed(),
+             use_row_spill_sketch, is_final_pass && !opts.blacklist_path.empty()}, active_ids);
+    } else if (use_row_spill_sketch) {
         row_spill_engine = std::make_unique<RowSpillBlockSketcher<IdT>>(
             provider, active_ids, *sketch_src.raw_sketcher(), prof, opts,
             sub_n, target_rounds, radix_bits, sketch_src.progress_label(),
@@ -2323,7 +2306,7 @@ void execute_single_pass(const SeqProvider& provider,
     }
 
     std::vector<RoundSortEntry> sort_entries;
-    sort_entries.reserve(static_cast<size_t>((sub_n >> radix_bits) + 4096));
+    if (!buckets) sort_entries.reserve(static_cast<size_t>((sub_n >> radix_bits) + 4096));
     std::vector<RangeSpan> collision_buckets;
     std::vector<size_t> thread_counts(static_cast<size_t>(nthreads + 1), 0);
 
@@ -2375,7 +2358,7 @@ void execute_single_pass(const SeqProvider& provider,
     AnchorEdgeValidatorT<IdT> validator(prof, provider, neg_cache.get(), root_neg_cache.get());
     // Allocate per-thread 8 MiB validator workspaces ONCE across all rounds & up to 2,048 radix partitions!
     std::vector<EdgeValidatorWorkspaceT<IdT>> thread_vws(
-        opts.enable_edge_validation ? static_cast<size_t>(nthreads) : size_t{0});
+        opts.enable_edge_validation && !buckets ? static_cast<size_t>(nthreads) : size_t{0});
 
     const bool run_final_clustering = opts.enable_final_clustering && cluster_mode_runs_final(prof.cluster_mode);
     const bool collect_verified_edges = run_final_clustering && opts.enable_lsh_edge_inheritance;
@@ -2455,9 +2438,6 @@ void execute_single_pass(const SeqProvider& provider,
             ? 0.012
             : ((prof.similarity >= 0.80f) ? 0.0035 : 0.0075);
     const uint32_t req_stalled_streak = (stop_t >= 0.35) ? 2u : 3u;
-    const uint32_t num_blocks8 = avail_cols / 8u;
-    const bool interleave_seed_blocks =
-        !sketch_src.is_block_streamed() && (r_band == 1 && num_blocks8 >= 2 && (avail_cols % 8u == 0));
 
     const auto t_group_start = std::chrono::steady_clock::now();
     const std::string lsh_label = pass_tag.empty() ? "LSH Grouping" : ("LSH " + pass_tag);
@@ -2470,60 +2450,18 @@ void execute_single_pass(const SeqProvider& provider,
         double round_filter_s = 0.0;
         double round_align_s = 0.0;
 
-        const uint32_t col0 = interleave_seed_blocks
-                                  ? (((round % num_blocks8) * 8u) + (round / num_blocks8))
-                                  : (round * r_band);
-        if (!use_row_spill_sketch) {
-            sketch_src.load_column(col0, col_buf1.data(), sub_n, nthreads);
-            if (r_band >= 2) {
-                sketch_src.load_column(col0 + 1, col_buf2.data(), sub_n, nthreads);
-            }
+        const SketchRoundKey rule(prof, sub_n, avail_cols, r_band, round,
+                                  sketch_src.is_block_streamed(), opts.enable_length_pos_keying);
+        if (!buckets && !use_row_spill_sketch) {
+            sketch_src.load_column(rule.col0, col_buf1.data(), sub_n, nthreads);
+            if (r_band >= 2)
+                sketch_src.load_column(rule.col0 + 1, col_buf2.data(), sub_n, nthreads);
         }
-
-        const bool use_length_key = opts.enable_length_pos_keying &&
-                                    (prof.cov_mode != CoverageMode::TargetShort && prof.coverage >= 0.50f);
-        const bool use_rel_pos_key = (use_length_key && prof.coverage >= 0.75f && sub_n >= 250000 && r_band == 1);
-        const double half_log_bin = use_length_key ? -std::log(static_cast<double>(prof.coverage)) : 1.0;
-        const double full_log_bin = 2.0 * half_log_bin;
-        // Decouple the 4-phase `(log_phase, pos_phase)` cycle across blocks so every seed pattern visits all 4 phases!
-        const uint32_t phase4 =
-            sketch_src.is_block_streamed()
-                ? ((round + (round / 8u)) & 3u)
-                : ((interleave_seed_blocks && prof.num_seed_patterns > 1)
-                       ? ((round + (round / num_blocks8)) & 3u)
-                       : (round & 3u));
-        const double round_log_phase = (phase4 & 1u) ? half_log_bin : 0.0;
-        const uint32_t round_pos_phase = ((phase4 >> 1u) & 1u);
-
         auto compute_band_hkey = [&](uint64_t sidx, uint16_t& out_pos16) noexcept -> uint64_t {
-            const PackedSketch sk1 = col_buf1[static_cast<size_t>(sidx)];
-            if (sk1.empty()) {
-                out_pos16 = PackedSketch::kPosInvalid;
-                return UINT64_MAX;
-            }
-            uint64_t hkey = sk1.hash48();
-            if (r_band >= 2) {
-                const PackedSketch sk2 = col_buf2[static_cast<size_t>(sidx)];
-                if (sk2.empty()) {
-                    out_pos16 = PackedSketch::kPosInvalid;
-                    return UINT64_MAX;
-                }
-                hkey = simd::murmur3_fmix64(hkey, sk2.hash48()) >> 16;
-            }
-            out_pos16 = sk1.pos16();
-            if (use_length_key) {
-                const uint32_t slen = std::max<uint32_t>(1u, provider.length(map_to_seq_id(sidx)));
-                const uint64_t lbin = static_cast<uint64_t>(
-                    (std::log(static_cast<double>(slen)) + round_log_phase) / full_log_bin);
-                uint64_t geo_tag = lbin + 1ULL;
-                if (use_rel_pos_key && out_pos16 < PackedSketch::kPosOverflow) {
-                    const uint32_t qpos = std::min<uint32_t>(3u, (static_cast<uint32_t>(out_pos16) * 4u) / slen);
-                    const uint32_t pbin = (qpos + round_pos_phase) >> 1u;
-                    geo_tag = (geo_tag << 3u) | pbin;
-                }
-                hkey = simd::murmur3_fmix64(hkey, geo_tag * 0x9E3779B97F4A7C15ULL) >> 16;
-            }
-            return hkey;
+            const auto first = col_buf1[sidx];
+            out_pos16 = first.pos16();
+            return rule.key(first, r_band >= 2 ? col_buf2[sidx] : PackedSketch{},
+                            rule.use_length ? provider.length(map_to_seq_id(sidx)) : 0u);
         };
 
         EdgeValidationStats round_vst{};
@@ -2539,7 +2477,18 @@ void execute_single_pass(const SeqProvider& provider,
             const auto pruning_label = [&](IdT id) noexcept {
                 return need_roots ? find_read(id) : parent_at(id);
             };
-            if (use_row_spill_sketch) {
+            size_t num_spans = 0;
+            if (buckets) {
+                const auto counts = buckets->partition(round, part);
+                round_bucket_count += counts.collisions;
+                round_large_buckets += counts.large;
+                round_max_bucket = std::max(round_max_bucket, counts.largest);
+                num_spans = counts.spans;
+                if (!num_spans) {
+                    lsh_bar.add(1);
+                    continue;
+                }
+            } else if (use_row_spill_sketch) {
                 row_spill_engine->load_partition(round, part, sort_entries, nthreads);
                 if (sort_entries.size() < 2) {
                     lsh_bar.add(1);
@@ -2735,71 +2684,38 @@ void execute_single_pass(const SeqProvider& provider,
                 }
             }
 
-            sort_range_spans_desc_deterministic(collision_buckets, sort_entries.size(), nthreads);
+            if (!buckets) {
+                sort_range_spans_desc_deterministic(collision_buckets, sort_entries.size(), nthreads);
 
-            round_bucket_count += collision_buckets.size();
-            round_max_bucket = std::max(round_max_bucket, collision_buckets[0].length);
-            for (const auto& cb : collision_buckets) {
-                if (cb.length <= 128) break;
-                ++round_large_buckets;
-            }
+                round_bucket_count += collision_buckets.size();
+                round_max_bucket = std::max(round_max_bucket, collision_buckets[0].length);
+                for (const auto& cb : collision_buckets) {
+                    if (cb.length <= 128) break;
+                    ++round_large_buckets;
+                }
 
-            if (opts.enable_edge_validation && collision_buckets[0].length > 4096) {
-                constexpr uint32_t kMaxUnsharded = 4096;
-                constexpr uint32_t kSubSlice = 2040;
-                constexpr uint32_t kHeadPivots = 8;
-                size_t num_super = 0;
-                while (num_super < collision_buckets.size() &&
-                       collision_buckets[num_super].length > kMaxUnsharded) {
-                    ++num_super;
+                if (opts.enable_edge_validation && collision_buckets[0].length > detail::max_unsplit_bucket) {
+                    size_t num_super = 0;
+                    while (num_super < collision_buckets.size() &&
+                           collision_buckets[num_super].length > detail::max_unsplit_bucket) {
+                        ++num_super;
+                    }
+                    std::vector<RangeSpan> expanded;
+                    expanded.reserve(collision_buckets.size() + num_super * 8);
+                    if (parents) cache_parents(0, 1, num_super, !need_roots, false);
+                    for (size_t bi = 0; bi < num_super; ++bi) {
+                        const RangeSpan sp = collision_buckets[bi];
+                        detail::slice_bucket(sp, sort_entries.data() + sp.offset,
+                            [&](const auto& e) { return parents ? static_cast<IdT>(e.hash_key) : pruning_label(e.seq_id); },
+                            [&](const auto& e) { return map_to_seq_id(e.seq_id); },
+                            [&](const auto& e) { return provider.length(map_to_seq_id(e.seq_id)); }, expanded);
+                    }
+                    expanded.insert(expanded.end(),
+                                    collision_buckets.begin() + static_cast<ptrdiff_t>(num_super),
+                                    collision_buckets.end());
+                    collision_buckets.swap(expanded);
                 }
-                std::vector<RangeSpan> expanded;
-                expanded.reserve(collision_buckets.size() + num_super * 8);
-                if (parents) cache_parents(0, 1, num_super, !need_roots, false);
-                for (size_t bi = 0; bi < num_super; ++bi) {
-                    const RangeSpan sp = collision_buckets[bi];
-                    uint32_t p_cnt = 0;
-                    IdT chosen_roots[kHeadPivots] = {};
-                    for (uint32_t pass = 0; pass < kHeadPivots; ++pass) {
-                        uint32_t best_pos = UINT32_MAX;
-                        uint32_t best_len = 0;
-                        IdT best_real = kInvId;
-                        IdT best_root = kInvId;
-                        for (uint32_t k = p_cnt; k < sp.length; ++k) {
-                            const auto& se = sort_entries[sp.offset + k];
-                            const IdT r = parents ? static_cast<IdT>(se.hash_key) : pruning_label(se.seq_id);
-                            bool dup_r = false;
-                            for (uint32_t c = 0; c < p_cnt; ++c) {
-                                if (chosen_roots[c] == r) { dup_r = true; break; }
-                            }
-                            if (dup_r) continue;
-                            const IdT real_id = map_to_seq_id(se.seq_id);
-                            const uint32_t sl = provider.length(real_id);
-                            if (best_pos == UINT32_MAX || sl > best_len ||
-                                (sl == best_len && real_id < best_real)) {
-                                best_pos = k;
-                                best_len = sl;
-                                best_real = real_id;
-                                best_root = r;
-                            }
-                        }
-                        if (best_pos == UINT32_MAX) break;
-                        std::swap(sort_entries[sp.offset + p_cnt], sort_entries[sp.offset + best_pos]);
-                        chosen_roots[p_cnt++] = best_root;
-                    }
-                    if (p_cnt <= 1 && sp.length > p_cnt) {
-                        expanded.push_back(sp);
-                        continue;
-                    }
-                    for (uint32_t cur = p_cnt; cur < sp.length; cur += kSubSlice) {
-                        const uint32_t slen = std::min<uint32_t>(kSubSlice, sp.length - cur);
-                        expanded.push_back(RangeSpan{sp.offset + cur, slen, p_cnt, sp.offset});
-                    }
-                }
-                expanded.insert(expanded.end(),
-                                collision_buckets.begin() + static_cast<ptrdiff_t>(num_super),
-                                collision_buckets.end());
-                collision_buckets.swap(expanded);
+                num_spans = collision_buckets.size();
             }
 
             // Helper to deduplicate intra-wave `(min_u, max_u, cdiag >> 3)` tasks before DP execution (64-bit clean!)
@@ -2894,7 +2810,7 @@ void execute_single_pass(const SeqProvider& provider,
                 // - On CPU: schedules deduplicated wave tasks across 64 cores via an LPT index permutation (preserving L1
                 //   query reuse & eliminating stragglers) WITHOUT non-deterministic intra-wave `ru == rv` short-circuits,
                 //   guaranteeing identical homology basin chord density for FinalCluster Dynamic Set-Cover!
-                const size_t nb = collision_buckets.size();
+                const size_t nb = num_spans;
                 bool gpu_is_streaming = false;
 #ifdef YCLUST_HAS_CUDA
                 if (gpu_aligner != nullptr) {
@@ -3002,8 +2918,7 @@ void execute_single_pass(const SeqProvider& provider,
                             size_t e = s + 1;
                             while (e < kv.size() && kv[e].key == kv[s].key) ++e;
                             if (e - s > 1) {
-                                tie_runs.push_back(RangeSpan{
-                                    static_cast<uint64_t>(s), static_cast<uint32_t>(e - s)});
+                                tie_runs.push_back(RangeSpan::checked(s, e - s));
                             }
                             s = e;
                         }
@@ -3314,65 +3229,75 @@ void execute_single_pass(const SeqProvider& provider,
                     std::vector<std::vector<AlignTaskId>> thread_dp_tasks(static_cast<size_t>(filter_threads));
                     std::vector<std::vector<VerEdgeId>> thread_ungapped(static_cast<size_t>(filter_threads));
 
-                    const size_t wave_buckets = (w < nb) ? ((nb - 1 - w) / num_waves + 1) : 0;
-                    const bool flat = part == 0 && w == 0;
-                    const bool cached = parents || (preserve_paths && !flat);
-                    if (cached) cache_parents(w, num_waves, nb, flat, preserve_paths);
-                    #pragma omp parallel num_threads(filter_threads)
-                    {
-                        const size_t tid = static_cast<size_t>(omp_get_thread_num());
-                        auto& my_tasks = thread_dp_tasks[tid];
-                        auto& my_ungapped = thread_ungapped[tid];
-                        EdgeValidatorWorkspaceT<IdT>& vws = thread_vws[tid];
-                        vws.defer_neg_cache_writes = (neg_cache != nullptr);
-                        vws.deferred_neg_updates.clear();
-                        std::vector<BucketItemId> bucket_items;
-                        std::vector<VerEdgeId> ungapped_edges;
-                        EdgeValidationStats local_vst{};
-
-                        #pragma omp for schedule(dynamic, 1)
-                        for (size_t wi = 0; wi < wave_buckets; ++wi) {
-                            const size_t bi = w + wi * num_waves;
-                            const auto& span = collision_buckets[bi];
-                            const uint32_t hc = span.head_count;
-                            bucket_items.resize(hc + span.length);
-                            for (uint32_t h = 0; h < hc; ++h) {
-                                const auto& se = sort_entries[span.head_offset + h];
-                                const IdT sub_idx = se.seq_id;
-                                const IdT real_seq_id = map_to_seq_id(sub_idx);
-                                bucket_items[h] = BucketItemId{
-                                    real_seq_id,
-                                    cached ? static_cast<IdT>(se.hash_key) : find_read(sub_idx),
-                                    provider.compact_length(real_seq_id),
-                                    se.pos16};
-                            }
-                            for (uint32_t k = 0; k < span.length; ++k) {
-                                const auto& se = sort_entries[span.offset + k];
-                                const IdT sub_idx = se.seq_id;
-                                const IdT real_seq_id = map_to_seq_id(sub_idx);
-                                bucket_items[hc + k] = BucketItemId{
-                                    real_seq_id,
-                                    cached ? static_cast<IdT>(se.hash_key) : find_read(sub_idx),
-                                    provider.compact_length(real_seq_id),
-                                    se.pos16};
-                            }
-
-                            ungapped_edges.clear();
-                            vws.cur_bucket_ord = static_cast<uint32_t>(wi);
-                            vws.cur_local_neg_seq = 0;
-                            const size_t before_dp = my_tasks.size();
-                            local_vst += validator.collect_gpu_tasks(
-                                bucket_items.data(), bucket_items.size(), vws, ungapped_edges, my_tasks);
-                            local_vst.pairs_banded_dp -= (my_tasks.size() - before_dp);
-
-                            if (!ungapped_edges.empty()) {
-                                my_ungapped.insert(my_ungapped.end(), ungapped_edges.begin(), ungapped_edges.end());
-                            }
-                        }
-
-                        #pragma omp critical
+                    std::vector<DeferredNegCacheUpdateT<IdT>> distributed_updates;
+                    if (buckets) {
+                        const size_t remaining = collect_verified_edges
+                            ? max_verified_edges - flushed_edges - lsh_verified_edges.size() : 0;
+                        buckets->filter(w, num_waves, neg_cache.get(), root_neg_cache.get(),
+                            FilteredWave<IdT>{cur_buf.tasks, thread_ungapped[0],
+                                              distributed_updates, round_vst,
+                                              remaining, flushed_edges});
+                    } else {
+                        const size_t wave_buckets = (w < nb) ? ((nb - 1 - w) / num_waves + 1) : 0;
+                        const bool flat = part == 0 && w == 0;
+                        const bool cached = parents || (preserve_paths && !flat);
+                        if (cached) cache_parents(w, num_waves, nb, flat, preserve_paths);
+                        #pragma omp parallel num_threads(filter_threads)
                         {
-                            round_vst += local_vst;
+                            const size_t tid = static_cast<size_t>(omp_get_thread_num());
+                            auto& my_tasks = thread_dp_tasks[tid];
+                            auto& my_ungapped = thread_ungapped[tid];
+                            EdgeValidatorWorkspaceT<IdT>& vws = thread_vws[tid];
+                            vws.defer_neg_cache_writes = (neg_cache != nullptr);
+                            vws.deferred_neg_updates.clear();
+                            std::vector<BucketItemId> bucket_items;
+                            std::vector<VerEdgeId> ungapped_edges;
+                            EdgeValidationStats local_vst{};
+
+                            #pragma omp for schedule(dynamic, 1)
+                            for (size_t wi = 0; wi < wave_buckets; ++wi) {
+                                const size_t bi = w + wi * num_waves;
+                                const auto& span = collision_buckets[bi];
+                                const uint32_t hc = span.head_count;
+                                bucket_items.resize(hc + span.length);
+                                for (uint32_t h = 0; h < hc; ++h) {
+                                    const auto& se = sort_entries[span.head_offset + h];
+                                    const IdT sub_idx = se.seq_id;
+                                    const IdT real_seq_id = map_to_seq_id(sub_idx);
+                                    bucket_items[h] = BucketItemId{
+                                        real_seq_id,
+                                        cached ? static_cast<IdT>(se.hash_key) : find_read(sub_idx),
+                                        provider.compact_length(real_seq_id),
+                                        se.pos16};
+                                }
+                                for (uint32_t k = 0; k < span.length; ++k) {
+                                    const auto& se = sort_entries[span.offset + k];
+                                    const IdT sub_idx = se.seq_id;
+                                    const IdT real_seq_id = map_to_seq_id(sub_idx);
+                                    bucket_items[hc + k] = BucketItemId{
+                                        real_seq_id,
+                                        cached ? static_cast<IdT>(se.hash_key) : find_read(sub_idx),
+                                        provider.compact_length(real_seq_id),
+                                        se.pos16};
+                                }
+
+                                ungapped_edges.clear();
+                                vws.cur_bucket_ord = static_cast<uint32_t>(wi);
+                                vws.cur_local_neg_seq = 0;
+                                const size_t before_dp = my_tasks.size();
+                                local_vst += validator.collect_gpu_tasks(
+                                    bucket_items.data(), bucket_items.size(), vws, ungapped_edges, my_tasks);
+                                local_vst.pairs_banded_dp -= (my_tasks.size() - before_dp);
+
+                                if (!ungapped_edges.empty()) {
+                                    my_ungapped.insert(my_ungapped.end(), ungapped_edges.begin(), ungapped_edges.end());
+                                }
+                            }
+
+                            #pragma omp critical
+                            {
+                                round_vst += local_vst;
+                            }
                         }
                     }
 
@@ -3460,10 +3385,10 @@ void execute_single_pass(const SeqProvider& provider,
                         }
                     }
 
-                    size_t wave_task_cnt = 0;
+                    size_t wave_task_cnt = cur_buf.tasks.size();
                     for (const auto& v : thread_dp_tasks) wave_task_cnt += v.size();
                     if (wave_task_cnt > 0) {
-                        if (wave_task_cnt >= 8192ULL && filter_threads > 1) {
+                        if (!buckets && wave_task_cnt >= 8192ULL && filter_threads > 1) {
                             std::vector<size_t> tk_off(static_cast<size_t>(filter_threads + 1), 0);
                             for (int t = 0; t < filter_threads; ++t) {
                                 tk_off[static_cast<size_t>(t + 1)] =
@@ -3479,7 +3404,7 @@ void execute_single_pass(const SeqProvider& provider,
                                     std::vector<AlignTaskId>().swap(v);
                                 }
                             }
-                        } else {
+                        } else if (!buckets) {
                             cur_buf.tasks.reserve(wave_task_cnt);
                             for (auto& v : thread_dp_tasks) {
                                 cur_buf.tasks.insert(cur_buf.tasks.end(), v.begin(), v.end());
@@ -3506,16 +3431,14 @@ void execute_single_pass(const SeqProvider& provider,
 
                     // 2b. Deterministically commit diagonal-filter negative cache rejects from Wave `w`
                     if (neg_cache != nullptr) {
-                        size_t def_cnt = 0;
-                        for (int t = 0; t < filter_threads; ++t) {
-                            def_cnt += thread_vws[static_cast<size_t>(t)].deferred_neg_updates.size();
-                        }
+                        size_t def_cnt = distributed_updates.size();
+                        for (const auto& ws : thread_vws) def_cnt += ws.deferred_neg_updates.size();
                         if (def_cnt > 0 && def_cnt <= (2ULL << neg_log2)) {
                             using DefUpd = DeferredNegCacheUpdateT<IdT>;
-                            std::vector<DefUpd> all_def;
+                            auto all_def = std::move(distributed_updates);
                             all_def.reserve(def_cnt);
-                            for (int t = 0; t < filter_threads; ++t) {
-                                auto& dv = thread_vws[static_cast<size_t>(t)].deferred_neg_updates;
+                            for (auto& ws : thread_vws) {
+                                auto& dv = ws.deferred_neg_updates;
                                 all_def.insert(all_def.end(), dv.begin(), dv.end());
                                 dv.clear();
                             }
@@ -3543,9 +3466,7 @@ void execute_single_pass(const SeqProvider& provider,
                             }
                             replay_neg_slots_deterministic(def_slots);
                         } else if (def_cnt > 0) {
-                            for (int t = 0; t < filter_threads; ++t) {
-                                thread_vws[static_cast<size_t>(t)].deferred_neg_updates.clear();
-                            }
+                            for (auto& ws : thread_vws) ws.deferred_neg_updates.clear();
                         }
                     }
 
@@ -3605,7 +3526,7 @@ void execute_single_pass(const SeqProvider& provider,
             lsh_bar.add(1);
         }
 
-        if (use_row_spill_sketch) {
+        if (row_spill_engine) {
             // Close unlinked spill FD for `round & 7` immediately so disk blocks are freed round-by-round!
             row_spill_engine->release_lane(round & 7u);
         }
@@ -3684,6 +3605,7 @@ void execute_single_pass(const SeqProvider& provider,
     }
 
     // Immediately release LSH transient buffers, spill FDs & Sketch columns (~100 GiB on 707M!) BEFORE FinalCluster!
+    if (buckets) stats_accum.sketch_seconds += buckets->finish();
     row_spill_engine.reset();
     sketch_src.release_buffers();
     std::vector<EdgeValidatorWorkspaceT<IdT>>().swap(thread_vws);
@@ -5625,9 +5547,7 @@ void absorb_short_fragments_into_reps(const SeqProvider& provider,
             size_t r_end = r_beg + 1;
             while (r_end < num_reps && provider.length(reps[r_end]) == lv) ++r_end;
             if (r_end - r_beg > 1) {
-                eq_runs.push_back(RangeSpan{
-                    static_cast<uint64_t>(r_beg),
-                    static_cast<uint32_t>(std::min<size_t>(UINT32_MAX, r_end - r_beg))});
+                eq_runs.push_back(RangeSpan::checked(r_beg, r_end - r_beg));
             }
             r_beg = r_end;
         }
@@ -6493,7 +6413,7 @@ PipelineStats run_end_to_end_impl(
             }
         }
         KmerBlacklist bl;
-        if (!opts.blacklist_path.empty()) {
+        if (!opts.bucket_executor && !opts.blacklist_path.empty()) {
             bl.load_from_file(opts.blacklist_path, target_prof);
         }
         SketchBuildOptions sb_opts{};
@@ -6508,8 +6428,8 @@ PipelineStats run_end_to_end_impl(
         PipelineOptions pass_opts = opts;
         pass_opts.max_rounds_override = eff_m0;
         const bool stream_sk0 = should_use_streaming_sketch(total_n, eff_m0, pass_opts);
-        if (stream_sk0) {
-            StreamingBlockSketchSource<IdT> stream_src(provider, nullptr, target_prof, sb_opts, &stats.sketch_seconds);
+        if (stream_sk0 || opts.bucket_executor) {
+            StreamingBlockSketchSource<IdT> stream_src(provider, nullptr, target_prof, sb_opts, &stats.sketch_seconds, stream_sk0);
             execute_single_pass<IdT>(
                 provider, stream_src, target_prof, pass_opts, /*active_ids=*/nullptr, out_rep_of, stats,
                 /*is_final_pass=*/true, "", shared_gpu.get());
@@ -6628,7 +6548,7 @@ PipelineStats run_end_to_end_impl(
             if (!is_last) stg_opts.enable_rep_consolidation = false;
 
             KmerBlacklist stg_bl;
-            if (is_last && !opts.blacklist_path.empty()) {
+            if (!opts.bucket_executor && is_last && !opts.blacklist_path.empty()) {
                 stg_bl.load_from_file(opts.blacklist_path, stg_prof);
             }
 
@@ -6644,8 +6564,8 @@ PipelineStats run_end_to_end_impl(
                 sb.show_progress = opts.verbose && opts.show_progress;
                 sb.progress_label = "Sketch " + pass_tag;
                 const bool stream_sk = should_use_streaming_sketch(total_n, eff_m, stg_opts);
-                if (stream_sk) {
-                    StreamingBlockSketchSource<IdT> src(provider, nullptr, stg_prof, sb, &stats.sketch_seconds);
+                if (stream_sk || opts.bucket_executor) {
+                    StreamingBlockSketchSource<IdT> src(provider, nullptr, stg_prof, sb, &stats.sketch_seconds, stream_sk);
                     execute_single_pass<IdT>(
                         provider, src, stg_prof, stg_opts, nullptr, stg_rep_sub, stats,
                         is_last, pass_tag, shared_gpu.get());
@@ -6713,7 +6633,7 @@ PipelineStats run_end_to_end_impl(
                     (compact_sub_meta && !cur_sub_meta.empty()) ? active_reps.size() : 0;
 
                 const bool stream_sk = should_use_streaming_sketch(cur_n, eff_m, stg_opts);
-                if (stream_sk) {
+                if (stream_sk || opts.bucket_executor) {
                     SketchBuildOptions sb{};
                     sb.min_seq_len = opts.min_seq_len;
                     sb.num_hashes_override = eff_m;
@@ -6722,7 +6642,7 @@ PipelineStats run_end_to_end_impl(
                     sb.show_progress = opts.verbose && opts.show_progress;
                     sb.progress_label = "Sketch " + pass_tag;
                     StreamingBlockSketchSource<IdT> src(
-                        provider, &active_reps, stg_prof, sb, &stats.sketch_seconds);
+                        provider, &active_reps, stg_prof, sb, &stats.sketch_seconds, stream_sk);
                     execute_single_pass<IdT>(
                         provider, src, stg_prof, stg_opts, &active_reps, assignments, stats,
                         is_last, pass_tag, shared_gpu.get(), sub_meta_ptr, sub_sorted_ptr, sub_sorted_cnt);

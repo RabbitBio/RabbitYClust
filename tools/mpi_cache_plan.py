@@ -170,16 +170,27 @@ def plan(args):
     cache = args.mpi_cache_mib << 20
     print(f"Rank 0 local input arrays  {size(local)}")
     print(f"Configured remote cache budget per rank  {size(cache)}")
-    print("Rank 0 components assuming 64-bit IDs")
-    print(f"  Global compact lengths  {size(2 * n)}")
-    print(f"  Assignments  {size(8 * n)}")
-    print(f"  Cascade active IDs if all survive  {size(8 * n)}")
-    print(f"  Input, cache, lengths and assignments subtotal  {size(local + cache + 10 * n)}")
-    print("This subtotal excludes active IDs, overflow maps, graph and routing buffers,")
-    print("alignment workspaces, output and allocator overhead. Peak RAM may be much higher.")
-
-    spill = 8 * 24 * n
-    print(f"Rank 0 row-spill scratch, eight full 64-bit lanes at 24 bytes per entry  {size(spill)}")
+    print("Default validated CC assuming 64-bit IDs")
+    if ranks > 1:
+        # Input owners keep exact lengths, local subset ordinals and sketch rows.
+        # Parent ownership uses even contiguous slices of pass-local IDs.
+        local_count = shards[0].count if ranks == len(shards) else peak_count
+        lengths = 4 * local_count
+        print(f"  Largest sketch shard, exact lengths  {size(4 * peak_count)}")
+        print(f"  Largest local cascade subset if all survive  {size(8 * peak_count)}")
+        print(f"  Parent and priority arrays per rank, upper bound  {size(12 * ((n + ranks - 1) // ranks))}")
+        print(f"  In-memory eight-column block per rank, upper bound  {size(64 * peak_count)}")
+        spill = 8 * 16 * peak_count  # packed key/position and 64-bit active ID
+    else:
+        lengths = 2 * n
+        print(f"  Global compact lengths  {size(lengths)}")
+        spill = 8 * 24 * n
+    print(f"  Rank 0 assignments  {size(8 * n)}")
+    print(f"  Rank 0 cascade active IDs if all survive  {size(8 * n)}")
+    print(f"  Rank 0 input, cache, lengths and assignments subtotal  {size(local + cache + lengths + 8 * n)}")
+    print("This subtotal excludes active IDs, sketch columns, overflow maps, graph state,")
+    print("bucket skew, routing and DP buffers, output and allocator overhead. Peak RAM may be much higher.")
+    print(f"Largest per-rank row-spill scratch, eight full lanes  {size(spill)}")
     if args.tmp_dir is not None:
         free = shutil.disk_usage(args.tmp_dir).free
         print(f"Available on this host at {args.tmp_dir}  {size(free)}")

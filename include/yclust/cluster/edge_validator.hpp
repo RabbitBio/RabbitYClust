@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -25,6 +26,13 @@ struct BucketItemT {
     IdT prior_root = 0;
     uint16_t compact_len = 0;
     uint16_t pos16 = 0;
+
+    // A missing length and an overflow sentinel both need an exact lookup.
+    // All other lengths travel with the bucket, including across MPI ranks.
+    uint32_t length(const SeqProvider& provider) const noexcept {
+        if (!compact_len || compact_len == kLengthOverflowSentinel) return provider.length(seq_id);
+        return compact_len;
+    }
 };
 
 using BucketItem = BucketItemT<LocalSeqId>;
@@ -84,6 +92,20 @@ struct EdgeValidationStats {
     }
 };
 
+// A filter worker defers all writes until the wave commits on the coordinator.
+// A view borrows either shared slots or only the matching slots for this wave.
+struct NegativeCacheSnapshot {
+    using Hits = std::unordered_map<size_t, uint64_t>;
+    const uint64_t* shared = nullptr;
+    const Hits* hits = nullptr;
+
+    uint64_t read(size_t slot) const noexcept {
+        if (shared) return shared[slot];
+        const auto it = hits->find(slot);
+        return it == hits->end() ? 0 : it->second;
+    }
+};
+
 // Lock-free direct-mapped negative alignment memoization cache across LSH rounds (32 MiB default).
 // Full 128->64-bit collision-free pair mixer (`mix_seq_pair64`), supporting arbitrary 64-bit IDs (10B..30B+).
 class NegativePairCache {
@@ -98,11 +120,15 @@ public:
         }
     }
 
+    NegativePairCache(size_t log2_slots, NegativeCacheSnapshot view)
+        : log2_slots_(log2_slots), mask_((1ULL << log2_slots) - 1ULL), view_(view) {}
+
     size_t log2_slots() const noexcept { return log2_slots_; }
+    bool read_only() const noexcept { return !slots_; }
 
     bool contains(uint64_t u, uint64_t v, int32_t diag) const noexcept {
         const auto [slot, fp] = make_entry(u, v, diag);
-        return slots_[slot].load(std::memory_order_relaxed) == fp;
+        return load_entry(slot) == fp;
     }
 
     void insert(uint64_t u, uint64_t v, int32_t diag) noexcept {
@@ -115,28 +141,36 @@ public:
     }
 
     uint64_t load_entry(size_t slot) const noexcept {
-        return slots_[slot].load(std::memory_order_relaxed);
+        return slots_ ? slots_[slot].load(std::memory_order_relaxed) : view_.read(slot);
     }
 
     void store_entry(size_t slot, uint64_t fp) noexcept {
         slots_[slot].store(fp, std::memory_order_relaxed);
     }
 
-private:
-    std::pair<size_t, uint64_t> make_entry(uint64_t u, uint64_t v, int32_t diag) const noexcept {
+    static uint64_t query_key(uint64_t u, uint64_t v, int32_t diag) noexcept {
         const uint64_t lo = std::min(u, v);
         const uint64_t hi = std::max(u, v);
         const uint64_t pair64 = (hi <= UINT32_MAX) ? ((lo << 32) | hi) : mix_seq_pair64(lo, hi);
         const int32_t cdiag = (u < v) ? diag : -diag;
         const uint64_t dbin = static_cast<uint64_t>(static_cast<uint32_t>((cdiag + 4) >> 3));
-        const uint64_t fp = simd::murmur3_fmix64(pair64, dbin * 0x9E3779B97F4A7C15ULL) | 1ULL;
+        return simd::murmur3_fmix64(pair64, dbin * 0x9E3779B97F4A7C15ULL) | 1ULL;
+    }
+
+    std::pair<size_t, uint64_t> entry_for_key(uint64_t fp) const noexcept {
         const size_t slot = static_cast<size_t>(simd::murmur3_fmix64(fp, 0xD6E8FEB86659FD93ULL) & mask_);
         return {slot, fp};
+    }
+
+private:
+    std::pair<size_t, uint64_t> make_entry(uint64_t u, uint64_t v, int32_t diag) const noexcept {
+        return entry_for_key(query_key(u, v, diag));
     }
 
     size_t log2_slots_;
     size_t mask_;
     std::unique_ptr<std::atomic<uint64_t>[]> slots_;
+    NegativeCacheSnapshot view_;
 };
 
 // Lock-free Component Root-Pair Saturation Negative Cache (`(min_root, max_root, cdiag >> 5)`), 64-bit clean.
@@ -154,7 +188,15 @@ public:
         }
     }
 
+    RootPairNegCache(size_t log2_slots, NegativeCacheSnapshot view)
+        : log2_slots_(log2_slots), mask_((1ULL << log2_slots) - 1ULL), view_(view) {}
+
     size_t log2_slots() const noexcept { return log2_slots_; }
+    bool read_only() const noexcept { return !slots_; }
+
+    uint64_t load_entry(size_t slot) const noexcept {
+        return slots_ ? slots_[slot].load(std::memory_order_relaxed) : view_.read(slot);
+    }
 
     bool is_saturated(uint64_t root_a,
                       uint64_t root_b,
@@ -162,7 +204,7 @@ public:
                       uint8_t threshold = kDefaultThreshold) const noexcept {
         if (root_a == root_b) return true;
         const auto [slot, tag56] = make_tag(root_a, root_b, diag_a_to_b);
-        const uint64_t cur = slots_[slot].load(std::memory_order_relaxed);
+        const uint64_t cur = load_entry(slot);
         return ((cur >> 8) == tag56) && ((cur & 0xFFULL) >= threshold);
     }
 
@@ -205,22 +247,30 @@ public:
         }
     }
 
-private:
-    std::pair<size_t, uint64_t> make_tag(uint64_t root_a, uint64_t root_b, int32_t diag_a_to_b) const noexcept {
+    static uint64_t query_key(uint64_t root_a, uint64_t root_b, int32_t diag_a_to_b) noexcept {
         const uint64_t lo = std::min(root_a, root_b);
         const uint64_t hi = std::max(root_a, root_b);
         const uint64_t pair64 = (hi <= UINT32_MAX) ? ((lo << 32) | hi) : mix_seq_pair64(lo, hi);
         const int32_t cdiag = (root_a < root_b) ? diag_a_to_b : -diag_a_to_b;
         const uint64_t dbin32 = static_cast<uint64_t>(static_cast<uint32_t>((cdiag + 16) >> 5));
-        const uint64_t raw = simd::murmur3_fmix64(pair64, dbin32 * 0x9E3779B97F4A7C15ULL);
+        return simd::murmur3_fmix64(pair64, dbin32 * 0x9E3779B97F4A7C15ULL);
+    }
+
+    std::pair<size_t, uint64_t> entry_for_key(uint64_t raw) const noexcept {
         const uint64_t tag56 = (raw >> 8) | 1ULL;
         const size_t slot = static_cast<size_t>(simd::murmur3_fmix64(raw, 0xC2B2AE3D27D4EB4FULL) & mask_);
         return {slot, tag56};
     }
 
+private:
+    std::pair<size_t, uint64_t> make_tag(uint64_t root_a, uint64_t root_b, int32_t diag_a_to_b) const noexcept {
+        return entry_for_key(query_key(root_a, root_b, diag_a_to_b));
+    }
+
     size_t log2_slots_;
     size_t mask_;
     std::unique_ptr<std::atomic<uint64_t>[]> slots_;
+    NegativeCacheSnapshot view_;
 };
 
 template <typename IdT = LocalSeqId>
@@ -267,6 +317,12 @@ public:
           provider_(provider),
           neg_cache_(neg_cache),
           root_neg_cache_(root_neg_cache) {}
+
+    // Map prior roots to dense bucket groups and retain the same ordered
+    // representatives for local validation and distributed cache lookups.
+    bool select_representatives(const BucketItemT<IdT>* items, size_t count,
+                                std::vector<BucketItemT<IdT>>& dedup,
+                                std::vector<IdT>& roots) const;
 
     EdgeValidationStats validate_bucket(const BucketItemT<IdT>* items,
                                         size_t count,

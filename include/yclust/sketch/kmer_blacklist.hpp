@@ -44,11 +44,8 @@ public:
         }
     }
 
-    // Load k-mers from TSV/whitespace file (`<kmer> [count]`) using active profile's alphabet & seed.
-    size_t load_from_file(const std::string& filepath, const SimilarityProfile& profile) {
-        std::ifstream ifs(filepath);
-        if (!ifs) return 0;
-
+    // Encoding is shared with MPI, where only the coordinator needs file access.
+    static std::vector<uint64_t> read_codes(std::istream& ifs, const SimilarityProfile& profile) {
         std::vector<uint64_t> codes;
         std::string line;
         while (std::getline(ifs, line)) {
@@ -73,7 +70,13 @@ public:
                 codes.push_back(simd::extract_seed_code(win, profile.seed_plan));
             }
         }
-        build(codes);
+        return codes;
+    }
+
+    size_t load_from_file(const std::string& filepath, const SimilarityProfile& profile) {
+        std::ifstream ifs(filepath);
+        if (!ifs) return 0;
+        build(read_codes(ifs, profile));
         return size_;
     }
 

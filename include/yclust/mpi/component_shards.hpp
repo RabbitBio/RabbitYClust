@@ -161,30 +161,48 @@ public:
 
     template<class Length>
     uint64_t connect(const Edge* input, size_t n, Length length,
-                     const DistSeqStore* full_input = nullptr) try {
+                     const DistSeqStore* full_input = nullptr) {
         if (!n) return 0;
         if (n > BasinExecutor::window)
             throw CollectiveValidationError("CC window exceeds the edge budget");
         const int ranks = grid_.size();
         const int rank = grid_.rank();
-        std::vector<int> counts(ranks), starts(ranks);
+        std::vector<int> counts, starts;
+        std::vector<Edge> edges;
+        checked_io(grid_.comm(), [&] {
+            if (!rank && !input) throw std::logic_error("Missing CC window");
+            counts.resize(ranks);
+            starts.resize(ranks);
+            edges.resize(n / ranks + (size_t(rank) < n % ranks));
+        });
         for (int r = 0; r < ranks; ++r) {
             // Give a single-edge tail to the coordinator.
             counts[r] = static_cast<int>(2 * (n / ranks + (size_t(r) < n % ranks)));
             starts[r] = r ? starts[r-1] + counts[r-1] : 0;
         }
         static_assert(sizeof(Edge) == 2 * sizeof(IdT));
-        const size_t mine = counts[rank] / 2;
-        std::vector<Edge> edges(mine);
-        if (grid_.allreduce_max_u64(rank == 0 && !input))
-            throw CollectiveValidationError("Missing CC window");
         MPI_Scatterv(input, counts.data(), starts.data(), parents_.datatype(),
                      edges.data(), counts[rank], parents_.datatype(), 0, grid_.comm());
+        return connect_local(edges, length, full_input);
+    }
+
+    // Consume one window already split across edge workers. Even a worker
+    // without local edges participates in lookups and reductions.
+    template<class Length>
+    uint64_t connect_local(std::vector<Edge>& edges, Length length,
+                           const DistSeqStore* full_input = nullptr) try {
+        const uint64_t mine = edges.size();
         const bool invalid = std::any_of(edges.begin(), edges.end(), [&](const auto& e) {
             return e.u >= parents_.total_ || e.v >= parents_.total_;
         });
-        if (grid_.allreduce_max_u64(invalid))
+        const uint64_t local_stats[] = {mine, invalid};
+        uint64_t total[2];
+        grid_.allreduce_sum_u64_array(local_stats, total, 2);
+        if (total[1])
             throw CollectiveValidationError("Invalid CC endpoint");
+        if (total[0] > BasinExecutor::window)
+            throw CollectiveValidationError("Distributed CC window exceeds the edge budget");
+        if (!total[0]) return 0;
         if (!ready_) {
             if (full_input) initialize_input(*full_input);
             else initialize(length);

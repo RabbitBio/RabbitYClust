@@ -1,6 +1,6 @@
 # 100 至 512 节点的 CPU 聚类架构评审
 
-> 更新　工程分支的默认合并已经改为[确定性分布式 CC](../readme.md#5-component-construction-and-mpi-reproducibility)。下文关于长度限制和有序重放的分析适用于 `--ordered-uf` 对照。默认 CC 每个本地活跃节点另需 4 字节根优先级，仍由 rank 0 生成候选和调度边批次。旧评审中的多机规模估算仍需实测。
+> **P0 更新**　工程分支默认采用[确定性分布式 CC](../readme.md#5-component-construction-and-mpi-reproducibility)。在多进程且启用边验证的默认路径中，序列所属进程按本地活跃子集生成 Sketch，桶所属进程生成并过滤候选。各进程读取同一批次的负缓存快照，并在继承预算允许时直接向 CC 提交无缺口验证通过的边。rank 0 仍负责级联的全局活跃表和代表表、整批 DP 去重、负缓存有序更新以及需要截断的继承边。旧版有序 UF 仍可通过 `--ordered-uf` 对照。下文基于旧提交的表格和实现描述保留为设计记录，当前容量估算见 [mpi_cache_plan.py](../tools/mpi_cache_plan.py)。百节点的扩展性和峰值内存仍需实测。
 
 评审对象为 `codex/mpi-parity` 上的 `8c274f3`，目标库为 19B 和 39B。默认双向覆盖、SetCover，保留相同输入次序、算法参数和逻辑执行配置下的 OpenMP 原始 TSV 及代表 FASTA。以下为代码审查、容量模型和设计建议，未进行百节点实测。
 

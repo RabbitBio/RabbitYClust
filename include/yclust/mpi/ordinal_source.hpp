@@ -151,6 +151,10 @@ public:
                     "with MPI makedb --sharded-db and use that directory as input.");
             checked_io(grid.comm(), [&] {
                 cache_ = std::make_unique<SequenceCache>(store.disk_shards(), budget);
+                // Lazy lengths skip the old coordinator scan. Check the
+                // archive mount before readers enter non-throwing OMP loops.
+                for (const auto& shard : store.disk_shards())
+                    if (shard.begin < shard.end) (void)cache_->length(shard.begin);
             });
             if (grid.rank() == 0 && verbose)
                 std::cerr << "[MPI] Sequence cache: file, capacity=" << cache_->capacity_bytes()
@@ -229,9 +233,6 @@ public:
             try {
                 return cache_->length(id);
             } catch (const std::exception& e) {
-                // Only rank 0 initializes its length table, before commands
-                // start. SeqProvider propagates errors out of that OMP loop.
-                if (!grid_.rank()) throw;
                 failed_read(id, e);
             }
         }

@@ -248,8 +248,14 @@ if(YCLUST_BUILD_TESTS)
         if(Python3_Interpreter_FOUND)
             add_test(NAME Stage4MpiOutputParity
                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mpi_parity.py
-                    --cpu $<TARGET_FILE:yclust> --mpi $<TARGET_FILE:yclust>
+                    --mpi $<TARGET_FILE:yclust>
                     --mpirun ${MPIEXEC_EXECUTABLE} "--mpirun-args=--oversubscribe --bind-to none")
+            add_test(NAME Stage4MpiMultiWaveParity
+                COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mpi_parity.py
+                    --mpi $<TARGET_FILE:yclust> --multi-wave-only
+                    --mpirun ${MPIEXEC_EXECUTABLE} "--mpirun-args=--oversubscribe --bind-to none")
+            set_tests_properties(Stage4MpiMultiWaveParity PROPERTIES
+                LABELS "large;mpi" RUN_SERIAL TRUE TIMEOUT 300)
             add_test(NAME Stage4MpiSequenceCache
                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mpi_cache.py
                     --cpu $<TARGET_FILE:yclust> --mpi $<TARGET_FILE:yclust>

@@ -44,9 +44,10 @@ public:
     SeqProvider(const std::filesystem::path& aastore_path,
                 const SeqProviderOptions& opts = {});
     // MPI workers may only have a local view of the current work unit.
-    // In lazy mode there is no global length table or residue/byte total.
+    // Lazy readers can still reproduce AAStore's preload policy using
+    // the pass-independent global residue count from the shard directory.
     SeqProvider(const SequenceSource& source, size_t threads, bool lazy_lengths = false,
-                uint64_t logical_preload_bytes = UINT64_MAX);
+                uint64_t logical_preload_bytes = UINT64_MAX, uint64_t residues = 0);
 
     uint64_t num_sequences() const noexcept { return num_seqs_; }
     uint64_t total_residues() const noexcept { return store_ ? store_->total_residues() : source_residues_; }
