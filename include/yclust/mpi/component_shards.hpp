@@ -30,6 +30,7 @@ class ComponentShards {
     ParentShards<IdT>& parents_;
     std::vector<uint32_t> priority_;
     bool ready_ = false;
+    bool preserve_lengths_ = false;
 
     static bool better(IdT a, uint32_t la, IdT b, uint32_t lb) noexcept {
         return la > lb || (la == lb && a < b);
@@ -154,6 +155,11 @@ public:
     ComponentShards(const MpiGrid& grid, ParentShards<IdT>& parents)
         : grid_(grid), parents_(parents) {}
 
+    // Set before the first pass. With no edges the full pass can finish
+    // without initializing any priorities and has no basins to schedule.
+    void preserve_lengths(bool enabled) noexcept { preserve_lengths_ = enabled; }
+    const std::vector<uint32_t>& lengths() const noexcept { return priority_; }
+
     void reset() {
         ready_ = false;
         std::vector<uint32_t>().swap(priority_);
@@ -266,6 +272,7 @@ public:
         auto* local = parents_.shared_ ? parents_.shared_ + parents_.first_ : parents_.parents_.data();
         std::vector<IdT> keys, values, hooked;
         std::vector<Hook> proposals, incoming;
+        std::vector<uint32_t> original_lengths;
         unsigned idle = 0;
         for (;;) {
             keys.clear();
@@ -313,16 +320,24 @@ public:
             grid_.route_2d_pods(proposals.data(), proposals.size(),
                                 [&](const Hook& h) { return parents_.owner(h.child); }, incoming);
             // Each owner reduces conflicts by the same strict total order.
-            // A root ceases to need its own priority on the first hook, so
-            // its slot can hold the winning target length for this epoch.
+            // Use newly hooked priority slots to compare competing targets.
+            // Residue scheduling restores their original lengths after the
+            // epoch, saving at most one entry per child in this CC window.
+            const auto first_hook = hooked.size();
+            original_lengths.clear();
             for (const auto& h : incoming) {
                 const IdT k = static_cast<IdT>(h.child - parents_.first_);
-                if (local[k] == h.child) hooked.push_back(k);
+                if (local[k] == h.child) {
+                    hooked.push_back(k);
+                    if (preserve_lengths_) original_lengths.push_back(priority_[k]);
+                }
                 if (better(h.target, h.length, local[k], priority_[k])) {
                     local[k] = h.target;
                     priority_[k] = h.length;
                 }
             }
+            for (size_t j = 0; j < original_lengths.size(); ++j)
+                priority_[hooked[first_hook + j]] = original_lengths[j];
         }
         if (parents_.shared()) parents_.publish();
         return mine;

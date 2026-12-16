@@ -1,6 +1,7 @@
 #pragma once
 
 #include "yclust/align/batch_aligner.hpp"
+#include "yclust/align/dp_metrics.hpp"
 #include "yclust/core/arena.hpp"
 #include "yclust/core/profile.hpp"
 #include "yclust/core/types.hpp"
@@ -29,6 +30,7 @@ inline AlignPairResult exact_smith_waterman(std::string_view query,
         return res;
     }
 
+    const detail::DpKernel dp_kernel;
     const auto& mat = blosum62_matrix();
     const int32_t gap_open = mat.gap_open;      // Cost of length-1 gap (e.g. 11)
     const int32_t gap_ext  = mat.gap_extend;    // Cost of extending gap by 1 (e.g. 1)
@@ -188,6 +190,7 @@ inline AlignPairResult exact_smith_waterman(std::string_view query,
     }
 
     arena.rewind(checkpoint);
+    dp_kernel.unbanded(qlen, tlen);
     return res;
 }
 

@@ -232,6 +232,19 @@ Stage times exclude nested stages. MPI times cover transfer and blocking in time
 
 `BasinSchedule` counts descriptors on root owners. `Basin` counts members after assignment and measures the remaining grouping, routing and update work outside nested stages. `BasinPrepare` counts input IDs offered to the remote sequence loader. `BasinCompute` measures local refinement and counts banded alignments. `[MPI] Giant basins` reports the first tier's count, members, alignments, per-rank maxima and longest rank time for each pass with such basins. Equal member counts can still yield different compute times.
 
+#### Comparing basin costs
+
+The default `--mpi-basin-weight members` uses the number of members. The experimental `--mpi-basin-weight residues` sums the current pass's amino-acid lengths in 64 bits. Both options require at least two ranks, canonical validated CC and FinalCluster. Residue weighting restores original CC priorities after each round of competing hooks and sends one length with each child. It uses a separate cost histogram, with O(sqrt(R) + P) shared scheduling state per rank for R residues and P ranks. Local work lists still follow the same cardinality tiers and root tie order. Both schedules keep each basin intact.
+
+Add `--mpi-basin-profile` to either run to print one `[MPI basin]` line per rank per pass. Compare identical inputs, parameters and bindings. Repeat with profiling off for performance measurements. The profile adds timers and counters in the alignment kernels, plus a post-refinement length scan and a gather. The scan may cause extra file reads on file-backed runs.
+
+- `members` and `residues` count the assigned non-singleton basins' members and their lengths once per pass. `dp` counts logical alignment requests. A request can be filtered, screened, evaluated exactly or retried with a wider band.
+- `estimated_cells` sums in-bounds cells before early exit for the kernel passes actually entered. `executed_cells` counts the valid cells through each lane's last active row. Both include screens and retries. `screen_cells` is a subset. The kernel estimate is available after execution and does not drive scheduling.
+- `simd_util` divides valid SIMD cells by `simd_issued`, the full vector width times the packet band width and rows run, including padding. Scalar work is separate. A cell in a screening pass and one in an exact alignment can have very different costs.
+- `compute_s` measures wall time for local refinement. `giant_s`, `medium_s` and `micro_s` separate the tiers. `cpu_s` measures process CPU seconds, `dp_cpu_s` sums CPU seconds in the alignment kernels including packing, and `non_dp_cpu_s` covers remaining process CPU time, including dispatch, graph work, runtime overhead and spinning. `dp_thread_s` sums elapsed kernel time across threads and can exceed wall time. `other_slot_s` is the remaining thread capacity, which includes idle time.
+
+Run `python3 tools/mpi_basin_profile.py members.log residues.log` on complete stderr logs to see per-pass means, medians, maxima and the value of each metric on the slowest refinement rank. Use `--csv` for data export. The rank with the most DP calls can differ from the rank that determines completion time.
+
 #### Reusing a large database across nodes
 
 Build the database once in a **new directory on storage readable by every rank**. Keep it unchanged through output. The V1 manifest is published after the shards close. The loader checks counts, sizes and sequence offsets. Changing the rank count reads only the intersecting ordinal ranges of each shard, including their deferred names. The archive stores the original input order. When reusing an older archive, verify its provenance and original sequence order separately.
@@ -401,6 +414,8 @@ makeblastdb -in nr_cluster_seq.fasta -dbtype prot -parse_seqids -out nr_cluster_
 | `--mpi-shm-size INT` | `0` (auto) | Max intra-node shared-memory (`MPI_Win_allocate_shared`) group size (`0` = automatic hardware SMP node via `MPI_COMM_TYPE_SHARED`). |
 | `--mpi-cache-mib INT` | `4096` | Per-rank remote sequence cache budget in MiB for canonical MPI. Includes file pages and retained prefetch batches. |
 | `--mpi-prefetch` | `false` | Fetch remote records from their MPI owners within the file-backed cache budget. Benchmark against page caching on the target filesystem. |
+| `--mpi-basin-weight {members,residues}` | `members` | Distribute whole basins by member count or total amino acids in canonical distributed CC. |
+| `--mpi-basin-profile` | `false` | Collect per-rank FinalCluster alignment work and CPU and wall times for each pass. |
 | `--mpi-mega-basin INT` | `32768` | Hub-Canopy stripping threshold for `--mpi-sharded-engine` only. Canonical MPI keeps each basin intact. |
 | `--mpi-coordinator` | `false` | Keep the graph and refinement on rank 0, distributing only eligible LSH alignment batches. |
 | `--mpi-sharded-engine` | `false` | Select the original distributed heuristic. Required for cascade checkpoints. |

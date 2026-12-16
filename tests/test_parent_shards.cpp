@@ -1,4 +1,5 @@
 #include "yclust/mpi/parent_shards.hpp"
+#include "yclust/mpi/component_shards.hpp"
 #include "yclust/mpi/member_shards.hpp"
 #include "yclust/mpi/subtree_shards.hpp"
 
@@ -191,12 +192,16 @@ void check_basin_queue(const yclust::mpi::MpiGrid& grid) {
     yclust::mpi::BasinQueue queue(ranks);
     std::priority_queue<Slot, std::vector<Slot>, std::greater<Slot>> heap;
     for (int r = 0; r < ranks; ++r) heap.emplace(0, r);
-    auto pop = [&](uint32_t n) {
+    auto pop = [&](uint64_t n) {
         const auto slot = heap.top();
         heap.pop();
         heap.emplace(slot.first + n, slot.second);
         return slot;
     };
+    constexpr uint64_t large = (1ULL << 34) + 43;
+    queue.skip(large, 123);
+    for (size_t i = 0; i < 123; ++i) pop(large);
+    require(queue.next(large) == pop(large), "wide residue cost truncated");
     require(queue.next(100003) == pop(100003), "first basin differs from LPT");
     for (uint32_t n : {5001u, 1024u, 33u, 17u, 4u, 3u, 2u}) {
         const size_t copies_here = n >= 1024 ? 3 : 8193;
@@ -213,8 +218,8 @@ void check_basin_queue(const yclust::mpi::MpiGrid& grid) {
 // Components are in root order. Singletons count towards the active input
 // but have no basin, and the member ordinals need not be contiguous.
 template<class IdT>
-void check_members(const yclust::mpi::MpiGrid& grid,
-                   const std::vector<std::vector<IdT>>& components) {
+void check_member_mode(const yclust::mpi::MpiGrid& grid,
+                       const std::vector<std::vector<IdT>>& components, bool weighted) {
     constexpr int threads = 1;
     const bool root = grid.rank() == 0;
     auto ordinal = [](size_t i) {
@@ -223,14 +228,23 @@ void check_members(const yclust::mpi::MpiGrid& grid,
             return static_cast<IdT>(((9ULL + i / 4096) << 32) + 7 + (i % 4096) * 1799);
         return static_cast<IdT>(7 + i * 1799);
     };
+    // One two-member group exceeds 32 bits, another has zero total
+    // cost. Repeated pairs elsewhere tie across parent shards.
+    const auto residues = [](size_t i) -> uint32_t {
+        if (i == 3 || i == 17) return UINT32_MAX;
+        if (i == 16 || i == 10 || i == 13) return 0;
+        return 1 + 251 * (i % 11);
+    };
     std::vector<IdT> keys, links, active;
-    struct Expected { size_t index; uint32_t length; };
+    struct Expected { size_t index; uint32_t length; uint64_t cost; };
     std::vector<Expected> expected;
     std::vector<std::vector<IdT>> groups;
     size_t n = 0;
     for (const auto& component : components) {
         if (component.size() > 1) {
-            expected.push_back({groups.size(), static_cast<uint32_t>(component.size())});
+            uint64_t cost = 0;
+            for (auto i : component) cost += residues(i);
+            expected.push_back({groups.size(), static_cast<uint32_t>(component.size()), cost});
             auto& group = groups.emplace_back();
             for (IdT i : component) group.push_back(ordinal(i));
             std::sort(group.begin(), group.end());
@@ -244,7 +258,7 @@ void check_members(const yclust::mpi::MpiGrid& grid,
     }
     std::stable_sort(expected.begin(), expected.end(),
                      [](auto a, auto b) { return a.length > b.length; });
-    if (root)
+    if (!weighted && root)
         for (size_t i = 0; i < n; ++i) active.push_back(ordinal(i));
 
     yclust::mpi::ParentShards<IdT> parents(grid);
@@ -254,7 +268,16 @@ void check_members(const yclust::mpi::MpiGrid& grid,
     yclust::mpi::MemberShards<IdT> members(grid);
     std::vector<yclust::RangeSpan> spans;
     std::vector<IdT> ids;
-    const yclust::BasinSummary summary = members.group(parents, root ? &active : nullptr, threads);
+    std::vector<uint32_t> lengths;
+    if (weighted) {
+        for (size_t i = 0; i < parents.local_size(); ++i) {
+            const auto id = parents.begin_id(grid.rank()) + i;
+            active.push_back(ordinal(id));
+            if (!expected.empty()) lengths.push_back(residues(id));
+        }
+    }
+    const auto summary = members.group(parents, (weighted || root) ? &active : nullptr,
+                                       threads, weighted, weighted ? &lengths : nullptr);
     const auto owned = std::count_if(components.begin(), components.end(), [&](const auto& c) {
         return c.size() > 1 && parents.owner_of(c.front()) == grid.rank();
     });
@@ -280,25 +303,77 @@ void check_members(const yclust::mpi::MpiGrid& grid,
     parents.reset(0);
     members.distribute(spans, ids, threads);
 
-    // Stable root order and lowest-rank LPT ties specify an exact member
-    // set for every local slot. Check all slots without a collective per job.
-    std::vector<size_t> loads(grid.size());
+    // A literal greedy scheduler assigns by cost; the local execution
+    // order always follows the original size tiers.
+    auto order = expected;
+    if (weighted)
+        std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) {
+            return a.cost != b.cost ? a.cost > b.cost : a.index < b.index;
+        });
+    std::vector<uint64_t> loads(grid.size());
+    std::vector<int> owners(groups.size());
+    for (const auto& basin : order) {
+        auto least = std::min_element(loads.begin(), loads.end());
+        owners[basin.index] = static_cast<int>(least - loads.begin());
+        *least += weighted ? basin.cost : basin.length;
+    }
+    std::vector<size_t> offsets(groups.size());
+    size_t local_members = 0;
+    if (weighted) {
+        std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.index < b.index; });
+    }
+    for (const auto& basin : order) if (owners[basin.index] == grid.rank()) {
+        offsets[basin.index] = local_members;
+        local_members += basin.length;
+    }
+    require(ids.size() == local_members, "incorrect local load");
     size_t local = 0;
     for (const auto& basin : expected) {
-        auto least = std::min_element(loads.begin(), loads.end());
-        if (least - loads.begin() == grid.rank()) {
-            require(local < spans.size() && spans[local].offset == *least &&
-                    spans[local].length == basin.length, "local basin differs from LPT plan");
-            require(*least + basin.length <= ids.size(), "basin outside local member array");
-            auto first = ids.begin() + *least;
-            std::sort(first, first + basin.length);
-            require(std::equal(first, first + basin.length, groups[basin.index].begin()),
-                    "incorrect sparse basin members or equal-size tie order");
-            ++local;
-        }
-        *least += basin.length;
+        if (owners[basin.index] != grid.rank()) continue;
+        const auto offset = offsets[basin.index];
+        require(local < spans.size() && spans[local].offset == offset &&
+                spans[local].length == basin.length, "local basin differs from LPT plan");
+        auto first = ids.begin() + offset;
+        std::sort(first, first + basin.length);
+        require(std::equal(first, first + basin.length, groups[basin.index].begin()),
+                "incorrect sparse basin members or equal-size tie order");
+        ++local;
     }
-    require(local == spans.size() && ids.size() == loads[grid.rank()], "incorrect local load");
+    require(local == spans.size(), "incorrect local basin count");
+}
+
+template<class IdT>
+void check_members(const yclust::mpi::MpiGrid& grid,
+                   const std::vector<std::vector<IdT>>& components) {
+    check_member_mode(grid, components, false);
+    check_member_mode(grid, components, true);
+}
+
+// The first hook of a vertex temporarily stores a target length. Competing
+// proposals, follow-up windows and repeated passes must preserve its input.
+template<class IdT>
+void check_residue_priorities(const yclust::mpi::MpiGrid& grid) {
+    yclust::mpi::ParentShards<IdT> parents(grid);
+    yclust::mpi::ComponentShards<IdT> cc(grid, parents);
+    cc.preserve_lengths(true);
+    for (int pass = 0; pass < 2; ++pass) {
+        cc.reset();
+        parents.reset(9);
+        const auto length = [pass](IdT i) -> uint32_t {
+            return i == 7 ? 70000 : 50 + 13 * i + pass;
+        };
+        const yclust::OrderedEdge<IdT> first[] = {{0, 1}, {0, 4}, {0, 3}, {5, 8}, {1, 5}, {1, 3}};
+        const yclust::OrderedEdge<IdT> second[] = {{4, 7}, {6, 7}, {8, 6}, {2, 0}};
+        cc.connect(first, 6, length);
+        cc.connect(second, 4, length);
+        require(parents.flatten_and_count() == 1, "preserving priorities changed connectivity");
+        require(cc.lengths().size() == parents.local_size(), "priority size mismatch");
+        for (size_t i = 0; i < parents.local_size(); ++i) {
+            require(parents.local_data()[i] == 7, "preserving priorities changed the CC root");
+            require(cc.lengths()[i] == length(parents.begin_id(grid.rank()) + i),
+                    "hook overwrote the original residue count");
+        }
+    }
 }
 
 template<class IdT>
@@ -387,6 +462,8 @@ int main(int argc, char** argv) {
     check<uint32_t>(grid);
     check<uint64_t>(grid);
     check_basin_queue(grid);
+    check_residue_priorities<uint32_t>(grid);
+    check_residue_priorities<uint64_t>(grid);
     check_member_distribution<uint32_t>(grid);
     check_member_distribution<uint64_t>(grid);
     check_subtrees<uint32_t>(grid);

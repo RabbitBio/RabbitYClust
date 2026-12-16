@@ -1,6 +1,7 @@
 #pragma once
 
 #include "yclust/align/batch_aligner.hpp"
+#include "yclust/align/dp_metrics.hpp"
 #include "yclust/core/arena.hpp"
 #include "yclust/core/profile.hpp"
 #include "yclust/core/types.hpp"
@@ -108,6 +109,7 @@ inline bool banded_unit_score_screen(std::string_view query,
     const int32_t t_reach_min = std::max<int32_t>(1, 1 - center_diag - bw);
     const int32_t t_reach_max = std::min<int32_t>(tlen, eff_qlen - center_diag + bw);
     if (eff_qlen <= 0 || t_reach_min > t_reach_max) return false;
+    const DpKernel dp_kernel;
 
     const int32_t gate = static_cast<int32_t>(std::min<uint32_t>(
         60000u, compute_unit_score_gate_u32(qlen, tlen, min_sim, min_cov, cov_mode, wt_a, wt_b)));
@@ -170,17 +172,15 @@ inline bool banded_unit_score_screen(std::string_view query,
         prev_j_min = j_min;
         prev_j_max = j_max;
 
-        if (row_max >= gate) {
+        if (row_max >= gate || row_max + a * (eff_qlen - i) < gate) {
             arena.rewind(cp);
-            return true;
-        }
-        if (row_max + a * (eff_qlen - i) < gate) {
-            arena.rewind(cp);
-            return false;
+            dp_kernel.scalar(qlen, tlen, center_diag, bw, i, true);
+            return row_max >= gate;
         }
     }
 
     arena.rewind(cp);
+    dp_kernel.scalar(qlen, tlen, center_diag, bw, eff_qlen, true);
     return false;
 }
 
@@ -346,6 +346,8 @@ inline AlignPairResult banded_smith_waterman(std::string_view query,
         return res;
     }
 
+    const detail::DpKernel dp_kernel;
+    int32_t last_row = qlen;
     // Exact minimum match count required for `res.passed == true` (100% lossless early-exit bound!)
     const uint32_t min_req_cols = (cov_mode == CoverageMode::TargetShort)
                                       ? static_cast<uint32_t>(static_cast<float>(std::min(qlen, tlen)) * min_coverage - 1e-3f)
@@ -513,6 +515,7 @@ inline AlignPairResult banded_smith_waterman(std::string_view query,
         // Lossless remaining-row upper bound: at most `(qlen - i)` exact matches can be added in rows `i+1..qlen`!
         if (best_meta.matches < min_req_matches &&
             row_max_matches + static_cast<uint32_t>(qlen - i) < min_req_matches) {
+            last_row = i;
             break;
         }
     }
@@ -548,6 +551,8 @@ inline AlignPairResult banded_smith_waterman(std::string_view query,
     }
 
     arena.rewind(cp);
+
+    dp_kernel.scalar(qlen, tlen, center_diag, bw, last_row);
 
     // 2-Tier Adaptive Band Escalation for s < 0.80:
     // Only escalate when narrow-band DP aligned at least 1/3 of required span with strong proportional

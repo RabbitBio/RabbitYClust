@@ -5,8 +5,10 @@ Run outside mpirun, e.g.
       --mpirun-args='--oversubscribe --bind-to none'
 """
 import argparse
+import csv
 import gzip
 import hashlib
+import math
 import os
 from pathlib import Path
 import random
@@ -14,6 +16,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 
 
@@ -72,6 +75,8 @@ def run(args, path, fasta, threshold, ranks, forced, extra=(), mode=0, coverage_
                        env=dict(os.environ, OMP_NUM_THREADS=str(args.threads),
                                 CUDA_VISIBLE_DEVICES=""))
     text = log.read_text(errors="replace")
+    if "--mpi-basin-profile" not in extra and "[MPI basin]" in text:
+        raise RuntimeError("Unexpected opt-in basin profile in {}".format(log))
     if forced or ranks > 1:
         if ranks > 1 and "--mpi-coordinator" not in extra:
             shards = re.findall(r"Parent shard on rank 0: (\d+) of (\d+) \((\d+) bytes/ID\)", text)
@@ -236,6 +241,110 @@ def check_large_basins(args, root, fast):
     rounds = check_lsh(root / "large-cpu", path, require_buckets=False)
     if not fast and "max={},".format(count) not in rounds[0]:
         raise RuntimeError("Missing cross-shard super-bucket in {}".format(path))
+
+
+def check_basin_profile(path, weight, ranks=2):
+    """Validate per-pass counters independently of the kernel's screening and retries."""
+    log = path / "run.log"
+    text = log.read_text(errors="replace")
+    rows = [dict(token.split("=", 1) for token in line.split()[2:])
+            for line in text.splitlines() if line.startswith("[MPI basin] ")]
+    summaries = re.findall(r"\[FinalCluster\] Refining (\d+) .*?\(seqs=(\d+)", text)
+    calls = re.findall(r"\[FinalCluster\] Completed pass in .*? \(banded_dp=(\d+), fast_stars=(\d+)", text)
+    threads = int(re.search(r"MPI Summary \(\d+ ranks x (\d+) threads", text)[1])
+    if not rows or len(rows) != ranks * len(summaries) or len(summaries) != len(calls):
+        raise RuntimeError("Incomplete per-rank basin profile in {}".format(log))
+    for i, ((basins, members), (dp, stars)) in enumerate(zip(summaries, calls)):
+        group = rows[i * ranks:(i + 1) * ranks]
+        if ([int(row["rank"]) for row in group] != list(range(ranks))
+                or any(row["weight"] != weight for row in group)):
+            raise RuntimeError("Wrong rank or weight in {}".format(log))
+        for field, expected in (("basins", basins), ("members", members), ("dp", dp), ("stars", stars)):
+            if sum(int(row[field]) for row in group) != int(expected):
+                raise RuntimeError("Pass {} {} total differs in {}".format(i, field, log))
+    tiers = ("giant", "medium", "micro")
+    for row in rows:
+        for suffix, total in (("dp", "dp"), ("cells", "executed_cells"), ("issued", "simd_issued")):
+            if sum(int(row[t + "_" + suffix]) for t in tiers) != int(row[total]):
+                raise RuntimeError("Tier {} total differs in {}".format(total, log))
+        # Times are printed to eight decimals. Slot residuals include idle time.
+        wall, dp_time = float(row["compute_s"]), float(row["dp_thread_s"])
+        remaining = max(0, threads * wall - dp_time)
+        dp_cpu, other_cpu = float(row["dp_cpu_s"]), float(row["non_dp_cpu_s"])
+        if not (dp_cpu >= 0 and other_cpu >= 0 and
+                math.isclose(dp_cpu + other_cpu, float(row["cpu_s"]), abs_tol=1e-5)):
+            raise RuntimeError("Invalid per-rank CPU accounting in {}".format(log))
+        if (not math.isclose(sum(float(row[t + "_dp_thread_s"]) for t in tiers), dp_time, abs_tol=3e-8)
+                or sum(float(row[t + "_s"]) for t in tiers) > wall + 3e-8
+                or not math.isclose(float(row["other_slot_s"]), remaining, abs_tol=(threads + 2) * 1e-8)):
+            raise RuntimeError("Invalid tier or slot timings in {}".format(log))
+        simd, issued = int(row["simd_cells"]), int(row["simd_issued"])
+        executed = int(row["executed_cells"])
+        pairs = int(row["simd_pairs"]) + int(row["scalar_pairs"])
+        if (not 0 <= int(row["screen_cells"]) <= executed <= int(row["estimated_cells"])
+                or not 0 <= int(row["screen_pairs"]) <= pairs
+                or not 0 <= simd <= issued
+                or (simd and not 0 < int(row["packets"]) <= int(row["simd_pairs"]))
+                or executed != simd + int(row["scalar_cells"])
+                or not math.isclose(float(row["simd_util"]), simd / issued if issued else 0, abs_tol=1e-5)
+                or any(not 0 <= float(row[k]) < math.inf
+                       for k in ("dp_thread_s", "compute_s", "other_slot_s", "cpu_s"))):
+            raise RuntimeError("Invalid DP work counters in {}: {}".format(log, row))
+    return rows
+
+
+def check_basin_weights(args, root, fasta):
+    """Invert the order of giant, medium and micro basins under residue weighting."""
+    mixed = root / "mixed-lengths.fa"
+    rng = random.Random(390)
+    with mixed.open("w") as out:
+        for count, length in [(260, 100), (23, 700), (14, 2100), (12, 2449)]:
+            seq = "".join(rng.choice("ACDEFGHIKLMNPQRSTVWY") for _ in range(length))
+            for i in range(count):
+                # 29,385 vs 29,388 residues. Using the root's length for
+                # this shorter child would reverse the first two jobs.
+                record = seq[:-15] if count == 14 and i == 13 else seq
+                out.write(">family{}_{}\n{}\n".format(count, i, record))
+    flags = ["--fast", "--no-cascade"]
+    cpu = root / "mixed-cpu"
+    reference = run(args, cpu, mixed, 0.90, 0, False, flags)
+    # The 14-member micro basin precedes the 260-member giant in residue order
+    # on rank 1. Refinement must restore the member-count tiers on each rank.
+    for weight, expected in [("members", [(1, 260, 26000), (3, 49, 74873)]),
+                             ("residues", [(2, 35, 45488), (2, 274, 55385)])]:
+        path = root / ("mixed-" + weight)
+        extra = ["--mpi-basin-profile"]
+        if weight == "residues":
+            extra += ["--mpi-basin-weight", weight]
+        if run(args, path, mixed, 0.90, 2, False, flags + extra) != reference:
+            raise RuntimeError("Mixed-length basin output differs in {}".format(path))
+        check_lsh(cpu, path, require_buckets=False)
+        rows = check_basin_profile(path, weight)
+        actual = [tuple(int(row[k]) for k in ("basins", "members", "residues")) for row in rows]
+        if actual != expected or "Giant basins: count=1 members=260 " not in (path / "run.log").read_text():
+            raise RuntimeError("Incorrect mixed-tier placement in {}: {}".format(path, actual))
+
+    # The duplicate prepass does no basin DP. The second pass exercises the
+    # actual alignment kernels with wide IDs and a non-shared active subset.
+    cpu, mpi = root / "profile-cpu", root / "profile-residues"
+    flags = ["--force-64bit"]
+    reference = run(args, cpu, fasta, 0.50, 0, False, flags)
+    extra = ["--mpi-shm-size", "1", "--mpi-basin-weight", "residues", "--mpi-basin-profile"]
+    if run(args, mpi, fasta, 0.50, 2, False, flags + extra) != reference:
+        raise RuntimeError("Residue-weighted cascade output differs in {}".format(mpi))
+    check_lsh(cpu, mpi)
+    rows = check_basin_profile(mpi, "residues")
+    if (len(rows) != 4 or any(int(r["executed_cells"]) for r in rows[:2])
+            or not all(sum(int(r[k]) for r in rows[2:]) > 0
+                       for k in ("dp", "estimated_cells", "executed_cells"))):
+        raise RuntimeError("Expected a profiled second pass in {}".format(mpi))
+    tool = Path(__file__).resolve().parents[1] / "tools" / "mpi_basin_profile.py"
+    report = subprocess.check_output([sys.executable, str(tool), "--csv", str(mpi / "run.log")],
+                                     universal_newlines=True)
+    dp = [row for row in csv.DictReader(report.splitlines()) if row["metric"] == "dp"]
+    if ([r["pass"] for r in dp] != ["1", "2"] or float(dp[0]["mean"]) != 0 or
+            float(dp[1]["max"]) != max(int(row["dp"]) for row in rows[2:])):
+        raise RuntimeError("Profile summary mixed cascade passes in {}".format(mpi))
 
 
 def check_component_path(log, flags):
@@ -498,6 +607,7 @@ def main():
         check_component_flags(args, root, fasta)
         check_basin_execution(args, root, fasta)
         if 2 in args.ranks:
+            check_basin_weights(args, root, fasta)
             check_large_basins(args, root, True)
             check_large_basins(args, root, False)
             check_options(args, root, fasta)

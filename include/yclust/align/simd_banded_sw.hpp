@@ -228,6 +228,7 @@ inline uint64_t screen_packet_epu8_64(const PacketItem* items,
     uint8_t wt_a = 0, wt_b = 0;
     if (!choose_unit_score_weights(weight_sim, wt_a, wt_b)) return full_mask;
 
+    DpPacket<64> dp_packet;
     const auto& btabs = simd_blosum_tables();
     const int32_t bw = std::max<int32_t>(8, pkt_bw);
     const int32_t W  = 2 * bw + 1;
@@ -314,6 +315,7 @@ inline uint64_t screen_packet_epu8_64(const PacketItem* items,
     uint64_t surv_mask   = 0ULL;
 
     for (int32_t i = 1; i <= max_eff_qlen && active_mask != 0ULL; ++i) {
+        const auto previous_mask = active_mask;
         const __m512i v_qraw = _mm512_load_si512(reinterpret_cast<const __m512i*>(q_soa + static_cast<size_t>(i - 1) * 64u));
         const __mmask64 m_q_active = static_cast<__mmask64>(active_mask) & _mm512_cmplt_epu8_mask(v_qraw, c_0x80);
         const __mmask64 m_q_exact  = m_q_active & _mm512_cmplt_epu8_mask(v_qraw, c_23);
@@ -363,9 +365,11 @@ inline uint64_t screen_packet_epu8_64(const PacketItem* items,
             row_nonempty_mask &
             static_cast<uint64_t>(_mm512_cmplt_epu8_mask(v_row_max_U, _mm512_subs_epu8(v_gate_U, v_max_gain8)));
         active_mask &= ~hopeless;
+        dp_packet.retire(previous_mask ^ active_mask, i);
     }
 
     arena.rewind(cp);
+    dp_packet.finish(items, batch_n, W, true);
     return surv_mask;
 }
 // 32-Pair Inter-Sequence AVX-512BW (`epi16`) Stage-A Banded Gotoh Screen (`100%` mathematically lossless!):
@@ -378,6 +382,7 @@ inline uint32_t screen_packet_avx512_32(const PacketItem* items,
                                         CoverageMode cov_mode,
                                         FailSpanMode fail_mode,
                                         ScratchArena& arena) {
+    DpPacket<32> dp_packet;
     const auto& btabs = simd_blosum_tables();
     const int32_t W = 2 * bw + 1;
     const bool check_esc = (min_sim < 0.80f && bw < 96);
@@ -516,6 +521,7 @@ inline uint32_t screen_packet_avx512_32(const PacketItem* items,
     uint32_t surv_mask   = 0u;
 
     for (int32_t i = 1; i <= max_eff_qlen && active_mask != 0u; ++i) {
+        const auto previous_mask = active_mask;
         const __m512i v_i = _mm512_set1_epi16(static_cast<int16_t>(i));
         const __m256i q8  = _mm256_load_si256(reinterpret_cast<const __m256i*>(q_soa + static_cast<size_t>(i - 1) * 32u));
         const __m512i v_qraw = _mm512_cvtepu8_epi16(q8);
@@ -662,9 +668,11 @@ inline uint32_t screen_packet_avx512_32(const PacketItem* items,
                 _mm512_cmplt_epi16_mask(_mm512_adds_epi16(v_row_max_H, v_max_h_gain), v_esc_sc));
         }
         active_mask &= ~(row_nonempty_mask & cant_surv);
+        dp_packet.retire(previous_mask ^ active_mask, i);
     }
 
     arena.rewind(cp);
+    dp_packet.finish(items, batch_n, W, true);
     return surv_mask;
 }
 
@@ -683,6 +691,7 @@ inline void exec_exact_packet_avx512_32(const PacketItem* items,
                                         std::vector<PacketItem>* esc_out,
                                         ScratchArena& arena) {
     if (batch_n == 0) return;
+    DpPacket<32> dp_packet;
     const auto& btabs = simd_blosum_tables();
 
     int32_t max_W        = 0;
@@ -878,6 +887,7 @@ inline void exec_exact_packet_avx512_32(const PacketItem* items,
     uint32_t active_mask = (batch_n == 32) ? 0xFFFFFFFFu : ((1u << batch_n) - 1u);
 
     for (int32_t i = 1; i <= max_eff_qlen && active_mask != 0u; ++i) {
+        const auto previous_mask = active_mask;
         const __m512i v_i   = _mm512_set1_epi16(static_cast<int16_t>(i));
         const __m512i v_im1 = _mm512_set1_epi16(static_cast<int16_t>(i - 1));
         const __m256i q8    = _mm256_load_si256(reinterpret_cast<const __m256i*>(q_soa + static_cast<size_t>(i - 1) * 32u));
@@ -1085,6 +1095,7 @@ inline void exec_exact_packet_avx512_32(const PacketItem* items,
 
         const uint32_t done_len = static_cast<uint32_t>(_mm512_cmpge_epi16_mask(v_i, v_eff_qlen));
         active_mask &= ~done_len;
+        dp_packet.retire(previous_mask ^ active_mask, i);
     }
 
     alignas(64) int16_t out_sc[32], out_qe[32], out_te[32], out_m[32], out_c[32], out_qs[32], out_ts[32];
@@ -1103,6 +1114,7 @@ inline void exec_exact_packet_avx512_32(const PacketItem* items,
             items[p], out_sc[p], out_qe[p], out_te[p], out_m[p], out_c[p], out_qs[p], out_ts[p],
             min_sim, min_cov, cov_mode, fail_mode, allow_escalation, mark_escalated, results, esc_out);
     }
+    dp_packet.finish(items, batch_n, max_W, false);
 }
 
 #elif defined(__AVX2__)
@@ -1139,6 +1151,7 @@ inline uint32_t screen_packet_epu8_32(const PacketItem* items,
     uint8_t wt_a = 0, wt_b = 0;
     if (!choose_unit_score_weights(weight_sim, wt_a, wt_b)) return full_mask;
 
+    DpPacket<32> dp_packet;
     const auto& btabs = simd_blosum_tables();
     const int32_t bw = std::max<int32_t>(8, pkt_bw);
     const int32_t W  = 2 * bw + 1;
@@ -1225,6 +1238,7 @@ inline uint32_t screen_packet_epu8_32(const PacketItem* items,
     uint32_t surv_mask   = 0u;
 
     for (int32_t i = 1; i <= max_eff_qlen && active_mask != 0u; ++i) {
+        const auto previous_mask = active_mask;
         const __m256i v_qraw     = _mm256_load_si256(reinterpret_cast<const __m256i*>(q_soa + static_cast<size_t>(i - 1) * 32u));
         const __m256i m_q_in     = _mm256_cmpgt_epi8(v_qraw, c_neg1);
         const __m256i m_q_exact  = _mm256_and_si256(m_q_in, _mm256_cmpgt_epi8(c_23, v_qraw));
@@ -1273,9 +1287,11 @@ inline uint32_t screen_packet_epu8_32(const PacketItem* items,
         const __m256i m_ge_need   = _mm256_cmpeq_epi8(_mm256_max_epu8(v_row_max_U, v_min_need), v_row_max_U);
         const uint32_t hopeless   = row_nonempty_mask & (~static_cast<uint32_t>(_mm256_movemask_epi8(m_ge_need)));
         active_mask &= ~hopeless;
+        dp_packet.retire(previous_mask ^ active_mask, i);
     }
 
     arena.rewind(cp);
+    dp_packet.finish(items, batch_n, W, true);
     return surv_mask;
 }
 
@@ -1288,6 +1304,7 @@ inline uint32_t screen_packet_avx2_16(const PacketItem* items,
                                       CoverageMode cov_mode,
                                       FailSpanMode fail_mode,
                                       ScratchArena& arena) {
+    DpPacket<16> dp_packet;
     const auto& btabs = simd_blosum_tables();
     const int32_t W = 2 * bw + 1;
     const bool check_esc = (min_sim < 0.80f && bw < 96);
@@ -1412,6 +1429,7 @@ inline uint32_t screen_packet_avx2_16(const PacketItem* items,
     uint32_t surv_mask   = 0u;
 
     for (int32_t i = 1; i <= max_eff_qlen && active_mask != 0u; ++i) {
+        const auto previous_mask = active_mask;
         const __m256i v_i = _mm256_set1_epi16(static_cast<int16_t>(i));
         const __m128i q8  = _mm_load_si128(reinterpret_cast<const __m128i*>(q_soa + static_cast<size_t>(i - 1) * 16u));
         const __m256i v_qraw = _mm256_cvtepu8_epi16(q8);
@@ -1532,9 +1550,11 @@ inline uint32_t screen_packet_avx2_16(const PacketItem* items,
                 _mm256_cmpgt_epi16(v_esc_sc, _mm256_adds_epi16(v_row_max_H, v_max_h_gain)));
         }
         active_mask &= ~(row_nonempty_mask & cant_surv);
+        dp_packet.retire(previous_mask ^ active_mask, i);
     }
 
     arena.rewind(cp);
+    dp_packet.finish(items, batch_n, W, true);
     return surv_mask;
 }
 
@@ -1551,6 +1571,7 @@ inline void exec_exact_packet_avx2_16(const PacketItem* items,
                                       std::vector<PacketItem>* esc_out,
                                       ScratchArena& arena) {
     if (batch_n == 0) return;
+    DpPacket<16> dp_packet;
     const auto& btabs = simd_blosum_tables();
 
     int32_t max_W        = 0;
@@ -1733,6 +1754,7 @@ inline void exec_exact_packet_avx2_16(const PacketItem* items,
     uint32_t active_mask = (1u << batch_n) - 1u;
 
     for (int32_t i = 1; i <= max_eff_qlen && active_mask != 0u; ++i) {
+        const auto previous_mask = active_mask;
         const __m256i v_i   = _mm256_set1_epi16(static_cast<int16_t>(i));
         const __m256i v_im1 = _mm256_set1_epi16(static_cast<int16_t>(i - 1));
         const __m128i q8    = _mm_load_si128(reinterpret_cast<const __m128i*>(q_soa + static_cast<size_t>(i - 1) * 16u));
@@ -1913,6 +1935,7 @@ inline void exec_exact_packet_avx2_16(const PacketItem* items,
 
         const uint32_t done_len = (~avx2_cmp_mask_bits_16(_mm256_cmpgt_epi16(v_eff_qlen, v_i))) & 0xFFFFu;
         active_mask &= ~done_len;
+        dp_packet.retire(previous_mask ^ active_mask, i);
     }
 
     alignas(32) int16_t out_sc[16], out_qe[16], out_te[16], out_m[16], out_c[16], out_qs[16], out_ts[16];
@@ -1931,6 +1954,7 @@ inline void exec_exact_packet_avx2_16(const PacketItem* items,
             items[p], out_sc[p], out_qe[p], out_te[p], out_m[p], out_c[p], out_qs[p], out_ts[p],
             min_sim, min_cov, cov_mode, fail_mode, allow_escalation, mark_escalated, results, esc_out);
     }
+    dp_packet.finish(items, batch_n, max_W, false);
 }
 #endif
 

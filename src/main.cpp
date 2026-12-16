@@ -221,6 +221,8 @@ int main(int argc, char* argv[]) {
     int ez_mpi_shm_size = 0;
     int ez_mpi_cache_mib = 4096;
     bool ez_mpi_prefetch = false;
+    std::string ez_basin_weight = "members";
+    bool ez_basin_profile = false;
     uint32_t ez_mpi_mega_basin = 32768;
     bool ez_mpi_round_sync = false;
     bool ez_mpi_sharded_engine = false;
@@ -278,6 +280,11 @@ int main(int argc, char* argv[]) {
         "Use a shared .dist_aastore for larger inputs.")->check(CLI::PositiveNumber);
     sub_easy->add_flag("--mpi-prefetch", ez_mpi_prefetch,
         "Use part of the file-backed cache to prefetch remote sequences from MPI owners.");
+    auto* basin_option = sub_easy->add_option("--mpi-basin-weight", ez_basin_weight,
+        "Whole-basin scheduling weight in distributed CC: members (default) or residues.")
+        ->check(CLI::IsMember({"members", "residues"}));
+    sub_easy->add_flag("--mpi-basin-profile", ez_basin_profile,
+        "Report per-rank FinalCluster kernel work and timings for each pass of distributed CC.");
     sub_easy->add_option("--mpi-mega-basin", ez_mpi_mega_basin, "Hub-Canopy stripping threshold for --mpi-sharded-engine (default 32768)");
     sub_easy->add_flag("--mpi-round-sync", ez_mpi_round_sync, "Synchronize sharded LSH after each round (canonical mode already does this)");
     sub_easy->add_flag("--mpi-coordinator", ez_mpi_coordinator,
@@ -535,6 +542,12 @@ int main(int argc, char* argv[]) {
         popts.blacklist_path = ez_blacklist;
         popts.output_format = ez_mmseqs_fmt ? yclust::OutputFormat::MmseqsRepMember
                                             : yclust::OutputFormat::YClustMemberRep;
+        const bool basin_requested = basin_option->count() || ez_basin_profile;
+        if (basin_requested && (ez_mpi_sharded_engine || ez_mpi_coordinator ||
+                                ez_components.ordered || ez_no_edge_val || ez_no_final)) {
+            std::cerr << "MPI basin options require canonical distributed CC, edge validation and FinalCluster.\n";
+            return 1;
+        }
         const bool mpi_cache_requested = cache_option->count() || ez_mpi_prefetch;
         if (mpi_cache_requested && ez_mpi_sharded_engine) {
             std::cerr << (ez_mpi_prefetch ? "--mpi-prefetch" : "--mpi-cache-mib")
@@ -554,7 +567,8 @@ int main(int argc, char* argv[]) {
             return 1;
         }
 #ifndef YCLUST_HAS_MPI
-        if (ez_mpi_coordinator || ez_mpi_sharded_engine || ez_force_mpi || ez_sharded_output || mpi_cache_requested) {
+        if (ez_mpi_coordinator || ez_mpi_sharded_engine || ez_force_mpi || ez_sharded_output ||
+            mpi_cache_requested || basin_requested) {
             std::cerr << "This command requires a build with MPI enabled.\n";
             return 1;
         }
@@ -562,6 +576,10 @@ int main(int argc, char* argv[]) {
         const auto t_wall0 = std::chrono::steady_clock::now();
 
 #ifdef YCLUST_HAS_MPI
+        if (basin_requested && mpi_session.world_size() < 2) {
+            std::cerr << "MPI basin options require at least two MPI ranks.\n";
+            return 1;
+        }
         const bool run_mpi_easy =
             mpi_session.world_size() > 1 || ez_mpi_coordinator || ez_force_mpi || ez_sharded_output || ez_mpi_sharded_engine || mpi_cache_requested ||
             (fs::is_directory(ez_in) && fs::exists(fs::path(ez_in) / "manifest.txt"));
@@ -594,6 +612,8 @@ int main(int argc, char* argv[]) {
             dopts.coordinator = ez_mpi_coordinator;
             dopts.sequence_cache_bytes = static_cast<uint64_t>(ez_mpi_cache_mib) << 20;
             dopts.prefetch_sequences = ez_mpi_prefetch;
+            dopts.basin_by_residues = ez_basin_weight == "residues";
+            dopts.basin_profile = ez_basin_profile;
             dopts.mpi_group_size = ez_mpi_group_size;
             dopts.mega_basin_threshold = ez_mpi_mega_basin;
             dopts.round_sync_lsh = ez_mpi_round_sync;

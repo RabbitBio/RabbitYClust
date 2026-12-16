@@ -7,7 +7,11 @@
 #include "yclust/mpi/cascade_shards.hpp"
 #include "ips2ra.hpp"
 
+#include <chrono>
+#include <ctime>
+#include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <memory>
 #include <numeric>
 
@@ -25,6 +29,61 @@ class BasinShards {
     int shard(IdT id) const noexcept { return static_cast<int>(id % grid_.size()); }
 
     MemberShards<IdT> index_;
+    const bool by_residues_, profile_;
+
+    struct RankProfile {
+        BasinProfile tiers;
+        uint64_t basins = 0, members = 0, residues = 0, dp = 0, stars = 0;
+        double wall = 0, cpu = 0;
+    };
+
+    static double cpu_time() {
+        timespec ts{};
+        if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) != 0) return 0;
+        return static_cast<double>(ts.tv_sec) + ts.tv_nsec * 1e-9;
+    }
+
+    void report_profile(const RankProfile& local, int threads) const {
+        static_assert(std::is_trivially_copyable_v<RankProfile>);
+        std::vector<RankProfile> rows(grid_.rank() ? 0 : grid_.size());
+        MPI_Gather(&local, sizeof(local), MPI_BYTE, rows.data(), sizeof(local),
+                   MPI_BYTE, 0, grid_.comm());
+        for (size_t r = 0; r < rows.size(); ++r) {
+            const auto& x = rows[r];
+            auto sum = x.tiers.giant.kernels;
+            sum += x.tiers.medium.kernels;
+            sum += x.tiers.micro.kernels;
+            const double util = sum.simd_issued ? double(sum.simd_cells) / sum.simd_issued : 0;
+            // Kernel times are accumulated across workers. The residual is
+            // worker capacity outside these timers, including idle slots.
+            std::ostringstream out;
+            out << std::fixed << std::setprecision(8)
+                << "[MPI basin] rank=" << r << " weight=" << (by_residues_ ? "residues" : "members")
+                << " basins=" << x.basins << " members=" << x.members << " residues=" << x.residues
+                << " dp=" << x.dp << " estimated_cells=" << sum.estimated_cells
+                << " executed_cells=" << sum.simd_cells + sum.scalar_cells
+                << " simd_cells=" << sum.simd_cells << " simd_issued=" << sum.simd_issued
+                << " scalar_cells=" << sum.scalar_cells << " simd_pairs=" << sum.simd_pairs
+                << " scalar_pairs=" << sum.scalar_pairs << " screen_cells=" << sum.screen_cells
+                << " screen_pairs=" << sum.screen_pairs << " packets=" << sum.packets
+                << " simd_util=" << util << " dp_thread_s=" << sum.thread_seconds
+                << " compute_s=" << x.wall << " cpu_s=" << x.cpu << " stars=" << x.stars
+                << " dp_cpu_s=" << sum.cpu_ns * 1e-9
+                << " non_dp_cpu_s=" << std::max(0., x.cpu - sum.cpu_ns * 1e-9)
+                << " other_slot_s=" << std::max(0., threads * x.wall - sum.thread_seconds);
+            const auto tier = [&](const char* name, const BasinTierProfile& t) {
+                const auto& k = t.kernels;
+                out << ' ' << name << "_s=" << t.seconds << ' ' << name << "_dp=" << t.calls
+                    << ' ' << name << "_cells=" << k.simd_cells + k.scalar_cells
+                    << ' ' << name << "_issued=" << k.simd_issued
+                    << ' ' << name << "_dp_thread_s=" << k.thread_seconds;
+            };
+            tier("giant", x.tiers.giant);
+            tier("medium", x.tiers.medium);
+            tier("micro", x.tiers.micro);
+            std::cerr << out.str() << '\n';
+        }
+    }
 
     // Return assignments in bounded chunks. The owner sends original IDs, so
     // the coordinator never needs to translate them through a global inverse.
@@ -133,12 +192,13 @@ class BasinShards {
 public:
     uint64_t assigned = 0;
     uint64_t inherited = 0;
-    explicit BasinShards(const MpiGrid& grid) : grid_(grid), index_(grid) {}
+    explicit BasinShards(const MpiGrid& grid, bool by_residues = false, bool profile = false)
+        : grid_(grid), index_(grid), by_residues_(by_residues), profile_(profile) {}
 
     BasinSummary group(const ParentShards<IdT>& parents, const std::vector<IdT>* active,
-                       int threads, bool local_active = false) {
+                       int threads, bool local_active, const std::vector<uint32_t>& lengths) {
         auto meter = grid_.metrics().scope(MetricStage::Basin);
-        return index_.group(parents, active, threads, local_active);
+        return index_.group(parents, active, threads, local_active, by_residues_ ? &lengths : nullptr);
     }
 
     void retain(const Edge* data, size_t n) {
@@ -229,15 +289,34 @@ public:
         }
         const auto cache = sync_cache(root ? root->negatives : nullptr, settings.bits);
         std::vector<IdT> reps = sorted;
+        RankProfile counters;
         const BasinView<IdT> view{spans, members, &sorted, nullptr,
                                   settings.weighted ? meta.data() : nullptr, sorted.data(), sorted.size(),
-                                  root ? root->negatives : cache.get(), reps, true};
+                                  root ? root->negatives : cache.get(), reps, true,
+                                  profile_ ? &counters.tiers : nullptr};
         BasinStats work;
+        using Clock = std::chrono::steady_clock;
+        const auto before = profile_ ? Clock::now() : Clock::time_point{};
+        const auto cpu = profile_ ? cpu_time() : 0.;
         {
             auto compute = grid_.metrics().scope(MetricStage::BasinCompute);
             work = refine_basin_tiers(provider, settings.profile, local, view, edges, offsets,
                                       nullptr, "", sorted.size());
             compute.add_work(work.dp);
+        }
+        if (profile_) {
+            counters.cpu = cpu_time() - cpu;
+            counters.wall = std::chrono::duration<double>(Clock::now() - before).count();
+            counters.basins = spans.size();
+            counters.members = sorted.size();
+            counters.dp = work.dp;
+            counters.stars = work.fast_stars;
+            // Fetch only after refinement so the scan cannot warm its cache.
+            uint64_t residues = 0;
+            #pragma omp parallel for reduction(+:residues) num_threads(threads) schedule(static) if(sorted.size() >= 65536)
+            for (size_t i = 0; i < sorted.size(); ++i) residues += provider.length(sorted[i]);
+            counters.residues = residues;
+            report_profile(counters, threads);
         }
 
         // After all previous-pass weights are consumed, only surviving roots

@@ -1,6 +1,7 @@
 #include "aastore/store.hpp"
 #include "yclust/align/banded_align.hpp"
 #include "yclust/align/diag_filter.hpp"
+#include "yclust/align/dp_metrics.hpp"
 #include "yclust/align/exact_sw.hpp"
 #include "yclust/align/simd_banded_sw.hpp"
 #include "yclust/cluster/edge_validator.hpp"
@@ -59,6 +60,91 @@ std::string mutate_protein(const std::string& base, double mut_rate, int indel_l
         s.erase(100, static_cast<size_t>(indel_len));
     }
     return s;
+}
+
+void test_dp_metrics() {
+    using yclust::align::DpMetrics;
+    using yclust::align::detail::band_cells;
+    constexpr auto mode = yclust::CoverageMode::Bidirectional;
+
+    // Compare clipped areas with a literal matrix, including empty rows
+    // and diagonals completely outside one side of the matrix.
+    for (int d = -32; d <= 32; ++d) {
+        for (const int w : {0, 8, 16}) {
+            uint64_t cells = 0;
+            for (int i = 0; i <= 23; ++i) {
+                if (i) for (int j = 1; j <= 13; ++j) cells += std::abs(i - j - d) <= w;
+                YCLUST_REQUIRE(band_cells(i, 13, d, w) == cells);
+            }
+        }
+    }
+    YCLUST_REQUIRE(band_cells(1000000, 1000000, 0, 65535) > UINT32_MAX);
+
+    const std::string a(100, 'A'), w(100, 'W'), long_a(3001, 'A');
+    const auto full = band_cells(100, 100, 0, 16);
+    // For this gate 71 matches are required. The A/W pair cannot score
+    // a match, so it retires after row 30 (only 70 remaining).
+    const auto partial = band_cells(30, 100, 0, 16);
+    yclust::ScratchArena arena;
+    DpMetrics::start();
+    YCLUST_REQUIRE(yclust::align::banded_smith_waterman(a, a, 0, 16, .9f, .8f, mode, arena).passed);
+    YCLUST_REQUIRE(!yclust::align::banded_smith_waterman(a, w, 0, 16, .9f, .8f, mode, arena).passed);
+    auto scalar = DpMetrics::stop();
+    YCLUST_REQUIRE(scalar.scalar_pairs == 2 && scalar.estimated_cells == 2 * full);
+    YCLUST_REQUIRE(scalar.scalar_cells == full + partial && scalar.simd_cells == 0);
+
+    // Two lanes bypass screening. One is retired early and the other
+    // keeps the packet running through 100 rows. Check both scalar routes.
+    std::vector<yclust::AlignPairTask> tasks{
+        {0, 0, 0, 16}, {0, 1, 0, 16}, {2, 2, 0, 16}, {0, 0, 0, 0}, {0, 2, 0, 16}};
+    const std::string_view seqs[] = {a, w, long_a};
+    const auto views = [&](size_t i) {
+        return std::make_pair(seqs[tasks[i].query_id], seqs[tasks[i].target_id]);
+    };
+    const auto run = [&](int threads) {
+        std::vector<yclust::AlignPairResult> out(tasks.size());
+        yclust::align::align_banded_batch_views_simd(tasks.data(), out.data(), tasks.size(),
+            views, .9f, .8f, mode, yclust::FailSpanMode::None, threads);
+        return out;
+    };
+    DpMetrics::start();
+    const auto out = run(1);
+    const auto mixed = DpMetrics::stop();
+    YCLUST_REQUIRE(out[0].passed && !out[1].passed && out[2].passed && out[3].passed && !out[4].passed);
+    const auto fallback = band_cells(3001, 3001, 0, 16) + 100 * 100;
+    YCLUST_REQUIRE(mixed.estimated_cells == 2 * full + fallback);
+    YCLUST_REQUIRE(mixed.simd_cells + mixed.scalar_cells == full + partial + fallback);
+#if defined(__AVX2__) || defined(__AVX512BW__)
+    YCLUST_REQUIRE(mixed.packets == 1 && mixed.simd_pairs == 2 && mixed.scalar_pairs == 2);
+    YCLUST_REQUIRE(mixed.simd_issued == 100 * 33 * yclust::align::detail::kSimdPacketWidth);
+    YCLUST_REQUIRE(mixed.scalar_cells == fallback);
+#else
+    YCLUST_REQUIRE(mixed.scalar_pairs == 4 && !mixed.packets);
+#endif
+
+    // Repeat sessions on the same workers. Prescreens and exact passes
+    // each contribute one cell count per lane that enters the kernel.
+    tasks.resize(256);
+    for (uint32_t i = 0; i < tasks.size(); ++i) tasks[i] = {0, i % 2, 0, 16};
+    const auto expected = run(4);
+    for (int repeat = 0; repeat < 2; ++repeat) {
+        DpMetrics::start();
+        const auto measured = run(4);
+        const auto counts = DpMetrics::stop();
+        const auto executed = counts.simd_cells + counts.scalar_cells;
+        YCLUST_REQUIRE(counts.estimated_cells == full * (counts.simd_pairs + counts.scalar_pairs));
+        YCLUST_REQUIRE(executed > 0 && executed < counts.estimated_cells && counts.thread_seconds > 0);
+#if defined(__AVX2__) || defined(__AVX512BW__)
+        YCLUST_REQUIRE(counts.screen_pairs >= tasks.size() && counts.screen_cells > 0);
+        YCLUST_REQUIRE(counts.screen_cells < executed && counts.simd_cells <= counts.simd_issued);
+#endif
+        for (size_t i = 0; i < tasks.size(); ++i) {
+            YCLUST_REQUIRE(expected[i].passed == measured[i].passed && expected[i].score == measured[i].score);
+        }
+    }
+    DpMetrics::start();
+    const auto empty = DpMetrics::stop();
+    YCLUST_REQUIRE(!empty.estimated_cells && !empty.packets && !empty.thread_seconds);
 }
 
 void test_lsh_team_size() {
@@ -442,6 +528,7 @@ int main() {
     const auto& scores = yclust::align::detail::simd_blosum_tables().flat1024;
     static_assert(sizeof(scores) / sizeof(scores[0]) >= (1u << 10));
     YCLUST_REQUIRE(scores[(31u << 5) | 31u] == 0);
+    test_dp_metrics();
     test_lsh_team_size();
     test_wait_free_union_find();
     test_chained_multi_diag_prefilter_snr();

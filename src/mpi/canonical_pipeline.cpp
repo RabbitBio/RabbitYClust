@@ -276,7 +276,7 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor, 
             try {
                 if (h.op == Op::Group)
                     shards<IdT>().group(parents(IdT{}).shards(), front<IdT>().parent_active(),
-                                        threads_, partitioned_);
+                                        threads_, partitioned_, parents(IdT{}).components.lengths());
                 else parents(IdT{}).serve(h);
             } catch (const std::length_error&) {
                 throw;
@@ -362,15 +362,20 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor, 
 
 public:
     DistributedBatches(const MpiGrid& grid, const SeqProvider& provider,
-                       const OrdinalSource& source, const PipelineOptions& opts, bool partitioned)
-        : grid_(grid), provider_(provider), source_(source), opts_(opts),
-          threads_(static_cast<int>(opts.threads)), narrow_(grid), wide_(grid),
+                       const OrdinalSource& source, const DistPipelineOptions& config, bool partitioned)
+        : grid_(grid), provider_(provider), source_(source), opts_(config.base),
+          threads_(static_cast<int>(opts_.threads)),
+          narrow_(grid, config.basin_by_residues, config.basin_profile),
+          wide_(grid, config.basin_by_residues, config.basin_profile),
           sizes_(grid.size()), starts_(grid.size()), parents32_(*this, grid), parents64_(*this, grid),
-          front32_(grid, provider, source, opts, parents32_.shards(), parents32_.components, narrow_),
-          front64_(grid, provider, source, opts, parents64_.shards(), parents64_.components, wide_),
+          front32_(grid, provider, source, opts_, parents32_.shards(), parents32_.components, narrow_),
+          front64_(grid, provider, source, opts_, parents64_.shards(), parents64_.components, wide_),
           partitioned_(partitioned),
-          state32_(grid, source.input_shards(), parents32_.shards(), threads_, opts.verbose, announce<uint32_t>()),
-          state64_(grid, source.input_shards(), parents64_.shards(), threads_, opts.verbose, announce<uint64_t>()) {}
+          state32_(grid, source.input_shards(), parents32_.shards(), threads_, opts_.verbose, announce<uint32_t>()),
+          state64_(grid, source.input_shards(), parents64_.shards(), threads_, opts_.verbose, announce<uint64_t>()) {
+        parents32_.components.preserve_lengths(config.basin_by_residues);
+        parents64_.components.preserve_lengths(config.basin_by_residues);
+    }
 
     CascadeShards<uint32_t>& cascade(uint32_t) override { return state32_; }
     CascadeShards<uint64_t>& cascade(uint64_t) override { return state64_; }
@@ -421,12 +426,12 @@ public:
     BasinSummary group(const std::vector<uint32_t>* active) override {
         graph_command<uint32_t>(Op::Group);
         return narrow_.group(parents32_.shards(), partitioned_ ? front32_.parent_active() : active,
-                             threads_, partitioned_);
+                             threads_, partitioned_, parents32_.components.lengths());
     }
     BasinSummary group(const std::vector<uint64_t>* active) override {
         graph_command<uint64_t>(Op::Group);
         return wide_.group(parents64_.shards(), partitioned_ ? front64_.parent_active() : active,
-                           threads_, partitioned_);
+                             threads_, partitioned_, parents64_.components.lengths());
     }
 
     void evaluate(const AlignPairTask* t, AlignPairResult* out, size_t n, float sim,
@@ -547,6 +552,10 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
     std::vector<GlobalSeqId>& out_local_rep_of) {
     if (opts.coordinator && opts.sharded_engine)
         throw std::invalid_argument("Cannot combine the coordinator and sharded engines");
+    if ((opts.basin_by_residues || opts.basin_profile) &&
+        (opts.sharded_engine || grid.size() < 2 || opts.coordinator || !opts.base.enable_edge_validation ||
+         !opts.base.enable_final_clustering || opts.base.component_mode != ComponentMode::ConnectedComponents))
+        throw std::invalid_argument("MPI basin options require distributed validated CC and FinalCluster");
     if (opts.sharded_engine) return run_sharded(grid, store, opts, out_local_rep_of);
     if (!opts.checkpoint_dir.empty() || opts.resume)
         throw std::invalid_argument("MPI cascade checkpoints require --mpi-sharded-engine");
@@ -569,7 +578,7 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
                       opts.base.memory_limit_bytes, store.global_residues());
     });
     const auto& provider = *input;
-    DistributedBatches batches(grid, provider, source, opts.base, distributed);
+    DistributedBatches batches(grid, provider, source, opts, distributed);
     DualWidthIdBuffer representatives;
     PipelineStats stats{};
     if (grid.rank() == 0) {

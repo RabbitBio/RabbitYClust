@@ -1,5 +1,6 @@
 #pragma once
 
+#include "yclust/align/dp_metrics.hpp"
 #include "yclust/cluster/union_find.hpp"
 #include "yclust/engine/parent_store.hpp"
 #include "yclust/engine/pipeline.hpp"
@@ -68,6 +69,16 @@ struct BasinSummary {
     }
 };
 
+struct BasinTierProfile {
+    align::DpCounters kernels;
+    uint64_t calls = 0;
+    double seconds = 0;
+};
+
+struct BasinProfile {
+    BasinTierProfile giant, medium, micro;
+};
+
 // Basin offsets index the root-sorted members. Members are pass-local
 // indices, while seed edges, subtree metadata keys and assignments always
 // refer to original input ordinals. The CPU and MPI tiers use the same view.
@@ -83,6 +94,7 @@ struct BasinView {
     const NegativePairCache* negatives;
     std::vector<IdT>& representatives;
     bool distributed_workers = false;
+    BasinProfile* profile = nullptr;
 
     IdT ordinal(IdT i) const noexcept { return active ? (*active)[i] : i; }
     IdT index(IdT id) const noexcept {

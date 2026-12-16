@@ -4040,6 +4040,32 @@ size_t evaluate_rehome_wave(LshBatchExecutor& executor,
     return tasks.size() + retries.size();
 }
 
+// Only the main thread changes profiling sessions, after all workers join.
+// Each tier is measured separately so a slow rank can be traced back to
+// its giant, medium or micro basins without timing individual basins.
+class TierTimer {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point start_;
+    BasinTierProfile* current_ = nullptr;
+    uint64_t previous_calls_ = 0;
+public:
+    void begin(BasinTierProfile& tier) {
+        current_ = &tier;
+        align::DpMetrics::start();
+        start_ = Clock::now();
+    }
+    void finish(uint64_t calls) {
+        current_->seconds = std::chrono::duration<double>(Clock::now() - start_).count();
+        current_->kernels = align::DpMetrics::stop();
+        current_->calls = calls - previous_calls_;
+        previous_calls_ = calls;
+        current_ = nullptr;
+    }
+    ~TierTimer() {
+        if (current_) align::DpMetrics::stop();
+    }
+};
+
 }  // namespace
 
 template <class IdT>
@@ -4096,6 +4122,8 @@ BasinStats refine_basin_tiers(const SeqProvider& provider, const SimilarityProfi
 
     // Tier 1 uses a lower cutoff in fast graph mode. Measure wall time for
     // the whole tier, since concurrent basin times can overlap.
+    TierTimer timer;
+    if (view.profile) timer.begin(view.profile->giant);
     double giant_seconds = 0;
     if (giant_end > 0) {
         const auto tier_start = std::chrono::steady_clock::now();
@@ -4267,6 +4295,10 @@ BasinStats refine_basin_tiers(const SeqProvider& provider, const SimilarityProfi
         giant_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - tier_start).count();
     }
     const uint64_t giant_dp = total_dp;
+    if (view.profile) {
+        timer.finish(total_dp);
+        timer.begin(view.profile->medium);
+    }
 
     // Tier 2 (`17..16383` in Set-Cover & Longest-First)
     if (micro_begin > giant_end) {
@@ -4517,6 +4549,10 @@ BasinStats refine_basin_tiers(const SeqProvider& provider, const SimilarityProfi
         }
     }
 
+    if (view.profile) {
+        timer.finish(total_dp);
+        timer.begin(view.profile->micro);
+    }
     // Tier 3 (`2..16`)
     if (micro_begin < basins.size()) {
         const size_t num_micro = basins.size() - micro_begin;
@@ -4738,6 +4774,7 @@ BasinStats refine_basin_tiers(const SeqProvider& provider, const SimilarityProfi
             }
         }
     }
+    if (view.profile) timer.finish(total_dp);
     fc_bar.finish();
     return {total_dp, fast_stars, basin_edges.size(), max_single_basin_ms,
             giant_end, giant_members, giant_dp, giant_seconds};
