@@ -92,7 +92,11 @@ struct SequenceCache::Impl {
     CacheProfile* const profile;
     const size_t count;
     size_t index_count;
-    std::vector<uint64_t> index_base;
+    struct Index {
+        uint64_t base, length_base, first, limit;
+    };
+    std::vector<Index> indexes;
+    size_t reserved_lengths = 0;
     std::unique_ptr<Slot[]> slots;
     std::unique_ptr<uint8_t[]> data;
     std::array<Handle, 64> handles;
@@ -104,12 +108,35 @@ struct SequenceCache::Impl {
         // A sequential sketch scan must not continually evict the length and
         // offset tables. Map consecutive index pages into consecutive slots,
         // keeping at least a fifth of the slots for sequence data.
-        uint64_t pages = 0;
+        uint64_t pages = 0, length_pages = 0;
         for (const auto& file : files) {
-            index_base.push_back(pages);
-            pages += (Layout(file).packed + page_size - 1) / page_size;
+            const Layout layout(file);
+            // The table is not page aligned. Include both boundary pages,
+            // even when an offset or payload shares the same page.
+            const uint64_t first = layout.lengths / page_size;
+            const uint64_t limit = file.begin == file.end ? first :
+                (layout.overflow + page_size - 1) / page_size;
+            indexes.push_back({pages, length_pages, first, limit});
+            length_pages += limit - first;
+            pages += (layout.packed + page_size - 1) / page_size;
         }
         index_count = std::min<uint64_t>(count * 4 / 5, pages);
+        // Offsets and compact lengths previously evicted one another even
+        // when all length pages fit. Reserve slots only when this protects
+        // every compact length and leaves at least half for other metadata.
+        // No extra page buffers, preload, or change to the payload budget.
+        if (pages > index_count && length_pages <= index_count / 2)
+            reserved_lengths = length_pages;
+    }
+
+    size_t index_slot(size_t id, uint64_t page) const noexcept {
+        const auto& idx = indexes[id];
+        if (!reserved_lengths) return (idx.base + page) % index_count;
+        if (page >= idx.first && page < idx.limit)
+            return idx.length_base + (page - idx.first);
+        const auto skip = page < idx.first ? 0 : idx.limit - idx.first;
+        return reserved_lengths +
+            (idx.base - idx.length_base + page - skip) % (index_count - reserved_lengths);
     }
 
     size_t locate(uint64_t ordinal) const {
@@ -132,7 +159,7 @@ struct SequenceCache::Impl {
             const uint64_t start = offset - first;
             const size_t len = std::min(n, page_size - first);
             const size_t index = start < layout.packed
-                ? (index_base[id] + start / page_size) % index_count
+                ? index_slot(id, start / page_size)
                 : index_count + (start / page_size + id * 0x9e3779b97f4a7c15ULL) % (count - index_count);
             auto& slot = slots[index];
             auto* page = data.get() + index * page_size;

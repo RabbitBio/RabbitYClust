@@ -306,6 +306,13 @@ Only file-backed runs use `--mpi-prefetch`. Keep the same sharded database,
 rank count and binding when comparing budgets. Record separate storage and
 network counters for a multi-node deployment.
 
+The file cache maps payload pages separately from metadata. If metadata
+exceeds its page budget and all compact length pages fit in half of that
+budget, each compact length page gets a dedicated slot. The remaining
+metadata slots cover offsets and overflow records. Pages are still filled on
+demand. This policy keeps repeated length lookups from evicting one another
+through offset reads without increasing the configured page budget.
+
 - `[MPI cache]` counts length requests and decodes at the ordinal source.
   Direct reads on input owners outside that interface, including parts of
   sketching, are outside its scope. Remote means outside the local and

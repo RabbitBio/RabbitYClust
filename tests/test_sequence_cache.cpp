@@ -74,6 +74,30 @@ int main() {
         cache.length(begin + n);
         throw std::runtime_error("Accepted an out-of-bounds ordinal");
     } catch (const std::out_of_range&) {}
+    // Two shards with non-page-aligned tables. At 1 MiB all compact length
+    // pages fit, the combined offset and length pages do not. Walk every
+    // offset page, then recheck every length without any further fills.
+    SparseFile first, second;
+    constexpr uint64_t rows = 75003;
+    constexpr uint64_t last = 72 + 8 * (rows + 1) + 2 * rows - 1;
+    const uint8_t zero = 0;
+    first.put(last, &zero, 1);
+    second.put(last, &zero, 1);
+    const std::vector<DistSeqStore::DiskShard> tables{
+        {first.path, 0, rows, 0, 0}, {{}, rows, rows, 0, 0},
+        {second.path, rows, 2 * rows, 0, 0}};
+    SequenceCache split(tables, budget);
+    char unused;
+    for (uint64_t i = 0; i < 2 * rows; ++i) split.length(i);
+    for (uint64_t i = 0; i < 2 * rows; i += 127) {
+        if (split.decode(i, &unused)) throw std::runtime_error("Expected zero length");
+    }
+    const auto before = split.stats().reads;
+    for (uint64_t i = 0; i < 2 * rows; ++i) {
+        if (split.length(i)) throw std::runtime_error("Corrupt compact length");
+    }
+    if (split.stats().reads != before || split.capacity_bytes() > budget)
+        throw std::runtime_error("Compact length page evicted or budget exceeded");
     std::cout << "Sparse cache test passed for ordinal " << begin + local
               << " and packed record starting at byte " << overflow + 12 + offset << '\n';
 }
