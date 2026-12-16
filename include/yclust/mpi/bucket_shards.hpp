@@ -166,7 +166,7 @@ class BucketShards {
     void collect(unsigned wave, unsigned waves, std::vector<BucketItemT<IdT>>& items,
                  std::vector<RangeSpan>& ranges, std::vector<uint32_t>& order) {
         std::vector<IdT> ids;
-        const bool pull = source_.needs_pull();
+        const bool pull = source_.wants_ids() && !source_.prefetch_rows();
         size_t count = 0;
         for (size_t i = 0; i < spans_.size(); ++i) {
             if (ordinals_[i] % waves != wave) continue;
@@ -198,7 +198,7 @@ class BucketShards {
             parents_.resolve_labels(roots, false, threads_);
             for (size_t i = 0; i < items.size(); ++i) items[i].prior_root = roots[i];
         }
-        if (pull) source_.prepare(ids.data(), ids.size());
+        if (source_.needs_pull() && !source_.prefetch_rows()) source_.prepare(ids.data(), ids.size());
     }
 
     // The reference DP deduplication and negative replay depend on the
@@ -397,17 +397,33 @@ public:
         const bool direct = raw_lsh_wave(plan_.active, plan_.band, waves) &&
                             !cache_.pairs() && !cache_.roots();
         std::vector<Edge> aligned;
-        // Bound the pending task lists by processing contiguous whole spans.
-        // The number of batches is local. No collective or CC update can run
-        // inside this loop, including on ranks with an empty partition.
-        constexpr size_t max_items = 1u << 19;
-        for (size_t begin = 0; begin < ranges.size();) {
+        // Keep complete spans together. A file-backed wave may contain
+        // much more data than can be reserved for one owner pull. In this
+        // case every rank participates until the last local group finishes.
+        // No CC mutation or negative cache update is visible between groups.
+        const size_t rows = source_.prefetch_rows();
+        const size_t max_items = direct ? std::min<size_t>(1u << 19, rows ? rows : 1u << 19) : rows;
+        std::vector<IdT> fetch;
+        for (size_t begin = 0; ; ) {
+            const bool active = begin < ranges.size();
+            if (rows ? !grid_.allreduce_max_u64(active) : !active) break;
             size_t end = ranges.size();
-            if (direct) {
+            if (active && max_items) {
                 end = begin + 1;
                 while (end < ranges.size() &&
                        ranges[end].offset + ranges[end].length - ranges[begin].offset <= max_items)
                     ++end;
+            }
+            if (rows) {
+                fetch.clear();
+                if (active) {
+                    const auto first = ranges[begin].offset;
+                    const auto last = ranges[end-1].offset + ranges[end-1].length;
+                    fetch.reserve(last-first);
+                    for (auto j = first; j < last; ++j) fetch.push_back(items[j].seq_id);
+                }
+                source_.prepare(fetch.data(), fetch.size());
+                if (!active) continue;
             }
             #pragma omp parallel num_threads(threads_)
             {

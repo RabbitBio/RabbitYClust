@@ -12,7 +12,7 @@ namespace yclust::mpi {
 
 enum class MetricStage : size_t {
     Sketch, Partition, Filter, LocalDP, CoordinatorDP, Commit, Cascade, Basin,
-    Refinement, CommandWait, Other, Count
+    BasinSchedule, BasinPrepare, BasinCompute, Refinement, CommandWait, Other, Count
 };
 
 // MPI_THREAD_FUNNELED: only the main thread changes stages or records work.

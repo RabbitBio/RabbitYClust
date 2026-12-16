@@ -27,6 +27,7 @@ struct DistPipelineOptions {
     bool coordinator = false;               // Only LSH alignments run on workers
     bool sharded_engine = false;            // Independent distributed heuristic, not CPU-equivalent
     uint64_t sequence_cache_bytes = 4096ULL << 20;  // Remote sequence data and index, per rank
+    bool prefetch_sequences = false;          // Trade MPI traffic for fewer shared-file reads
 };
 
 class DistClusteringPipeline {

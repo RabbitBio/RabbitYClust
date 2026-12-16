@@ -159,6 +159,24 @@ def check_lsh(reference, distributed, require_buckets=True):
             raise RuntimeError("Missing cluster statistics in {}".format(reference))
         if re.findall(pattern, text) != reference_values:
             raise RuntimeError("Cluster or boundary statistics mismatch in {}".format(log))
+    for pattern in [r"\[FinalCluster\] Refining (\d+ .*?\])",
+                    r"\[FinalCluster\] Completed pass in .*? \(banded_dp=(\d+), fast_stars=(\d+)"]:
+        if re.findall(pattern, text) != re.findall(pattern, expected):
+            raise RuntimeError("Pass-level basin summary differs in {}".format(log))
+    summaries = re.findall(r"\[FinalCluster\] Refining (\d+) .*?\(seqs=(\d+)", text)
+    descriptors = re.findall(r"Basin descriptors on rank 0: (\d+) \(max per rank (\d+)\)", text)
+    if len(summaries) != len(descriptors):
+        raise RuntimeError("Missing descriptor counts in {}".format(log))
+    if summaries:
+        stats = {s: int(n) for s, n in re.findall(r"\[MPI metrics\] stage=(\w+) work=(\d+)", text)}
+        for (count, _), (root, peak) in zip(summaries, descriptors):
+            if not 0 <= int(root) <= int(peak) <= int(count):
+                raise RuntimeError("Invalid descriptor distribution in {}".format(log))
+        dp = sum(map(int, re.findall(r"\[FinalCluster\] Completed pass in .*? \(banded_dp=(\d+)", text)))
+        if (stats.get("BasinSchedule") != sum(int(n) for n, _ in summaries)
+                or stats.get("Basin") != sum(int(n) for _, n in summaries)
+                or stats.get("BasinCompute") != dp):
+            raise RuntimeError("Inconsistent distributed basin work in {}".format(log))
     for field in ("Sketch rows", "LSH buckets"):
         match = re.search(r"\[MPI\] " + field + r" on workers: (\d+) of (\d+)", text)
         if not match:
@@ -211,7 +229,9 @@ def check_large_basins(args, root, fast):
     mpi = run(args, path, fasta, 0.90, 2, False, flags + ["--mpi-shm-size", "1"])
     text = (path / "run.log").read_text()
     if (cpu != mpi or "max_basin={},".format(count) not in text or
-            "FinalCluster basins on workers: 2 of 4" not in text):
+            "FinalCluster basins on workers: 2 of 4" not in text or
+            "Giant basins: count=4 members={} ".format(4 * count) not in text or
+            "max_count=2 max_members={} ".format(2 * count) not in text):
         raise RuntimeError("Large basin test failed in {}".format(root))
     rounds = check_lsh(root / "large-cpu", path, require_buckets=False)
     if not fast and "max={},".format(count) not in rounds[0]:

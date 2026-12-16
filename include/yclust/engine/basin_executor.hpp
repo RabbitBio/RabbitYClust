@@ -37,6 +37,35 @@ struct BasinStats {
     uint64_t fast_stars = 0;
     uint64_t inherited_edges = 0;
     double max_ms = 0;
+    uint64_t giant_count = 0, giant_members = 0, giant_dp = 0;
+    double giant_seconds = 0;
+};
+
+// The CPU can index its sorted spans directly. Distributed workers use
+// ranks in a compressed size histogram, without gathering the spans.
+struct BasinSummary {
+    uint64_t count = 0, members = 0, gt1k = 0, gt10k = 0, gt100k = 0;
+    uint32_t p50 = 0, p90 = 0, p99 = 0, top[5]{};
+
+    void add(uint32_t length, uint64_t copies = 1) {
+        count += copies;
+        members += copies * length;
+        if (length > 1024) gt1k += copies;
+        if (length > 10000) gt10k += copies;
+        if (length > 100000) gt100k += copies;
+    }
+
+    template<class Ascending>
+    void quantiles(Ascending at) {
+        if (!count) return;
+        const auto q = [&](double fraction) {
+            return at(static_cast<uint64_t>(fraction * static_cast<double>(count - 1)));
+        };
+        p50 = q(0.50);
+        p90 = q(0.90);
+        p99 = q(0.99);
+        for (size_t k = 0; k < 5 && k < count; ++k) top[k] = at(count - 1 - k);
+    }
 };
 
 // Basin offsets index the root-sorted members. Members are pass-local
@@ -53,6 +82,7 @@ struct BasinView {
     size_t meta_count;
     const NegativePairCache* negatives;
     std::vector<IdT>& representatives;
+    bool distributed_workers = false;
 
     IdT ordinal(IdT i) const noexcept { return active ? (*active)[i] : i; }
     IdT index(IdT id) const noexcept {
@@ -79,10 +109,10 @@ struct BasinExecutor {
     virtual void retain(const VerifiedEdge64*, size_t) = 0;
     virtual ParentStore<uint32_t>& parents(uint32_t) = 0;
     virtual ParentStore<uint64_t>& parents(uint64_t) = 0;
-    // Build only the schedule on rank zero. Member lists stay with the
-    // corresponding root owners until whole basins have been assigned.
-    virtual void group(const std::vector<uint32_t>*, std::vector<RangeSpan>&) = 0;
-    virtual void group(const std::vector<uint64_t>*, std::vector<RangeSpan>&) = 0;
+    // Basin owners retain their schedules across parent release. The
+    // coordinator needs only these global statistics for the pass.
+    virtual BasinSummary group(const std::vector<uint32_t>*) = 0;
+    virtual BasinSummary group(const std::vector<uint64_t>*) = 0;
     virtual void unite(const OrderedEdge<uint32_t>*, size_t, float,
                        const std::vector<uint32_t>*) = 0;
     virtual void unite(const OrderedEdge<uint64_t>*, size_t, float,

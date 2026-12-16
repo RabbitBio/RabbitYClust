@@ -2,27 +2,26 @@
 
 #ifdef YCLUST_HAS_MPI
 
-#include "yclust/engine/basin_executor.hpp"
+#include "yclust/mpi/basin_schedule.hpp"
 #include "yclust/mpi/parent_shards.hpp"
 #include "ips2ra.hpp"
 
 #include <algorithm>
 #include <cstdint>
-#include <functional>
 #include <limits>
-#include <queue>
 #include <stdexcept>
 #include <vector>
 
 namespace yclust::mpi {
 
-// Route only non-self links to the owner of the flattened root. The
-// coordinator receives one descriptor per non-singleton, never all N pairs.
+// Route only non-self links to the owner of the flattened root. Each
+// owner constructs and schedules its own non-singletons.
 template<class IdT>
 class MemberShards {
     using Pair = RootMemberPairT<IdT>;
     const MpiGrid& grid_;
     std::vector<Pair> children_;
+    std::vector<BasinJob> jobs_;
 
     template<class T>
     void transfer(const T* src, T* dst, size_t n, int from, int to) const {
@@ -37,8 +36,10 @@ class MemberShards {
 public:
     explicit MemberShards(const MpiGrid& grid) : grid_(grid) {}
 
-    void group(const ParentShards<IdT>& parents, const std::vector<IdT>* active,
-               std::vector<RangeSpan>* output, int threads, bool local_active = false) {
+    size_t job_count() const noexcept { return jobs_.size(); }
+
+    BasinSummary group(const ParentShards<IdT>& parents, const std::vector<IdT>* active,
+                       int threads, bool local_active = false) {
         const int rank = grid_.rank();
         const size_t n = parents.local_size();
         const uint64_t first = parents.begin_id(rank);
@@ -75,14 +76,8 @@ public:
             ips2ra::parallel::sort(children_.begin(), children_.end(),
                                    [](const Pair& x) { return x.root_id; }, threads);
 
-        // Keep the same logical offset as the CPU sort, including skipped
-        // singleton roots. The offset breaks ties when scheduling equal sizes.
-        size_t roots = 0;
-        for (size_t i = 0; i < n; ++i) roots += p[i] == first+i;
-        const auto prefix = grid_.exscan_sum_u64(roots + children_.size());
-        std::vector<RangeSpan> local;
+        jobs_.clear();
         size_t cursor = 0;
-        uint64_t prior_roots = 0;
         bool overflow = false;
         for (size_t i = 0; i < n; ++i) {
             if (p[i] != first+i) continue;
@@ -91,71 +86,35 @@ public:
             if (cursor > start) {
                 const size_t count = cursor-start+1;
                 overflow |= count > std::numeric_limits<uint32_t>::max();
-                // head_count and head_offset locate the owning shard and
-                // the first child. Keep the actual root ID alongside it.
-                local.push_back({prefix+prior_roots+start, static_cast<uint32_t>(count),
-                                 static_cast<uint32_t>(rank), start});
+                // Save the original root ordinal alongside its first child
+                // before the parent and active-ID shards are released.
+                jobs_.push_back({start, static_cast<uint32_t>(count)});
                 children_[start].root_id = ordinal(i);
             }
-            ++prior_roots;
         }
         if (grid_.allreduce_max_u64(overflow || cursor != children_.size()))
             throw std::logic_error("Invalid or oversized flattened MPI basin");
 
-        if (output) output->swap(local);
-        for (int r = 1; r < grid_.size(); ++r) {
-            if (rank && rank != r) continue;
-            uint64_t count = local.size();
-            if (rank) MPI_Send(&count, 1, MPI_UINT64_T, 0, 3600, grid_.comm());
-            else MPI_Recv(&count, 1, MPI_UINT64_T, r, 3600, grid_.comm(), MPI_STATUS_IGNORE);
-            if (!count) continue;
-            if (!rank) output->resize(output->size()+count);
-            transfer<RangeSpan>(local.data(), rank ? nullptr : output->data()+output->size()-count,
-                                count, r, 0);
-        }
+        auto scheduling = grid_.metrics().scope(MetricStage::BasinSchedule);
+        scheduling.add_work(jobs_.size());
+        return schedule_basins(grid_, jobs_);
     }
 
     // Preserve the CPU's largest-first order within each worker's queue.
     // Explicit destination positions make arrival order irrelevant.
-    void distribute(const std::vector<RangeSpan>* schedule, std::vector<RangeSpan>& spans,
-                    std::vector<IdT>& ids, int threads) {
-        struct Job { uint64_t start, dst; uint32_t length; int owner; };
+    void distribute(std::vector<RangeSpan>& spans, std::vector<IdT>& ids, int threads) {
         struct Item { IdT id, dst; uint32_t length; int owner; };
-        std::vector<Job> jobs;
-        if (schedule) {
-            using Load = std::pair<uint64_t, int>;
-            std::priority_queue<Load, std::vector<Load>, std::greater<Load>> queue;
-            std::vector<std::vector<Job>> plan(grid_.size());
-            for (int r = 0; r < grid_.size(); ++r) queue.emplace(0, r);
-            for (const auto& span : *schedule) {
-                const auto [load, r] = queue.top();
-                queue.pop();
-                plan[span.head_count].push_back({span.head_offset, load, span.length, r});
-                queue.emplace(load+span.length, r);
-            }
-            for (int r = 1; r < grid_.size(); ++r) {
-                const uint64_t count = plan[r].size();
-                MPI_Send(&count, 1, MPI_UINT64_T, r, 3601, grid_.comm());
-                transfer<Job>(plan[r].data(), nullptr, count, 0, r);
-            }
-            jobs.swap(plan[0]);
-        } else {
-            uint64_t count = 0;
-            MPI_Recv(&count, 1, MPI_UINT64_T, 0, 3601, grid_.comm(), MPI_STATUS_IGNORE);
-            jobs.resize(count);
-            transfer<Job>(nullptr, jobs.data(), count, 0, grid_.rank());
-        }
         std::vector<Item> incoming;
         {
             std::vector<Item> outgoing;
-            outgoing.reserve(children_.size()+jobs.size());
-            for (const auto& job : jobs) {
+            outgoing.reserve(children_.size()+jobs_.size());
+            for (const auto& job : jobs_) {
                 const auto* block = children_.data()+job.start;
                 outgoing.push_back({block->root_id, static_cast<IdT>(job.dst), job.length, job.owner});
                 for (uint32_t k = 1; k < job.length; ++k)
                     outgoing.push_back({block[k-1].seq_id, static_cast<IdT>(job.dst+k), 0, job.owner});
             }
-            std::vector<Job>().swap(jobs);
+            std::vector<BasinJob>().swap(jobs_);
             std::vector<Pair>().swap(children_);
             grid_.route_2d_pods(outgoing.data(), outgoing.size(),
                                 [](const Item& x) { return x.owner; }, incoming, threads);

@@ -266,7 +266,8 @@ void PipelineMetrics::report(MPI_Comm comm) try {
 
     constexpr const char* names[] = {
         "Sketch", "Partition", "Filter", "LocalDP", "CoordinatorDP", "Commit",
-        "Cascade", "Basin", "Refinement", "CommandWait", "Other"
+        "Cascade", "Basin", "BasinSchedule", "BasinPrepare", "BasinCompute",
+        "Refinement", "CommandWait", "Other"
     };
     static_assert(sizeof(names)/sizeof(*names) == static_cast<size_t>(MetricStage::Count));
     std::ostringstream out;

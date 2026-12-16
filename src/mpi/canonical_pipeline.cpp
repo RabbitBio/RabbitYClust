@@ -276,7 +276,7 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor, 
             try {
                 if (h.op == Op::Group)
                     shards<IdT>().group(parents(IdT{}).shards(), front<IdT>().parent_active(),
-                                        nullptr, threads_, partitioned_);
+                                        threads_, partitioned_);
                 else parents(IdT{}).serve(h);
             } catch (const std::length_error&) {
                 throw;
@@ -316,8 +316,11 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor, 
         }
         if (source_.needs_pull()) {
             std::vector<decltype(Task::query_id)> ids;
-            ids.reserve(2 * mine.size());
-            for (const auto& t : mine) {
+            const auto* batch = rank ? mine.data() : tasks;
+            const int requested = source_.wants_ids() ? n : 0;
+            ids.reserve(2 * static_cast<size_t>(requested));
+            for (int i = 0; i < requested; ++i) {
+                const auto& t = batch[i];
                 ids.push_back(t.query_id);
                 ids.push_back(t.target_id);
             }
@@ -337,9 +340,17 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor, 
     template<class Task>
     void dispatch(const Task* tasks, AlignPairResult* results, size_t n,
                   float sim, float cov, CoverageMode mode, FailSpanMode fail, BatchStage stage) {
+        // Bound replay windows by the estimated working set per rank.
+        // Layout-sensitive LSH waves bypass this executor in the CPU driver.
+        // A refined result is written at its original task offset.
+        size_t limit = 1u << 22;
+        if (stage == BatchStage::Lsh && source_.prefetch_rows()) {
+            const size_t pairs = std::min(limit, source_.prefetch_rows() / 2);
+            limit = std::min(limit, pairs * static_cast<size_t>(grid_.size()));
+        }
         while (n) {
             // Counts and byte displacements must fit in MPI's signed int.
-            const int count = static_cast<int>(std::min<size_t>(n, 1u << 22));
+            const int count = static_cast<int>(std::min(n, limit));
             Header h{count, std::is_same_v<Task, AlignPairTask64>, sim, cov, mode, fail, Op::Align, stage};
             MPI_Bcast(&h, sizeof(h), MPI_BYTE, 0, grid_.comm());
             exchange(h, tasks, results);
@@ -407,15 +418,15 @@ public:
 
     Parents<uint32_t>& parents(uint32_t) override { return parents32_; }
     Parents<uint64_t>& parents(uint64_t) override { return parents64_; }
-    void group(const std::vector<uint32_t>* active, std::vector<RangeSpan>& out) override {
+    BasinSummary group(const std::vector<uint32_t>* active) override {
         graph_command<uint32_t>(Op::Group);
-        narrow_.group(parents32_.shards(), partitioned_ ? front32_.parent_active() : active,
-                      &out, threads_, partitioned_);
+        return narrow_.group(parents32_.shards(), partitioned_ ? front32_.parent_active() : active,
+                             threads_, partitioned_);
     }
-    void group(const std::vector<uint64_t>* active, std::vector<RangeSpan>& out) override {
+    BasinSummary group(const std::vector<uint64_t>* active) override {
         graph_command<uint64_t>(Op::Group);
-        wide_.group(parents64_.shards(), partitioned_ ? front64_.parent_active() : active,
-                      &out, threads_, partitioned_);
+        return wide_.group(parents64_.shards(), partitioned_ ? front64_.parent_active() : active,
+                           threads_, partitioned_);
     }
 
     void evaluate(const AlignPairTask* t, AlignPairResult* out, size_t n, float sim,
@@ -546,7 +557,8 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
                   << (opts.coordinator || grid.size() == 1 ? "coordinator graph" : "sharded parents, edges and whole basins")
                   << (store.all_shards_local_or_shm() ? " (shared input)" : " (partitioned input)") << '\n';
     if (grid.size() > 1) grid.metrics().start(opts.base.verbose);
-    const OrdinalSource source(grid, store, opts.sequence_cache_bytes, opts.base.verbose);
+    const OrdinalSource source(grid, store, opts.sequence_cache_bytes, opts.base.verbose,
+                               opts.prefetch_sequences);
     // The distributed frontend carries exact lengths on the input and
     // bucket shards. Avoid a second, global compact-length table on rank 0.
     const bool distributed = grid.size() > 1 && !opts.coordinator && opts.base.enable_edge_validation &&

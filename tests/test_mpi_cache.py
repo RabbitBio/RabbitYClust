@@ -67,9 +67,14 @@ def main():
     if long_record not in (root / "cpu" / "representatives.fa").read_bytes():
         raise RuntimeError("Missing long representative or its description")
     for ranks in (2, 3):  # Repartition across archive boundaries, then load one shard per rank.
-        for budget in (256, 1):
-            path = root / "np{}-{}MiB".format(ranks, budget)
+        for budget, prefetch in ((256, True), (1, False), (1, True)):
+            path = root / "np{}-{}MiB{}".format(ranks, budget, "-prefetch" if prefetch else "")
             extra = flags + ["--mpi-shm-size", "1", "--mpi-cache-mib", str(budget)]
+            if prefetch:
+                extra += ["--mpi-prefetch"]
+            if ranks == 3 and budget == 1:
+                # Ragged two-hop grid, including a length-only response leg.
+                extra += ["--mpi-group-size", "2"]
             hashes = run(args, path, db, 0.90, ranks, False, extra)
             text = (path / "run.log").read_text(errors="replace")
             file_cache = "Sequence cache: file" in text
@@ -80,6 +85,21 @@ def main():
                 pages, fills = map(int, re.search(r"max pages/rank=(\d+), total fills=(\d+)", text).groups())
                 if not (0 < capacity <= budget << 20 and 0 < pages * 1024 <= capacity and fills > pages * ranks):
                     raise RuntimeError("Cache budget or eviction check failed in {}".format(path))
+                reserve = int(re.search(r"prefetch capacity=(\d+)", text).group(1))
+                counters = re.search(r"Sequence prefetch: records=(\d+), packed bytes=(\d+), "
+                                     r"rank 0 records=(\d+), peak bytes/rank=(\d+)", text)
+                if not prefetch:
+                    if counters or reserve or capacity < (budget << 20) // 2:
+                        raise RuntimeError("Default cache did not retain the page budget in {}".format(path))
+                else:
+                    if not counters:
+                        raise RuntimeError("Missing owner prefetch counters in {}".format(path))
+                    records, packed, root_reads, high = map(int, counters.groups())
+                    if not (0 < root_reads < records and packed > 0 and 0 < high <= reserve
+                            and capacity + reserve <= budget << 20):
+                        raise RuntimeError("Owner prefetch or combined capacity check failed in {}".format(path))
+            elif "Sequence prefetch:" in text:
+                raise RuntimeError("File-backed prefetch used on the resident path")
             if hashes != reference:
                 raise RuntimeError("TSV or representative FASTA differs from CPU in {}".format(path))
             check_lsh(root / "cpu", path)

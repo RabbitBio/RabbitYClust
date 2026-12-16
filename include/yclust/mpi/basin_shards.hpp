@@ -135,10 +135,10 @@ public:
     uint64_t inherited = 0;
     explicit BasinShards(const MpiGrid& grid) : grid_(grid), index_(grid) {}
 
-    void group(const ParentShards<IdT>& parents, const std::vector<IdT>* active,
-               std::vector<RangeSpan>* output, int threads, bool local_active = false) {
+    BasinSummary group(const ParentShards<IdT>& parents, const std::vector<IdT>* active,
+                       int threads, bool local_active = false) {
         auto meter = grid_.metrics().scope(MetricStage::Basin);
-        index_.group(parents, active, output, threads, local_active);
+        return index_.group(parents, active, threads, local_active);
     }
 
     void retain(const Edge* data, size_t n) {
@@ -175,13 +175,18 @@ public:
         std::vector<RangeSpan> spans;
         std::vector<IdT> ids;
         const int threads = static_cast<int>(opts.threads);
-        index_.distribute(root ? &root->spans : nullptr, spans, ids, threads);
+        const auto descriptors = index_.job_count();
+        index_.distribute(spans, ids, threads);
         assigned += spans.size();
         meter.add_work(ids.size());
         const auto peak = grid_.allreduce_max_u64(ids.size());
-        if (root && opts.verbose)
+        const auto max_jobs = grid_.allreduce_max_u64(descriptors);
+        if (root && opts.verbose) {
             std::cerr << "[MPI] Basin members on rank 0: " << ids.size()
                       << " (max per rank " << peak << ")\n";
+            std::cerr << "[MPI] Basin descriptors on rank 0: " << descriptors
+                      << " (max per rank " << max_jobs << ")\n";
+        }
         std::vector<RootMemberPairT<IdT>> members(ids.size());
         std::vector<IdT> sorted(ids.size());
         {
@@ -217,14 +222,23 @@ public:
             else meta = build_subtree_shards<IdT>(grid_, provider, root ? &root->representatives : nullptr,
                                                   sorted, threads);
         }
-        source.prepare(sorted.data(), root ? 0 : sorted.size());
+        if (source.needs_pull()) {
+            auto prepare = grid_.metrics().scope(MetricStage::BasinPrepare);
+            prepare.add_work(source.wants_ids() ? sorted.size() : 0);
+            source.prepare(sorted.data(), sorted.size());
+        }
         const auto cache = sync_cache(root ? root->negatives : nullptr, settings.bits);
         std::vector<IdT> reps = sorted;
         const BasinView<IdT> view{spans, members, &sorted, nullptr,
                                   settings.weighted ? meta.data() : nullptr, sorted.data(), sorted.size(),
-                                  root ? root->negatives : cache.get(), reps};
-        const auto work = refine_basin_tiers(provider, settings.profile, local, view, edges, offsets,
-                                             nullptr, "", sorted.size());
+                                  root ? root->negatives : cache.get(), reps, true};
+        BasinStats work;
+        {
+            auto compute = grid_.metrics().scope(MetricStage::BasinCompute);
+            work = refine_basin_tiers(provider, settings.profile, local, view, edges, offsets,
+                                      nullptr, "", sorted.size());
+            compute.add_work(work.dp);
+        }
 
         // After all previous-pass weights are consumed, only surviving roots
         // change. A singleton in a later pass already points to itself.
@@ -236,9 +250,20 @@ public:
         }
         if (cascade) cascade->collect(sorted, reps);
         else collect(root, sorted, reps, threads);
-        uint64_t send[] = {work.dp, work.fast_stars, work.inherited_edges};
-        uint64_t sum[3];
-        grid_.allreduce_sum_u64_array(send, sum, 3);
+        uint64_t send[] = {work.dp, work.fast_stars, work.inherited_edges,
+                           work.giant_count, work.giant_members, work.giant_dp};
+        uint64_t sum[6];
+        grid_.allreduce_sum_u64_array(send, sum, 6);
+        if (sum[3]) {
+            uint64_t maxima[3]{};
+            MPI_Reduce(send + 3, maxima, 3, MPI_UINT64_T, MPI_MAX, 0, grid_.comm());
+            const auto seconds = grid_.allreduce_max_f64(work.giant_seconds);
+            if (root && opts.verbose)
+                std::cerr << "[MPI] Giant basins: count=" << sum[3] << " members=" << sum[4]
+                          << " dp=" << sum[5] << " max_count=" << maxima[0]
+                          << " max_members=" << maxima[1] << " max_dp=" << maxima[2]
+                          << " max_s=" << seconds << '\n';
+        }
         return {sum[0], sum[1], sum[2], grid_.allreduce_max_f64(work.max_ms)};
     }
 };

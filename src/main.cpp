@@ -220,6 +220,7 @@ int main(int argc, char* argv[]) {
     int ez_mpi_group_size = 0;
     int ez_mpi_shm_size = 0;
     int ez_mpi_cache_mib = 4096;
+    bool ez_mpi_prefetch = false;
     uint32_t ez_mpi_mega_basin = 32768;
     bool ez_mpi_round_sync = false;
     bool ez_mpi_sharded_engine = false;
@@ -275,7 +276,9 @@ int main(int argc, char* argv[]) {
     auto* cache_option = sub_easy->add_option("--mpi-cache-mib", ez_mpi_cache_mib,
         "Remote sequence cache per canonical MPI rank in MiB (default 4096, minimum 1). "
         "Use a shared .dist_aastore for larger inputs.")->check(CLI::PositiveNumber);
-    sub_easy->add_option("--mpi-mega-basin", ez_mpi_mega_basin, "Basin size threshold for MPI Hub-Canopy stripping (default 32768)");
+    sub_easy->add_flag("--mpi-prefetch", ez_mpi_prefetch,
+        "Use part of the file-backed cache to prefetch remote sequences from MPI owners.");
+    sub_easy->add_option("--mpi-mega-basin", ez_mpi_mega_basin, "Hub-Canopy stripping threshold for --mpi-sharded-engine (default 32768)");
     sub_easy->add_flag("--mpi-round-sync", ez_mpi_round_sync, "Synchronize sharded LSH after each round (canonical mode already does this)");
     sub_easy->add_flag("--mpi-coordinator", ez_mpi_coordinator,
         "Reference mode: distribute LSH alignments only and run all graph work on rank 0.");
@@ -532,8 +535,10 @@ int main(int argc, char* argv[]) {
         popts.blacklist_path = ez_blacklist;
         popts.output_format = ez_mmseqs_fmt ? yclust::OutputFormat::MmseqsRepMember
                                             : yclust::OutputFormat::YClustMemberRep;
-        if (cache_option->count() && ez_mpi_sharded_engine) {
-            std::cerr << "--mpi-cache-mib applies only to canonical MPI clustering.\n";
+        const bool mpi_cache_requested = cache_option->count() || ez_mpi_prefetch;
+        if (mpi_cache_requested && ez_mpi_sharded_engine) {
+            std::cerr << (ez_mpi_prefetch ? "--mpi-prefetch" : "--mpi-cache-mib")
+                      << " applies only to canonical MPI clustering.\n";
             return 1;
         }
         if (ez_mpi_sharded_engine && (ez_components.ordered || ez_components.disable_limit)) {
@@ -549,7 +554,7 @@ int main(int argc, char* argv[]) {
             return 1;
         }
 #ifndef YCLUST_HAS_MPI
-        if (ez_mpi_coordinator || ez_mpi_sharded_engine || ez_force_mpi || ez_sharded_output || cache_option->count()) {
+        if (ez_mpi_coordinator || ez_mpi_sharded_engine || ez_force_mpi || ez_sharded_output || mpi_cache_requested) {
             std::cerr << "This command requires a build with MPI enabled.\n";
             return 1;
         }
@@ -558,7 +563,7 @@ int main(int argc, char* argv[]) {
 
 #ifdef YCLUST_HAS_MPI
         const bool run_mpi_easy =
-            mpi_session.world_size() > 1 || ez_mpi_coordinator || ez_force_mpi || ez_sharded_output || ez_mpi_sharded_engine || cache_option->count() ||
+            mpi_session.world_size() > 1 || ez_mpi_coordinator || ez_force_mpi || ez_sharded_output || ez_mpi_sharded_engine || mpi_cache_requested ||
             (fs::is_directory(ez_in) && fs::exists(fs::path(ez_in) / "manifest.txt"));
         if (run_mpi_easy) try {
             yclust::mpi::MpiGrid grid(MPI_COMM_WORLD, ez_mpi_group_size, ez_mpi_shm_size);
@@ -588,6 +593,7 @@ int main(int argc, char* argv[]) {
             dopts.sharded_engine = ez_mpi_sharded_engine;
             dopts.coordinator = ez_mpi_coordinator;
             dopts.sequence_cache_bytes = static_cast<uint64_t>(ez_mpi_cache_mib) << 20;
+            dopts.prefetch_sequences = ez_mpi_prefetch;
             dopts.mpi_group_size = ez_mpi_group_size;
             dopts.mega_basin_threshold = ez_mpi_mega_basin;
             dopts.round_sync_lsh = ez_mpi_round_sync;

@@ -15,6 +15,7 @@
 #include <iostream>
 #include <memory>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace yclust::mpi {
@@ -35,6 +36,83 @@ class OrdinalSource final : public SequenceSource {
     std::vector<Replica> replicas_;  // Only populated on rank 0.
     mutable std::vector<PulledPackedSeqBatch> batches_;
     std::unique_ptr<SequenceCache> cache_;
+    static constexpr size_t index_bytes = sizeof(GlobalSeqId) + sizeof(uint32_t) + sizeof(uint64_t);
+    uint64_t prefetch_budget_ = 0;
+    mutable uint64_t prefetched_ = 0, prefetched_bytes_ = 0, peak_prefetch_ = 0;
+
+    // File-backed jobs only. First ask the owners for lengths without reading
+    // the shared filesystem. A second pull contains just the records that fit.
+    // Both phases use the same grid routing, including relay deduplication.
+    void prefetch(const std::vector<GlobalSeqId>& requests) const {
+        using Batch = PulledPackedSeqBatch;
+        const size_t ranks = grid_.size();
+        // Bound even a wave in which every requester hits the same owner.
+        const size_t block = std::clamp<size_t>((8u << 20) / ranks, 1, 65536);
+        const size_t limit = std::clamp<size_t>((1u << 30) / ranks, 1, 16u << 20);
+        const size_t blocks = (requests.size() + block - 1) / block;
+        // Within a block each two consecutive payloads together exceed limit.
+        // Charge the vector directory and final offset of every possible batch
+        // before admitting any records. Free capacity from the preceding wave.
+        std::vector<Batch>().swap(batches_);
+        constexpr size_t batch_bytes = sizeof(Batch) + sizeof(uint64_t);
+        const size_t directory = std::min<size_t>(requests.size(), blocks + 2 * (prefetch_budget_ / limit + 1));
+        if (directory <= prefetch_budget_ / batch_bytes) batches_.reserve(directory);
+        if (batches_.capacity() > prefetch_budget_ / batch_bytes) std::vector<Batch>().swap(batches_);
+        uint64_t used = batches_.capacity() * batch_bytes;
+        uint64_t left = prefetch_budget_ - used;
+        const GlobalSeqId dummy = 0;
+        for (size_t step = 0; ; ++step) {
+            // Stagger sorted ID ranges across ranks, then restore lookup order.
+            const bool active = step < blocks && left >= index_bytes && batches_.size() < batches_.capacity();
+            if (!grid_.allreduce_max_u64(active)) break;
+            const size_t start = active ? (step + blocks * grid_.rank() / ranks) % blocks * block : 0;
+            const size_t count = active ? std::min(block, requests.size() - start) : 0;
+            Batch header;
+            grid_.pull_5bit_sequences(count ? requests.data() + start : &dummy, count,
+                [&](uint64_t lid, uint32_t& len, const uint8_t*& data, size_t& bytes) {
+                    len = store_.length(lid);
+                    bytes = 0;
+                    data = nullptr;
+                }, header);
+            std::vector<size_t> cuts{0};
+            size_t n = 0, payload = 0;
+            for (size_t i = 0; i < count; ++i) {
+                const size_t bytes = DistSeqStore::packed_byte_length(header.residue_lengths[i]);
+                if (bytes > limit || bytes + index_bytes > left) continue;
+                if (bytes + payload > limit) {
+                    cuts.push_back(n);
+                    payload = 0;
+                }
+                payload += bytes;
+                left -= bytes + index_bytes;
+                header.gids[n++] = header.gids[i];
+            }
+            if (n) cuts.push_back(n);
+            const auto waves = grid_.allreduce_max_u64(cuts.size() - 1);
+            for (size_t k = 0; k < waves; ++k) {
+                const auto len = k + 1 < cuts.size() ? cuts[k + 1] - cuts[k] : 0;
+                Batch batch;
+                grid_.pull_5bit_sequences(len ? header.gids.data() + cuts[k] : &dummy, len,
+                    [&](uint64_t lid, uint32_t& l, const uint8_t*& data, size_t& bytes) {
+                        store_.packed_slice(lid, l, data, bytes);
+                    }, batch);
+                if (!len) continue;
+                // Use allocated capacities, even on a library that rounds up.
+                const uint64_t cost = batch.gids.capacity() * sizeof(GlobalSeqId) +
+                    batch.residue_lengths.capacity() * sizeof(uint32_t) +
+                    (batch.byte_offsets.capacity() - 1) * sizeof(uint64_t) + batch.packed_bytes.capacity();
+                if (cost > prefetch_budget_ - used || batches_.size() == batches_.capacity()) continue;
+                used += cost;
+                prefetched_ += len;
+                prefetched_bytes_ += batch.packed_bytes.size();
+                batches_.push_back(std::move(batch));
+            }
+        }
+        std::sort(batches_.begin(), batches_.end(), [](const Batch& a, const Batch& b) {
+            return a.gids.front() < b.gids.front();
+        });
+        peak_prefetch_ = std::max(peak_prefetch_, used);
+    }
 
     // OpenMP readers cannot enter MPI or unwind through a parallel region.
     // After startup an unreadable record invalidates the job. Exit with the
@@ -91,17 +169,18 @@ class OrdinalSource final : public SequenceSource {
         }
     }
 
-    uint32_t lookup(uint64_t id, const uint8_t*& data) const {
+    bool lookup(uint64_t id, const uint8_t*& data, uint32_t& len) const {
         if (id >= size()) throw std::out_of_range("Invalid canonical sequence ordinal");
         const GlobalSeqId gid = global_id(id);
-        uint32_t len;
         size_t bytes;
-        if (store_.try_local_or_shm_packed_slice(gid, len, data, bytes)) return len;
-        if (grid_.rank() == 0) {
+        if (store_.try_local_or_shm_packed_slice(gid, len, data, bytes)) return true;
+        if (cache_ && !prefetch_budget_) return false;
+        if (!cache_ && grid_.rank() == 0) {
             const auto& copy = replicas_.at(shard_of(gid));
             const size_t i = local_of(gid);
             data = copy.packed.data() + copy.offsets.at(i);
-            return copy.lengths[i];
+            len = copy.lengths[i];
+            return true;
         }
         const auto block = std::lower_bound(batches_.begin(), batches_.end(), gid,
             [](const PulledPackedSeqBatch& b, GlobalSeqId g) { return b.gids.back() < g; });
@@ -110,14 +189,17 @@ class OrdinalSource final : public SequenceSource {
             if (it != block->gids.end() && *it == gid) {
                 const size_t i = static_cast<size_t>(it - block->gids.begin());
                 data = block->residue_lengths[i] ? block->packed_ptr(i) : nullptr;
-                return block->residue_lengths[i];
+                len = block->residue_lengths[i];
+                return true;
             }
         }
+        if (cache_) return false;
         throw std::logic_error("Worker accessed a remote sequence outside the prepared batch");
     }
 
 public:
-    OrdinalSource(const MpiGrid& grid, const DistSeqStore& store, uint64_t budget, bool verbose)
+    OrdinalSource(const MpiGrid& grid, const DistSeqStore& store, uint64_t budget, bool verbose,
+                  bool prefetch_sequences = false)
         : grid_(grid), store_(store), offsets_(store.shard_offsets()) {
         if (!needs_pull()) return;
         const uint64_t local_bytes = store.local_packed_bytes();
@@ -150,7 +232,9 @@ public:
                     " bytes per rank, above --mpi-cache-mib. Build a shared .dist_aastore "
                     "with MPI makedb --sharded-db and use that directory as input.");
             checked_io(grid.comm(), [&] {
-                cache_ = std::make_unique<SequenceCache>(store.disk_shards(), budget);
+                const auto pages = prefetch_sequences ? budget / 4 : budget;
+                cache_ = std::make_unique<SequenceCache>(store.disk_shards(), pages);
+                if (prefetch_sequences) prefetch_budget_ = budget - cache_->capacity_bytes();
                 // Lazy lengths skip the old coordinator scan. Check the
                 // archive mount before readers enter non-throwing OMP loops.
                 for (const auto& shard : store.disk_shards())
@@ -158,6 +242,7 @@ public:
             });
             if (grid.rank() == 0 && verbose)
                 std::cerr << "[MPI] Sequence cache: file, capacity=" << cache_->capacity_bytes()
+                          << " bytes/rank, prefetch capacity=" << prefetch_budget_
                           << " bytes/rank, rank 0 replica avoided=" << bytes
                           << " bytes, largest remote set=" << worst << " bytes\n";
             return;
@@ -168,7 +253,20 @@ public:
         supply_coordinator();
     }
 
-    bool needs_pull() const noexcept { return !cache_ && !store_.all_shards_local_or_shm(); }
+    bool needs_pull() const noexcept {
+        return !store_.all_shards_local_or_shm() && (!cache_ || prefetch_budget_);
+    }
+    bool wants_ids() const noexcept { return needs_pull() && (cache_ || grid_.rank() != 0); }
+
+    // A planning estimate only. Exact lengths govern admission, and a
+    // single job larger than the budget can still use the file fallback.
+    // Use the same global mean on all ranks, including empty shards.
+    size_t prefetch_rows() const noexcept {
+        if (!prefetch_budget_) return 0;
+        const uint64_t mean = store_.global_residues() / std::max<uint64_t>(1, size());
+        const uint64_t row = index_bytes + (mean * 5 + 7) / 8;
+        return std::max<uint64_t>(2, prefetch_budget_ / row);
+    }
 
     void report_cache(bool verbose) const {
         if (!cache_) return;
@@ -179,6 +277,15 @@ public:
         if (grid_.rank() == 0 && verbose)
             std::cerr << "[MPI] Sequence cache: max pages/rank=" << peak
                       << ", total fills=" << reads << ", total bytes read=" << bytes << '\n';
+        if (!prefetch_budget_) return;
+        const auto prefetched = grid_.allreduce_sum_u64(prefetched_);
+        const auto packed = grid_.allreduce_sum_u64(prefetched_bytes_);
+        const auto high = grid_.allreduce_max_u64(peak_prefetch_);
+        if (grid_.rank() == 0 && verbose) {
+            std::cerr << "[MPI] Sequence prefetch: records=" << prefetched
+                      << ", packed bytes=" << packed << ", rank 0 records=" << prefetched_
+                      << ", peak bytes/rank=" << high << '\n';
+        }
     }
 
     // Collective, including ranks with no work. Call only after all readers of
@@ -189,12 +296,16 @@ public:
         batches_.clear();
         std::vector<GlobalSeqId> requests;
         bool invalid = n && !ids;
-        if (grid_.rank() != 0 && !invalid) {
+        if (wants_ids() && !invalid) {
+            // Do not collect a full wave of GIDs when even the index cannot fit.
+            const auto cap = cache_ ? std::min<uint64_t>(n, prefetch_budget_ / index_bytes) : n;
+            if (cache_) requests.reserve(cap);
             for (size_t i = 0; i < n; ++i) {
                 if (ids[i] >= size()) {
                     invalid = true;
                     break;
                 }
+                if (requests.size() >= cap) continue;
                 const auto gid = global_id(ids[i]);
                 if (missing_[shard_of(gid)]) requests.push_back(gid);
             }
@@ -203,6 +314,7 @@ public:
         }
         const uint64_t max_count = grid_.allreduce_max_u64(invalid ? UINT64_MAX : requests.size());
         if (max_count == UINT64_MAX) throw CollectiveValidationError("Invalid worker sequence request");
+        if (cache_) return prefetch(requests);
 
         // Limit temporary relay/owner buffers per exchange. The retained
         // batches contain only the unique remote records of this work unit.
@@ -229,27 +341,27 @@ public:
     uint64_t size() const noexcept override { return store_.global_num_sequences(); }
     const DistSeqStore& input_shards() const noexcept { return store_; }
     uint32_t length(uint64_t id) const override {
-        if (cache_ && id < size() && missing_[shard_of(global_id(id))]) {
-            try {
-                return cache_->length(id);
-            } catch (const std::exception& e) {
-                failed_read(id, e);
-            }
-        }
         const uint8_t* data;
-        return lookup(id, data);
+        uint32_t len;
+        if (lookup(id, data, len)) return len;
+        try {
+            return cache_->length(id);
+        } catch (const std::exception& e) {
+            failed_read(id, e);
+        }
     }
     void decode(uint64_t id, char* dst) const override {
-        if (cache_ && id < size() && missing_[shard_of(global_id(id))]) {
+        const uint8_t* data;
+        uint32_t len;
+        if (lookup(id, data, len)) {
+            if (len) DistSeqStore::unpack_5bit_sequence(data, len, dst);
+        } else {
             try {
                 return cache_->decode(id, dst);
             } catch (const std::exception& e) {
                 failed_read(id, e);
             }
         }
-        const uint8_t* data;
-        const auto len = lookup(id, data);
-        if (len) DistSeqStore::unpack_5bit_sequence(data, len, dst);
     }
 };
 

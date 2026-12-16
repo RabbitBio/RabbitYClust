@@ -3818,11 +3818,12 @@ void execute_single_pass(const SeqProvider& provider,
     flush_retained();
     std::vector<RootMemberPair> root_pairs;
     std::vector<RangeSpan> basins;
+    BasinSummary summary;
     if (store) {
         // MPI returns assignments by original ordinal. No longer need the
         // inverse lookup or a full root/member vector on the coordinator.
         std::vector<IdT>().swap(global_to_sub);
-        opts.basin_executor->group(active_ids, basins);
+        summary = opts.basin_executor->group(active_ids);
         store->reset(0);
     } else {
         out_active_rep.resize(static_cast<size_t>(sub_n));
@@ -3832,8 +3833,10 @@ void execute_single_pass(const SeqProvider& provider,
             root_pairs.begin(), root_pairs.end(),
             [](const RootMemberPair& p) noexcept { return p.root_id; }, nthreads);
         collect_runs_ge2(root_pairs, [](const RootMemberPair& p) noexcept { return p.root_id; }, basins);
+        sort_range_spans_desc_deterministic(basins, sub_n, nthreads);
+        for (const auto& b : basins) summary.add(b.length);
+        summary.quantiles([&](uint64_t k) { return basins[basins.size()-1-k].length; });
     }
-    sort_range_spans_desc_deterministic(basins, sub_n, nthreads);
 
     // Partition LSH `VerifiedEdgeT<IdT>`s into contiguous per-basin slices `basin_edges[basin_edge_off[bi] .. bi+1]`!
     // Uses `IdT` (`uint32_t` / `uint64_t`) basin indices and switches from dense `O(sub_n)` lookup to a compact
@@ -3935,45 +3938,30 @@ void execute_single_pass(const SeqProvider& provider,
     }
 #endif
 
-    uint64_t total_basin_seqs = 0;
-    uint64_t large_basins_1k = 0;
-    uint64_t large_basins_10k = 0;
-    uint64_t large_basins_100k = 0;
-    for (const auto& b : basins) {
-        total_basin_seqs += b.length;
-        if (b.length > 1024) ++large_basins_1k;
-        if (b.length > 10000) ++large_basins_10k;
-        if (b.length > 100000) ++large_basins_100k;
-    }
-
+    const uint64_t total_basin_seqs = summary.members;
     if (is_final_pass) {
-        stats_accum.non_singleton_basins = basins.size();
+        stats_accum.non_singleton_basins = summary.count;
         stats_accum.sequences_in_basins = total_basin_seqs;
-        stats_accum.basins_gt_1k = large_basins_1k;
-        stats_accum.basins_gt_10k = large_basins_10k;
-        stats_accum.basins_gt_100k = large_basins_100k;
-        if (!basins.empty()) {
-            const size_t nb = basins.size();
-            stats_accum.basin_max = basins[0].length;
-            stats_accum.basin_p50 = basins[(nb - 1) - static_cast<size_t>(0.50 * static_cast<double>(nb - 1))].length;
-            stats_accum.basin_p90 = basins[(nb - 1) - static_cast<size_t>(0.90 * static_cast<double>(nb - 1))].length;
-            stats_accum.basin_p99 = basins[(nb - 1) - static_cast<size_t>(0.99 * static_cast<double>(nb - 1))].length;
-            for (size_t k = 0; k < std::min<size_t>(5, nb); ++k) {
-                stats_accum.basin_top5[k] = basins[k].length;
-            }
-        }
+        stats_accum.basins_gt_1k = summary.gt1k;
+        stats_accum.basins_gt_10k = summary.gt10k;
+        stats_accum.basins_gt_100k = summary.gt100k;
+        stats_accum.basin_max = summary.top[0];
+        stats_accum.basin_p50 = summary.p50;
+        stats_accum.basin_p90 = summary.p90;
+        stats_accum.basin_p99 = summary.p99;
+        std::copy_n(summary.top, 5, stats_accum.basin_top5);
     }
 
     if (opts.verbose) {
-        std::cerr << "  [FinalCluster] Refining " << basins.size()
+        std::cerr << "  [FinalCluster] Refining " << summary.count
                   << " non-singleton homology basins (seqs=" << total_basin_seqs
-                  << ", max_basin=" << (basins.empty() ? 0u : basins[0].length)
-                  << ", >1k=" << large_basins_1k
-                  << ", >10k=" << large_basins_10k
+                  << ", max_basin=" << summary.top[0]
+                  << ", >1k=" << summary.gt1k
+                  << ", >10k=" << summary.gt10k
                   << ", top5=[";
-        for (size_t k = 0; k < std::min<size_t>(5, basins.size()); ++k) {
+        for (size_t k = 0; k < std::min<size_t>(5, summary.count); ++k) {
             if (k > 0) std::cerr << ",";
-            std::cerr << basins[k].length;
+            std::cerr << summary.top[k];
         }
         std::cerr << "])...\n";
     }
@@ -4096,7 +4084,9 @@ BasinStats refine_basin_tiers(const SeqProvider& provider, const SimilarityProfi
             ? (prof.fast_mode ? 256u : static_cast<uint32_t>(LocalGreedyClustererT<IdT>::kParallelBasinThreshold))
             : static_cast<uint32_t>(LocalGreedyClustererT<IdT>::kParallelBasinThreshold);
     size_t giant_end = 0;
+    uint64_t giant_members = 0;
     while (giant_end < basins.size() && basins[giant_end].length >= giant_cutoff) {
+        giant_members += basins[giant_end].length;
         ++giant_end;
     }
     size_t micro_begin = giant_end;
@@ -4104,9 +4094,19 @@ BasinStats refine_basin_tiers(const SeqProvider& provider, const SimilarityProfi
         ++micro_begin;
     }
 
-    // Tier 1 (`>= 16384`): Multi-GPU + Multi-Basin Concurrent Sparse-Graph Set-Cover (or parallel greedy in mode 2)
+    // Tier 1 uses a lower cutoff in fast graph mode. Measure wall time for
+    // the whole tier, since concurrent basin times can overlap.
+    double giant_seconds = 0;
     if (giant_end > 0) {
-        if (giant_end >= 2 && gpu_aligner == nullptr && nthreads >= 4) {
+        const auto tier_start = std::chrono::steady_clock::now();
+        // MPI already distributes whole giants. Separate std::thread hosts
+        // can bind their OpenMP teams to overlapping places within one rank.
+        // Reuse that rank's full team on each giant when binding is enabled.
+        // Keep grouping smaller fast-mode jobs and the standalone CPU path.
+        const bool bound_rank = view.distributed_workers &&
+                                giant_cutoff >= LocalGreedyClustererT<IdT>::kParallelBasinThreshold &&
+                                omp_get_proc_bind() != omp_proc_bind_false;
+        if (!bound_rank && giant_end >= 2 && gpu_aligner == nullptr && nthreads >= 4) {
             const size_t max_conc = std::min<size_t>(4, static_cast<size_t>(nthreads) / 4);
             std::vector<GreedyClusterWorkspaceT<IdT>> slot_ws(max_conc);
             std::vector<std::vector<IdT>> slot_ids(max_conc);
@@ -4264,7 +4264,9 @@ BasinStats refine_basin_tiers(const SeqProvider& provider, const SimilarityProfi
                 if (b_ms > max_single_basin_ms) max_single_basin_ms = b_ms;
             }
         }
+        giant_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - tier_start).count();
     }
+    const uint64_t giant_dp = total_dp;
 
     // Tier 2 (`17..16383` in Set-Cover & Longest-First)
     if (micro_begin > giant_end) {
@@ -4737,7 +4739,8 @@ BasinStats refine_basin_tiers(const SeqProvider& provider, const SimilarityProfi
         }
     }
     fc_bar.finish();
-    return {total_dp, fast_stars, basin_edges.size(), max_single_basin_ms};
+    return {total_dp, fast_stars, basin_edges.size(), max_single_basin_ms,
+            giant_end, giant_members, giant_dp, giant_seconds};
 }
 
 namespace {
