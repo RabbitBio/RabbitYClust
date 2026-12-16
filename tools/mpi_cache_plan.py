@@ -177,19 +177,27 @@ def plan(args):
         local_count = shards[0].count if ranks == len(shards) else peak_count
         lengths = 4 * local_count
         print(f"  Largest sketch shard, exact lengths  {size(4 * peak_count)}")
+        parent_rows = (n + ranks - 1) // ranks
+        print(f"  Largest input-owner assignment shard  {size(8 * peak_count)}")
         print(f"  Largest local cascade subset if all survive  {size(8 * peak_count)}")
+        print(f"  Largest local SetCover subtree metadata  {size(8 * peak_count)}")
+        print(f"  Local active bitmap and rank directory  {size(16 * ((peak_count + 63) // 64))}")
+        print(f"  Active IDs on a parent owner if all survive  {size(8 * parent_rows)}")
+        print(f"  Final statistics counters per rank, upper bound  {size(8 * parent_rows)}")
         print(f"  Parent and priority arrays per rank, upper bound  {size(12 * ((n + ranks - 1) // ranks))}")
         print(f"  In-memory eight-column block per rank, upper bound  {size(64 * peak_count)}")
         spill = 8 * 16 * peak_count  # packed key/position and 64-bit active ID
     else:
+        local_count = n
         lengths = 2 * n
         print(f"  Global compact lengths  {size(lengths)}")
         spill = 8 * 24 * n
-    print(f"  Rank 0 assignments  {size(8 * n)}")
-    print(f"  Rank 0 cascade active IDs if all survive  {size(8 * n)}")
-    print(f"  Rank 0 input, cache, lengths and assignments subtotal  {size(local + cache + lengths + 8 * n)}")
-    print("This subtotal excludes active IDs, sketch columns, overflow maps, graph state,")
-    print("bucket skew, routing and DP buffers, output and allocator overhead. Peak RAM may be much higher.")
+    print(f"  Rank 0 assignments  {size(8 * local_count)}")
+    print(f"  Rank 0 cascade active IDs if all survive  {size(8 * local_count)}")
+    print(f"  Rank 0 input, cache, lengths and assignments subtotal  {size(local + cache + lengths + 8 * local_count)}")
+    print("This subtotal excludes active IDs, metadata, sketch columns, counters, overflow maps,")
+    print("graph state, skew, routing, DP, refinement, output and allocator overhead.")
+    print("Arrays have different lifetimes. This is not a peak memory estimate.")
     print(f"Largest per-rank row-spill scratch, eight full lanes  {size(spill)}")
     if args.tmp_dir is not None:
         free = shutil.disk_usage(args.tmp_dir).free

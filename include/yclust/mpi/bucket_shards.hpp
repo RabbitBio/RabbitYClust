@@ -35,6 +35,8 @@ class BucketShards {
     BucketPlan plan_{};
     const std::vector<IdT>* active_ = nullptr;
     bool subset_ = false;
+    bool has_parent_active_ = false;
+    std::vector<IdT> parent_active_;
     SketchShards<IdT> sketch_;
     NegShards<IdT> cache_;
     std::vector<Entry> entries_;
@@ -269,15 +271,31 @@ public:
           components_(components), basins_(basins), threads_(static_cast<int>(opts.threads)),
           sketch_(grid, source, opts), cache_(grid) {}
 
-    double begin(const BucketPlan* plan, const std::vector<IdT>* active) {
+    // Retain the mapping across finish() for basin grouping or CC emission.
+    // An empty parent shard in a subset still returns a non-null pointer.
+    const std::vector<IdT>* parent_active() const noexcept {
+        return has_parent_active_ ? &parent_active_ : nullptr;
+    }
+
+    void release_parent_active() {
+        has_parent_active_ = false;
+        std::vector<IdT>().swap(parent_active_);
+    }
+
+    double begin(const BucketPlan* plan, const std::vector<IdT>* active, bool local_active = false) {
         static_assert(std::is_trivially_copyable_v<BucketPlan>);
         if (plan) plan_ = *plan;
         MPI_Bcast(&plan_, sizeof(plan_), MPI_BYTE, 0, grid_.comm());
+        release_parent_active();
         active_ = active;
-        subset_ = active != nullptr;
-        MPI_Bcast(&subset_, 1, MPI_C_BOOL, 0, grid_.comm());
         sketch_.begin(plan_.profile, active, plan_.active, plan_.columns, plan_.band,
-                      plan_.radix_bits, plan_.streamed, plan_.row_spill, plan_.blacklist);
+                      plan_.radix_bits, plan_.streamed, plan_.row_spill, plan_.blacklist, local_active);
+        subset_ = sketch_.subset();
+        if (local_active && subset_) {
+            components_.initialize_active(sketch_.active_offsets(), *active,
+                                          sketch_.local_lengths(), parent_active_);
+            has_parent_active_ = true;
+        }
         rows += sketch_.local_rows();
         checked_io(grid_.comm(), [&] { work_.resize(threads_); });
         initial_time_ = grid_.allreduce_max_f64(sketch_.seconds());

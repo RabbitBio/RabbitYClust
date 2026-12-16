@@ -228,6 +228,11 @@ if(YCLUST_BUILD_TESTS)
             COMMAND ${MPIEXEC_EXECUTABLE} --oversubscribe --bind-to none -np 3 $<TARGET_FILE:test_component_shards> --auto-shm)
         set_tests_properties(ComponentShardSharedParity PROPERTIES SKIP_RETURN_CODE 77)
         set_tests_properties(ComponentShardParity ComponentShardSharedParity PROPERTIES TIMEOUT 120)
+        add_executable(test_cascade_shards tests/test_cascade_shards.cpp)
+        target_link_libraries(test_cascade_shards PRIVATE yclust_core)
+        add_test(NAME CascadeShardParity
+            COMMAND ${MPIEXEC_EXECUTABLE} --oversubscribe --bind-to none -np 4 $<TARGET_FILE:test_cascade_shards>)
+        set_tests_properties(CascadeShardParity PROPERTIES TIMEOUT 60)
         add_executable(test_parent_shards tests/test_parent_shards.cpp)
         target_link_libraries(test_parent_shards PRIVATE yclust_core)
         add_test(NAME ParentShardParity

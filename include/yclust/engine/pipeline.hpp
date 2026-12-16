@@ -20,6 +20,7 @@ enum class FailSpanMode : uint8_t;
 
 struct BasinExecutor;
 struct BucketExecutor;
+struct CascadeExecutor;
 enum class BatchStage : uint8_t { Lsh, Slide, Boundary, MegaHub, Count };
 
 // Decisions are committed by the caller after the results have been restored
@@ -85,6 +86,7 @@ struct PipelineOptions {
     LshBatchExecutor* refinement_executor = nullptr;
     BasinExecutor* basin_executor = nullptr;
     BucketExecutor* bucket_executor = nullptr;
+    CascadeExecutor* cascade_executor = nullptr;
     LshBatchExecutor* lsh_executor = nullptr; // borrowed for the duration of the call
 };
 

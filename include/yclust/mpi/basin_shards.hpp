@@ -4,6 +4,7 @@
 #include "yclust/mpi/ordinal_source.hpp"
 #include "yclust/mpi/member_shards.hpp"
 #include "yclust/mpi/subtree_shards.hpp"
+#include "yclust/mpi/cascade_shards.hpp"
 #include "ips2ra.hpp"
 
 #include <iostream>
@@ -135,8 +136,8 @@ public:
     explicit BasinShards(const MpiGrid& grid) : grid_(grid), index_(grid) {}
 
     void group(const ParentShards<IdT>& parents, const std::vector<IdT>* active,
-               std::vector<RangeSpan>* output, int threads) {
-        index_.group(parents, active, output, threads);
+               std::vector<RangeSpan>* output, int threads, bool local_active = false) {
+        index_.group(parents, active, output, threads, local_active);
     }
 
     void retain(const Edge* data, size_t n) {
@@ -152,7 +153,7 @@ public:
 
     BasinStats refine(const SeqProvider& provider, const OrdinalSource& source,
                       const PipelineOptions& opts, const SimilarityProfile* profile,
-                      const BasinView<IdT>* root) {
+                      const BasinView<IdT>* root, CascadeShards<IdT>* cascade = nullptr) {
         struct Settings {
             SimilarityProfile profile;
             size_t bits;
@@ -208,9 +209,11 @@ public:
         std::vector<IdT>().swap(basin_of);
         inherited += edges.size();
         std::vector<CentroidSubtreeMeta> meta;
-        if (settings.weighted)
-            meta = build_subtree_shards<IdT>(grid_, provider, root ? &root->representatives : nullptr,
-                                             sorted, threads);
+        if (settings.weighted) {
+            if (cascade) meta = cascade->fetch_meta(sorted);
+            else meta = build_subtree_shards<IdT>(grid_, provider, root ? &root->representatives : nullptr,
+                                                  sorted, threads);
+        }
         source.prepare(sorted.data(), root ? 0 : sorted.size());
         const auto cache = sync_cache(root ? root->negatives : nullptr, settings.bits);
         std::vector<IdT> reps = sorted;
@@ -222,13 +225,14 @@ public:
 
         // After all previous-pass weights are consumed, only surviving roots
         // change. A singleton in a later pass already points to itself.
-        if (root && !root->active) {
+        if (!cascade && root && !root->active) {
             root->representatives.resize(provider.num_sequences());
             #pragma omp parallel for schedule(static) num_threads(threads)
             for (size_t i = 0; i < root->representatives.size(); ++i)
                 root->representatives[i] = static_cast<IdT>(i);
         }
-        collect(root, sorted, reps, threads);
+        if (cascade) cascade->collect(sorted, reps);
+        else collect(root, sorted, reps, threads);
         uint64_t send[] = {work.dp, work.fast_stars, work.inherited_edges};
         uint64_t sum[3];
         grid_.allreduce_sum_u64_array(send, sum, 3);

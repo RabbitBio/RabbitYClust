@@ -27,6 +27,22 @@
 
 namespace {
 
+void print_basin_summary(const yclust::PipelineStats& stats) {
+    std::cerr << "--- Final-Stage Basin Long-Tail ---\n"
+              << "Non-Singleton Basins : " << stats.non_singleton_basins
+              << " (" << stats.sequences_in_basins << " seqs)"
+              << " | P50=" << stats.basin_p50
+              << ", P90=" << stats.basin_p90
+              << ", P99=" << stats.basin_p99
+              << ", Max=" << stats.basin_max
+              << " | >1k=" << stats.basins_gt_1k
+              << ", >10k=" << stats.basins_gt_10k
+              << ", >100k=" << stats.basins_gt_100k
+              << " | Top5=[" << stats.basin_top5[0] << "," << stats.basin_top5[1] << ","
+              << stats.basin_top5[2] << "," << stats.basin_top5[3] << "," << stats.basin_top5[4]
+              << "] (max_basin_time=" << std::setprecision(2) << stats.max_single_basin_seconds << "s)\n";
+}
+
 struct ComponentFlags {
     bool ordered = false;
     bool disable_limit = false;
@@ -624,8 +640,9 @@ int main(int argc, char* argv[]) {
                           << " | LSH_diag_ok=" << stats.lsh_ungapped_accepted
                           << ", LSH_diag_rej=" << stats.lsh_diag_rejected
                           << ", LSH_SW=" << stats.lsh_banded_dp_calls
-                          << ", Greedy_SW=" << stats.greedy_banded_dp_calls << "\n"
-                          << "======================================================================\n";
+                          << ", Greedy_SW=" << stats.greedy_banded_dp_calls << "\n";
+                if (!dopts.sharded_engine) print_basin_summary(stats);
+                std::cerr << "======================================================================\n";
             }
             return 0;
         } catch (const yclust::mpi::CollectiveValidationError& e) {
@@ -717,21 +734,9 @@ int main(int argc, char* argv[]) {
                   << " (rej=" << stats.lsh_banded_dp_rejected << ")"
                   << ", Greedy_SW=" << stats.greedy_banded_dp_calls
                   << ", Boundary_checked=" << stats.boundary_checked_members
-                  << " (drifted=" << stats.boundary_drifted_members << ")\n"
-                  << "--- Final-Stage Basin Long-Tail ---\n"
-                  << "Non-Singleton Basins : " << stats.non_singleton_basins
-                  << " (" << stats.sequences_in_basins << " seqs)"
-                  << " | P50=" << stats.basin_p50
-                  << ", P90=" << stats.basin_p90
-                  << ", P99=" << stats.basin_p99
-                  << ", Max=" << stats.basin_max
-                  << " | >1k=" << stats.basins_gt_1k
-                  << ", >10k=" << stats.basins_gt_10k
-                  << ", >100k=" << stats.basins_gt_100k
-                  << " | Top5=[" << stats.basin_top5[0] << "," << stats.basin_top5[1] << ","
-                  << stats.basin_top5[2] << "," << stats.basin_top5[3] << "," << stats.basin_top5[4]
-                  << "] (max_basin_time=" << std::setprecision(2) << stats.max_single_basin_seconds << "s)\n"
-                  << "=========================================================\n";
+                  << " (drifted=" << stats.boundary_drifted_members << ")\n";
+        print_basin_summary(stats);
+        std::cerr << "=========================================================\n";
         return 0;
     }
 

@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <numeric>
 #include <omp.h>
 #include <optional>
 #include <stdexcept>
@@ -52,12 +53,18 @@ public:
 
     uint64_t local_rows() const noexcept { return rows_; }
     double seconds() const noexcept { return seconds_; }
+    bool subset() const noexcept { return subset_; }
+    const std::vector<uint64_t>& active_offsets() const noexcept { return active_offsets_; }
+    const std::vector<uint32_t>& local_lengths() const noexcept { return lengths_; }
 
     void clear() noexcept {
         close_spill();
         sketcher_.reset();
         blacklist_ = {};
-        std::vector<IdT>().swap(active_);
+        active_ = nullptr;
+        subset_ = false;
+        std::vector<IdT>().swap(scattered_);
+        std::vector<uint64_t>().swap(active_offsets_);
         std::vector<uint32_t>().swap(lengths_);
         std::vector<uint32_t>().swap(index_);
         std::vector<PackedSketch>().swap(columns_);
@@ -69,7 +76,7 @@ public:
 
     void begin(const SimilarityProfile& prof, const std::vector<IdT>* active, uint64_t n,
                uint32_t columns, uint32_t band, uint32_t radix_bits,
-               bool streamed, bool row_spill, bool use_blacklist) {
+               bool streamed, bool row_spill, bool use_blacklist, bool local_active = false) {
         clear();
         if (!band || radix_bits > 11 || (row_spill && (!streamed || band != 1)) ||
             input_.global_num_sequences() > std::numeric_limits<IdT>::max())
@@ -80,7 +87,7 @@ public:
         parts_ = 1u << radix_bits;
         shift_ = 48u - radix_bits;
         streamed_ = streamed;
-        distribute_active(active);
+        distribute_active(active, local_active);
         chunks_ = (rows_ + chunk - 1) / chunk;
         // Keep the global streamed schedule even when this shard fits in RAM.
         const uint64_t budget = opts_.memory_limit_bytes
@@ -177,7 +184,11 @@ private:
     bool subset_ = false, streamed_ = false, spill_ = false, raw_minima_ = false;
     double seconds_ = 0;
     int fd_ = -1;
-    std::vector<IdT> active_;
+    // In a sharded cascade the input owner lends this sorted slice through
+    // clear(). Only the coordinator-driven path needs a local receive buffer.
+    const IdT* active_ = nullptr;
+    std::vector<IdT> scattered_;
+    std::vector<uint64_t> active_offsets_;
     std::vector<uint32_t> lengths_, index_;
     std::vector<PackedSketch> columns_;
     std::vector<Slot> ordered_;
@@ -186,10 +197,17 @@ private:
         return subset_ ? active_[i] - input_.global_id_offset() : i;
     }
 
-    void distribute_active(const std::vector<IdT>* active) {
+    void distribute_active(const std::vector<IdT>* active, bool local_active) {
         int subset = active != nullptr;
         MPI_Bcast(&subset, 1, MPI_INT, 0, grid_.comm());
         subset_ = subset;
+        if (local_active) {
+            checked_io(grid_.comm(), [&] {
+                if (subset_ != (active != nullptr) || (active && active->size() > input_.local_num_sequences()))
+                    throw std::invalid_argument("Invalid input-owner active slice");
+                if (subset_) active_offsets_.resize(grid_.size()+1);
+            });
+        }
         if (!subset_) {
             if (total_ != input_.global_num_sequences())
                 throw CollectiveValidationError("Sketch input size differs from full pass");
@@ -197,6 +215,31 @@ private:
             rows_ = input_.local_num_sequences();
             return;
         }
+        if (local_active) {
+            // Input ordinal ranges are disjoint and in rank order. The
+            // prefix sum is also the exact global sub-ID of local row zero.
+            const uint64_t n = active->size();
+            MPI_Allgather(&n, 1, MPI_UINT64_T, active_offsets_.data()+1, 1, MPI_UINT64_T, grid_.comm());
+            std::partial_sum(active_offsets_.begin(), active_offsets_.end(), active_offsets_.begin());
+            if (active_offsets_.back() != total_)
+                throw CollectiveValidationError("Active shard sizes differ from pass size");
+            first_ = active_offsets_[grid_.rank()];
+            rows_ = active->size();
+            active_ = active->data();
+        } else {
+            scatter_active(active);
+            active_ = scattered_.data();
+        }
+        const auto lo = input_.global_id_offset(), hi = lo + input_.local_num_sequences();
+        int invalid = 0;
+        #pragma omp parallel for schedule(static) num_threads(threads_) reduction(|:invalid) if(rows_ >= 65536)
+        for (size_t i = 0; i < rows_; ++i)
+            invalid |= active_[i] < lo || active_[i] >= hi || (i && active_[i-1] >= active_[i]);
+        if (grid_.allreduce_max_u64(invalid))
+            throw CollectiveValidationError("Expected a strictly increasing active ordinal list");
+    }
+
+    void scatter_active(const std::vector<IdT>* active) {
         const int ranks = grid_.size(), rank = grid_.rank();
         std::vector<uint64_t> cuts;
         std::vector<int> counts, starts;
@@ -225,7 +268,7 @@ private:
         MPI_Bcast(cuts.data(), ranks+1, MPI_UINT64_T, 0, grid_.comm());
         first_ = cuts[rank];
         rows_ = cuts[rank+1] - first_;
-        checked_io(grid_.comm(), [&] { active_.resize(rows_); });
+        checked_io(grid_.comm(), [&] { scattered_.resize(rows_); });
         constexpr uint64_t batch = 1u << 26;
         const auto dtype = sizeof(IdT) == 4 ? MPI_UINT32_T : MPI_UINT64_T;
         for (uint64_t start = 0; start < total_; start += batch) {
@@ -240,15 +283,8 @@ private:
             const auto a = std::clamp(first_, start, end);
             const auto n = static_cast<int>(std::clamp(cuts[rank+1], start, end) - a);
             MPI_Scatterv(rank ? nullptr : active->data()+start, counts.data(), starts.data(), dtype,
-                         n ? active_.data()+(a-first_) : nullptr, n, dtype, 0, grid_.comm());
+                         n ? scattered_.data()+(a-first_) : nullptr, n, dtype, 0, grid_.comm());
         }
-        const auto lo = input_.global_id_offset(), hi = lo + input_.local_num_sequences();
-        int invalid = 0;
-        #pragma omp parallel for schedule(static) num_threads(threads_) reduction(|:invalid) if(rows_ >= 65536)
-        for (size_t i = 0; i < rows_; ++i)
-            invalid |= active_[i] < lo || active_[i] >= hi || (i && active_[i-1] >= active_[i]);
-        if (grid_.allreduce_max_u64(invalid))
-            throw CollectiveValidationError("Expected a strictly increasing active ordinal list");
     }
 
     void distribute_blacklist() {

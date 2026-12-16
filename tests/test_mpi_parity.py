@@ -112,7 +112,24 @@ def check_lsh(reference, distributed, require_buckets=True):
     rounds = check_rounds(reference, distributed)
     log = distributed / "run.log"
     text = log.read_text(errors="replace")
-    rows = sum(map(int, re.findall(r"Parent shard on rank 0: \d+ of (\d+)", text)))
+    passes = list(map(int, re.findall(r"Parent shard on rank 0: \d+ of (\d+)", text)))
+    rows = sum(passes)
+    assignments = re.findall(r"Assignment shard on rank 0: (\d+) of (\d+)", text)
+    active = re.findall(r"Active shard on rank 0: (\d+) of (\d+)", text)
+    if (not passes or len(assignments) != 1 or int(assignments[0][1]) != passes[0]
+            or int(assignments[0][0]) > passes[0]
+            or [int(total) for _, total in active] != passes[1:]
+            or any(int(local) > int(assignments[0][0]) for local, _ in active)):
+        raise RuntimeError("Invalid assignment or active shard in {}".format(log))
+    expected = (reference / "run.log").read_text(errors="replace")
+    for pattern in [r"Total Clusters\s*:\s*(\d+ \(singletons: \d+, max_size: \d+\))",
+                    r"BoundaryCheck\] Verified (\d+).*?re-homed (\d+)",
+                    r"Non-Singleton Basins\s*:\s*(.*?Top5=\[[^\]]*\])"]:
+        reference_values = re.findall(pattern, expected)
+        if not reference_values and "BoundaryCheck" not in pattern:
+            raise RuntimeError("Missing cluster statistics in {}".format(reference))
+        if re.findall(pattern, text) != reference_values:
+            raise RuntimeError("Cluster or boundary statistics mismatch in {}".format(log))
     for field in ("Sketch rows", "LSH buckets"):
         match = re.search(r"\[MPI\] " + field + r" on workers: (\d+) of (\d+)", text)
         if not match:
@@ -231,6 +248,9 @@ def check_options(args, root, fasta):
         (0.90, 0, 0, ["--stream-sketch-rows", "--band-size", "3", "-m", "18",
                       "-k", "8", "--alphabet-size", "20", "--no-2d-keying",
                       "--blacklist", str(blacklist)]),
+        (0.40, 0, 0, ["--no-final-cluster", "--force-64bit"]),
+        (0.70, 0, 1, ["--force-64bit"]),
+        (0.70, 0, 0, ["--consolidate-reps", "--no-cascade"]),
         (0.40, 0, 0, ["--no-uf-root-length-limit"]),
         (0.40, 0, 0, ["--ordered-uf"]),
         (0.40, 0, 0, ["--ordered-uf", "--no-uf-root-length-limit"]),

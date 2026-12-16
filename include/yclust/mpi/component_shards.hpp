@@ -75,7 +75,7 @@ class ComponentShards {
         MPI_Waitall(static_cast<int>(recv.size()), recv.data(), MPI_STATUSES_IGNORE);
     }
 
-    // Subsequent cascade passes use the coordinator's active-to-input map.
+    // Coordinator-driven cascade passes use the root's active-to-input map.
     // Scatter exact lengths once per pass without a second global array.
     template<class Length>
     void initialize(Length length) {
@@ -157,6 +157,60 @@ public:
     void reset() {
         ready_ = false;
         std::vector<uint32_t>().swap(priority_);
+    }
+
+    // Input owners hold contiguous, potentially uneven ranges of sub-IDs.
+    // Redistribute their original ordinals and exact lengths directly into
+    // the two arrays on the balanced parent owners. This is done once, before
+    // any edge (including a DP-only edge) can initialize the CC priorities.
+    void initialize_active(const std::vector<uint64_t>& offsets, const std::vector<IdT>& active,
+                           const std::vector<uint32_t>& lengths, std::vector<IdT>& parent_active) {
+        constexpr uint64_t block = 1u << 20;
+        constexpr int id_tag = 3621, length_tag = 3622;
+        const int me = grid_.rank();
+        const uint64_t first = parents_.first_, end = parents_.begin(me + 1);
+        std::vector<MPI_Request> recv;
+        checked_io(grid_.comm(), [&] {
+            if (offsets.size() != size_t(grid_.size()) + 1 || offsets.back() != parents_.total_ ||
+                offsets[me+1] - offsets[me] != active.size() || lengths.size() != active.size())
+                throw std::logic_error("CC and active shard sizes differ");
+            priority_.resize(end - first);
+            parent_active.resize(end - first);
+            // At most one partial block per source and two columns per block.
+            const uint64_t requests = 2 * (grid_.size() + (end-first) / block);
+            if (requests > std::numeric_limits<int>::max())
+                throw std::length_error("Too many active shard transfers");
+            recv.reserve(requests);
+        });
+        for (int r = 0; r < grid_.size(); ++r) {
+            if (r == me) continue;
+            const auto stop = std::min(end, offsets[r+1]);
+            for (auto i = std::max(first, offsets[r]); i < stop; i += block) {
+                const int n = static_cast<int>(std::min(block, stop-i));
+                recv.emplace_back();
+                MPI_Irecv(parent_active.data() + (i-first), n, parents_.datatype(), r, id_tag,
+                          grid_.comm(), &recv.back());
+                recv.emplace_back();
+                MPI_Irecv(priority_.data() + (i-first), n, MPI_UINT32_T, r, length_tag,
+                          grid_.comm(), &recv.back());
+            }
+        }
+        for (int r = 0; r < grid_.size(); ++r) {
+            const auto stop = std::min(offsets[me+1], parents_.begin(r+1));
+            for (auto i = std::max(offsets[me], parents_.begin(r)); i < stop; i += block) {
+                const int n = static_cast<int>(std::min(block, stop-i));
+                const auto k = i - offsets[me];
+                if (r == me) {
+                    std::copy_n(active.data()+k, n, parent_active.data() + (i-first));
+                    std::copy_n(lengths.data()+k, n, priority_.data() + (i-first));
+                } else {
+                    MPI_Send(active.data()+k, n, parents_.datatype(), r, id_tag, grid_.comm());
+                    MPI_Send(lengths.data()+k, n, MPI_UINT32_T, r, length_tag, grid_.comm());
+                }
+            }
+        }
+        MPI_Waitall(static_cast<int>(recv.size()), recv.data(), MPI_STATUSES_IGNORE);
+        ready_ = true;
     }
 
     template<class Length>

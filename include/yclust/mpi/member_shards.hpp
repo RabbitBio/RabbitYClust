@@ -38,7 +38,7 @@ public:
     explicit MemberShards(const MpiGrid& grid) : grid_(grid) {}
 
     void group(const ParentShards<IdT>& parents, const std::vector<IdT>* active,
-               std::vector<RangeSpan>* output, int threads) {
+               std::vector<RangeSpan>* output, int threads, bool local_active = false) {
         const int rank = grid_.rank();
         const size_t n = parents.local_size();
         const uint64_t first = parents.begin_id(rank);
@@ -46,7 +46,12 @@ public:
         int subset = active != nullptr;
         MPI_Bcast(&subset, 1, MPI_INT, 0, grid_.comm());
         std::vector<IdT> slice;
-        if (subset) {
+        if (local_active) {
+            // BucketShards has already converted from input to parent ranges.
+            const bool invalid = bool(subset) != (active != nullptr) || (active && active->size() != n);
+            if (grid_.allreduce_max_u64(invalid))
+                throw CollectiveValidationError("Invalid active slice for basin grouping");
+        } else if (subset) {
             if (rank) slice.resize(n);
             for (int r = 1; r < grid_.size(); ++r) {
                 if (rank && rank != r) continue;
@@ -57,7 +62,7 @@ public:
         }
         const auto ordinal = [&](size_t i) -> IdT {
             if (!subset) return static_cast<IdT>(first+i);
-            return rank ? slice[i] : (*active)[i];
+            return rank && !local_active ? slice[i] : (*active)[i];
         };
         {
             std::vector<Pair> outgoing;

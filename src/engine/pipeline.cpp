@@ -1,6 +1,7 @@
 #include "yclust/engine/pipeline.hpp"
 #include "yclust/engine/basin_executor.hpp"
 #include "yclust/engine/bucket_executor.hpp"
+#include "yclust/engine/cascade_store.hpp"
 #include "yclust/engine/bucket_slices.hpp"
 #include "yclust/engine/sketch_round.hpp"
 #include "yclust/engine/lsh_team.hpp"
@@ -149,7 +150,8 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
                                                IBatchAligner* gpu_aligner,
                                                LshBatchExecutor* executor,
                                                size_t threads,
-                                               bool verbose) {
+                                               bool verbose,
+                                               CascadeStore<IdT>* cascade = nullptr) {
     if (prof.similarity >= 0.80f || prof.cov_mode == CoverageMode::TargetShort) return;
     if (prof.alphabet_size > 16) return;
     constexpr IdT kInvId = invalid_seq_id<IdT>();
@@ -159,7 +161,6 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
 
     const auto t0 = std::chrono::steady_clock::now();
     const int nthreads = static_cast<int>(std::max<size_t>(1, threads));
-    const size_t sub_n = inout_active_rep.size();
     const bool is_set_cover = (prof.cluster_mode == ClusterMode::SetCover &&
                                prof.cov_mode == CoverageMode::Bidirectional);
     const bool is_cc_mode = (prof.cluster_mode == ClusterMode::ConnectedComponent);
@@ -177,12 +178,24 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
 #endif
 
     // 1. Collect unique surviving representative IDs
-    std::vector<IdT> reps = inout_active_rep;
-    ips2ra::parallel::sort(
-        reps.begin(), reps.end(), [](IdT x) noexcept { return x; }, nthreads);
-    reps.erase(std::unique(reps.begin(), reps.end()), reps.end());
+    std::vector<IdT> reps;
+    if (cascade) {
+        // Assignments are flat at entry. Each surviving representative
+        // occurs exactly once as a self link, in original ordinal order.
+        scan_assignments(inout_active_rep, cascade, [&](size_t base, const IdT* labels, size_t count) {
+            for (size_t k = 0; k < count; ++k)
+                if (labels[k] == base + k) reps.push_back(labels[k]);
+        });
+    } else {
+        reps = inout_active_rep;
+        ips2ra::parallel::sort(
+            reps.begin(), reps.end(), [](IdT x) noexcept { return x; }, nthreads);
+        reps.erase(std::unique(reps.begin(), reps.end()), reps.end());
+    }
     const size_t num_reps = reps.size();
     if (num_reps <= 1) return;
+    if (num_reps > std::numeric_limits<uint32_t>::max())
+        throw std::overflow_error("Representative consolidation requires 32-bit representative slots");
 
     // Sort strictly by descending sequence length (tie-broken by ascending IdT, 64-bit clean)
     {
@@ -248,7 +261,7 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
     };
 
     // Compute exact subtree weight & [min_len, max_len] for each surviving representative slot
-    const bool dense_slot_map = (provider.num_sequences() <= 100000000ULL);
+    const bool dense_slot_map = !cascade && (provider.num_sequences() <= 100000000ULL);
     std::vector<uint32_t> id_to_slot;
     std::unordered_map<IdT, uint32_t> sparse_id_to_slot;
     if (dense_slot_map) {
@@ -266,33 +279,36 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
     std::vector<uint32_t> slot_weight(num_reps, 0);
     std::vector<uint32_t> slot_min_len(num_reps, UINT32_MAX);
     std::vector<uint32_t> slot_max_len(num_reps, 0);
-    for (size_t idx = 0; idx < sub_n; ++idx) {
-        const IdT r = inout_active_rep[idx];
-        uint32_t rs = UINT32_MAX;
-        if (dense_slot_map) {
-            rs = id_to_slot[static_cast<size_t>(r)];
-        } else {
-            const auto it = sparse_id_to_slot.find(r);
-            if (it != sparse_id_to_slot.end()) rs = it->second;
-        }
-        if (rs == UINT32_MAX) continue;
-        const IdT m = active_ids ? (*active_ids)[idx] : static_cast<IdT>(idx);
-        const uint32_t ml = provider.length(m);
-        uint32_t w = 1u;
-        uint32_t lo = ml;
-        uint32_t hi = ml;
-        if (subtree_meta != nullptr) {
-            const auto sm = get_sub_meta(m);
-            if (sm.weight > 0) {
-                w = sm.weight;
-                lo = std::min<uint32_t>(lo, sm.min_len);
-                hi = std::max<uint32_t>(hi, sm.max_len);
+    scan_assignments(inout_active_rep, cascade, [&](size_t base, const IdT* labels, size_t count) {
+        for (size_t k = 0; k < count; ++k) {
+            const size_t idx = base + k;
+            const IdT r = labels[k];
+            uint32_t rs = UINT32_MAX;
+            if (dense_slot_map) {
+                rs = id_to_slot[static_cast<size_t>(r)];
+            } else {
+                const auto it = sparse_id_to_slot.find(r);
+                if (it != sparse_id_to_slot.end()) rs = it->second;
             }
+            if (rs == UINT32_MAX) continue;
+            const IdT m = active_ids ? (*active_ids)[idx] : static_cast<IdT>(idx);
+            const uint32_t ml = provider.length(m);
+            uint32_t w = 1u;
+            uint32_t lo = ml;
+            uint32_t hi = ml;
+            if (subtree_meta != nullptr) {
+                const auto sm = get_sub_meta(m);
+                if (sm.weight > 0) {
+                    w = sm.weight;
+                    lo = std::min<uint32_t>(lo, sm.min_len);
+                    hi = std::max<uint32_t>(hi, sm.max_len);
+                }
+            }
+            slot_weight[rs] += w;
+            if (lo < slot_min_len[rs]) slot_min_len[rs] = lo;
+            if (hi > slot_max_len[rs]) slot_max_len[rs] = hi;
         }
-        slot_weight[rs] += w;
-        if (lo < slot_min_len[rs]) slot_min_len[rs] = lo;
-        if (hi > slot_max_len[rs]) slot_max_len[rs] = hi;
-    }
+    });
     std::vector<uint32_t>().swap(id_to_slot);
     sparse_id_to_slot.clear();
 
@@ -1339,7 +1355,7 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
     tile_arenas.clear();
 
     if (merged_reps > 0) {
-        const bool dense_remap = (provider.num_sequences() <= 100000000ULL);
+        const bool dense_remap = !cascade && (provider.num_sequences() <= 100000000ULL);
         std::vector<IdT> remap;
         std::vector<uint8_t> rep_was_chained;
         std::unordered_map<IdT, std::pair<IdT, uint8_t>> sparse_remap;
@@ -1375,43 +1391,48 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
         // Apply remap while collecting any pre-existing non-rep members (`m -> old_rep -> new_rep`)
         // or multi-hop consolidated reps for boundary verification!
         std::vector<std::pair<IdT, size_t>> slide_two_hop;
-        #pragma omp parallel num_threads(nthreads)
-        {
-            std::vector<std::pair<IdT, size_t>> local_th;
-            #pragma omp for schedule(static)
-            for (size_t idx = 0; idx < sub_n; ++idx) {
-                const IdT old_rep = inout_active_rep[idx];
-                IdT new_rep = kInvId;
-                bool chained = false;
-                if (dense_remap) {
-                    new_rep = remap[static_cast<size_t>(old_rep)];
-                    chained = (new_rep != kInvId) && (rep_was_chained[static_cast<size_t>(old_rep)] != 0);
-                } else {
-                    const auto it = sparse_remap.find(old_rep);
-                    if (it != sparse_remap.end()) {
-                        new_rep = it->second.first;
-                        chained = (it->second.second != 0);
-                    }
-                }
-                if (new_rep != kInvId && new_rep != old_rep) {
-                    inout_active_rep[idx] = new_rep;
-                    if (!is_cc_mode) {
-                        const IdT real_m = active_ids ? (*active_ids)[idx] : static_cast<IdT>(idx);
-                        if (real_m != old_rep || chained) {
-                            local_th.emplace_back(old_rep, idx);
+        const auto remapped = [&](IdT old_rep) -> std::pair<IdT, uint8_t> {
+            if (dense_remap) return {remap[old_rep], rep_was_chained[old_rep]};
+            const auto it = sparse_remap.find(old_rep);
+            if (it != sparse_remap.end()) return it->second;
+            return {kInvId, 0};
+        };
+        AssignmentChanges<IdT> changes(inout_active_rep, cascade);
+        scan_assignments(inout_active_rep, cascade, [&](size_t base, const IdT* labels, size_t count) {
+            #pragma omp parallel num_threads(nthreads)
+            {
+                std::vector<std::pair<IdT, size_t>> local_th;
+                #pragma omp for schedule(static)
+                for (size_t k = 0; k < count; ++k) {
+                    const size_t idx = base + k;
+                    const IdT old_rep = labels[k];
+                    const auto [new_rep, chained] = remapped(old_rep);
+                    if (new_rep != kInvId && new_rep != old_rep) {
+                        changes.set(static_cast<IdT>(idx), new_rep);
+                        if (!is_cc_mode) {
+                            const IdT real_m = active_ids ? (*active_ids)[idx] : static_cast<IdT>(idx);
+                            if (real_m != old_rep || chained) {
+                                local_th.emplace_back(old_rep, idx);
+                            }
                         }
                     }
                 }
-            }
-            if (!local_th.empty()) {
-                #pragma omp critical
-                {
-                    slide_two_hop.insert(slide_two_hop.end(), local_th.begin(), local_th.end());
+                if (!local_th.empty()) {
+                    #pragma omp critical
+                    {
+                        slide_two_hop.insert(slide_two_hop.end(), local_th.begin(), local_th.end());
+                    }
                 }
             }
-        }
+            changes.flush();
+        });
 
         if (!slide_two_hop.empty()) {
+            // This snapshot already contains the final chain target for
+            // each changed root. Worker threads never issue store reads.
+            const auto target = [&](IdT old_rep, size_t idx) {
+                return cascade ? remapped(old_rep).first : inout_active_rep[idx];
+            };
             std::vector<std::pair<IdT, size_t>> drifted;
             std::vector<std::pair<IdT, size_t>> cpu_check;
             cpu_check.reserve(slide_two_hop.size());
@@ -1421,7 +1442,7 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
                 const IdT old_rep = pr.first;
                 const size_t sub_idx = pr.second;
                 const IdT real_m = active_ids ? (*active_ids)[sub_idx] : static_cast<IdT>(sub_idx);
-                const IdT new_rep = inout_active_rep[sub_idx];
+                const IdT new_rep = target(old_rep, sub_idx);
                 if (!pass_length_gate(provider.length(real_m), provider.length(new_rep), prof.coverage, prof.cov_mode)) {
                     drifted.emplace_back(old_rep, sub_idx);
                 } else {
@@ -1438,7 +1459,7 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
                 for (size_t k = 0; k < cpu_check.size(); ++k) {
                     const size_t sub_idx = cpu_check[k].second;
                     const IdT real_m = active_ids ? (*active_ids)[sub_idx] : static_cast<IdT>(sub_idx);
-                    const IdT new_rep = inout_active_rep[sub_idx];
+                    const IdT new_rep = target(cpu_check[k].first, sub_idx);
                     const int32_t lm = static_cast<int32_t>(provider.length(real_m));
                     const int32_t lnr = static_cast<int32_t>(provider.length(new_rep));
                     const int16_t d_hint = static_cast<int16_t>(std::clamp((lm - lnr) / 2, -32767, 32767));
@@ -1488,7 +1509,7 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
                         const IdT old_rep = cpu_check[k].first;
                         const size_t sub_idx = cpu_check[k].second;
                         const IdT real_m = active_ids ? (*active_ids)[sub_idx] : static_cast<IdT>(sub_idx);
-                        const IdT new_rep = inout_active_rep[sub_idx];
+                        const IdT new_rep = target(old_rep, sub_idx);
                         const uint32_t lm = provider.length(real_m);
                         const uint32_t lnr = provider.length(new_rep);
                         arena.reset();
@@ -1536,10 +1557,12 @@ void consolidate_surviving_reps_sliding_window(const SeqProvider& provider,
                     const IdT sub_rep = active_ids ? (*active_ids)[drifted[s].second]
                                                    : static_cast<IdT>(drifted[s].second);
                     for (size_t k = s; k < e; ++k) {
-                        inout_active_rep[drifted[k].second] = sub_rep;
+                        changes.set(static_cast<IdT>(drifted[k].second), sub_rep);
+                        if (cascade && (k + 1) % CascadeStore<IdT>::window == 0) changes.flush();
                     }
                     s = e;
                 }
+                changes.flush();
             }
         }
     }
@@ -2161,7 +2184,10 @@ void execute_single_pass(const SeqProvider& provider,
     constexpr IdT kInvId = invalid_seq_id<IdT>();
 
     const int requested_threads = static_cast<int>(std::max<size_t>(1, opts.threads));
-    const uint64_t sub_n = active_ids ? active_ids->size() : provider.num_sequences();
+    auto* cascade = opts.cascade_executor ? &opts.cascade_executor->cascade(IdT{}) : nullptr;
+    const bool sharded_subset = cascade && active_ids;
+    const uint64_t sub_n = cascade ? cascade->active_count() :
+        (active_ids ? active_ids->size() : provider.num_sequences());
     if (sub_n == 0) {
         if (!active_ids || !opts.basin_executor) out_active_rep.clear();
         return;
@@ -2224,7 +2250,7 @@ void execute_single_pass(const SeqProvider& provider,
     // on strictly sorted `active_ids` when `total_n` is huge (`>= 200M` / `707M` / `10B` / `30B`, saving up to 240 GiB!).
     const uint64_t g2s_dense_budget = std::max<uint64_t>(256ULL << 20, opts.memory_limit_bytes / 8ULL);
     const bool use_dense_g2s =
-        (active_ids != nullptr) &&
+        !cascade && (active_ids != nullptr) &&
         (provider.num_sequences() < 200000000ULL) &&
         (provider.num_sequences() * sizeof(IdT) <= g2s_dense_budget);
     std::vector<IdT> global_to_sub;
@@ -2957,6 +2983,18 @@ void execute_single_pass(const SeqProvider& provider,
                     if (split) ordered.reserve(std::min(len, BasinExecutor::window));
                     const auto commit = [&] {
                         if (ordered.empty()) return;
+                        if (sharded_subset) {
+                            // MPI receives SW endpoints in original coordinates.
+                            // Translate the entire commit window before touching CC.
+                            std::vector<IdT> ids(2*ordered.size());
+                            for (size_t i = 0; i < ordered.size(); ++i) {
+                                ids[2*i] = ordered[i].u;
+                                ids[2*i+1] = ordered[i].v;
+                            }
+                            cascade->translate(ids.data(), ids.size());
+                            for (size_t i = 0; i < ordered.size(); ++i)
+                                ordered[i] = {ids[2*i], ids[2*i+1]};
+                        }
                         opts.basin_executor->unite(ordered.data(), ordered.size(),
                                                    uf_min_span_ratio, active_ids);
                         ordered.clear();
@@ -2972,7 +3010,8 @@ void execute_single_pass(const SeqProvider& provider,
                         prev_v = ve.v;
                         has_prev = true;
                         if (split) {
-                            ordered.push_back({lookup_sub_idx(ve.u), lookup_sub_idx(ve.v)});
+                            if (sharded_subset) ordered.push_back({ve.u, ve.v});
+                            else ordered.push_back({lookup_sub_idx(ve.u), lookup_sub_idx(ve.v)});
                             if (ordered.size() == BasinExecutor::window) commit();
                         } else if (!cc) {
                             unite_sub(lookup_sub_idx(ve.u), lookup_sub_idx(ve.v));
@@ -3134,10 +3173,12 @@ void execute_single_pass(const SeqProvider& provider,
                             const auto lv = std::max<uint32_t>(1u, provider.length(v));
                             const float min_c = std::min(static_cast<float>(result.q_aligned_span) / lu,
                                                          static_cast<float>(result.t_aligned_span) / lv);
-                            if (result.identity < prof.similarity - 0.22f || min_c < prof.coverage - 0.22f)
-                                roots(lookup_sub_idx(u), lookup_sub_idx(v));
+                            if (result.identity < prof.similarity - 0.22f || min_c < prof.coverage - 0.22f) {
+                                if (sharded_subset) roots(u,v);
+                                else roots(lookup_sub_idx(u), lookup_sub_idx(v));
+                            }
                         };
-                        if (root_neg_cache && (parents || preserve_paths)) {
+                        if (root_neg_cache && (parents || preserve_paths || sharded_subset)) {
                             // Fetch only failed pairs which will actually consult the root cache.
                             // Both caches are independent. Preserve task order within each one.
                             std::vector<IdT> keys, values;
@@ -3145,8 +3186,10 @@ void execute_single_pass(const SeqProvider& provider,
                             const auto flush = [&] {
                                 if (keys.empty()) return;
                                 values.resize(keys.size());
+                                if (sharded_subset) cascade->translate(keys.data(), keys.size());
                                 if (parents) parents->roots(keys.data(), values.data(), keys.size(), preserve_paths);
-                                else for (size_t i = 0; i < keys.size(); ++i) values[i] = find_ordered(keys[i]);
+                                else for (size_t i = 0; i < keys.size(); ++i)
+                                    values[i] = preserve_paths ? find_ordered(keys[i]) : find_read(keys[i]);
                                 for (size_t i = 0; i < tasks.size(); ++i)
                                     record_roots(neg_slots, tasks[i], values[2*i], values[2*i+1]);
                                 tasks.clear();
@@ -3644,101 +3687,111 @@ void execute_single_pass(const SeqProvider& provider,
     };
 
     if (!run_final_clustering) {
-        out_active_rep.resize(static_cast<size_t>(sub_n));
-        std::vector<VerEdgeId>().swap(lsh_verified_edges);
-        std::vector<RootMemberPair> pairs(static_cast<size_t>(sub_n));
-        fill_members(pairs, false);
-        ips2ra::parallel::sort(
-            pairs.begin(), pairs.end(),
-            [](const RootMemberPair& p) noexcept { return p.root_id; },
-            nthreads);
+        uint64_t cc_components = 0, cc_non_singleton = 0;
+        if (cascade) {
+            cc_components = cascade->emit_components(stats_accum, is_final_pass);
+            cc_non_singleton = stats_accum.non_singleton_basins;
+            store->reset(0);
+        } else {
+            out_active_rep.resize(static_cast<size_t>(sub_n));
+            std::vector<VerEdgeId>().swap(lsh_verified_edges);
+            std::vector<RootMemberPair> pairs(static_cast<size_t>(sub_n));
+            fill_members(pairs, false);
+            ips2ra::parallel::sort(
+                pairs.begin(), pairs.end(),
+                [](const RootMemberPair& p) noexcept { return p.root_id; },
+                nthreads);
 
-        const size_t np = pairs.size();
-        uint64_t cc_components = 0;
-        uint64_t cc_non_singleton = 0;
-        uint64_t cc_basin_seqs = 0;
-        uint64_t cc_gt_1k = 0;
-        uint64_t cc_gt_10k = 0;
-        uint64_t cc_gt_100k = 0;
-        std::vector<std::vector<uint32_t>> th_ns_sizes(static_cast<size_t>(nthreads));
+            const size_t np = pairs.size();
+            uint64_t cc_basin_seqs = 0;
+            uint64_t cc_gt_1k = 0;
+            uint64_t cc_gt_10k = 0;
+            uint64_t cc_gt_100k = 0;
+            std::vector<std::vector<uint32_t>> th_ns_sizes(static_cast<size_t>(nthreads));
 
-        #pragma omp parallel num_threads(nthreads) \
-            reduction(+:cc_components, cc_non_singleton, cc_basin_seqs, cc_gt_1k, cc_gt_10k, cc_gt_100k)
-        {
-            const size_t nt = static_cast<size_t>(omp_get_num_threads());
-            const size_t t = static_cast<size_t>(omp_get_thread_num());
-            auto& loc_sizes = th_ns_sizes[t];
-            auto run_aligned = [&](size_t pos) noexcept -> size_t {
-                if (pos == 0 || pos >= np || pairs[pos].root_id != pairs[pos - 1].root_id) {
-                    return pos;
+            bool oversized = false;
+            #pragma omp parallel num_threads(nthreads) reduction(||:oversized) \
+                reduction(+:cc_components, cc_non_singleton, cc_basin_seqs, cc_gt_1k, cc_gt_10k, cc_gt_100k)
+            {
+                const size_t nt = static_cast<size_t>(omp_get_num_threads());
+                const size_t t = static_cast<size_t>(omp_get_thread_num());
+                auto& loc_sizes = th_ns_sizes[t];
+                auto run_aligned = [&](size_t pos) noexcept -> size_t {
+                    if (pos == 0 || pos >= np || pairs[pos].root_id != pairs[pos - 1].root_id) {
+                        return pos;
+                    }
+                    const IdT split_root = pairs[pos].root_id;
+                    const auto it = std::upper_bound(
+                        pairs.begin() + static_cast<ptrdiff_t>(pos),
+                        pairs.end(),
+                        split_root,
+                        [](IdT val, const RootMemberPair& p) noexcept { return val < p.root_id; });
+                    return static_cast<size_t>(it - pairs.begin());
+                };
+                const size_t lo = run_aligned((np * t) / nt);
+                const size_t hi = run_aligned((np * (t + 1)) / nt);
+                size_t s = lo;
+                while (s < hi) {
+                    size_t e = s + 1;
+                    while (e < np && pairs[e].root_id == pairs[s].root_id) ++e;
+                    IdT best_real_rep = map_to_seq_id(pairs[s].seq_id);
+                    uint32_t best_len = provider.length(best_real_rep);
+                    for (size_t k = s + 1; k < e; ++k) {
+                        const IdT cand_id = map_to_seq_id(pairs[k].seq_id);
+                        const uint32_t clen = provider.length(cand_id);
+                        if (clen > best_len || (clen == best_len && cand_id < best_real_rep)) {
+                            best_len = clen;
+                            best_real_rep = cand_id;
+                        }
+                    }
+                    for (size_t k = s; k < e; ++k) {
+                        out_active_rep[static_cast<size_t>(pairs[k].seq_id)] = best_real_rep;
+                    }
+                    ++cc_components;
+                    if (e - s > std::numeric_limits<uint32_t>::max()) {
+                        oversized = true;
+                        break;
+                    }
+                    const uint32_t comp_len = static_cast<uint32_t>(e - s);
+                    if (comp_len > 1) {
+                        ++cc_non_singleton;
+                        cc_basin_seqs += comp_len;
+                        if (comp_len > 1024) ++cc_gt_1k;
+                        if (comp_len > 10000) ++cc_gt_10k;
+                        if (comp_len > 100000) ++cc_gt_100k;
+                        if (is_final_pass) loc_sizes.push_back(comp_len);
+                    }
+                    s = e;
                 }
-                const IdT split_root = pairs[pos].root_id;
-                const auto it = std::upper_bound(
-                    pairs.begin() + static_cast<ptrdiff_t>(pos),
-                    pairs.end(),
-                    split_root,
-                    [](IdT val, const RootMemberPair& p) noexcept { return val < p.root_id; });
-                return static_cast<size_t>(it - pairs.begin());
-            };
-            const size_t lo = run_aligned((np * t) / nt);
-            const size_t hi = run_aligned((np * (t + 1)) / nt);
-            size_t s = lo;
-            while (s < hi) {
-                size_t e = s + 1;
-                while (e < np && pairs[e].root_id == pairs[s].root_id) ++e;
-                IdT best_real_rep = map_to_seq_id(pairs[s].seq_id);
-                uint32_t best_len = provider.length(best_real_rep);
-                for (size_t k = s + 1; k < e; ++k) {
-                    const IdT cand_id = map_to_seq_id(pairs[k].seq_id);
-                    const uint32_t clen = provider.length(cand_id);
-                    if (clen > best_len || (clen == best_len && cand_id < best_real_rep)) {
-                        best_len = clen;
-                        best_real_rep = cand_id;
+            }
+
+            if (oversized) throw std::overflow_error("Basin size exceeds the 32-bit length limit");
+            if (is_final_pass) {
+                stats_accum.non_singleton_basins = cc_non_singleton;
+                stats_accum.sequences_in_basins = cc_basin_seqs;
+                stats_accum.basins_gt_1k = cc_gt_1k;
+                stats_accum.basins_gt_10k = cc_gt_10k;
+                stats_accum.basins_gt_100k = cc_gt_100k;
+                if (cc_non_singleton > 0) {
+                    std::vector<uint32_t> ns_sizes;
+                    ns_sizes.reserve(static_cast<size_t>(cc_non_singleton));
+                    for (const auto& v : th_ns_sizes) {
+                        ns_sizes.insert(ns_sizes.end(), v.begin(), v.end());
+                    }
+                    ips2ra::parallel::sort(
+                        ns_sizes.begin(), ns_sizes.end(),
+                        [](uint32_t x) noexcept { return UINT32_MAX - x; }, nthreads);
+                    const size_t nb = ns_sizes.size();
+                    stats_accum.basin_max = ns_sizes[0];
+                    stats_accum.basin_p50 = ns_sizes[(nb - 1) - static_cast<size_t>(0.50 * static_cast<double>(nb - 1))];
+                    stats_accum.basin_p90 = ns_sizes[(nb - 1) - static_cast<size_t>(0.90 * static_cast<double>(nb - 1))];
+                    stats_accum.basin_p99 = ns_sizes[(nb - 1) - static_cast<size_t>(0.99 * static_cast<double>(nb - 1))];
+                    for (size_t k = 0; k < std::min<size_t>(5, nb); ++k) {
+                        stats_accum.basin_top5[k] = ns_sizes[k];
                     }
                 }
-                for (size_t k = s; k < e; ++k) {
-                    out_active_rep[static_cast<size_t>(pairs[k].seq_id)] = best_real_rep;
-                }
-                ++cc_components;
-                const uint32_t comp_len = static_cast<uint32_t>(e - s);
-                if (comp_len > 1) {
-                    ++cc_non_singleton;
-                    cc_basin_seqs += comp_len;
-                    if (comp_len > 1024) ++cc_gt_1k;
-                    if (comp_len > 10000) ++cc_gt_10k;
-                    if (comp_len > 100000) ++cc_gt_100k;
-                    if (is_final_pass) loc_sizes.push_back(comp_len);
-                }
-                s = e;
             }
         }
-
-        if (is_final_pass) {
-            stats_accum.non_singleton_basins = cc_non_singleton;
-            stats_accum.sequences_in_basins = cc_basin_seqs;
-            stats_accum.basins_gt_1k = cc_gt_1k;
-            stats_accum.basins_gt_10k = cc_gt_10k;
-            stats_accum.basins_gt_100k = cc_gt_100k;
-            if (cc_non_singleton > 0) {
-                std::vector<uint32_t> ns_sizes;
-                ns_sizes.reserve(static_cast<size_t>(cc_non_singleton));
-                for (const auto& v : th_ns_sizes) {
-                    ns_sizes.insert(ns_sizes.end(), v.begin(), v.end());
-                }
-                ips2ra::parallel::sort(
-                    ns_sizes.begin(), ns_sizes.end(),
-                    [](uint32_t x) noexcept { return UINT32_MAX - x; }, nthreads);
-                const size_t nb = ns_sizes.size();
-                stats_accum.basin_max = ns_sizes[0];
-                stats_accum.basin_p50 = ns_sizes[(nb - 1) - static_cast<size_t>(0.50 * static_cast<double>(nb - 1))];
-                stats_accum.basin_p90 = ns_sizes[(nb - 1) - static_cast<size_t>(0.90 * static_cast<double>(nb - 1))];
-                stats_accum.basin_p99 = ns_sizes[(nb - 1) - static_cast<size_t>(0.99 * static_cast<double>(nb - 1))];
-                for (size_t k = 0; k < std::min<size_t>(5, nb); ++k) {
-                    stats_accum.basin_top5[k] = ns_sizes[k];
-                }
-            }
-        }
-
         const double cc_sec = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - t_final_start).count();
         stats_accum.final_cluster_seconds += cc_sec;
@@ -3758,7 +3811,7 @@ void execute_single_pass(const SeqProvider& provider,
             const auto t_sc0 = std::chrono::steady_clock::now();
             consolidate_surviving_reps_sliding_window(
                 provider, prof, active_ids, out_active_rep, subtree_meta,
-                subtree_sorted_ids, subtree_sorted_cnt, gpu_aligner, opts.refinement_executor, opts.threads, opts.verbose);
+                subtree_sorted_ids, subtree_sorted_cnt, gpu_aligner, opts.refinement_executor, opts.threads, opts.verbose, cascade);
             stats_accum.final_cluster_seconds += std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - t_sc0).count();
         }
@@ -3948,7 +4001,7 @@ void execute_single_pass(const SeqProvider& provider,
     if ((active_ids == nullptr && opts.enable_rep_consolidation) || auto_consolidate_single) {
         consolidate_surviving_reps_sliding_window(
             provider, prof, active_ids, out_active_rep, subtree_meta,
-            subtree_sorted_ids, subtree_sorted_cnt, gpu_aligner, opts.refinement_executor, opts.threads, opts.verbose);
+            subtree_sorted_ids, subtree_sorted_cnt, gpu_aligner, opts.refinement_executor, opts.threads, opts.verbose, cascade);
     }
 
     const double pass_final_sec = std::chrono::duration<double>(
@@ -4706,7 +4759,8 @@ void rehome_small_clusters_to_mega_hubs(const SeqProvider& provider,
                                         size_t threads,
                                         bool verbose,
                                         bool show_progress,
-                                        uint64_t& out_dp_calls) {
+                                        uint64_t& out_dp_calls,
+                                        CascadeStore<IdT>* cascade = nullptr) {
     out_dp_calls = 0;
     if (prof.cluster_mode != ClusterMode::SetCover ||
         prof.cov_mode == CoverageMode::TargetShort ||
@@ -4714,7 +4768,7 @@ void rehome_small_clusters_to_mega_hubs(const SeqProvider& provider,
         prof.similarity >= 0.82f) {
         return;
     }
-    const size_t total_n = inout_rep_of.size();
+    const size_t total_n = cascade ? provider.num_sequences() : inout_rep_of.size();
     if (total_n < 1024 || total_n > 200000000ULL) return;
     // Milestone-2 ultra-scale bound: never rescan out-of-core databases (`707M..30B`) from disk,
     // and for `total_n > 20M` in-memory databases (`50M`), avoid copying/sorting `inout_rep_of` and
@@ -4742,99 +4796,67 @@ void rehome_small_clusters_to_mega_hubs(const SeqProvider& provider,
         uint32_t sz;
         uint32_t len;
     };
-    struct SmallRepRun {
-        IdT rep_id;
-        uint8_t sz_clamped;
-    };
-
     std::vector<MegaHubInfo> mega_hubs;
     std::vector<uint8_t> rep_sz;
     std::vector<uint64_t> singleton_rep_bits;
+    mega_hubs.reserve(kMaxMegaHubs);
 
+    // Count memberships in place. The smaller runs use full counts for hub
+    // ranking. The centroid-only path keeps the original saturating counts.
+    const auto collect_hubs = [&](auto& rep_cnt) {
+        constexpr bool saturate = sizeof(rep_cnt[0]) == sizeof(uint16_t);
+        scan_assignments(inout_rep_of, cascade, [&](size_t, const IdT* block, size_t n) {
+            #pragma omp parallel for schedule(static) num_threads(nthreads)
+            for (size_t i = 0; i < n; ++i) {
+                auto& count = rep_cnt[block[i]];
+                if constexpr (saturate) {
+                    uint16_t cur = __atomic_load_n(&count, __ATOMIC_RELAXED);
+                    while (cur < UINT16_MAX &&
+                           !__atomic_compare_exchange_n(&count, &cur, static_cast<uint16_t>(cur+1),
+                                                        true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+                } else {
+                    __atomic_fetch_add(&count, 1u, __ATOMIC_RELAXED);
+                }
+            }
+        });
+        if constexpr (saturate) singleton_rep_bits.assign((total_n+63)/64, 0ULL);
+        else rep_sz.resize(total_n);
+        scan_assignments(inout_rep_of, cascade, [&](size_t base, const IdT* block, size_t n) {
+            // Assign whole bitset words to threads even at a window boundary.
+            #pragma omp parallel num_threads(nthreads)
+            {
+                std::vector<MegaHubInfo> local_hubs;
+                #pragma omp for schedule(static)
+                for (size_t w = base/64; w < (base+n+63)/64; ++w) {
+                    const size_t stop = std::min(base+n, (w+1)*64);
+                    uint64_t mask = 0;
+                    for (size_t u = std::max(base, w*64); u < stop; ++u) {
+                        const uint32_t count = rep_cnt[u];
+                        if constexpr (!saturate)
+                            rep_sz[u] = static_cast<uint8_t>(std::clamp(count, 1u, 255u));
+                        if (block[u-base] != u) continue;
+                        if (count == 1) mask |= uint64_t{1} << (u & 63u);
+                        else if (count >= min_hub_sz)
+                            local_hubs.push_back({static_cast<IdT>(u), count, 0u});
+                    }
+                    if constexpr (saturate) singleton_rep_bits[w] |= mask;
+                }
+                if (!local_hubs.empty()) {
+                    #pragma omp critical
+                    {
+                        mega_hubs.insert(mega_hubs.end(), local_hubs.begin(), local_hubs.end());
+                    }
+                }
+            }
+        });
+    };
     if (centroids_only_mode) {
-        // Linear O(N) atomic count (`2 * N` bytes, freed immediately) — ZERO copy or sort of `inout_rep_of`!
-        std::vector<uint16_t> rep_cnt(total_n, 0u);
-        #pragma omp parallel for schedule(static) num_threads(nthreads)
-        for (size_t i = 0; i < total_n; ++i) {
-            const IdT r = inout_rep_of[i];
-            uint16_t cur = __atomic_load_n(&rep_cnt[static_cast<size_t>(r)], __ATOMIC_RELAXED);
-            while (cur < 65535u &&
-                   !__atomic_compare_exchange_n(
-                       &rep_cnt[static_cast<size_t>(r)], &cur, static_cast<uint16_t>(cur + 1u),
-                       true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
-        }
-
-        const size_t num_words = (total_n + 63) / 64;
-        singleton_rep_bits.assign(num_words, 0ULL);
-        #pragma omp parallel num_threads(nthreads)
-        {
-            std::vector<MegaHubInfo> local_hubs;
-            #pragma omp for schedule(static)
-            for (size_t w = 0; w < num_words; ++w) {
-                const size_t base = w * 64;
-                const size_t lim  = std::min<size_t>(64, total_n - base);
-                uint64_t mask = 0ULL;
-                for (size_t b = 0; b < lim; ++b) {
-                    const size_t u = base + b;
-                    if (inout_rep_of[u] != static_cast<IdT>(u)) continue;
-                    const uint16_t cnt = rep_cnt[u];
-                    if (cnt == 1u) {
-                        mask |= (1ULL << b);
-                    } else if (cnt >= min_hub_sz) {
-                        local_hubs.push_back(MegaHubInfo{
-                            static_cast<IdT>(u), static_cast<uint32_t>(cnt), 0u});
-                    }
-                }
-                singleton_rep_bits[w] = mask;
-            }
-            if (!local_hubs.empty()) {
-                #pragma omp critical
-                {
-                    mega_hubs.insert(mega_hubs.end(), local_hubs.begin(), local_hubs.end());
-                }
-            }
-        }
+        std::vector<uint16_t> counts(total_n);
+        collect_hubs(counts);
     } else {
-        std::vector<SmallRepRun> non_singleton_runs;
-        {
-            std::vector<IdT> sorted_reps = inout_rep_of;
-            ips2ra::parallel::sort(
-                sorted_reps.begin(), sorted_reps.end(),
-                [](IdT x) noexcept { return x; }, nthreads);
-
-            mega_hubs.reserve(kMaxMegaHubs);
-            non_singleton_runs.reserve(total_n / 8 + 64);
-
-            size_t s = 0;
-            while (s < sorted_reps.size()) {
-                const IdT r = sorted_reps[s];
-                size_t e = s + 1;
-                while (e < sorted_reps.size() && sorted_reps[e] == r) ++e;
-                const uint64_t sz = e - s;
-                if (sz >= 2) {
-                    non_singleton_runs.push_back(SmallRepRun{
-                        r, static_cast<uint8_t>(std::min<uint64_t>(255ULL, sz))});
-                    if (sz >= min_hub_sz && static_cast<size_t>(r) < total_n &&
-                        inout_rep_of[static_cast<size_t>(r)] == r) {
-                        mega_hubs.push_back(MegaHubInfo{
-                            r, static_cast<uint32_t>(std::min<uint64_t>(UINT32_MAX, sz)), 0u});
-                    }
-                }
-                s = e;
-            }
-        }
-        if (mega_hubs.empty()) return;
-
-        rep_sz.assign(total_n, 1u);
-        #pragma omp parallel for schedule(static) num_threads(nthreads)
-        for (size_t i = 0; i < non_singleton_runs.size(); ++i) {
-            const auto& rr = non_singleton_runs[i];
-            if (static_cast<size_t>(rr.rep_id) < total_n) {
-                rep_sz[static_cast<size_t>(rr.rep_id)] = rr.sz_clamped;
-            }
-        }
+        std::vector<uint32_t> counts(total_n);
+        collect_hubs(counts);
     }
-
     if (mega_hubs.empty()) return;
 
     // Sort mega-hubs by descending cluster size (tie-broken by ascending rep_id) and cap at 16,384
@@ -5070,6 +5092,18 @@ void rehome_small_clusters_to_mega_hubs(const SeqProvider& provider,
         uint16_t bw;
     };
     auto scan_chunks = [&](size_t first, size_t last, std::vector<HubCandidate>* pending) {
+    // Read the wave before entering OpenMP. In centroid-only mode the
+    // bitset already proves that each eligible sequence represents itself.
+    const size_t base = first * kScanChunk;
+    std::vector<IdT> window;
+    const IdT* assignments = nullptr;
+    if (!centroids_only_mode) {
+        if (cascade) {
+            window.resize(std::min(total_n, last * kScanChunk) - base);
+            cascade->read_range(base, window.data(), window.size());
+            assignments = window.data();
+        } else assignments = inout_rep_of.data() + base;
+    }
     #pragma omp parallel num_threads(nthreads) reduction(+:total_dp)
     {
         struct HubHitSlot {
@@ -5177,7 +5211,7 @@ void rehome_small_clusters_to_mega_hubs(const SeqProvider& provider,
                 if (centroids_only_mode) {
                     if (((singleton_rep_bits[u >> 6] >> (u & 63u)) & 1ULL) == 0ULL) continue;
                 } else {
-                    const IdT orig_r = inout_rep_of[u];
+                    const IdT orig_r = assignments[u-base];
                     csz = rep_sz[static_cast<size_t>(orig_r)];
                     if (csz == 0 || csz > kMaxSourceClusterSize) continue;
                 }
@@ -5217,7 +5251,7 @@ void rehome_small_clusters_to_mega_hubs(const SeqProvider& provider,
                 if (lu < 8) continue;
 
                 const IdT uid = cand_ids[qi];
-                const IdT orig_r = inout_rep_of[static_cast<size_t>(uid)];
+                const IdT orig_r = centroids_only_mode ? uid : assignments[uid-base];
                 const uint16_t end_hi = cand_end_hi[qi];
 
                 uint32_t rw15 = 0;
@@ -5364,10 +5398,10 @@ void rehome_small_clusters_to_mega_hubs(const SeqProvider& provider,
         }
     }
     };
+    constexpr size_t chunks_per_wave = 128;
     if (executor) {
         // Each query occurs in exactly one chunk. Concatenate chunks in input
         // order so all of a query's candidates stay together during scoring.
-        constexpr size_t chunks_per_wave = 128;
         for (size_t first = 0; first < num_chunks; first += chunks_per_wave) {
             const size_t last = std::min(num_chunks, first + chunks_per_wave);
             std::vector<std::vector<HubCandidate>> pending(last - first);
@@ -5404,6 +5438,9 @@ void rehome_small_clusters_to_mega_hubs(const SeqProvider& provider,
                 }
             }
         }
+    } else if (cascade) {
+        for (size_t first = 0; first < num_chunks; first += chunks_per_wave)
+            scan_chunks(first, std::min(num_chunks, first + chunks_per_wave), nullptr);
     } else {
         scan_chunks(0, num_chunks, nullptr);
     }
@@ -5419,53 +5456,77 @@ void rehome_small_clusters_to_mega_hubs(const SeqProvider& provider,
               });
 
     std::unordered_map<IdT, uint32_t> moved_out_members;
-    moved_out_members.reserve(rehome_winners.size() * 2 + 16);
-    std::unordered_map<IdT, uint8_t> has_incoming;
-    has_incoming.reserve(num_hubs * 2 + 16);
+    if (!centroids_only_mode) moved_out_members.reserve(rehome_winners.size() * 2 + 16);
+    // Every possible destination was a root at the start. Track only those
+    // roots, so a dependent decision sees earlier moves even before a flush.
+    struct HubState { bool incoming = false, moved = false; };
+    std::unordered_map<IdT, HubState> hubs;
+    hubs.reserve(num_hubs * 2 + 16);
+    for (const auto& h : mega_hubs) hubs.emplace(h.rep_id, HubState{});
 
     std::vector<RehomeWinner> pending_multi_reps;
     uint64_t committed = 0;
+    AssignmentChanges<IdT> changes(inout_rep_of, cascade);
+    constexpr size_t window = CascadeStore<IdT>::window;
+    std::vector<IdT> ids, originals;
 
-    // Pass A: Commit non-rep members (`inout_rep_of[u] != u`) and singletons (`rep_sz[u] == 1`)
-    for (const auto& w : rehome_winners) {
-        const IdT orig_r = inout_rep_of[static_cast<size_t>(w.seq_id)];
-        if (orig_r == w.new_rep) continue;
-        if (orig_r != w.seq_id) {
-            ++moved_out_members[orig_r];
-            has_incoming[w.new_rep] = 1u;
-            inout_rep_of[static_cast<size_t>(w.seq_id)] = w.new_rep;
-            ++committed;
-        } else if (centroids_only_mode || rep_sz[static_cast<size_t>(w.seq_id)] == 1u) {
-            has_incoming[w.new_rep] = 1u;
-            inout_rep_of[static_cast<size_t>(w.seq_id)] = w.new_rep;
-            ++committed;
-        } else {
-            pending_multi_reps.push_back(w);
+    // Pass A. Each query occurs only once. Only winners in the current
+    // window need their original representative fetched from its owner.
+    for (size_t base = 0; base < rehome_winners.size(); base += window) {
+        const size_t count = std::min(window, rehome_winners.size()-base);
+        if (cascade && !centroids_only_mode) {
+            ids.resize(count);
+            originals.resize(count);
+            for (size_t i = 0; i < count; ++i) ids[i] = rehome_winners[base+i].seq_id;
+            cascade->read(ids.data(), originals.data(), count);
         }
+        for (size_t i = 0; i < count; ++i) {
+            const auto& w = rehome_winners[base+i];
+            const IdT orig_r = centroids_only_mode ? w.seq_id :
+                               (cascade ? originals[i] : inout_rep_of[w.seq_id]);
+            if (orig_r == w.new_rep) continue;
+            if (orig_r != w.seq_id) ++moved_out_members[orig_r];
+            else if (!centroids_only_mode && rep_sz[w.seq_id] != 1u) {
+                pending_multi_reps.push_back(w);
+                continue;
+            }
+            // A non-root or singleton cannot itself be a selected hub.
+            hubs.at(w.new_rep).incoming = true;
+            changes.set(w.seq_id, w.new_rep);
+            ++committed;
+        }
+        changes.flush();
     }
 
-    // Pass B: Multi-member rep `r` moves ONLY if 0 sequences moved into `r` AND all `rep_sz[r] - 1`
-    // original dependents moved away in Pass A AND `new_rep` remains a root representative!
+    // Pass B. A root may move only after all its dependents left, when it
+    // has no incoming members and the destination remains a root.
     if (!pending_multi_reps.empty()) {
         std::sort(pending_multi_reps.begin(), pending_multi_reps.end(),
                   [&](const RehomeWinner& a, const RehomeWinner& b) noexcept {
-                      const uint8_t sa = rep_sz[static_cast<size_t>(a.seq_id)];
-                      const uint8_t sb = rep_sz[static_cast<size_t>(b.seq_id)];
+                      const uint8_t sa = rep_sz[a.seq_id], sb = rep_sz[b.seq_id];
                       return (sa != sb) ? (sa < sb) : (a.seq_id < b.seq_id);
                   });
-        for (const auto& w : pending_multi_reps) {
-            const IdT r = w.seq_id;
-            const uint8_t csz = rep_sz[static_cast<size_t>(r)];
-            if (csz >= 255u) continue;
-            if (has_incoming.find(r) != has_incoming.end()) continue;
-            if (inout_rep_of[static_cast<size_t>(w.new_rep)] != w.new_rep) continue;
-            const auto it = moved_out_members.find(r);
-            const uint32_t moved_cnt = (it != moved_out_members.end()) ? it->second : 0u;
-            if (moved_cnt == static_cast<uint32_t>(csz) - 1u) {
-                has_incoming[w.new_rep] = 1u;
-                inout_rep_of[static_cast<size_t>(r)] = w.new_rep;
-                ++committed;
+        for (size_t base = 0; base < pending_multi_reps.size(); base += window) {
+            const size_t end = std::min(pending_multi_reps.size(), base + window);
+            for (size_t i = base; i < end; ++i) {
+                const auto& w = pending_multi_reps[i];
+                const IdT r = w.seq_id;
+                const uint8_t csz = rep_sz[r];
+                if (csz >= 255u) continue;
+                const auto src = hubs.find(r);
+                if (src != hubs.end() && src->second.incoming) continue;
+                auto& dst = hubs.at(w.new_rep);
+                if (dst.moved) continue;
+                const auto it = moved_out_members.find(r);
+                const uint32_t moved_cnt = (it != moved_out_members.end()) ? it->second : 0u;
+                if (moved_cnt == static_cast<uint32_t>(csz) - 1u) {
+                    dst.incoming = true;
+                    if (src != hubs.end()) src->second.moved = true;
+                    changes.set(r, w.new_rep);
+                    ++committed;
+                }
             }
+            changes.flush();
         }
     }
 
@@ -5496,14 +5557,15 @@ void absorb_short_fragments_into_reps(const SeqProvider& provider,
                                       size_t threads,
                                       bool verbose,
                                       bool show_progress,
-                                      uint64_t& out_dp_calls) {
+                                      uint64_t& out_dp_calls,
+                                      CascadeStore<IdT>* cascade = nullptr) {
     out_dp_calls = 0;
     if (prof.cov_mode != CoverageMode::TargetShort ||
         prof.cluster_mode == ClusterMode::ConnectedComponent) {
         return;
     }
 
-    const uint64_t total_n = inout_rep_of.size();
+    const uint64_t total_n = cascade ? provider.num_sequences() : inout_rep_of.size();
     if (total_n < 2) return;
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -5511,17 +5573,17 @@ void absorb_short_fragments_into_reps(const SeqProvider& provider,
 
     // 1. Collect surviving root representatives `inout_rep_of[i] == i` with `length >= min_seq_len`
     std::vector<std::vector<IdT>> th_reps(static_cast<size_t>(nthreads));
-    #pragma omp parallel num_threads(nthreads)
-    {
-        auto& loc = th_reps[static_cast<size_t>(omp_get_thread_num())];
-        #pragma omp for schedule(static)
-        for (uint64_t i = 0; i < total_n; ++i) {
-            if (inout_rep_of[static_cast<size_t>(i)] == static_cast<IdT>(i) &&
-                provider.length(i) >= min_seq_len) {
-                loc.push_back(static_cast<IdT>(i));
+    scan_assignments(inout_rep_of, cascade, [&](size_t base, const IdT* block, size_t n) {
+        #pragma omp parallel num_threads(nthreads)
+        {
+            auto& loc = th_reps[static_cast<size_t>(omp_get_thread_num())];
+            #pragma omp for schedule(static)
+            for (size_t i = 0; i < n; ++i) {
+                if (block[i] == base+i && provider.length(base+i) >= min_seq_len)
+                    loc.push_back(static_cast<IdT>(base+i));
             }
         }
-    }
+    });
     size_t num_reps = 0;
     for (const auto& v : th_reps) num_reps += v.size();
     if (num_reps < 2) return;
@@ -6075,122 +6137,124 @@ void absorb_short_fragments_into_reps(const SeqProvider& provider,
     }
     if (num_cand_absorbed == 0) return;
 
+    // Keep the candidate index immutable. A root that fails a dependent
+    // in one window can still have successful members in later windows.
+    std::vector<IdT> candidates;
+    candidates.reserve(num_cand_absorbed);
+    for (size_t i = 0; i < num_reps; ++i)
+        if (is_absorbed[i]) candidates.push_back(static_cast<IdT>(i));
+    if (candidates.size() > 1)
+        ips2ra::parallel::sort(candidates.begin(), candidates.end(),
+                              [&](IdT i) noexcept { return reps[i]; }, nthreads);
+    const auto candidate_index = [&](IdT r) -> size_t {
+        const auto it = std::lower_bound(candidates.begin(), candidates.end(), r,
+            [&](IdT i, IdT id) { return reps[i] < id; });
+        return it != candidates.end() && reps[*it] == r ? static_cast<size_t>(*it) : num_reps;
+    };
+
     uint64_t committed_frags = 0;
+    AssignmentChanges<IdT> changes(inout_rep_of, cascade);
     if (total_n <= 200000000ULL) {
-        // Collect pre-existing non-self members `(rep_id, member_id)` so multi-member short reps never leave 2-hop chains!
-        std::vector<std::pair<IdT, IdT>> dep_pairs;
-        for (uint64_t i = 0; i < total_n; ++i) {
-            const IdT r = inout_rep_of[static_cast<size_t>(i)];
-            if (r != static_cast<IdT>(i)) {
-                dep_pairs.emplace_back(r, static_cast<IdT>(i));
-            }
-        }
-        std::sort(dep_pairs.begin(), dep_pairs.end(),
-                  [](const std::pair<IdT, IdT>& a, const std::pair<IdT, IdT>& b) noexcept {
-                      return (a.first != b.first) ? (a.first < b.first) : (a.second < b.second);
-                  });
-
         uint64_t extra_dep_dp = 0;
-        #pragma omp parallel num_threads(nthreads) reduction(+:committed_frags, extra_dep_dp)
-        {
-            ScratchArena arena(2ULL << 20);
-            std::vector<aastore::SequenceId> sc;
-            uint64_t loc_dp = 0;
+        scan_assignments(inout_rep_of, cascade, [&](size_t base, const IdT* block, size_t n) {
+            // A member belongs to exactly one window. Store just that
+            // window's dependents and give each affected root to one thread.
+            std::vector<std::pair<IdT, IdT>> dep_pairs;
+            for (size_t i = 0; i < n; ++i) {
+                if (block[i] != base+i)
+                    dep_pairs.emplace_back(block[i], static_cast<IdT>(base+i));
+            }
+            if (dep_pairs.empty()) return;
+            std::sort(dep_pairs.begin(), dep_pairs.end());
+            std::vector<size_t> starts;
+            for (size_t i = 0; i < dep_pairs.size(); ++i)
+                if (!i || dep_pairs[i].first != dep_pairs[i-1].first) starts.push_back(i);
+            starts.push_back(dep_pairs.size());
 
-            #pragma omp for schedule(dynamic, 64)
-            for (size_t r_idx = 0; r_idx < num_reps; ++r_idx) {
-                if (!is_absorbed[r_idx]) continue;
-                const IdT q_id = reps[r_idx];
-                const IdT p_id = absorbed_target[r_idx];
+            #pragma omp parallel num_threads(nthreads) reduction(+:committed_frags, extra_dep_dp)
+            {
+                ScratchArena arena(2ULL << 20);
+                std::vector<aastore::SequenceId> sc;
+                uint64_t loc_dp = 0;
 
-                const auto lo_it = std::lower_bound(
-                    dep_pairs.begin(), dep_pairs.end(), q_id,
-                    [](const std::pair<IdT, IdT>& e, IdT key) noexcept { return e.first < key; });
-                const auto hi_it = std::upper_bound(
-                    lo_it, dep_pairs.end(), q_id,
-                    [](IdT key, const std::pair<IdT, IdT>& e) noexcept { return key < e.first; });
+                #pragma omp for schedule(dynamic, 64)
+                for (size_t group = 0; group < starts.size()-1; ++group) {
+                    const size_t start = starts[group];
+                    const size_t r_idx = candidate_index(dep_pairs[start].first);
+                    if (r_idx == num_reps) continue;
+                    const IdT p_id = absorbed_target[r_idx];
+                    const size_t dep_cnt = starts[group+1] - start;
+                    std::vector<IdT> fids(dep_cnt + 1u);
+                    fids[0] = p_id;
+                    size_t chars = provider.length(p_id);
+                    for (size_t d = 0; d < dep_cnt; ++d) {
+                        fids[d + 1u] = dep_pairs[start+d].second;
+                        chars += provider.length(fids[d + 1u]);
+                    }
+                    arena.reset();
+                    arena.ensure_capacity(chars + fids.size() * (sizeof(char*) + sizeof(std::string_view)) + 65536u);
+                    std::string_view* views = arena.template allocate<std::string_view>(fids.size());
+                    provider.fetch_into_arena(fids.data(), fids.size(), arena, views, sc, /*input_sorted=*/false, 1);
 
-                if (lo_it == hi_it) {
-                    inout_rep_of[static_cast<size_t>(q_id)] = p_id;
-                    ++committed_frags;
-                    continue;
-                }
-
-                // Multi-member short cluster: verify all dependents directly against `p_id`!
-                const size_t dep_cnt = static_cast<size_t>(hi_it - lo_it);
-                std::vector<IdT> fids(dep_cnt + 1u);
-                fids[0] = p_id;
-                size_t chars = provider.length(p_id);
-                for (size_t d = 0; d < dep_cnt; ++d) {
-                    fids[d + 1u] = lo_it[static_cast<ptrdiff_t>(d)].second;
-                    chars += provider.length(fids[d + 1u]);
-                }
-                arena.reset();
-                arena.ensure_capacity(chars + fids.size() * (sizeof(char*) + sizeof(std::string_view)) + 65536u);
-                std::string_view* views = arena.template allocate<std::string_view>(fids.size());
-                provider.fetch_into_arena(fids.data(), fids.size(), arena, views, sc, /*input_sorted=*/false, 1);
-
-                const size_t cp = arena.checkpoint();
-                bool all_deps_ok = true;
-                std::vector<uint8_t> dep_ok(dep_cnt, 0u);
-                for (size_t d = 0; d < dep_cnt; ++d) {
-                    arena.rewind(cp);
-                    const int32_t d_est = align::estimate_best_diagonal(views[d + 1u], views[0], arena, lut);
-                    const auto de = align::evaluate_anchor_diagonal(views[d + 1u], views[0], d_est, prof);
-                    bool ok = (de.decision == align::DiagDecision::AcceptUngapped);
-                    if (!ok && de.decision != align::DiagDecision::Reject) {
-                        if (prof.fast_mode) {
-                            ok = align::evaluate_fast_single_shift_splice(views[d + 1u], views[0], d_est, prof, arena).passed;
-                        } else {
-                            ++loc_dp;
-                            ok = align::banded_smith_waterman(
-                                views[d + 1u], views[0], d_est, prof.band_width,
-                                prof.similarity, prof.coverage, CoverageMode::TargetShort, arena).passed;
+                    const size_t cp = arena.checkpoint();
+                    bool all_deps_ok = true;
+                    std::vector<uint8_t> dep_ok(dep_cnt, 0u);
+                    for (size_t d = 0; d < dep_cnt; ++d) {
+                        arena.rewind(cp);
+                        const int32_t d_est = align::estimate_best_diagonal(views[d + 1u], views[0], arena, lut);
+                        const auto de = align::evaluate_anchor_diagonal(views[d + 1u], views[0], d_est, prof);
+                        bool ok = (de.decision == align::DiagDecision::AcceptUngapped);
+                        if (!ok && de.decision != align::DiagDecision::Reject) {
+                            if (prof.fast_mode) {
+                                ok = align::evaluate_fast_single_shift_splice(views[d + 1u], views[0], d_est, prof, arena).passed;
+                            } else {
+                                ++loc_dp;
+                                ok = align::banded_smith_waterman(
+                                    views[d + 1u], views[0], d_est, prof.band_width,
+                                    prof.similarity, prof.coverage, CoverageMode::TargetShort, arena).passed;
+                            }
+                        }
+                        dep_ok[d] = ok ? 1u : 0u;
+                        if (!ok) all_deps_ok = false;
+                    }
+                    for (size_t d = 0; d < dep_cnt; ++d) {
+                        if (dep_ok[d]) {
+                            changes.set(fids[d + 1u], p_id);
+                            ++committed_frags;
                         }
                     }
-                    dep_ok[d] = ok ? 1u : 0u;
-                    if (!ok) all_deps_ok = false;
+                    if (!all_deps_ok) is_absorbed[r_idx] = 0;
                 }
-                for (size_t d = 0; d < dep_cnt; ++d) {
-                    if (dep_ok[d]) {
-                        inout_rep_of[static_cast<size_t>(fids[d + 1u])] = p_id;
-                        ++committed_frags;
-                    }
-                }
-                if (all_deps_ok) {
-                    inout_rep_of[static_cast<size_t>(q_id)] = p_id;
-                    ++committed_frags;
-                }
+                extra_dep_dp += loc_dp;
             }
-            extra_dep_dp += loc_dp;
-        }
+            changes.flush();
+        });
         out_dp_calls += extra_dep_dp;
     } else {
-        // Ultra-scale (`> 200M`): mark which absorbed `reps` had pre-existing dependents (`1 B/rep`)
-        std::vector<IdT> sorted_reps = reps;
-        ips2ra::parallel::sort(
-            sorted_reps.begin(), sorted_reps.end(), [](IdT x) noexcept { return x; }, nthreads);
-        std::vector<uint8_t> has_dep_sorted(num_reps, 0u);
-        #pragma omp parallel for schedule(static) num_threads(nthreads)
-        for (uint64_t i = 0; i < total_n; ++i) {
-            const IdT r = inout_rep_of[static_cast<size_t>(i)];
-            if (r == static_cast<IdT>(i)) continue;
-            const auto it = std::lower_bound(sorted_reps.begin(), sorted_reps.end(), r);
-            if (it != sorted_reps.end() && *it == r) {
-                __atomic_store_n(&has_dep_sorted[static_cast<size_t>(it - sorted_reps.begin())], 1u, __ATOMIC_RELAXED);
+        // Above 200M the existing rule allows only roots with no dependents.
+        scan_assignments(inout_rep_of, cascade, [&](size_t base, const IdT* block, size_t n) {
+            #pragma omp parallel for schedule(static) num_threads(nthreads)
+            for (size_t i = 0; i < n; ++i) {
+                if (block[i] == base+i) continue;
+                const size_t r_idx = candidate_index(block[i]);
+                if (r_idx != num_reps)
+                    __atomic_store_n(&is_absorbed[r_idx], uint8_t{0}, __ATOMIC_RELAXED);
             }
-        }
+        });
+    }
+
+    // No root is committed before its last dependent has been examined.
+    const size_t window = cascade ? CascadeStore<IdT>::window : candidates.size();
+    for (size_t base = 0; base < candidates.size(); base += window) {
+        const size_t end = std::min(candidates.size(), base + window);
         #pragma omp parallel for schedule(static) num_threads(nthreads) reduction(+:committed_frags)
-        for (size_t r_idx = 0; r_idx < num_reps; ++r_idx) {
+        for (size_t i = base; i < end; ++i) {
+            const IdT r_idx = candidates[i];
             if (!is_absorbed[r_idx]) continue;
-            const IdT q_id = reps[r_idx];
-            const auto it = std::lower_bound(sorted_reps.begin(), sorted_reps.end(), q_id);
-            if (it != sorted_reps.end() && *it == q_id &&
-                has_dep_sorted[static_cast<size_t>(it - sorted_reps.begin())] == 0u) {
-                inout_rep_of[static_cast<size_t>(q_id)] = absorbed_target[r_idx];
-                ++committed_frags;
-            }
+            changes.set(reps[r_idx], absorbed_target[r_idx]);
+            ++committed_frags;
         }
+        changes.flush();
     }
 
     if (verbose) {
@@ -6386,6 +6450,7 @@ PipelineStats run_end_to_end_impl(
     }
 
     const bool do_cascade = opts.allow_micro_core_cascade && target_prof.enable_micro_core_prepass;
+    auto* cascade = opts.cascade_executor ? &opts.cascade_executor->cascade(IdT{}) : nullptr;
 
     std::unique_ptr<IBatchAligner> shared_gpu;
 #ifdef YCLUST_HAS_CUDA
@@ -6509,14 +6574,15 @@ PipelineStats run_end_to_end_impl(
         for (size_t si = 0; si < stages.size(); ++si) {
             const bool is_last = (si + 1 == stages.size());
             const auto& stg = stages[si];
-            const uint64_t cur_n = (si == 0) ? total_n : active_reps.size();
+            const uint64_t cur_n = cascade ? cascade->active_count() : (si == 0 ? total_n : active_reps.size());
 
             SimilarityProfile stg_prof =
                 is_last ? target_prof
                         : SimilarityProfile::from_similarity(stg.sim, stg.cov, stg.mode, opts.cluster_mode);
             stg_prof.fast_mode = opts.fast_mode;
+            const auto sampled = si && cascade ? cascade->sample() : std::vector<IdT>{};
             const double h2_stg = sample_renyi_collision_entropy<IdT>(
-                provider, (si == 0) ? nullptr : &active_reps, stg_prof);
+                provider, si == 0 ? nullptr : (cascade ? &sampled : &active_reps), stg_prof);
             if (!is_last || (opts.kmer_weight_override == 0 && opts.alphabet_override == 0)) {
                 stg_prof.configure_adaptive_schedule(cur_n, h2_stg, opts.enable_length_pos_keying);
             }
@@ -6556,6 +6622,21 @@ PipelineStats run_end_to_end_impl(
                 "Pass " + std::to_string(si + 1) + "/" + std::to_string(stages.size());
 
             std::vector<IdT> stg_rep_sub;
+            if (cascade) {
+                // The bucket executor sketches the local subset. No subset
+                // matrix, dense inverse or pass-wide output is needed here.
+                SketchBuildOptions sb{};
+                sb.min_seq_len = opts.min_seq_len;
+                sb.num_hashes_override = eff_m;
+                sb.threads = opts.threads;
+                StreamingBlockSketchSource<IdT> src(provider, cascade->active(), stg_prof, sb,
+                    &stats.sketch_seconds, should_use_streaming_sketch(cur_n, eff_m, stg_opts));
+                execute_single_pass<IdT>(provider, src, stg_prof, stg_opts, cascade->active(),
+                                         stg_rep_sub, stats, is_last, pass_tag, shared_gpu.get());
+                if (!is_last)
+                    cascade->advance(stg_opts.enable_final_clustering && stg_prof.cluster_mode == ClusterMode::SetCover);
+                continue;
+            }
             if (si == 0) {
                 SketchBuildOptions sb{};
                 sb.min_seq_len = opts.min_seq_len;
@@ -6687,40 +6768,47 @@ PipelineStats run_end_to_end_impl(
         // Identify >=2-hop members (`id != p1 && direct_parent[p1] != p1`) BEFORE in-place path compression,
         // then flatten `direct_parent` in-place and move into `out_rep_of` (saves `8 B * N = 240 GiB` at 30B!)
         std::vector<IdT> multi_hop_members;
-        #pragma omp parallel num_threads(nthreads)
-        {
-            std::vector<IdT> local_mh;
-            #pragma omp for schedule(static)
-            for (uint64_t i = 0; i < total_n; ++i) {
-                const IdT id = static_cast<IdT>(i);
-                const IdT p1 = direct_parent[static_cast<size_t>(i)];
-                if (id != p1 && direct_parent[static_cast<size_t>(p1)] != p1) {
-                    local_mh.push_back(id);
+        size_t multi_count;
+        if (cascade) {
+            multi_count = cascade->flatten(opts.enable_final_clustering && opts.enable_boundary_check &&
+                                           cluster_mode_runs_final(target_prof.cluster_mode));
+        } else {
+            #pragma omp parallel num_threads(nthreads)
+            {
+                std::vector<IdT> local_mh;
+                #pragma omp for schedule(static)
+                for (uint64_t i = 0; i < total_n; ++i) {
+                    const IdT id = static_cast<IdT>(i);
+                    const IdT p1 = direct_parent[static_cast<size_t>(i)];
+                    if (id != p1 && direct_parent[static_cast<size_t>(p1)] != p1) {
+                        local_mh.push_back(id);
+                    }
+                }
+                if (!local_mh.empty()) {
+                    #pragma omp critical
+                    {
+                        multi_hop_members.insert(multi_hop_members.end(), local_mh.begin(), local_mh.end());
+                    }
                 }
             }
-            if (!local_mh.empty()) {
-                #pragma omp critical
-                {
-                    multi_hop_members.insert(multi_hop_members.end(), local_mh.begin(), local_mh.end());
-                }
-            }
-        }
 
-        #pragma omp parallel for schedule(static) num_threads(nthreads)
-        for (uint64_t i = 0; i < total_n; ++i) {
-            IdT cur = __atomic_load_n(&direct_parent[static_cast<size_t>(i)], __ATOMIC_RELAXED);
-            for (;;) {
-                const IdT nxt = __atomic_load_n(&direct_parent[static_cast<size_t>(cur)], __ATOMIC_RELAXED);
-                if (nxt == cur) break;
-                cur = nxt;
+            #pragma omp parallel for schedule(static) num_threads(nthreads)
+            for (uint64_t i = 0; i < total_n; ++i) {
+                IdT cur = __atomic_load_n(&direct_parent[static_cast<size_t>(i)], __ATOMIC_RELAXED);
+                for (;;) {
+                    const IdT nxt = __atomic_load_n(&direct_parent[static_cast<size_t>(cur)], __ATOMIC_RELAXED);
+                    if (nxt == cur) break;
+                    cur = nxt;
+                }
+                __atomic_store_n(&direct_parent[static_cast<size_t>(i)], cur, __ATOMIC_RELAXED);
             }
-            __atomic_store_n(&direct_parent[static_cast<size_t>(i)], cur, __ATOMIC_RELAXED);
+            out_rep_of = std::move(direct_parent);
+            multi_count = multi_hop_members.size();
         }
-        out_rep_of = std::move(direct_parent);
 
         // ---- End-to-End Multi-Hop Cascade Boundary Re-Verification ----
         if (opts.enable_final_clustering && cluster_mode_runs_final(target_prof.cluster_mode) &&
-            opts.enable_boundary_check && !multi_hop_members.empty()) {
+            opts.enable_boundary_check && multi_count != 0) {
             const auto t_bv0 = std::chrono::steady_clock::now();
             struct BoundaryTriple {
                 uint64_t sort_key;  // For 32-bit: (uint64_t(fr) << 32) | m_id; for 64-bit: fr
@@ -6730,42 +6818,54 @@ PipelineStats run_end_to_end_impl(
 
             std::vector<std::pair<IdT, IdT>> drifted;  // (fr, member_i)
             std::vector<BoundaryTriple> verify_pairs;
-            verify_pairs.reserve(multi_hop_members.size());
-
-            // Step 1: Zero-I/O length gate pre-filter in parallel across `nthreads`
-            #pragma omp parallel num_threads(nthreads)
-            {
-                std::vector<std::pair<IdT, IdT>> local_drifted;
-                std::vector<BoundaryTriple> local_verify;
-
-                #pragma omp for schedule(static)
-                for (size_t k = 0; k < multi_hop_members.size(); ++k) {
-                    const IdT m_id = multi_hop_members[k];
-                    const IdT fr = out_rep_of[static_cast<size_t>(m_id)];
-                    const uint32_t lm = provider.length(m_id);
-                    const uint32_t lfr = provider.length(fr);
-                    if (!pass_length_gate(lm, lfr, target_prof.coverage, target_prof.cov_mode)) {
-                        local_drifted.emplace_back(fr, m_id);
-                    } else {
-                        uint64_t sk = 0;
-                        if constexpr (sizeof(IdT) == 4) {
-                            sk = (static_cast<uint64_t>(fr) << 32) | static_cast<uint64_t>(m_id);
-                        } else {
-                            sk = static_cast<uint64_t>(fr);
-                        }
-                        local_verify.push_back(BoundaryTriple{sk, fr, m_id});
-                    }
+            if (!cascade) verify_pairs.reserve(multi_count);
+            std::vector<IdT> boundary_roots;
+            // Stage only the current interval of multi-hop members on the coordinator.
+            const size_t step = cascade ? CascadeStore<IdT>::window : multi_count;
+            for (size_t base = 0; base < multi_count; base += step) {
+                const size_t n = std::min(step, multi_count-base);
+                if (cascade) {
+                    multi_hop_members.resize(n);
+                    boundary_roots.resize(n);
+                    cascade->boundary_range(base, multi_hop_members.data(), boundary_roots.data(), n);
                 }
-                #pragma omp critical
+                // Step 1: Zero-I/O length gate pre-filter in parallel across `nthreads`
+                #pragma omp parallel num_threads(nthreads)
                 {
-                    if (!local_drifted.empty()) {
-                        drifted.insert(drifted.end(), local_drifted.begin(), local_drifted.end());
+                    std::vector<std::pair<IdT, IdT>> local_drifted;
+                    std::vector<BoundaryTriple> local_verify;
+
+                    #pragma omp for schedule(static)
+                    for (size_t k = 0; k < n; ++k) {
+                        const IdT m_id = multi_hop_members[k];
+                        const IdT fr = cascade ? boundary_roots[k] : out_rep_of[static_cast<size_t>(m_id)];
+                        const uint32_t lm = provider.length(m_id);
+                        const uint32_t lfr = provider.length(fr);
+                        if (!pass_length_gate(lm, lfr, target_prof.coverage, target_prof.cov_mode)) {
+                            local_drifted.emplace_back(fr, m_id);
+                        } else {
+                            uint64_t sk = 0;
+                            if constexpr (sizeof(IdT) == 4) {
+                                sk = (static_cast<uint64_t>(fr) << 32) | static_cast<uint64_t>(m_id);
+                            } else {
+                                sk = static_cast<uint64_t>(fr);
+                            }
+                            local_verify.push_back(BoundaryTriple{sk, fr, m_id});
+                        }
                     }
-                    if (!local_verify.empty()) {
-                        verify_pairs.insert(verify_pairs.end(), local_verify.begin(), local_verify.end());
+                    #pragma omp critical
+                    {
+                        if (!local_drifted.empty()) {
+                            drifted.insert(drifted.end(), local_drifted.begin(), local_drifted.end());
+                        }
+                        if (!local_verify.empty()) {
+                            verify_pairs.insert(verify_pairs.end(), local_verify.begin(), local_verify.end());
+                        }
                     }
                 }
             }
+            std::vector<IdT>().swap(multi_hop_members);
+            std::vector<IdT>().swap(boundary_roots);
 
             // Sort surviving pairs by `(fr, m_id)` so every final representative `fr` is decoded ONCE!
             if (verify_pairs.size() > 1) {
@@ -6794,8 +6894,8 @@ PipelineStats run_end_to_end_impl(
                 }
             }
 
-            ProgressBar bv_bar("BoundaryCheck", multi_hop_members.size(), opts.verbose && opts.show_progress);
-            bv_bar.add(multi_hop_members.size() - verify_pairs.size());
+            ProgressBar bv_bar("BoundaryCheck", multi_count, opts.verbose && opts.show_progress);
+            bv_bar.add(multi_count - verify_pairs.size());
             bool gpu_screened = false;
 
 #ifdef YCLUST_HAS_CUDA
@@ -7215,13 +7315,15 @@ PipelineStats run_end_to_end_impl(
                 collect_runs_ge2(drifted, [](const auto& kv) noexcept { return kv.first; }, d_groups);
                 sort_range_spans_desc_deterministic(d_groups, drifted.size(), nthreads);
 
+                AssignmentChanges<IdT> changes(out_rep_of, cascade);
                 // Reset all drifted members to self first (disjoint by `m_id`), then greedily
                 // re-cluster each multi-member sibling group so partition idempotency & SW purity are 100%!
                 #pragma omp parallel for schedule(static) num_threads(nthreads)
                 for (size_t i = 0; i < drifted.size(); ++i) {
                     const IdT m_id = drifted[i].second;
-                    out_rep_of[static_cast<size_t>(m_id)] = m_id;
+                    changes.set(m_id, m_id);
                 }
+                changes.flush();
 
                 size_t dg_micro = 0;
                 while (dg_micro < d_groups.size() &&
@@ -7247,7 +7349,7 @@ PipelineStats run_end_to_end_impl(
                             grp_assign.clear();
                             sub_greedy.cluster_group(grp_ids.data(), grp_ids.size(), gws, grp_assign);
                             for (const auto& [mem, rep] : grp_assign) {
-                                out_rep_of[static_cast<size_t>(mem)] = rep;
+                                changes.set(mem, rep);
                             }
                         }
                     }
@@ -7302,26 +7404,27 @@ PipelineStats run_end_to_end_impl(
                                 sub_greedy.cluster_predecoded(
                                     batch_ids.data() + off, bviews + off, cnt, gws, grp_assign);
                                 for (const auto& [mem, rep] : grp_assign) {
-                                    out_rep_of[static_cast<size_t>(mem)] = rep;
+                                    changes.set(mem, rep);
                                 }
                             }
                         }
                     }
                 }
+                changes.flush();
             }
 
             const double bv_sec = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - t_bv0).count();
             stats.boundary_check_seconds += bv_sec;
             stats.final_cluster_seconds += bv_sec;
-            stats.boundary_checked_members = multi_hop_members.size();
+            stats.boundary_checked_members = multi_count;
             stats.boundary_drifted_members = drifted.size();
             if (opts.verbose) {
-                const double drift_pct = multi_hop_members.empty()
+                const double drift_pct = multi_count == 0
                                              ? 0.0
                                              : (100.0 * static_cast<double>(drifted.size()) /
-                                                static_cast<double>(multi_hop_members.size()));
-                std::cerr << "  [BoundaryCheck] Verified " << multi_hop_members.size()
+                                                static_cast<double>(multi_count));
+                std::cerr << "  [BoundaryCheck] Verified " << multi_count
                           << " multi-hop cascade members; re-homed " << drifted.size()
                           << " (" << std::fixed << std::setprecision(2) << drift_pct
                           << "%) boundary-drifted sequences in " << std::setprecision(3)
@@ -7337,7 +7440,7 @@ PipelineStats run_end_to_end_impl(
             consolidate_surviving_reps_sliding_window<IdT>(
                 provider, target_prof, /*active_ids=*/nullptr, out_rep_of,
                 /*subtree_meta=*/nullptr, /*subtree_sorted_ids=*/nullptr, /*subtree_sorted_cnt=*/0,
-                shared_gpu.get(), opts.refinement_executor, opts.threads, opts.verbose);
+                shared_gpu.get(), opts.refinement_executor, opts.threads, opts.verbose, cascade);
             const double sc_sec = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - t_sc0).count();
             stats.intra_basin_greedy_seconds += sc_sec;
@@ -7349,11 +7452,11 @@ PipelineStats run_end_to_end_impl(
         const auto t_mh0 = std::chrono::steady_clock::now();
         uint64_t mh_dp = 0;
         rehome_small_clusters_to_mega_hubs<IdT>(
-            provider, target_prof, out_rep_of, opts.refinement_executor, opts.threads, opts.verbose, opts.show_progress, mh_dp);
+            provider, target_prof, out_rep_of, opts.refinement_executor, opts.threads, opts.verbose, opts.show_progress, mh_dp, cascade);
         uint64_t frag_dp = 0;
         absorb_short_fragments_into_reps<IdT>(
             provider, target_prof, opts.min_seq_len, opts.memory_limit_bytes,
-            out_rep_of, opts.threads, opts.verbose, opts.show_progress, frag_dp);
+            out_rep_of, opts.threads, opts.verbose, opts.show_progress, frag_dp, cascade);
         const double mh_sec = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - t_mh0).count();
         stats.intra_basin_greedy_seconds += mh_sec;
@@ -7361,7 +7464,8 @@ PipelineStats run_end_to_end_impl(
         stats.greedy_banded_dp_calls += mh_dp + frag_dp;
     }
 
-    summarize_final_clusters<IdT>(out_rep_of, opts.threads, stats);
+    if (cascade) cascade->summarize(stats);
+    else summarize_final_clusters<IdT>(out_rep_of, opts.threads, stats);
     stats.total_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return stats;
 }

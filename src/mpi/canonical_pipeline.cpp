@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <optional>
 #include <stdexcept>
@@ -17,12 +19,21 @@
 namespace yclust::mpi {
 namespace {
 
+// Once a command has begun, other ranks may already be inside a collective.
+// A single-rank allocation failure cannot use the normal command shutdown.
+[[noreturn]] void abort_allocation(const MpiGrid& grid, const std::exception& err) {
+    std::fprintf(stderr, "[MPI] rank %d failed to allocate pipeline storage: %s\n", grid.rank(), err.what());
+    MPI_Abort(grid.comm(), 1);
+    std::abort();
+}
+
 // All collectives are driven by the MPI initialization thread. Each
 // instruction names the original ID width, even for an empty worker slice.
-class DistributedBatches final : public LshBatchExecutor, public BasinExecutor, public BucketExecutor {
+class DistributedBatches final : public LshBatchExecutor, public BasinExecutor, public BucketExecutor,
+                                 public CascadeExecutor {
     enum class Op : uint8_t {
         Align, Retain, Unite, Connect, Refine, Stop, Fail, Reset, Read, Write, Range, Flatten, Group,
-        BeginBuckets, Partition, Filter, FinishBuckets
+        BeginBuckets, Partition, Filter, FinishBuckets, Cascade
     };
     struct Header {
         int count;
@@ -34,6 +45,7 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor, 
         Op op = Op::Align;
         BatchStage stage = BatchStage::Lsh;
         uint64_t offset = 0;
+        CascadeOp action{};
     };
     const MpiGrid& grid_;
     const SeqProvider& provider_;
@@ -50,20 +62,27 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor, 
 
     template<class IdT>
     class Parents final : public ParentStore<IdT> {
-        const DistributedBatches& batches_;
+        DistributedBatches& batches_;
         ParentShards<IdT> data_;
     public:
         ComponentShards<IdT> components;
         double flatten_seconds = 0;
         uint64_t query_ids = 0, range_ids = 0, updated_ids = 0;
-        Parents(const DistributedBatches& batches, const MpiGrid& grid)
+        Parents(DistributedBatches& batches, const MpiGrid& grid)
             : batches_(batches), data_(grid), components(grid, data_) {}
         IdT* shared_data() noexcept override { return data_.shared_data(); }
         const ParentShards<IdT>& shards() const noexcept { return data_; }
-        void reset(uint64_t n) override {
-            batches_.graph_command<IdT>(Op::Reset, 0, 0, n);
+        void reset_local(uint64_t n) {
+            if (!n) {
+                batches_.cascade(IdT{}).parent_active(nullptr);
+                batches_.front<IdT>().release_parent_active();
+            }
             components.reset();
             data_.reset(n);
+        }
+        void reset(uint64_t n) override {
+            batches_.graph_command<IdT>(Op::Reset, 0, 0, n);
+            reset_local(n);
             if (n && batches_.opts_.verbose)
                 std::cerr << "[MPI] Parent shard on rank 0: " << data_.local_size()
                           << " of " << n << " (" << sizeof(IdT) << " bytes/ID)"
@@ -93,7 +112,7 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor, 
         }
         void serve(const Header& h) {
             switch (h.op) {
-            case Op::Reset: components.reset(); data_.reset(h.offset); break;
+            case Op::Reset: reset_local(h.offset); break;
             case Op::Read: data_.read(nullptr, nullptr, h.count); break;
             case Op::Write: data_.write(nullptr, nullptr, h.count); break;
             case Op::Range: data_.read_range(h.offset, nullptr, h.count); break;
@@ -107,6 +126,27 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor, 
     BucketShards<uint32_t> front32_;
     BucketShards<uint64_t> front64_;
     bool wide_buckets_ = false;
+    bool partitioned_;
+    CascadeShards<uint32_t> state32_;
+    CascadeShards<uint64_t> state64_;
+
+    template<class IdT>
+    auto announce() {
+        return [this](CascadeOp action, size_t n, uint64_t arg) {
+            Header h{};
+            h.op = Op::Cascade;
+            h.action = action;
+            h.wide = sizeof(IdT) == 8;
+            h.count = static_cast<int>(n);
+            h.offset = arg;
+            MPI_Bcast(&h, sizeof(h), MPI_BYTE, 0, grid_.comm());
+        };
+    }
+
+    template<class IdT>
+    CascadeShards<IdT>* state() {
+        return partitioned_ ? &cascade(IdT{}) : nullptr;
+    }
 
     template<class IdT>
     auto& front() {
@@ -118,7 +158,10 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor, 
     void bucket_command(const Header& h) {
         auto& work = front<IdT>();
         switch (h.op) {
-        case Op::BeginBuckets: work.begin(nullptr, nullptr); break;
+        case Op::BeginBuckets:
+            work.begin(nullptr, cascade(IdT{}).active(), true);
+            cascade(IdT{}).parent_active(work.parent_active());
+            break;
         case Op::Partition: work.partition(h.offset, h.count); break;
         case Op::Filter: work.filter(h.count, h.offset, nullptr, nullptr, nullptr); break;
         case Op::FinishBuckets: work.finish(); break;
@@ -217,6 +260,7 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor, 
         if (h.op == Op::BeginBuckets || h.op == Op::Partition ||
             h.op == Op::Filter || h.op == Op::FinishBuckets)
             bucket_command<IdT>(h);
+        else if (h.op == Op::Cascade) cascade(IdT{}).serve(h.action, h.count, h.offset);
         else if (h.op == Op::Retain) shards<IdT>().retain(nullptr, h.count);
         else if (h.op == Op::Connect)
             union_edges_ += parents(IdT{}).components.connect(nullptr, h.count, [](IdT) { return 0u; },
@@ -224,15 +268,18 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor, 
         else if (h.op == Op::Unite)
             union_edges_ += commit_ordered_unions<IdT>(grid_, nullptr, nullptr, h.count, h.cov,
                                                        [](IdT) { return 0u; });
-        else if (h.op == Op::Refine) shards<IdT>().refine(provider_, source_, opts_, nullptr, nullptr);
+        else if (h.op == Op::Refine) shards<IdT>().refine(provider_, source_, opts_, nullptr, nullptr, state<IdT>());
         else {
             // ParentShards reports invalid batches and non-convergence to
             // every rank together. Keep workers in the command loop for the
             // coordinator's Fail broadcast instead of leaving MPI early.
             try {
                 if (h.op == Op::Group)
-                    shards<IdT>().group(parents(IdT{}).shards(), nullptr, nullptr, threads_);
+                    shards<IdT>().group(parents(IdT{}).shards(), front<IdT>().parent_active(),
+                                        nullptr, threads_, partitioned_);
                 else parents(IdT{}).serve(h);
+            } catch (const std::length_error&) {
+                throw;
             } catch (const std::logic_error& err) {
                 throw CollectiveValidationError(err.what());
             }
@@ -294,22 +341,32 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor, 
 
 public:
     DistributedBatches(const MpiGrid& grid, const SeqProvider& provider,
-                       const OrdinalSource& source, const PipelineOptions& opts)
+                       const OrdinalSource& source, const PipelineOptions& opts, bool partitioned)
         : grid_(grid), provider_(provider), source_(source), opts_(opts),
           threads_(static_cast<int>(opts.threads)), narrow_(grid), wide_(grid),
           sizes_(grid.size()), starts_(grid.size()), parents32_(*this, grid), parents64_(*this, grid),
           front32_(grid, provider, source, opts, parents32_.shards(), parents32_.components, narrow_),
-          front64_(grid, provider, source, opts, parents64_.shards(), parents64_.components, wide_) {}
+          front64_(grid, provider, source, opts, parents64_.shards(), parents64_.components, wide_),
+          partitioned_(partitioned),
+          state32_(grid, source.input_shards(), parents32_.shards(), threads_, opts.verbose, announce<uint32_t>()),
+          state64_(grid, source.input_shards(), parents64_.shards(), threads_, opts.verbose, announce<uint64_t>()) {}
+
+    CascadeShards<uint32_t>& cascade(uint32_t) override { return state32_; }
+    CascadeShards<uint64_t>& cascade(uint64_t) override { return state64_; }
 
     double begin(const BucketPlan& plan, const std::vector<uint32_t>* active) override {
         wide_buckets_ = false;
         graph_command<uint32_t>(Op::BeginBuckets);
-        return front32_.begin(&plan, active);
+        const auto seconds = front32_.begin(&plan, active, true);
+        state32_.parent_active(front32_.parent_active());
+        return seconds;
     }
     double begin(const BucketPlan& plan, const std::vector<uint64_t>* active) override {
         wide_buckets_ = true;
         graph_command<uint64_t>(Op::BeginBuckets);
-        return front64_.begin(&plan, active);
+        const auto seconds = front64_.begin(&plan, active, true);
+        state64_.parent_active(front64_.parent_active());
+        return seconds;
     }
     BucketCounts partition(uint32_t round, uint32_t part) override {
         if (wide_buckets_) {
@@ -342,11 +399,13 @@ public:
     Parents<uint64_t>& parents(uint64_t) override { return parents64_; }
     void group(const std::vector<uint32_t>* active, std::vector<RangeSpan>& out) override {
         graph_command<uint32_t>(Op::Group);
-        narrow_.group(parents32_.shards(), active, &out, threads_);
+        narrow_.group(parents32_.shards(), partitioned_ ? front32_.parent_active() : active,
+                      &out, threads_, partitioned_);
     }
     void group(const std::vector<uint64_t>* active, std::vector<RangeSpan>& out) override {
         graph_command<uint64_t>(Op::Group);
-        wide_.group(parents64_.shards(), active, &out, threads_);
+        wide_.group(parents64_.shards(), partitioned_ ? front64_.parent_active() : active,
+                      &out, threads_, partitioned_);
     }
 
     void evaluate(const AlignPairTask* t, AlignPairResult* out, size_t n, float sim,
@@ -369,7 +428,7 @@ public:
     }
     BasinStats refine(const SimilarityProfile& prof, const BasinView<uint32_t>& view) override {
         graph_command<uint32_t>(Op::Refine);
-        return shards<uint32_t>().refine(provider_, source_, opts_, &prof, &view);
+        return shards<uint32_t>().refine(provider_, source_, opts_, &prof, &view, state<uint32_t>());
     }
     void retain(const VerifiedEdgeT<uint64_t>* data, size_t n) override {
         graph_command<uint64_t>(Op::Retain, n);
@@ -383,7 +442,7 @@ public:
     }
     BasinStats refine(const SimilarityProfile& prof, const BasinView<uint64_t>& view) override {
         graph_command<uint64_t>(Op::Refine);
-        return shards<uint64_t>().refine(provider_, source_, opts_, &prof, &view);
+        return shards<uint64_t>().refine(provider_, source_, opts_, &prof, &view, state<uint64_t>());
     }
     void stop(bool failed) {
         Header h{};
@@ -402,6 +461,10 @@ public:
                     else handle_graph<uint32_t>(h);
                 } else if (h.wide) exchange<AlignPairTask64>(h, nullptr, nullptr);
                 else exchange<AlignPairTask>(h, nullptr, nullptr);
+            } catch (const std::bad_alloc& err) {
+                abort_allocation(grid_, err);
+            } catch (const std::length_error& err) {
+                abort_allocation(grid_, err);
             } catch (const CollectiveValidationError&) {
                 // Rank zero unwinds to stop(true), so receive the final header.
                 Header failed{};
@@ -469,12 +532,15 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
                       opts.base.memory_limit_bytes, store.global_residues());
     });
     const auto& provider = *input;
-    DistributedBatches batches(grid, provider, source, opts.base);
+    DistributedBatches batches(grid, provider, source, opts.base, distributed);
     DualWidthIdBuffer representatives;
     PipelineStats stats{};
     if (grid.rank() == 0) {
         auto cpu = opts.base;
-        if (distributed) cpu.bucket_executor = &batches;
+        if (distributed) {
+            cpu.bucket_executor = &batches;
+            cpu.cascade_executor = &batches;
+        }
         if (grid.size() > 1) {
             cpu.lsh_executor = &batches;
             if (!opts.coordinator) {
@@ -484,6 +550,10 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
         }
         try {
             stats = ClusteringPipeline::run_end_to_end(provider, cpu, representatives);
+        } catch (const std::bad_alloc& err) {
+            abort_allocation(grid, err);
+        } catch (const std::length_error& err) {
+            abort_allocation(grid, err);
         } catch (...) {
             batches.stop(true);
             throw;
@@ -497,6 +567,22 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
     MPI_Bcast(&stats, sizeof(stats), MPI_BYTE, 0, grid.comm());
     if (grid.size() > 1) batches.report();
     source.report_cache(opts.base.verbose);
+
+    if (distributed) {
+        // Assignments already follow the original input cuts. Each owner
+        // converts its own final ordinals for the existing ordered writers.
+        const auto convert = [&](const auto& shard) {
+            if (grid.allreduce_max_u64(shard.size() != store.local_num_sequences()))
+                throw CollectiveValidationError("Missing local representative assignments");
+            checked_io(grid.comm(), [&] { out_local_rep_of.resize(shard.size()); });
+            #pragma omp parallel for schedule(static) num_threads(opts.base.threads) if(shard.size() >= 65536)
+            for (size_t i = 0; i < shard.size(); ++i)
+                out_local_rep_of[i] = source.global_id(shard[i]);
+        };
+        if (stats.used_64bit_ids) convert(batches.cascade(uint64_t{}).local());
+        else convert(batches.cascade(uint32_t{}).local());
+        return stats;
+    }
 
     // Convert ordinals only after clustering. Stream the assignment vector to
     // the owners so no other rank needs the full result or a second graph.
