@@ -188,6 +188,33 @@ void test_lsh_packet_layout(const yclust::SeqProvider& provider) {
     }
 }
 
+void test_root_negative_retry_layout() {
+    // The narrow optimum spans 66 residues. A stronger off-diagonal
+    // match spans only 22. Both fail, but only the latter records a
+    // root negative. Test full packets, direct scalar tails and splits.
+    using namespace yclust;
+    const std::string q = std::string(22, 'W') + std::string(66, 'I') + std::string(22, 'A');
+    std::string t(22, 'C');
+    for (int i = 0; i < 22; ++i) t += "IVV";
+    t += std::string(22, 'W');
+    ScratchArena arena(1024 * 1024);
+    const auto ref = align::banded_smith_waterman(
+        q, t, 0, 36, .50f, .80f, CoverageMode::Bidirectional, arena, true);
+    YCLUST_REQUIRE(!ref.passed && ref.escalated && ref.q_aligned_span == 22);
+    for (size_t n : {1, 2, 3, 4, 16, 17, 32, 33, 64, 129}) {
+        std::vector<AlignPairTask> tasks(n, {0, 1, 0, 36});
+        std::vector<AlignPairResult> out(n);
+        align::align_banded_batch_views_simd(tasks.data(), out.data(), n, [&](size_t) {
+            return std::pair<std::string_view, std::string_view>{q, t};
+        }, .50f, .80f, CoverageMode::Bidirectional, FailSpanMode::RootNegOnly, 2);
+        for (const auto& r : out) {
+            YCLUST_REQUIRE(!r.passed && r.escalated && r.score == ref.score);
+            YCLUST_REQUIRE(r.identity == ref.identity && r.q_aligned_span == ref.q_aligned_span &&
+                           r.t_aligned_span == ref.t_aligned_span);
+        }
+    }
+}
+
 void test_wait_free_union_find() {
     yclust::WaitFreeUnionFind uf(10000);
     #pragma omp parallel for schedule(dynamic, 64) num_threads(8)
@@ -530,6 +557,7 @@ int main() {
     YCLUST_REQUIRE(scores[(31u << 5) | 31u] == 0);
     test_dp_metrics();
     test_lsh_team_size();
+    test_root_negative_retry_layout();
     test_wait_free_union_find();
     test_chained_multi_diag_prefilter_snr();
     test_paralog_bucket_and_greedy_clusterer();

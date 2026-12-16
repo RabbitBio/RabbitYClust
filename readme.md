@@ -208,6 +208,14 @@ Owners commit ungapped edges first and DP edges second. Every verified pair part
 
 **Cache consistency.** If any condition fails, including when a later pass falls below the threshold, workers return to the existing replay path. Workers consult a frozen snapshot during a validation wave. On one shared-memory node they share a read-only copy when space permits. Otherwise they request matching negative-cache entries in batches. Rank 0 replays deferred updates by global bucket position and local update number. DP deduplication and the cache update limit apply to the whole wave. A layout-sensitive SIMD batch stays on rank 0 when regrouping could affect a later cache decision.
 
+When a failed alignment can update the root negative cache (`RootNegOnly`),
+both CPU and MPI execute the wide retry for every escalated pair. A
+pass/fail screen alone cannot decide which span and identity should be
+cached. Using the wide result also for failed pairs keeps that decision
+consistent between full SIMD packets and scalar tails. The extra work is
+limited to these retries below 80% identity. Compare both the raw files
+and the per-round counters when validating a new build.
+
 **Default CC.** Each component uses the longest active sequence as its root, breaking length ties by the smallest active ID. This priority gives a unique root for a given edge set. The final representative can change during refinement. The local CPU path links roots with atomic updates. MPI distributes windows of up to 262,144 accepted edges. Each worker proposes links from lower-priority roots to higher-priority roots. The owner of each source root chooses the highest-priority target, and workers retry unresolved edges until their endpoints meet. This lets multiple ranks process edges from the same component. The `CC edges on workers` log counts edges assigned outside rank 0, excluding retries.
 
 The next validation wave sees completed components. Later radix partitions read canonical root labels regardless of the intermediate tree shape. The global inheritance budget and order still determine which edges pass to FinalCluster. With multiple radix partitions this can give different results from the former unbounded Union-Find, which read immediate parents.

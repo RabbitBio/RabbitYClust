@@ -125,7 +125,6 @@ struct PacketItem {
     int32_t diag = 0;
     int32_t bw = 16;
     size_t out_idx = 0;
-    bool need_rn_span = false;
 };
 
 inline void finalize_exact_lane_result(const PacketItem& item,
@@ -196,13 +195,7 @@ inline void finalize_exact_lane_result(const PacketItem& item,
             res.escalated = true;
             results[item.out_idx] = res;
 
-            bool need_rn = false;
-            if (fail_mode == FailSpanMode::RootNegOnly) {
-                const float qc = static_cast<float>(res.q_aligned_span) / static_cast<float>(std::max<int32_t>(1, qlen));
-                const float tc = static_cast<float>(res.t_aligned_span) / static_cast<float>(std::max<int32_t>(1, tlen));
-                need_rn = (res.identity < min_sim - 0.22f) || (std::min(qc, tc) < min_cov - 0.22f);
-            }
-            esc_out->push_back(PacketItem{item.qv, item.tv, item.diag, bw_wide, item.out_idx, need_rn});
+            esc_out->push_back(PacketItem{item.qv, item.tv, item.diag, bw_wide, item.out_idx});
             return;
         }
     }
@@ -2144,12 +2137,12 @@ inline void eval_chunk_2stage_simd(const PacketItem* chunk_items,
     }
 
     // Stage B2: `< 0.80` wide-band escalations (`bw_wide in [96..192]`)!
-    // Narrow Stage B already wrote `results[out_idx] = narrow_res` (`escalated = true, passed = false`),
-    // so any pair proven to fail `bw_wide` by `epu8` or wide `Stage-A` needs zero further work!
+    // A wide retry can still fail while changing the span or identity used
+    // by the root negative cache. In that mode use the same wide result as
+    // a scalar tail, irrespective of how MPI divided the original batch.
     if (!esc_buf.empty()) {
         if (esc_buf.size() > 1) {
             std::sort(esc_buf.begin(), esc_buf.end(), [](const PacketItem& a, const PacketItem& b) noexcept {
-                if (a.need_rn_span != b.need_rn_span) return !a.need_rn_span;
                 const int32_t bwa = a.bw >> 2;
                 const int32_t bwb = b.bw >> 2;
                 if (bwa != bwb) return bwa < bwb;
@@ -2163,20 +2156,17 @@ inline void eval_chunk_2stage_simd(const PacketItem* chunk_items,
             });
         }
 
-        size_t grp_split = 0;
-        while (grp_split < esc_buf.size() && !esc_buf[grp_split].need_rn_span) {
-            ++grp_split;
-        }
-
-        auto run_esc_group = [&](const PacketItem* grp_ptr, size_t grp_len, bool grp_need_rn) {
-            if (grp_len == 0) return;
+        const bool preserve = fail_mode == FailSpanMode::RootNegOnly;
+        const auto wide_fmode = preserve ? FailSpanMode::RootNegOnly : FailSpanMode::None;
+        stage_a_buf.clear();
+        if (preserve) {
+            stage_a_buf.swap(esc_buf);
+        } else {
+            const PacketItem* grp_ptr = esc_buf.data();
+            const size_t grp_len = esc_buf.size();
             esc_work_buf.clear();
 
-            const bool run_epu8 =
-                (grp_len >= 4) &&
-                (grp_need_rn
-                     ? ((min_sim - 0.22f) >= 0.38f && (min_cov - 0.22f) > 0.05f && !can_stage0_epu8)
-                     : (min_sim >= 0.38f && (!can_stage0_epu8 || fail_mode == FailSpanMode::RootNegOnly)));
+            const bool run_epu8 = grp_len >= 4 && min_sim >= 0.38f && !can_stage0_epu8;
 
             if (run_epu8) {
                 for (size_t pos = 0; pos < grp_len; pos += kEpu8PacketWidth) {
@@ -2192,10 +2182,10 @@ inline void eval_chunk_2stage_simd(const PacketItem* chunk_items,
                     arena.reset();
 #if defined(__AVX512BW__)
                     const uint64_t surv = screen_packet_epu8_64(
-                        grp_ptr + pos, n, max_bw, min_sim, min_cov, cov_mode, grp_need_rn, arena);
+                        grp_ptr + pos, n, max_bw, min_sim, min_cov, cov_mode, false, arena);
 #else
                     const uint64_t surv = static_cast<uint64_t>(screen_packet_epu8_32(
-                        grp_ptr + pos, n, max_bw, min_sim, min_cov, cov_mode, grp_need_rn, arena));
+                        grp_ptr + pos, n, max_bw, min_sim, min_cov, cov_mode, false, arena));
 #endif
                     for (size_t p = 0; p < n; ++p) {
                         if ((surv & (uint64_t{1} << p)) != 0ULL) {
@@ -2209,8 +2199,6 @@ inline void eval_chunk_2stage_simd(const PacketItem* chunk_items,
 
             if (esc_work_buf.empty()) return;
 
-            stage_a_buf.clear();
-            const FailSpanMode wide_fmode = grp_need_rn ? FailSpanMode::RootNegOnly : FailSpanMode::None;
             for (size_t pos = 0; pos < esc_work_buf.size(); pos += kSimdPacketWidth) {
                 const size_t n = std::min<size_t>(kSimdPacketWidth, esc_work_buf.size() - pos);
                 if (n < 4) {
@@ -2236,37 +2224,34 @@ inline void eval_chunk_2stage_simd(const PacketItem* chunk_items,
                 }
             }
 
-            size_t e_pos = 0;
-            while (e_pos < stage_a_buf.size()) {
-                const size_t rem = stage_a_buf.size() - e_pos;
-                if (rem <= 2) {
-                    arena.reset();
-                    const auto& it = stage_a_buf[e_pos];
-                    auto esc_res = banded_smith_waterman(
-                        it.qv, it.tv, it.diag, static_cast<uint16_t>(it.bw),
-                        min_sim, min_cov, cov_mode, arena, grp_need_rn);
-                    esc_res.escalated = true;
-                    results[it.out_idx] = esc_res;
-                    ++e_pos;
-                    continue;
-                }
-                const size_t n = std::min<size_t>(kSimdPacketWidth, rem);
+        }
+        size_t e_pos = 0;
+        while (e_pos < stage_a_buf.size()) {
+            const size_t rem = stage_a_buf.size() - e_pos;
+            if (rem <= 2) {
                 arena.reset();
-#if defined(__AVX512BW__)
-                exec_exact_packet_avx512_32(
-                    stage_a_buf.data() + e_pos, n, min_sim, min_cov, cov_mode,
-                    wide_fmode, false, true, results, nullptr, arena);
-#else
-                exec_exact_packet_avx2_16(
-                    stage_a_buf.data() + e_pos, n, min_sim, min_cov, cov_mode,
-                    wide_fmode, false, true, results, nullptr, arena);
-#endif
-                e_pos += n;
+                const auto& it = stage_a_buf[e_pos];
+                auto esc_res = banded_smith_waterman(
+                    it.qv, it.tv, it.diag, static_cast<uint16_t>(it.bw),
+                    min_sim, min_cov, cov_mode, arena, preserve);
+                esc_res.escalated = true;
+                results[it.out_idx] = esc_res;
+                ++e_pos;
+                continue;
             }
-        };
-
-        run_esc_group(esc_buf.data(), grp_split, false);
-        run_esc_group(esc_buf.data() + grp_split, esc_buf.size() - grp_split, true);
+            const size_t n = std::min<size_t>(kSimdPacketWidth, rem);
+            arena.reset();
+#if defined(__AVX512BW__)
+            exec_exact_packet_avx512_32(
+                stage_a_buf.data() + e_pos, n, min_sim, min_cov, cov_mode,
+                wide_fmode, false, true, results, nullptr, arena);
+#else
+            exec_exact_packet_avx2_16(
+                stage_a_buf.data() + e_pos, n, min_sim, min_cov, cov_mode,
+                wide_fmode, false, true, results, nullptr, arena);
+#endif
+            e_pos += n;
+        }
     }
 #else
     (void)stage_b_buf;
@@ -2541,7 +2526,7 @@ inline void align_banded_batch_views_simd(const AlignPairTaskT<IdT>* tasks,
                     for (uint16_t j = 0; j < sp.len; ++j) {
                         const uint32_t ti = simd_order[sp.start + j].idx;
                         const auto [qv, tv] = get_views(ti);
-                        chunk_items[item_off++] = detail::PacketItem{qv, tv, tasks[ti].diag_hint, sp.bw, ti, false};
+                        chunk_items[item_off++] = detail::PacketItem{qv, tv, tasks[ti].diag_hint, sp.bw, ti};
                     }
                 }
                 detail::eval_chunk_2stage_simd(
@@ -2584,7 +2569,7 @@ inline void align_banded_batch_views_simd(const AlignPairTaskT<IdT>* tasks,
                 for (uint16_t j = 0; j < sp.len; ++j) {
                     const uint32_t ti = simd_order[sp.start + j].idx;
                     const auto [qv, tv] = get_views(ti);
-                    chunk_items[item_off++] = detail::PacketItem{qv, tv, tasks[ti].diag_hint, sp.bw, ti, false};
+                    chunk_items[item_off++] = detail::PacketItem{qv, tv, tasks[ti].diag_hint, sp.bw, ti};
                 }
             }
             detail::eval_chunk_2stage_simd(
@@ -2825,7 +2810,7 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
                             const uint32_t ti = active_simd[sp.start + j].idx;
                             const auto& t = tasks[ti];
                             chunk_items[item_off++] = detail::PacketItem{
-                                get_uv(t.query_id), get_uv(t.target_id), t.diag_hint, sp.bw, ti, false};
+                                get_uv(t.query_id), get_uv(t.target_id), t.diag_hint, sp.bw, ti};
                         }
                     }
 
@@ -3038,7 +3023,7 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
                                 const uint32_t ti = active_simd[sp.start + j].idx;
                                 const auto& t = tasks[ti];
                                 chunk_items[item_off++] = detail::PacketItem{
-                                    lookup_view(t.query_id), lookup_view(t.target_id), t.diag_hint, sp.bw, ti, false};
+                                    lookup_view(t.query_id), lookup_view(t.target_id), t.diag_hint, sp.bw, ti};
                             }
                         }
 
