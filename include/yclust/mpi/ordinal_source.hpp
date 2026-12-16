@@ -3,6 +3,7 @@
 #ifdef YCLUST_HAS_MPI
 
 #include "yclust/mpi/checked_io.hpp"
+#include "yclust/mpi/cache_profile.hpp"
 #include "yclust/mpi/dist_store.hpp"
 #include "yclust/mpi/sequence_cache.hpp"
 #include "yclust/store/seq_provider.hpp"
@@ -35,6 +36,7 @@ class OrdinalSource final : public SequenceSource {
     std::vector<uint8_t> missing_;
     std::vector<Replica> replicas_;  // Only populated on rank 0.
     mutable std::vector<PulledPackedSeqBatch> batches_;
+    std::unique_ptr<CacheProfile> profile_;
     std::unique_ptr<SequenceCache> cache_;
     static constexpr size_t index_bytes = sizeof(GlobalSeqId) + sizeof(uint32_t) + sizeof(uint64_t);
     uint64_t prefetch_budget_ = 0;
@@ -105,6 +107,7 @@ class OrdinalSource final : public SequenceSource {
                 used += cost;
                 prefetched_ += len;
                 prefetched_bytes_ += batch.packed_bytes.size();
+                if (profile_) profile_->fetched(len, batch.packed_bytes.size());
                 batches_.push_back(std::move(batch));
             }
         }
@@ -169,18 +172,21 @@ class OrdinalSource final : public SequenceSource {
         }
     }
 
-    bool lookup(uint64_t id, const uint8_t*& data, uint32_t& len) const {
+    template<bool Decode>
+    SequencePath lookup(uint64_t id, const uint8_t*& data, uint32_t& len) const {
         if (id >= size()) throw std::out_of_range("Invalid canonical sequence ordinal");
         const GlobalSeqId gid = global_id(id);
         size_t bytes;
-        if (store_.try_local_or_shm_packed_slice(gid, len, data, bytes)) return true;
-        if (cache_ && !prefetch_budget_) return false;
+        if (Decode ? store_.try_local_or_shm_packed_slice(gid, len, data, bytes)
+                   : store_.try_local_or_shm_length(gid, len))
+            return shard_of(gid) == store_.my_shard_id() ? SequencePath::Local : SequencePath::Shared;
+        if (cache_ && !prefetch_budget_) return SequencePath::File;
         if (!cache_ && grid_.rank() == 0) {
             const auto& copy = replicas_.at(shard_of(gid));
             const size_t i = local_of(gid);
-            data = copy.packed.data() + copy.offsets.at(i);
+            if constexpr (Decode) data = copy.packed.data() + copy.offsets.at(i);
             len = copy.lengths[i];
-            return true;
+            return SequencePath::Replica;
         }
         const auto block = std::lower_bound(batches_.begin(), batches_.end(), gid,
             [](const PulledPackedSeqBatch& b, GlobalSeqId g) { return b.gids.back() < g; });
@@ -188,12 +194,12 @@ class OrdinalSource final : public SequenceSource {
             const auto it = std::lower_bound(block->gids.begin(), block->gids.end(), gid);
             if (it != block->gids.end() && *it == gid) {
                 const size_t i = static_cast<size_t>(it - block->gids.begin());
-                data = block->residue_lengths[i] ? block->packed_ptr(i) : nullptr;
                 len = block->residue_lengths[i];
-                return true;
+                if constexpr (Decode) data = len ? block->packed_ptr(i) : nullptr;
+                return SequencePath::Batch;
             }
         }
-        if (cache_) return false;
+        if (cache_) return SequencePath::File;
         throw std::logic_error("Worker accessed a remote sequence outside the prepared batch");
     }
 
@@ -201,6 +207,9 @@ public:
     OrdinalSource(const MpiGrid& grid, const DistSeqStore& store, uint64_t budget, bool verbose,
                   bool prefetch_sequences = false)
         : grid_(grid), store_(store), offsets_(store.shard_offsets()) {
+        if (grid.metrics().profiling()) checked_io(grid.comm(), [&] {
+            profile_ = std::make_unique<CacheProfile>(grid.metrics());
+        });
         if (!needs_pull()) return;
         const uint64_t local_bytes = store.local_packed_bytes();
         std::vector<uint64_t> packed(grid.size());
@@ -233,7 +242,7 @@ public:
                     "with MPI makedb --sharded-db and use that directory as input.");
             checked_io(grid.comm(), [&] {
                 const auto pages = prefetch_sequences ? budget / 4 : budget;
-                cache_ = std::make_unique<SequenceCache>(store.disk_shards(), pages);
+                cache_ = std::make_unique<SequenceCache>(store.disk_shards(), pages, profile_.get());
                 if (prefetch_sequences) prefetch_budget_ = budget - cache_->capacity_bytes();
                 // Lazy lengths skip the old coordinator scan. Check the
                 // archive mount before readers enter non-throwing OMP loops.
@@ -268,6 +277,10 @@ public:
         return std::max<uint64_t>(2, prefetch_budget_ / row);
     }
 
+    void report_profile(bool verbose) const {
+        if (profile_) profile_->report(grid_.comm(), verbose);
+    }
+
     void report_cache(bool verbose) const {
         if (!cache_) return;
         const auto stats = cache_->stats();
@@ -300,17 +313,23 @@ public:
             // Do not collect a full wave of GIDs when even the index cannot fit.
             const auto cap = cache_ ? std::min<uint64_t>(n, prefetch_budget_ / index_bytes) : n;
             if (cache_) requests.reserve(cap);
+            uint64_t clipped = 0;
             for (size_t i = 0; i < n; ++i) {
                 if (ids[i] >= size()) {
                     invalid = true;
                     break;
                 }
-                if (requests.size() >= cap) continue;
+                if (requests.size() >= cap) {
+                    if (profile_ && missing_[shard_of(global_id(ids[i]))]) ++clipped;
+                    continue;
+                }
                 const auto gid = global_id(ids[i]);
                 if (missing_[shard_of(gid)]) requests.push_back(gid);
             }
+            const auto submitted = requests.size();
             std::sort(requests.begin(), requests.end());
             requests.erase(std::unique(requests.begin(), requests.end()), requests.end());
+            if (profile_) profile_->requests(submitted, requests.size(), clipped);
         }
         const uint64_t max_count = grid_.allreduce_max_u64(invalid ? UINT64_MAX : requests.size());
         if (max_count == UINT64_MAX) throw CollectiveValidationError("Invalid worker sequence request");
@@ -341,27 +360,33 @@ public:
     uint64_t size() const noexcept override { return store_.global_num_sequences(); }
     const DistSeqStore& input_shards() const noexcept { return store_; }
     uint32_t length(uint64_t id) const override {
-        const uint8_t* data;
+        const uint8_t* data = nullptr;
         uint32_t len;
-        if (lookup(id, data, len)) return len;
-        try {
-            return cache_->length(id);
-        } catch (const std::exception& e) {
-            failed_read(id, e);
-        }
-    }
-    void decode(uint64_t id, char* dst) const override {
-        const uint8_t* data;
-        uint32_t len;
-        if (lookup(id, data, len)) {
-            if (len) DistSeqStore::unpack_5bit_sequence(data, len, dst);
-        } else {
+        const auto path = lookup<false>(id, data, len);
+        if (path == SequencePath::File) {
             try {
-                return cache_->decode(id, dst);
+                len = cache_->length(id);
             } catch (const std::exception& e) {
                 failed_read(id, e);
             }
         }
+        if (profile_) profile_->access(path, false, id, len);
+        return len;
+    }
+    void decode(uint64_t id, char* dst) const override {
+        const uint8_t* data = nullptr;
+        uint32_t len;
+        const auto path = lookup<true>(id, data, len);
+        if (path != SequencePath::File) {
+            if (len) DistSeqStore::unpack_5bit_sequence(data, len, dst);
+        } else {
+            try {
+                len = cache_->decode(id, dst);
+            } catch (const std::exception& e) {
+                failed_read(id, e);
+            }
+        }
+        if (profile_) profile_->access(path, true, id, len);
     }
 };
 

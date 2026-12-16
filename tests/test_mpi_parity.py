@@ -77,6 +77,8 @@ def run(args, path, fasta, threshold, ranks, forced, extra=(), mode=0, coverage_
     text = log.read_text(errors="replace")
     if "--mpi-basin-profile" not in extra and "[MPI basin]" in text:
         raise RuntimeError("Unexpected opt-in basin profile in {}".format(log))
+    if "--mpi-cache-profile" not in extra and ("[MPI cache]" in text or "[MPI traffic]" in text):
+        raise RuntimeError("Unexpected opt-in cache profile in {}".format(log))
     if forced or ranks > 1:
         if ranks > 1 and "--mpi-coordinator" not in extra:
             shards = re.findall(r"Parent shard on rank 0: (\d+) of (\d+) \((\d+) bytes/ID\)", text)
@@ -347,6 +349,114 @@ def check_basin_weights(args, root, fasta):
         raise RuntimeError("Profile summary mixed cascade passes in {}".format(mpi))
 
 
+def check_cache_profile(path, mode):
+    """Reconcile the two-rank profile with independent stage and cache totals."""
+    log = path / "run.log"
+    text = log.read_text(errors="replace")
+
+    def rows(prefix):
+        return [dict(token.split("=", 1) for token in line.split()[2:])
+                for line in text.splitlines() if line.startswith(prefix)]
+
+    cache, traffic = rows("[MPI cache] "), rows("[MPI traffic] ")
+    stages = {row["stage"]: row for row in rows("[MPI metrics] stage=")}
+    for records in (cache, traffic):
+        keys = {(r["rank"], r["stage"]) for r in records}
+        if len(keys) != len(records) or {rank for rank, _ in keys} != {"0", "1"}:
+            raise RuntimeError("Missing or duplicate rank/stage profiles in {}".format(log))
+    if len(cache) != len(traffic) or {(r["rank"], r["stage"]) for r in cache} != keys:
+        raise RuntimeError("Cache and traffic stage coverage differs in {}".format(log))
+    # The detailed traffic rows also include stages idle on every rank.
+    reported = {t["stage"] for t in traffic}
+    if not set(stages) <= reported or not any(int(t["route_messages"]) for t in traffic):
+        raise RuntimeError("Missing MPI traffic in {}".format(log))
+    for stage in reported:
+        summary = stages.get(stage, {})
+        group = [t for t in traffic if t["stage"] == stage]
+        if (len(group) != 2 or sum(int(t["route_sent_bytes"]) for t in group)
+                != sum(int(t["route_recv_bytes"]) for t in group)):
+            raise RuntimeError("Unbalanced route traffic for {} in {}".format(stage, log))
+        for field in ("work", "sent_bytes", "recv_bytes"):
+            amounts = {t["rank"]: int(t[field]) for t in group}
+            if (sum(amounts.values()) != int(summary.get(field, 0))
+                    or amounts["0"] != int(summary.get("rank0_" + field, 0))):
+                raise RuntimeError("Traffic mismatch for {} {} in {}".format(stage, field, log))
+    for row in cache:
+        c = {k: int(v) for k, v in row.items() if k not in ("rank", "stage")}
+        if (not 0 <= c["remote_lengths"] <= c["length_calls"]
+                or not 0 <= c["file_decodes"] <= c["remote_decodes"] <= c["decode_calls"]
+                or not 0 <= c["fetched"] <= c["unique"] <= c["requested"]
+                or c["remote_bytes"] != 640 * c["remote_decodes"]
+                or c["file_bytes"] != 640 * c["file_decodes"]
+                or c["fetched_bytes"] != 640 * c["fetched"]
+                or (c["remote_decodes"] > 0) != (c["est_remote_decode_ids"] > 0)
+                or (c["remote_lengths"] > 0) != (c["est_remote_length_ids"] > 0)):
+            raise RuntimeError("Invalid cache accounting in {}: {}".format(log, row))
+
+    def total(field):
+        return sum(int(row[field]) for row in cache)
+
+    pages = re.search(r"total fills=(\d+), total bytes read=(\d+)", text)
+    pulls = re.search(r"Sequence prefetch: records=(\d+), packed bytes=(\d+)", text)
+    decoded = {r["stage"] for r in cache if int(r["decode_calls"])}
+    if not {"Filter", "BasinCompute"} <= decoded or not total("length_calls"):
+        raise RuntimeError("Missing instrumented sequence accesses in {}".format(log))
+    if mode == "shared":
+        # A small /dev/shm or a multi-host launcher can select the resident backend.
+        if "(shared input)" in text:
+            if total("remote_lengths") or total("remote_decodes"):
+                raise RuntimeError("Shared accesses reported as remote in {}".format(log))
+        elif "Sequence cache: resident," not in text:
+            raise RuntimeError("Unexpected shared-input fallback in {}".format(log))
+        if pages or total("page_hits") or total("page_fills") or total("page_bytes") or total("file_decodes"):
+            raise RuntimeError("Unexpected file access in {}".format(log))
+    elif (not pages or not total("page_fills") or not total("remote_decodes")
+          or (mode == "file" and not total("page_hits"))
+          or (total("page_fills"), total("page_bytes")) != tuple(map(int, pages.groups()))):
+        raise RuntimeError("File page totals differ in {}".format(log))
+    if mode == "prefetch":
+        if (not pulls or not total("fetched") or total("file_decodes") >= total("remote_decodes")
+                or (total("fetched"), total("fetched_bytes")) != tuple(map(int, pulls.groups()))):
+            raise RuntimeError("Prefetch totals differ in {}".format(log))
+    elif pulls or total("fetched") or (mode == "file" and total("file_decodes") != total("remote_decodes")):
+        raise RuntimeError("Unexpected prefetch in {}".format(log))
+
+
+def check_cache_modes(args, root):
+    # Each half exceeds 1 MiB packed, with identical partners on opposite ranks.
+    # Constant 1,024-residue records give an independent 640-byte payload check.
+    rng = random.Random(583)
+    families = ["".join(rng.choices("ACDEFGHIKLMNPQRSTVWY", k=1024)) for _ in range(1664)]
+    fasta, db = root / "cache.fa", root / "cache.dist_aastore"
+    with fasta.open("w") as out:
+        for copy in range(2):
+            for index, seq in enumerate(families):
+                out.write(">pair{}_{}\n{}\n".format(index, copy, seq))
+    cmd = [args.mpirun] + shlex.split(args.mpirun_args) + ["-np", "2", args.mpi, "makedb",
+           "--sharded-db", "-i", str(fasta), "-o", str(db), "-t", str(args.threads)]
+    with (root / "cache-build.log").open("w") as log:
+        subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, check=True,
+                       env=dict(os.environ, OMP_NUM_THREADS=str(args.threads), CUDA_VISIBLE_DEVICES=""))
+    flags = ["--fast", "--no-cascade", "--no-edge-inherit", "-m", "2"]
+    cpu = root / "cache-cpu"
+    reference = run(args, cpu, fasta, 0.90, 0, False, flags)
+    for mode in ("shared", "file", "prefetch"):
+        path = root / ("cache-" + mode)
+        extra = flags + ["--mpi-cache-profile"]
+        if mode != "shared":
+            extra += ["--mpi-shm-size", "1", "--mpi-cache-mib", "1"]
+        if mode == "prefetch":
+            extra.append("--mpi-prefetch")
+        if run(args, path, db, 0.90, 2, False, extra) != reference:
+            raise RuntimeError("Cache profiling changed CPU output in {}".format(path))
+        check_lsh(cpu, path)
+        check_cache_profile(path, mode)
+        tool = Path(__file__).resolve().parents[1] / "tools" / "mpi_cache_profile.py"
+        summary = subprocess.check_output([sys.executable, str(tool), str(path / "run.log")])
+        if b"sum_rank_est_remote_decode_ids" not in summary or b",BasinCompute," not in summary:
+            raise RuntimeError("Missing cache summary in {}".format(path))
+
+
 def check_component_path(log, flags):
     """The same output can result from both algorithms on a small fixture."""
     mode = "ordered-uf" if "--ordered-uf" in flags else "cc"
@@ -608,6 +718,7 @@ def main():
         check_basin_execution(args, root, fasta)
         if 2 in args.ranks:
             check_basin_weights(args, root, fasta)
+            check_cache_modes(args, root)
             check_large_basins(args, root, True)
             check_large_basins(args, root, False)
             check_options(args, root, fasta)

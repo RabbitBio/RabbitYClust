@@ -43,15 +43,21 @@ static_assert(sizeof(RoutedFrameHeader) == 12, "RoutedFrameHeader must be 12 byt
 static_assert(sizeof(PackedSeqFrameHeader) == 16, "PackedSeqFrameHeader must be 16 bytes");
 static_assert(sizeof(PullOwnerReq) == 16, "PullOwnerReq must be 16 bytes");
 
+// Use this for a single communication call. Multi-call timing scopes below
+// count the posted sends, receives, waits and reductions separately.
+PipelineMetrics::MpiCall grid_call(PipelineMetrics* metrics) noexcept {
+    if (metrics) metrics->add_grid_calls(1);
+    return PipelineMetrics::MpiCall(metrics);
+}
+
 void sendrecv_large_bytes(MPI_Comm comm,
-                          int my_rank,
+                          PipelineMetrics& metrics,
                           int send_peer,
                           const uint8_t* send_ptr,
                           uint64_t send_bytes,
                           int recv_peer,
                           uint8_t* recv_ptr,
                           uint64_t recv_bytes) {
-    (void)my_rank;
     uint64_t s_off = 0;
     uint64_t r_off = 0;
     int tag = 3100;
@@ -66,10 +72,12 @@ void sendrecv_large_bytes(MPI_Comm comm,
         if (s_off < send_bytes && send_peer != MPI_PROC_NULL) {
             const int chunk = static_cast<int>(std::min<uint64_t>(kP2PChunkBytes, send_bytes - s_off));
             MPI_Isend(send_ptr + s_off, chunk, MPI_BYTE, send_peer, tag, comm, &reqs[nreq++]);
+            metrics.add_route_message(chunk);
             s_off += static_cast<uint64_t>(chunk);
         }
         if (nreq > 0) {
             MPI_Waitall(nreq, reqs, MPI_STATUSES_IGNORE);
+            metrics.add_grid_calls(nreq + 1);
         }
         ++tag;
     }
@@ -263,13 +271,26 @@ void PipelineMetrics::report(MPI_Comm comm) try {
     std::vector<Snapshot> all(rank == 0 ? size : 0);
     MPI_Gather(&local_, sizeof(Snapshot), MPI_BYTE, all.data(), sizeof(Snapshot), MPI_BYTE, 0, comm);
     if (rank || !print_) return;
-
-    constexpr const char* names[] = {
-        "Sketch", "Partition", "Filter", "LocalDP", "CoordinatorDP", "Commit",
-        "Cascade", "Basin", "BasinSchedule", "BasinPrepare", "BasinCompute",
-        "Refinement", "CommandWait", "Other"
-    };
-    static_assert(sizeof(names)/sizeof(*names) == static_cast<size_t>(MetricStage::Count));
+    if (profiling_) {
+        // Emit one complete stage vector per rank, including idle stages.
+        // RSS is a process high-water mark at report time, shared by all rows.
+        for (int r = 0; r < size; ++r) {
+            std::ostringstream rows;
+            rows << std::fixed << std::setprecision(9);
+            for (size_t i = 0; i < all[r].stages.size(); ++i) {
+                const auto& sample = all[r].stages[i];
+                rows << "[MPI traffic] rank=" << r << " stage=" << stage_name(static_cast<MetricStage>(i))
+                     << " work=" << sample.work << " elapsed_s=" << sample.elapsed << " mpi_s=" << sample.mpi
+                     << " sent_bytes=" << sample.sent << " recv_bytes=" << sample.received
+                     << " grid_mpi_calls=" << sample.grid_calls
+                     << " route_sent_bytes=" << sample.route_sent << " route_recv_bytes=" << sample.route_received
+                     << " route_messages=" << sample.route_messages
+                     << " max_route_message_bytes=" << sample.max_route_message
+                     << " peak_rss_kib=" << all[r].rss_kib << '\n';
+            }
+            std::cerr << rows.str();
+        }
+    }
     std::ostringstream out;
     out << "[MPI metrics] peak_rss_kib_by_rank=";
     for (int r = 0; r < size; ++r) out << (r ? "," : "") << all[r].rss_kib;
@@ -295,7 +316,7 @@ void PipelineMetrics::report(MPI_Comm comm) try {
         std::sort(times.begin(), times.end());
         if (!work && !sent && !received && !times.back()) continue;
         const auto& root = local_.stages[i];
-        out << "[MPI metrics] stage=" << names[i]
+        out << "[MPI metrics] stage=" << stage_name(static_cast<MetricStage>(i))
             << " work=" << work << " max_work=" << peak.work
             << " max_batch_work=" << peak.max_batch
             << " work_max_mean=" << (work ? double(peak.work)*size/work : 0.0)
@@ -316,27 +337,27 @@ void PipelineMetrics::report(MPI_Comm comm) try {
 }
 
 void MpiGrid::barrier() const {
-    const auto clock = metrics_.mpi();
+    const auto clock = grid_call(&metrics_);
     MPI_Barrier(base_comm_);
 }
 
 uint64_t MpiGrid::allreduce_sum_u64(uint64_t val) const {
     uint64_t out = 0;
-    const auto clock = metrics_.mpi();
+    const auto clock = grid_call(&metrics_);
     MPI_Allreduce(&val, &out, 1, MPI_UINT64_T, MPI_SUM, base_comm_);
     return out;
 }
 
 uint64_t MpiGrid::allreduce_max_u64(uint64_t val) const {
     uint64_t out = 0;
-    const auto clock = metrics_.mpi();
+    const auto clock = grid_call(&metrics_);
     MPI_Allreduce(&val, &out, 1, MPI_UINT64_T, MPI_MAX, base_comm_);
     return out;
 }
 
 double MpiGrid::allreduce_max_f64(double val) const {
     double out = 0.0;
-    const auto clock = metrics_.mpi();
+    const auto clock = grid_call(&metrics_);
     MPI_Allreduce(&val, &out, 1, MPI_DOUBLE, MPI_MAX, base_comm_);
     return out;
 }
@@ -345,14 +366,14 @@ void MpiGrid::allreduce_sum_u64_array(const uint64_t* send_vals,
                                       uint64_t* recv_vals,
                                       size_t count) const {
     if (count == 0) return;
-    const auto clock = metrics_.mpi();
+    const auto clock = grid_call(&metrics_);
     MPI_Allreduce(send_vals, recv_vals, static_cast<int>(count), MPI_UINT64_T, MPI_SUM, base_comm_);
 }
 
 uint64_t MpiGrid::exscan_sum_u64(uint64_t val) const {
     if (size_ <= 1) return 0ULL;
     uint64_t prefix = 0ULL;
-    const auto clock = metrics_.mpi();
+    const auto clock = grid_call(&metrics_);
     MPI_Exscan(&val, &prefix, 1, MPI_UINT64_T, MPI_SUM, base_comm_);
     return (rank_ == 0) ? 0ULL : prefix;
 }
@@ -370,7 +391,7 @@ void MpiGrid::exchange_comm_bytes(MPI_Comm sub_comm,
 
     out_recv_counts.assign(static_cast<size_t>(csize), 0ULL);
     {
-        const PipelineMetrics::MpiCall clock(metrics);
+        const auto clock = grid_call(metrics);
         MPI_Alltoall(send_counts.data(), 1, MPI_UINT64_T,
                      out_recv_counts.data(), 1, MPI_UINT64_T, sub_comm);
     }
@@ -386,9 +407,9 @@ void MpiGrid::exchange_comm_bytes(MPI_Comm sub_comm,
     // Count remote payload once per hop, including relay headers. Do this
     // before the chunking decision so the >1 GiB path has identical semantics.
     if (metrics)
-        metrics->add_bytes(total_send - send_counts[crank], total_recv - out_recv_counts[crank]);
+        metrics->add_route_bytes(total_send - send_counts[crank], total_recv - out_recv_counts[crank]);
     {
-        const PipelineMetrics::MpiCall clock(metrics);
+        const auto clock = grid_call(metrics);
         MPI_Allreduce(&local_max, &global_max, 1, MPI_UINT64_T, MPI_MAX, sub_comm);
     }
 
@@ -403,6 +424,7 @@ void MpiGrid::exchange_comm_bytes(MPI_Comm sub_comm,
         int s_acc = 0;
         int r_acc = 0;
         for (int i = 0; i < csize; ++i) {
+            if (metrics && i != crank) metrics->add_route_message(send_counts[static_cast<size_t>(i)]);
             sc[static_cast<size_t>(i)] = static_cast<int>(send_counts[static_cast<size_t>(i)]);
             sd[static_cast<size_t>(i)] = s_acc;
             s_acc += sc[static_cast<size_t>(i)];
@@ -412,7 +434,7 @@ void MpiGrid::exchange_comm_bytes(MPI_Comm sub_comm,
             r_acc += rc[static_cast<size_t>(i)];
         }
         static const uint8_t kDummy = 0;
-        const PipelineMetrics::MpiCall clock(metrics);
+        const auto clock = grid_call(metrics);
         MPI_Alltoallv(
             send_buf ? send_buf : &kDummy, sc.data(), sd.data(), MPI_BYTE,
             out_recv_buf.empty() ? nullptr : out_recv_buf.data(), rc.data(), rd.data(), MPI_BYTE,
@@ -462,6 +484,7 @@ void MpiGrid::exchange_comm_bytes(MPI_Comm sub_comm,
                 const int chunk = static_cast<int>(std::min<uint64_t>(kP2PChunkBytes, s_rem[sp]));
                 MPI_Request req;
                 MPI_Isend(send_buf + s_disp[sp], chunk, MPI_BYTE, p, wave_tag, sub_comm, &req);
+                if (metrics) metrics->add_route_message(chunk);
                 reqs.push_back(req);
                 s_disp[sp] += static_cast<uint64_t>(chunk);
                 s_rem[sp] -= static_cast<uint64_t>(chunk);
@@ -480,6 +503,8 @@ void MpiGrid::exchange_comm_bytes(MPI_Comm sub_comm,
         }
         uint64_t any_left_global = 0ULL;
         MPI_Allreduce(&any_left_local, &any_left_global, 1, MPI_UINT64_T, MPI_MAX, sub_comm);
+        // One post per request, an optional Waitall and one Allreduce.
+        if (metrics) metrics->add_grid_calls(reqs.size() + (reqs.empty() ? 1 : 2));
         if (any_left_global == 0ULL) break;
         ++wave_tag;
     }
@@ -649,25 +674,25 @@ void MpiGrid::route_2d_variable_bytes(const std::vector<uint64_t>& send_counts_p
                 }
                 cur += static_cast<size_t>(hdr.payload_bytes);
             }
-            metrics_.add_bytes(tail_bytes, 0);
-            const auto clock = metrics_.mpi();
+            metrics_.add_route_bytes(tail_bytes, 0);
+            const auto clock = grid_call(&metrics_);
             MPI_Send(&tail_bytes, 1, MPI_UINT64_T, tail_lane, 3099, col_comm_);
             if (tail_bytes > 0) {
-                sendrecv_large_bytes(col_comm_, my_lane_,
+                sendrecv_large_bytes(col_comm_, metrics_,
                                      tail_lane, tail_send_payload.data(), tail_bytes,
                                      MPI_PROC_NULL, nullptr, 0);
             }
         } else if (my_lane_ == tail_lane) {
             uint64_t tail_bytes = 0;
             {
-                const auto clock = metrics_.mpi();
+                const auto clock = grid_call(&metrics_);
                 MPI_Recv(&tail_bytes, 1, MPI_UINT64_T, via_lane, 3099, col_comm_, MPI_STATUS_IGNORE);
             }
-            metrics_.add_bytes(0, tail_bytes);
+            metrics_.add_route_bytes(0, tail_bytes);
             tail_recv_payload.resize(static_cast<size_t>(tail_bytes));
             if (tail_bytes > 0) {
                 const auto clock = metrics_.mpi();
-                sendrecv_large_bytes(col_comm_, my_lane_,
+                sendrecv_large_bytes(col_comm_, metrics_,
                                      MPI_PROC_NULL, nullptr, 0,
                                      via_lane, tail_recv_payload.data(), tail_bytes);
             }

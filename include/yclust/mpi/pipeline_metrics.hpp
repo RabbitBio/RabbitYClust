@@ -12,7 +12,7 @@ namespace yclust::mpi {
 
 enum class MetricStage : size_t {
     Sketch, Partition, Filter, LocalDP, CoordinatorDP, Commit, Cascade, Basin,
-    BasinSchedule, BasinPrepare, BasinCompute, Refinement, CommandWait, Other, Count
+    BasinSchedule, BasinPrepare, BasinCompute, Refinement, CommandWait, Other, ProfileScan, Count
 };
 
 // MPI_THREAD_FUNNELED: only the main thread changes stages or records work.
@@ -22,6 +22,8 @@ class PipelineMetrics {
     struct Sample {
         uint64_t work = 0, max_batch = 0;
         uint64_t sent = 0, received = 0;
+        uint64_t grid_calls = 0, route_sent = 0, route_received = 0;
+        uint64_t route_messages = 0, max_route_message = 0;
         double elapsed = 0, mpi = 0;
     };
     struct Snapshot {
@@ -31,6 +33,7 @@ class PipelineMetrics {
     Sample* active_ = nullptr;
     double since_ = 0;
     bool print_ = false;
+    bool profiling_ = false;
 
     void switch_to(Sample* next) noexcept {
         const double now = MPI_Wtime();
@@ -86,12 +89,30 @@ public:
     PipelineMetrics& operator=(const PipelineMetrics&) = delete;
 
     // Verbosity is rank-local. Only rank zero uses this flag, for printing.
-    void start(bool verbose = true) noexcept {
+    void start(bool verbose = true, bool profiling = false) noexcept {
         local_ = {};
         print_ = verbose;
+        profiling_ = profiling;
         active_ = &local_.stages[static_cast<size_t>(MetricStage::Other)];
         since_ = MPI_Wtime();
     }
+    // Readers may inspect the stage while the main thread holds it constant
+    // for the lifetime of their parallel region.
+    MetricStage current_stage() const noexcept {
+        return active_ ? static_cast<MetricStage>(active_ - local_.stages.data()) : MetricStage::Other;
+    }
+    static const char* stage_name(MetricStage stage) noexcept {
+        static constexpr const char* names[] = {
+            "Sketch", "Partition", "Filter", "LocalDP", "CoordinatorDP", "Commit",
+            "Cascade", "Basin", "BasinSchedule", "BasinPrepare", "BasinCompute",
+            "Refinement", "CommandWait", "Other", "ProfileScan"
+        };
+        constexpr size_t count = sizeof(names) / sizeof(*names);
+        static_assert(count == static_cast<size_t>(MetricStage::Count));
+        const size_t index = static_cast<size_t>(stage);
+        return index < count ? names[index] : "Unknown";
+    }
+    bool profiling() const noexcept { return profiling_; }
     Scope scope(MetricStage stage) noexcept { return Scope(*this, stage); }
     MpiCall mpi() noexcept { return MpiCall(this); }
     void add_bytes(uint64_t sent, uint64_t received) noexcept {
@@ -99,6 +120,27 @@ public:
             active_->sent += sent;
             active_->received += received;
         }
+    }
+    // Count actual communication API calls in the timed MpiGrid wrappers.
+    // One timing scope can contain several calls, including Waitall.
+    void add_grid_calls(uint64_t count) noexcept {
+        if (profiling_ && active_) active_->grid_calls += count;
+    }
+    // Routing is a subset of the payload accounting above. Include relay
+    // hops and their frame headers, exclude self copies and control traffic.
+    void add_route_bytes(uint64_t sent, uint64_t received) noexcept {
+        add_bytes(sent, received);
+        if (profiling_ && active_) {
+            active_->route_sent += sent;
+            active_->route_received += received;
+        }
+    }
+    // One nonempty remote destination in Alltoallv or one explicit send
+    // chunk. The transport may split or coalesce these payloads internally.
+    void add_route_message(uint64_t bytes) noexcept {
+        if (!profiling_ || !active_ || !bytes) return;
+        ++active_->route_messages;
+        if (bytes > active_->max_route_message) active_->max_route_message = bytes;
     }
     // Call collectively after the last Scope on all ranks, even when quiet.
     void report(MPI_Comm comm);

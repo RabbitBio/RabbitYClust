@@ -221,6 +221,7 @@ int main(int argc, char* argv[]) {
     int ez_mpi_shm_size = 0;
     int ez_mpi_cache_mib = 4096;
     bool ez_mpi_prefetch = false;
+    bool ez_cache_profile = false;
     std::string ez_basin_weight = "members";
     bool ez_basin_profile = false;
     uint32_t ez_mpi_mega_basin = 32768;
@@ -280,6 +281,8 @@ int main(int argc, char* argv[]) {
         "Use a shared .dist_aastore for larger inputs.")->check(CLI::PositiveNumber);
     sub_easy->add_flag("--mpi-prefetch", ez_mpi_prefetch,
         "Use part of the file-backed cache to prefetch remote sequences from MPI owners.");
+    sub_easy->add_flag("--mpi-cache-profile", ez_cache_profile,
+        "Report sequence access, file cache and communication counters by rank and stage.");
     auto* basin_option = sub_easy->add_option("--mpi-basin-weight", ez_basin_weight,
         "Whole-basin scheduling weight in distributed CC: members (default) or residues.")
         ->check(CLI::IsMember({"members", "residues"}));
@@ -548,9 +551,10 @@ int main(int argc, char* argv[]) {
             std::cerr << "MPI basin options require canonical distributed CC, edge validation and FinalCluster.\n";
             return 1;
         }
-        const bool mpi_cache_requested = cache_option->count() || ez_mpi_prefetch;
+        const bool mpi_cache_requested = cache_option->count() || ez_mpi_prefetch || ez_cache_profile;
         if (mpi_cache_requested && ez_mpi_sharded_engine) {
-            std::cerr << (ez_mpi_prefetch ? "--mpi-prefetch" : "--mpi-cache-mib")
+            std::cerr << (ez_cache_profile ? "--mpi-cache-profile" :
+                          ez_mpi_prefetch ? "--mpi-prefetch" : "--mpi-cache-mib")
                       << " applies only to canonical MPI clustering.\n";
             return 1;
         }
@@ -578,6 +582,10 @@ int main(int argc, char* argv[]) {
 #ifdef YCLUST_HAS_MPI
         if (basin_requested && mpi_session.world_size() < 2) {
             std::cerr << "MPI basin options require at least two MPI ranks.\n";
+            return 1;
+        }
+        if (ez_cache_profile && mpi_session.world_size() < 2) {
+            std::cerr << "--mpi-cache-profile requires at least two MPI ranks.\n";
             return 1;
         }
         const bool run_mpi_easy =
@@ -612,6 +620,7 @@ int main(int argc, char* argv[]) {
             dopts.coordinator = ez_mpi_coordinator;
             dopts.sequence_cache_bytes = static_cast<uint64_t>(ez_mpi_cache_mib) << 20;
             dopts.prefetch_sequences = ez_mpi_prefetch;
+            dopts.cache_profile = ez_cache_profile;
             dopts.basin_by_residues = ez_basin_weight == "residues";
             dopts.basin_profile = ez_basin_profile;
             dopts.mpi_group_size = ez_mpi_group_size;

@@ -2,6 +2,8 @@
 
 #ifdef YCLUST_HAS_MPI
 
+#include "yclust/mpi/cache_profile.hpp"
+
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -42,12 +44,13 @@ struct Handle {
     size_t shard = no_shard;
     ~Handle() { if (fd >= 0) ::close(fd); }
 
-    void read(size_t id, const Shard& file, uint64_t offset, uint8_t* dst, size_t n) {
+    bool read(size_t id, const Shard& file, uint64_t offset, uint8_t* dst, size_t n) {
         std::shared_lock lock(mutex);
         if (shard != id) {
             lock.unlock();
             std::unique_lock replace(mutex);
-            if (shard != id) {
+            const bool opened = shard != id;
+            if (opened) {
                 int next = ::open(file.path.c_str(), O_RDONLY | O_CLOEXEC);
                 if (next < 0) throw std::system_error(errno, std::generic_category(), file.path.string());
                 if (fd >= 0) ::close(fd);
@@ -55,9 +58,10 @@ struct Handle {
                 shard = id;
             }
             read_exact(file, offset, dst, n);
-            return;
+            return opened;
         }
         read_exact(file, offset, dst, n);
+        return false;
     }
 
     void read_exact(const Shard& file, uint64_t offset, uint8_t* dst, size_t n) const {
@@ -85,6 +89,7 @@ struct Slot {
 
 struct SequenceCache::Impl {
     const std::vector<Shard>& files;
+    CacheProfile* const profile;
     const size_t count;
     size_t index_count;
     std::vector<uint64_t> index_base;
@@ -92,8 +97,8 @@ struct SequenceCache::Impl {
     std::unique_ptr<uint8_t[]> data;
     std::array<Handle, 64> handles;
 
-    Impl(const std::vector<Shard>& shards, uint64_t budget)
-        : files(shards), count(budget / (page_size + sizeof(Slot))),
+    Impl(const std::vector<Shard>& shards, uint64_t budget, CacheProfile* stats)
+        : files(shards), profile(stats), count(budget / (page_size + sizeof(Slot))),
           slots(new Slot[count]), data(new uint8_t[count * page_size]) {
         if (count < 2 || files.empty()) throw std::invalid_argument("Missing cache budget or shard files");
         // A sequential sketch scan must not continually evict the length and
@@ -131,12 +136,14 @@ struct SequenceCache::Impl {
                 : index_count + (start / page_size + id * 0x9e3779b97f4a7c15ULL) % (count - index_count);
             auto& slot = slots[index];
             auto* page = data.get() + index * page_size;
+            size_t bytes = 0;
+            bool opened = false;
             {
                 std::lock_guard guard(slot.mutex);
                 if (slot.shard != id || slot.offset != start) {
                     slot.shard = no_shard;
-                    const size_t bytes = std::min<uint64_t>(page_size, end - start);
-                    handles[id % handles.size()].read(id, file, start, page, bytes);
+                    bytes = std::min<uint64_t>(page_size, end - start);
+                    opened = handles[id % handles.size()].read(id, file, start, page, bytes);
                     slot.offset = start;
                     slot.shard = id;
                     slot.bytes += bytes;
@@ -144,6 +151,7 @@ struct SequenceCache::Impl {
                 }
                 std::memcpy(dst, page + first, len);
             }
+            if (profile) profile->page(start < layout.packed, bytes, opened);
             dst += len;
             offset += len;
             n -= len;
@@ -177,8 +185,8 @@ struct SequenceCache::Impl {
     }
 };
 
-SequenceCache::SequenceCache(const std::vector<Shard>& shards, uint64_t budget)
-    : impl_(std::make_unique<Impl>(shards, budget)) {}
+SequenceCache::SequenceCache(const std::vector<Shard>& shards, uint64_t budget, CacheProfile* profile)
+    : impl_(std::make_unique<Impl>(shards, budget, profile)) {}
 SequenceCache::~SequenceCache() = default;
 
 uint32_t SequenceCache::length(uint64_t ordinal) const {
@@ -186,11 +194,12 @@ uint32_t SequenceCache::length(uint64_t ordinal) const {
     return impl_->length(id, ordinal - impl_->files[id].begin);
 }
 
-void SequenceCache::decode(uint64_t ordinal, char* dst) const {
+uint32_t SequenceCache::decode(uint64_t ordinal, char* dst) const {
     const auto id = impl_->locate(ordinal);
     const auto& file = impl_->files[id];
     const auto local = ordinal - file.begin;
-    uint32_t remaining = impl_->length(id, local);
+    const uint32_t length = impl_->length(id, local);
+    uint32_t remaining = length;
     uint64_t bounds[2];
     impl_->read(id, Layout::offsets + local * 8, bounds, sizeof(bounds));
     if (bounds[1] > file.packed_bytes || bounds[0] > bounds[1] ||
@@ -209,6 +218,7 @@ void SequenceCache::decode(uint64_t ordinal, char* dst) const {
         dst += len;
         remaining -= len;
     }
+    return length;
 }
 
 uint64_t SequenceCache::capacity_bytes() const noexcept {

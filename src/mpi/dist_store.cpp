@@ -433,14 +433,11 @@ void DistSeqStore::publish_shm_window(const MpiGrid& grid, size_t threads) {
     all_shards_local_or_shm_ = (global_all_shm_ok == 1 && grid.num_nodes() == 1);
 }
 
-bool DistSeqStore::try_local_or_shm_packed_slice(GlobalSeqId gid,
-                                                 uint32_t& out_residue_len,
-                                                 const uint8_t*& out_ptr,
-                                                 size_t& out_bytes) const noexcept {
+bool DistSeqStore::try_local_or_shm_length(GlobalSeqId gid, uint32_t& out_residue_len) const noexcept {
     const ShardId s = shard_of(gid);
     const uint64_t lid = local_of(gid);
     if (s == shard_id_) {
-        packed_slice(lid, out_residue_len, out_ptr, out_bytes);
+        out_residue_len = length(lid);
         return true;
     }
     if (static_cast<size_t>(s) >= shm_peers_.size()) return false;
@@ -455,6 +452,21 @@ bool DistSeqStore::try_local_or_shm_packed_slice(GlobalSeqId gid,
             [](const ShmOverflowEntry& e, uint64_t id) noexcept { return e.local_id < id; });
         out_residue_len = (it != pv.ov_ptr + pv.ov_count && it->local_id == lid) ? it->full_len : 0u;
     }
+    return true;
+}
+
+bool DistSeqStore::try_local_or_shm_packed_slice(GlobalSeqId gid,
+                                                 uint32_t& out_residue_len,
+                                                 const uint8_t*& out_ptr,
+                                                 size_t& out_bytes) const noexcept {
+    const ShardId s = shard_of(gid);
+    const uint64_t lid = local_of(gid);
+    if (s == shard_id_) {
+        packed_slice(lid, out_residue_len, out_ptr, out_bytes);
+        return true;
+    }
+    if (!try_local_or_shm_length(gid, out_residue_len)) return false;
+    const ShmPeerView& pv = shm_peers_[static_cast<size_t>(s)];
     const uint64_t b0 = pv.offsets_ptr[static_cast<size_t>(lid)];
     const uint64_t b1 = pv.offsets_ptr[static_cast<size_t>(lid) + 1u];
     out_ptr = pv.packed_ptr + b0;

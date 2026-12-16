@@ -282,6 +282,57 @@ Use `--multi-wave-only` separately for the synthetic 5M-row cache test. For a la
 
 A single unsplit bucket or basin is limited to 4,294,967,295 records by its 32-bit count even when sequence IDs use 64 bits. The default CPU and distributed paths reject larger groups before casting their sizes.
 
+#### Profiling remote sequence traffic
+
+Use `--mpi-cache-profile` on a canonical run with at least two ranks. The
+flag also works on the shared-memory and resident paths. Use the same
+build without the flag for timing. Counters, hashing and reporting have
+measurable overhead. Keep one complete stderr log per run.
+
+```bash
+# Single-host diagnostic. Use an existing sharded database.
+export OMP_PLACES=cores OMP_PROC_BIND=close OMP_DYNAMIC=FALSE
+mpirun -np 4 --map-by ppr:2:socket:PE=32 --bind-to core build_mpi/yclust \
+  easy-cluster -i input.dist_aastore -o members.tsv --rep-fasta reps.fa \
+  -s 0.90 --cov 0.80 --cov-mode 0 --cluster-mode 0 -t 32 --no-progress \
+  --mpi-shm-size 1 --mpi-cache-mib 256 --mpi-cache-profile 2>cache.log
+python3 tools/mpi_cache_profile.py cache.log > stages.csv
+python3 tools/mpi_cache_profile.py --ranks cache.log > ranks.csv
+```
+
+Remove `--mpi-shm-size 1` for the normal hardware topology. Check the input
+and cache log lines to distinguish shared, resident and file-backed runs.
+Only file-backed runs use `--mpi-prefetch`. Keep the same sharded database,
+rank count and binding when comparing budgets. Record separate storage and
+network counters for a multi-node deployment.
+
+- `[MPI cache]` counts length requests and decodes at the ordinal source.
+  Direct reads on input owners outside that interface, including parts of
+  sketching, are outside its scope. Remote means outside the local and
+  shared-memory shards, even if a prior transfer made the record resident.
+  `remote_bytes` and `file_bytes` count the 5-bit records consumed by decodes,
+  including repeated access. Length-only requests do not add payload bytes.
+- `requested` counts remote IDs admitted to each preparation list, `clipped`
+  counts those skipped at the list limit, and `unique` sums exact per-list
+  deduplicated counts. `fetched` and `fetched_bytes` count records retained by
+  the optional file-backed prefetcher. Resident worker pulls also generate
+  traffic. The two `est_remote_*` fields use 4,096 HyperLogLog registers per
+  rank, stage and access type. Stage totals sum rank estimates, so an ID
+  accessed by two ranks contributes to both.
+- `page_hits`, `page_fills` and `page_bytes` include the index-page subset
+  reported as `index_*`. A hit refers to one 1 KiB cache page lookup. The
+  last page of a shard can be shorter. File reads may hit the OS cache.
+  `opens` counts successful file handle replacements including first opens.
+  Startup probes count in Other. The optional basin profiler's extra length
+  scan has its own ProfileScan stage.
+- `[MPI traffic]` reports per-rank times and payloads. `grid_mpi_calls`
+  counts instrumented MpiGrid communication calls, including waits.
+  `route_messages` counts nonempty remote destinations in each routed
+  Alltoallv or explicit send chunks, including relay hops. These are logical
+  messages. Other MPI calls, transport framing and physical network packet
+  counts are outside the route counters. `peak_rss_kib` is one pre-output
+  high-water mark per process, repeated for each stage.
+
 For example, on a two-socket host with 64 physical cores per socket:
 
 ```bash

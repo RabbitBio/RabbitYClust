@@ -145,6 +145,9 @@ public:
 
     bool all_shards_local_or_shm() const noexcept { return all_shards_local_or_shm_; }
 
+    // Length-only lookups must not touch either the offsets or packed data.
+    bool try_local_or_shm_length(GlobalSeqId gid, uint32_t& length) const noexcept;
+
     // Zero-copy O(1) lookup for self-owned OR same-node (`MPI_Win_allocate_shared`) sequences!
     bool try_local_or_shm_packed_slice(GlobalSeqId gid,
                                        uint32_t& out_residue_len,

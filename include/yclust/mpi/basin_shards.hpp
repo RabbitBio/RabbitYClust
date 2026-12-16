@@ -312,6 +312,8 @@ public:
             counters.dp = work.dp;
             counters.stars = work.fast_stars;
             // Fetch only after refinement so the scan cannot warm its cache.
+            // Keep these diagnostic reads separate from the clustering work.
+            auto scan = grid_.metrics().scope(MetricStage::ProfileScan);
             uint64_t residues = 0;
             #pragma omp parallel for reduction(+:residues) num_threads(threads) schedule(static) if(sorted.size() >= 65536)
             for (size_t i = 0; i < sorted.size(); ++i) residues += provider.length(sorted[i]);

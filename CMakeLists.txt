@@ -96,6 +96,7 @@ if(YCLUST_ENABLE_MPI)
     list(APPEND YCLUST_CORE_SOURCES
         src/mpi/mpi_grid.cpp
         src/mpi/dist_store.cpp
+        src/mpi/cache_profile.cpp
         src/mpi/sequence_cache.cpp
         src/mpi/sharded_uf.cpp
         src/mpi/dist_pipeline.cpp
