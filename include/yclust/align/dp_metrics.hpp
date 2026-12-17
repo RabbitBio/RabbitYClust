@@ -8,8 +8,42 @@
 #include <ctime>
 #include <list>
 #include <mutex>
+#include <vector>
 
 namespace yclust::align {
+
+// Cumulative mean time between each worker finishing its last item and
+// the last worker finishing, summed over parallel regions. No MPI waiting
+// or time spent leaving the team is included.
+struct BatchProfile {
+    uint64_t scalar_tasks = 0, parallel_batches = 0, scalar_last = 0;
+    double tail_s = 0, scalar_tail_s = 0;
+};
+
+class WorkerFinish {
+    using Clock = std::chrono::steady_clock;
+    struct Stamp { Clock::time_point time{}; bool scalar = false; };
+    std::vector<Stamp> stamps_;
+public:
+    explicit WorkerFinish(int threads) : stamps_(threads) {}
+    void record(int tid, bool scalar = false) noexcept {
+        stamps_[tid] = {Clock::now(), scalar};
+    }
+    double mean_gap(bool* scalar_last = nullptr) const {
+        const auto last = std::max_element(stamps_.begin(), stamps_.end(),
+            [](const Stamp& a, const Stamp& b) { return a.time < b.time; });
+        if (last == stamps_.end()) return 0;
+        if (scalar_last) *scalar_last = last->scalar;
+        double gap = 0;
+        int count = 0;
+        for (const auto& s : stamps_) {
+            if (s.time == Clock::time_point{}) continue;
+            gap += std::chrono::duration<double>(last->time - s.time).count();
+            ++count;
+        }
+        return count ? gap / count : 0;
+    }
+};
 
 // Counts actual kernel passes. A pair can enter several screens, an exact
 // alignment and a wide retry. Screens are a subset of the cell/pair totals.

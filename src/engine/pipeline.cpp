@@ -4313,7 +4313,18 @@ BasinStats refine_basin_tiers(const SeqProvider& provider, const SimilarityProfi
             std::vector<BasinGraphStateT<IdT>> states(std::min<size_t>(512, micro_begin - giant_end));
             std::vector<std::vector<AlignTaskId>> th_tasks(static_cast<size_t>(nthreads));
             std::vector<std::vector<BasinGraphPendingRef>> th_refs(static_cast<size_t>(nthreads));
+            auto* const metrics = view.profile;
+            using WaveClock = std::chrono::steady_clock;
+            BasinScanTeam scan;
+            if (view.parallel_scan && nthreads > 1) scan.workers.resize(nthreads);
             for (size_t w0 = giant_end; w0 < micro_begin;) {
+                auto mark = metrics ? WaveClock::now() : WaveClock::time_point{};
+                const auto elapsed = [&] {
+                    const auto now = WaveClock::now();
+                    const double seconds = std::chrono::duration<double>(now - mark).count();
+                    mark = now;
+                    return seconds;
+                };
                 size_t w1 = w0;
                 uint64_t wave_seqs = 0;
                 while (w1 < micro_begin && (w1 - w0) < kMaxMedWave) {
@@ -4330,11 +4341,13 @@ BasinStats refine_basin_tiers(const SeqProvider& provider, const SimilarityProfi
                 for (auto& v : th_refs) v.clear();
 
                 // Step A: Parallel graph preparation + 1-center star check + SIMD ungapped accept
+                align::WorkerFinish prepared(metrics ? nthreads : 0);
+                scan.finish = metrics ? &prepared : nullptr;
                 #pragma omp parallel num_threads(nthreads) reduction(+:fast_stars)
                 {
                     const size_t tid = static_cast<size_t>(omp_get_thread_num());
                     std::vector<IdT> b_ids;
-                    #pragma omp for schedule(dynamic, 1)
+                    #pragma omp for schedule(dynamic, 1) nowait
                     for (size_t wi = 0; wi < wn; ++wi) {
                         const size_t bi = w0 + wi;
                         const auto& span = basins[bi];
@@ -4350,9 +4363,16 @@ BasinStats refine_basin_tiers(const SeqProvider& provider, const SimilarityProfi
                         greedy.prepare_basin_graph(
                             b_ids.data(), b_ids.size(), seed_ptr, seed_cnt,
                             static_cast<uint32_t>(wi), 1, view.negatives,
-                            th_ws[tid], states[wi], th_tasks[tid], th_refs[tid]);
+                            th_ws[tid], states[wi], th_tasks[tid], th_refs[tid],
+                            scan.workers.empty() ? nullptr : &scan);
                         if (states[wi].resolved_fast) ++fast_stars;
                     }
+                    if (metrics) prepared.record(omp_get_thread_num());
+                }
+                if (metrics) {
+                    ++metrics->waves;
+                    metrics->prepare_tail_s += prepared.mean_gap();
+                    metrics->prepare_s += elapsed();
                 }
 
                 // Step B: Unified Multi-GPU or 64-Core AVX-512/AVX2 SIMD DP across all `wn` basins!
@@ -4370,21 +4390,7 @@ BasinStats refine_basin_tiers(const SeqProvider& provider, const SimilarityProfi
                     total_dp += wave_dp;
 
                     std::vector<AlignPairResult> wave_res(wave_dp);
-                    if constexpr (sizeof(IdT) == 4) {
-                        if (gpu_aligner != nullptr && wave_dp >= 128) {
-                            gpu_aligner->align_batch(wave_tasks.data(), wave_res.data(), wave_dp);
-                        } else {
-                            align::align_banded_batch_views_simd(
-                                wave_tasks.data(), wave_res.data(), wave_dp,
-                                [&](size_t k) noexcept {
-                                    const auto& rf = wave_refs[k];
-                                    const auto& st_b = states[rf.basin_wave_idx];
-                                    return std::pair<std::string_view, std::string_view>{
-                                        st_b.views[rf.u_slot], st_b.views[rf.v_slot]};
-                                },
-                                prof.similarity, prof.coverage, prof.cov_mode, FailSpanMode::None, nthreads);
-                        }
-                    } else {
+                    const auto cpu_align = [&] {
                         align::align_banded_batch_views_simd(
                             wave_tasks.data(), wave_res.data(), wave_dp,
                             [&](size_t k) noexcept {
@@ -4393,7 +4399,15 @@ BasinStats refine_basin_tiers(const SeqProvider& provider, const SimilarityProfi
                                 return std::pair<std::string_view, std::string_view>{
                                     st_b.views[rf.u_slot], st_b.views[rf.v_slot]};
                             },
-                            prof.similarity, prof.coverage, prof.cov_mode, FailSpanMode::None, nthreads);
+                            prof.similarity, prof.coverage, prof.cov_mode, FailSpanMode::None, nthreads,
+                            nullptr, view.scalar_first, metrics ? &metrics->align : nullptr);
+                    };
+                    if constexpr (sizeof(IdT) == 4) {
+                        if (gpu_aligner && wave_dp >= 128)
+                            gpu_aligner->align_batch(wave_tasks.data(), wave_res.data(), wave_dp);
+                        else cpu_align();
+                    } else {
+                        cpu_align();
                     }
                     for (size_t k = 0; k < wave_dp; ++k) {
                         if (wave_res[k].passed) {
@@ -4405,16 +4419,18 @@ BasinStats refine_basin_tiers(const SeqProvider& provider, const SimilarityProfi
                 }
 
                 // Step C1: Parallel initial O(|V|+|E|) Dynamic Set-Cover + collect cross-basin residual `extra_tasks`
+                if (metrics) metrics->align_s += elapsed();
                 for (auto& v : th_tasks) v.clear();
                 for (auto& v : th_refs) v.clear();
                 std::vector<double> basin_ms(wn, 0.0);
+                align::WorkerFinish covered(metrics ? nthreads : 0);
 
                 #pragma omp parallel num_threads(nthreads) reduction(+:total_dp)
                 {
                     const size_t tid = static_cast<size_t>(omp_get_thread_num());
                     std::vector<std::pair<IdT, IdT>> assignments;
 
-                    #pragma omp for schedule(dynamic, 1)
+                    #pragma omp for schedule(dynamic, 1) nowait
                     for (size_t wi = 0; wi < wn; ++wi) {
                         const auto tb0 = std::chrono::steady_clock::now();
                         assignments.clear();
@@ -4432,6 +4448,11 @@ BasinStats refine_basin_tiers(const SeqProvider& provider, const SimilarityProfi
                         basin_ms[wi] = std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - tb0).count();
                     }
+                    if (metrics) covered.record(omp_get_thread_num());
+                }
+                if (metrics) {
+                    metrics->cover_tail_s += covered.mean_gap();
+                    metrics->cover_s += elapsed();
                 }
 
                 // Step C2: Unified Multi-GPU / 64-Core AVX-512 SIMD Residual Consolidation Batch across all 512 basins!
@@ -4448,21 +4469,7 @@ BasinStats refine_basin_tiers(const SeqProvider& provider, const SimilarityProfi
                     }
 
                     std::vector<AlignPairResult> res_out(res_dp);
-                    if constexpr (sizeof(IdT) == 4) {
-                        if (gpu_aligner != nullptr && res_dp >= 128) {
-                            gpu_aligner->align_batch(res_tasks.data(), res_out.data(), res_dp);
-                        } else {
-                            align::align_banded_batch_views_simd(
-                                res_tasks.data(), res_out.data(), res_dp,
-                                [&](size_t k) noexcept {
-                                    const auto& rf = res_refs[k];
-                                    const auto& st_b = states[rf.basin_wave_idx];
-                                    return std::pair<std::string_view, std::string_view>{
-                                        st_b.views[rf.u_slot], st_b.views[rf.v_slot]};
-                                },
-                                prof.similarity, prof.coverage, prof.cov_mode, FailSpanMode::None, nthreads);
-                        }
-                    } else {
+                    const auto cpu_align = [&] {
                         align::align_banded_batch_views_simd(
                             res_tasks.data(), res_out.data(), res_dp,
                             [&](size_t k) noexcept {
@@ -4471,7 +4478,15 @@ BasinStats refine_basin_tiers(const SeqProvider& provider, const SimilarityProfi
                                 return std::pair<std::string_view, std::string_view>{
                                     st_b.views[rf.u_slot], st_b.views[rf.v_slot]};
                             },
-                            prof.similarity, prof.coverage, prof.cov_mode, FailSpanMode::None, nthreads);
+                            prof.similarity, prof.coverage, prof.cov_mode, FailSpanMode::None, nthreads,
+                            nullptr, view.scalar_first, metrics ? &metrics->residual : nullptr);
+                    };
+                    if constexpr (sizeof(IdT) == 4) {
+                        if (gpu_aligner && res_dp >= 128)
+                            gpu_aligner->align_batch(res_tasks.data(), res_out.data(), res_dp);
+                        else cpu_align();
+                    } else {
+                        cpu_align();
                     }
                     for (size_t k = 0; k < res_dp; ++k) {
                         if (res_out[k].passed) {
@@ -4482,6 +4497,8 @@ BasinStats refine_basin_tiers(const SeqProvider& provider, const SimilarityProfi
                     }
 
                     // Step C3: Parallel second-pass Set-Cover + Best-Identity Re-Homing on residual basins
+                    if (metrics) metrics->residual_s += elapsed();
+                    align::WorkerFinish finished(metrics ? nthreads : 0);
                     std::vector<uint32_t> pending_wi;
                     for (size_t wi = 0; wi < wn; ++wi) {
                         if (states[wi].needs_residual_pass) pending_wi.push_back(static_cast<uint32_t>(wi));
@@ -4489,7 +4506,7 @@ BasinStats refine_basin_tiers(const SeqProvider& provider, const SimilarityProfi
                     #pragma omp parallel num_threads(nthreads)
                     {
                         std::vector<std::pair<IdT, IdT>> assignments;
-                        #pragma omp for schedule(dynamic, 1)
+                        #pragma omp for schedule(dynamic, 1) nowait
                         for (size_t pi = 0; pi < pending_wi.size(); ++pi) {
                             const uint32_t wi = pending_wi[pi];
                             const auto tb0 = std::chrono::steady_clock::now();
@@ -4503,12 +4520,26 @@ BasinStats refine_basin_tiers(const SeqProvider& provider, const SimilarityProfi
                             basin_ms[wi] += std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - tb0).count();
                         }
+                        if (metrics) finished.record(omp_get_thread_num());
                     }
+                    if (metrics) {
+                        metrics->finish_tail_s += finished.mean_gap();
+                        metrics->finish_s += elapsed();
+                    }
+                } else if (metrics) {
+                    metrics->residual_s += elapsed();
                 }
                 for (size_t wi = 0; wi < wn; ++wi) {
                     if (basin_ms[wi] > max_single_basin_ms) max_single_basin_ms = basin_ms[wi];
                 }
                 w0 = w1;
+            }
+            if (metrics) {
+                for (const auto& worker : scan.workers) {
+                    metrics->scan_chunks += worker.chunks;
+                    metrics->scan_members += worker.members;
+                    metrics->scan_assisted += worker.assisted;
+                }
             }
         } else {
             #pragma omp parallel num_threads(nthreads) reduction(+:total_dp) reduction(max:max_single_basin_ms)

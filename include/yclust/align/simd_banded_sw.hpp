@@ -2393,7 +2393,9 @@ inline void align_banded_batch_views_simd(const AlignPairTaskT<IdT>* tasks,
                                           CoverageMode cov_mode,
                                           FailSpanMode fail_mode,
                                           int nthreads,
-                                          ScratchArena* external_arena = nullptr) {
+                                          ScratchArena* external_arena = nullptr,
+                                          bool scalar_first = false,
+                                          BatchProfile* profile = nullptr) {
     if (count == 0) return;
     const int eff_threads = std::max(1, nthreads);
 
@@ -2502,8 +2504,32 @@ inline void align_banded_batch_views_simd(const AlignPairTaskT<IdT>* tasks,
     const size_t num_chunks = (packets.size() + pkts_per_chunk - 1) / pkts_per_chunk;
 
     const bool run_omp = (eff_threads > 1) && (!omp_in_parallel()) &&
-                         (packets.size() >= 2 || fallback_idx.size() >= 16);
+                         (packets.size() >= 2 || fallback_idx.size() >= 16 ||
+                          (scalar_first && fallback_idx.size() >= 2));
+    if (profile) profile->scalar_tasks += fallback_idx.size();
     if (run_omp) {
+        // Keep packet composition, retries, and result indices unchanged.
+        // Long scalar alignments cannot share SIMD lanes. Dispatch them
+        // individually while other workers can still take complete packets.
+        const bool early = scalar_first && !fallback_idx.empty();
+        if (early && fallback_idx.size() > 1) {
+            std::vector<std::pair<uint64_t, uint32_t>> costs;
+            costs.reserve(fallback_idx.size());
+            for (const auto ti : fallback_idx) {
+                const auto [q, t] = get_views(ti);
+                const auto& task = tasks[ti];
+                const uint64_t cost = task.band_width
+                    ? detail::band_cells(static_cast<int32_t>(q.size()), static_cast<int32_t>(t.size()),
+                                         task.diag_hint, task.band_width)
+                    : uint64_t(q.size()) * t.size();
+                costs.emplace_back(cost, ti);
+            }
+            std::sort(costs.begin(), costs.end(), [](const auto& a, const auto& b) {
+                return a.first != b.first ? a.first > b.first : a.second < b.second;
+            });
+            for (size_t i = 0; i < costs.size(); ++i) fallback_idx[i] = costs[i].second;
+        }
+        WorkerFinish finish(profile ? eff_threads : 0);
         #pragma omp parallel num_threads(eff_threads)
         {
             thread_local ScratchArena arena(512ULL * 1024);
@@ -2515,8 +2541,26 @@ inline void align_banded_batch_views_simd(const AlignPairTaskT<IdT>* tasks,
             stage_b_buf.reserve(pkts_per_chunk * detail::kSimdPacketWidth);
             esc_buf.reserve(pkts_per_chunk * detail::kSimdPacketWidth);
 
+            bool last_scalar = false;
+            const auto scalar = [&](uint32_t ti) {
+                const auto [qv, tv] = get_views(ti);
+                arena.reset();
+                if (tasks[ti].band_width == 0) {
+                    results[ti] = exact_smith_waterman(qv, tv, min_sim, min_cov, cov_mode, arena);
+                } else {
+                    results[ti] = banded_smith_waterman(
+                        qv, tv, tasks[ti].diag_hint, tasks[ti].band_width, min_sim, min_cov, cov_mode, arena,
+                        fail_mode == FailSpanMode::RootNegOnly);
+                }
+                last_scalar = true;
+            };
+            if (early) {
+                #pragma omp for schedule(dynamic, 1) nowait
+                for (size_t fi = 0; fi < fallback_idx.size(); ++fi) scalar(fallback_idx[fi]);
+            }
             #pragma omp for schedule(dynamic, 1) nowait
             for (size_t ci = 0; ci < num_chunks; ++ci) {
+                last_scalar = false;
                 const size_t p0 = ci * pkts_per_chunk;
                 const size_t p1 = std::min<size_t>(packets.size(), p0 + pkts_per_chunk);
                 uint32_t item_off = 0;
@@ -2534,18 +2578,20 @@ inline void align_banded_batch_views_simd(const AlignPairTaskT<IdT>* tasks,
                     results, stage_b_buf, esc_buf, arena);
             }
 
-            #pragma omp for schedule(dynamic, 4)
-            for (size_t fi = 0; fi < fallback_idx.size(); ++fi) {
-                const uint32_t ti = fallback_idx[fi];
-                const auto [qv, tv] = get_views(ti);
-                arena.reset();
-                if (tasks[ti].band_width == 0) {
-                    results[ti] = exact_smith_waterman(qv, tv, min_sim, min_cov, cov_mode, arena);
-                } else {
-                    results[ti] = banded_smith_waterman(
-                        qv, tv, tasks[ti].diag_hint, tasks[ti].band_width, min_sim, min_cov, cov_mode, arena,
-                        fail_mode == FailSpanMode::RootNegOnly);
-                }
+            if (!early) {
+                #pragma omp for schedule(dynamic, 4) nowait
+                for (size_t fi = 0; fi < fallback_idx.size(); ++fi) scalar(fallback_idx[fi]);
+            }
+            if (profile) finish.record(omp_get_thread_num(), last_scalar);
+        }
+        if (profile) {
+            bool scalar_last = false;
+            const auto gap = finish.mean_gap(&scalar_last);
+            ++profile->parallel_batches;
+            profile->tail_s += gap;
+            if (scalar_last) {
+                ++profile->scalar_last;
+                profile->scalar_tail_s += gap;
             }
         }
     } else {

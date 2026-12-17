@@ -33,6 +33,8 @@ struct DistPipelineOptions {
     bool cache_profile = false;               // Per-stage sequence and communication counters
     bool basin_by_residues = false;          // Keep each basin whole, weight by amino acids
     bool basin_profile = false;              // Per-pass, per-rank DP instrumentation
+    bool basin_scalar_first = false;         // Dispatch scalar DP before SIMD in medium SetCover waves
+    bool basin_parallel_scan = false;        // Share immutable hub-index scans within the rank
 };
 
 class DistClusteringPipeline {

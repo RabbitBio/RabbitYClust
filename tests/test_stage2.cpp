@@ -160,6 +160,72 @@ void test_lsh_team_size() {
     YCLUST_REQUIRE(!yclust::detail::spans_numa_nodes(1));
 }
 
+void require_same_alignment(const yclust::AlignPairResult& a, const yclust::AlignPairResult& b) {
+    YCLUST_REQUIRE(a.passed == b.passed && a.identity == b.identity &&
+                   a.score == b.score && a.matches == b.matches &&
+                   a.aligned_cols == b.aligned_cols && a.escalated == b.escalated &&
+                   a.q_aligned_span == b.q_aligned_span && a.t_aligned_span == b.t_aligned_span);
+}
+
+template<class IdT>
+void test_scalar_first_layout() {
+    using namespace yclust;
+    constexpr IdT base = sizeof(IdT) == 8 ? static_cast<IdT>(1ULL << 33) : IdT{0};
+    const std::string a(39, 'A'), w(39, 'W'), longer(42, 'A');
+    const std::string long_a(align::detail::kSimdMaxLen + 1, 'A');
+    const std::string_view seqs[] = {a, w, longer, long_a};
+    enum class Batch { Simd, Scalar, Mixed };
+    const auto run = [&](Batch batch, size_t count, int threads, FailSpanMode mode) {
+        std::vector<AlignPairTaskT<IdT>> tasks(count);
+        for (size_t i = 0; i < count; ++i) {
+            auto& t = tasks[i];
+            t.query_id = base;
+            t.target_id = base + static_cast<IdT>(i % 3);
+            t.diag_hint = static_cast<int16_t>(static_cast<int>(i % 7) - 3);
+            t.band_width = i % 2 ? 8 : 16;
+            if (batch == Batch::Scalar || (batch == Batch::Mixed && i % 17 == 0))
+                t.band_width = i % 2 ? 0 : 193;  // Exact and wide-band scalar paths.
+        }
+        if (batch != Batch::Simd) {
+            // Include a narrow band above the SIMD length limit, both in
+            // the middle and at the tail after the last packet.
+            tasks[count / 2] = tasks.back() = {base + 3, base + 3, 0, 8};
+        }
+        if (batch == Batch::Mixed) tasks[1] = {base, base + 3, 0, 8};  // Coverage gate.
+        const auto views = [&](size_t i) {
+            return std::make_pair(seqs[tasks[i].query_id - base], seqs[tasks[i].target_id - base]);
+        };
+        std::vector<AlignPairResult> expected(count), actual(count);
+        for (auto& r : actual) r.score = -1;  // Detect missed writes even for rejected tasks.
+        constexpr auto cov = CoverageMode::Bidirectional;
+        align::align_banded_batch_views_simd(tasks.data(), expected.data(), count, views,
+                                            .90f, .80f, cov, mode, threads);
+        align::BatchProfile profile;
+        align::align_banded_batch_views_simd(tasks.data(), actual.data(), count, views,
+                                            .90f, .80f, cov, mode, threads, nullptr, true, &profile);
+        if (batch == Batch::Scalar) YCLUST_REQUIRE(profile.scalar_tasks == count);
+        if (batch == Batch::Simd) YCLUST_REQUIRE(profile.scalar_tasks == 0);
+        YCLUST_REQUIRE(profile.parallel_batches == (threads > 1 ? 1u : 0u));
+        YCLUST_REQUIRE(profile.scalar_last <= profile.parallel_batches);
+        YCLUST_REQUIRE(profile.scalar_tail_s <= profile.tail_s);
+        size_t passed = 0;
+        for (size_t i = 0; i < count; ++i) {
+            require_same_alignment(expected[i], actual[i]);
+            passed += actual[i].passed;
+        }
+        YCLUST_REQUIRE(passed > 0 && passed < count);
+        if (batch != Batch::Simd) YCLUST_REQUIRE(actual.back().passed);
+    };
+    run(Batch::Simd, 257, 4, FailSpanMode::None);
+    run(Batch::Scalar, 7, 4, FailSpanMode::None);
+    run(Batch::Scalar, 65, 4, FailSpanMode::None);
+    run(Batch::Mixed, 37, 1, FailSpanMode::None);
+    // The task classifier switches to parallel assembly at 4096 pairs.
+    run(Batch::Mixed, 4095, 4, FailSpanMode::RootNegOnly);
+    run(Batch::Mixed, 4096, 4, FailSpanMode::None);
+    run(Batch::Mixed, 4101, 4, FailSpanMode::SlideRetry);
+}
+
 void test_lsh_packet_layout(const yclust::SeqProvider& provider) {
     // An incomplete last packet and a mix of passing and failing alignments.
     // The execution team changes but each result, including fail spans, must
@@ -176,13 +242,8 @@ void test_lsh_packet_layout(const yclust::SeqProvider& provider) {
             .90f, .80f, yclust::CoverageMode::Bidirectional, mode, 2, 4);
         size_t passed = 0;
         for (size_t i = 0; i < tasks.size(); ++i) {
-            const auto& a = ref[i];
-            const auto& b = small[i];
-            passed += a.passed;
-            YCLUST_REQUIRE(a.passed == b.passed && a.identity == b.identity &&
-                           a.score == b.score && a.matches == b.matches &&
-                           a.aligned_cols == b.aligned_cols && a.escalated == b.escalated &&
-                           a.q_aligned_span == b.q_aligned_span && a.t_aligned_span == b.t_aligned_span);
+            passed += ref[i].passed;
+            require_same_alignment(ref[i], small[i]);
         }
         YCLUST_REQUIRE(passed > 0 && passed < tasks.size());
     }
@@ -556,6 +617,8 @@ int main() {
     static_assert(sizeof(scores) / sizeof(scores[0]) >= (1u << 10));
     YCLUST_REQUIRE(scores[(31u << 5) | 31u] == 0);
     test_dp_metrics();
+    test_scalar_first_layout<uint32_t>();
+    test_scalar_first_layout<uint64_t>();
     test_lsh_team_size();
     test_root_negative_retry_layout();
     test_wait_free_union_find();

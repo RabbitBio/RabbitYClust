@@ -77,6 +77,13 @@ struct BasinTierProfile {
 
 struct BasinProfile {
     BasinTierProfile giant, medium, micro;
+    // Dynamic SetCover, medium tier only. Wall times include serial
+    // preparation and commit. Tail times cover parallel loops only.
+    uint64_t waves = 0;
+    uint64_t scan_chunks = 0, scan_members = 0, scan_assisted = 0;
+    double prepare_s = 0, align_s = 0, cover_s = 0, residual_s = 0, finish_s = 0;
+    double prepare_tail_s = 0, cover_tail_s = 0, finish_tail_s = 0;
+    align::BatchProfile align, residual;
 };
 
 // Basin offsets index the root-sorted members. Members are pass-local
@@ -95,6 +102,8 @@ struct BasinView {
     std::vector<IdT>& representatives;
     bool distributed_workers = false;
     BasinProfile* profile = nullptr;
+    bool scalar_first = false;
+    bool parallel_scan = false;
 
     IdT ordinal(IdT i) const noexcept { return active ? (*active)[i] : i; }
     IdT index(IdT id) const noexcept {

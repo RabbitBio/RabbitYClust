@@ -1315,7 +1315,8 @@ void LocalGreedyClustererT<IdT>::prepare_basin_graph(
     GreedyClusterWorkspaceT<IdT>& ws,
     BasinGraphStateT<IdT>& state,
     std::vector<AlignPairTaskT<IdT>>& out_tasks,
-    std::vector<BasinGraphPendingRef>& out_refs) const {
+    std::vector<BasinGraphPendingRef>& out_refs,
+    BasinScanTeam* scan_team) const {
     state.resolved_fast = false;
     state.needs_residual_pass = false;
     state.slot_edges.clear();
@@ -1354,7 +1355,8 @@ void LocalGreedyClustererT<IdT>::prepare_basin_graph(
         /*input_sorted=*/false, (nthreads > 1 && count >= 1024) ? static_cast<size_t>(nthreads) : size_t{1});
 
     prepare_basin_graph_from_predecoded_state(
-        count, seed_edges, num_seed_edges, basin_wave_idx, threads, neg_cache, ws, state, out_tasks, out_refs);
+        count, seed_edges, num_seed_edges, basin_wave_idx, threads, neg_cache, ws, state, out_tasks, out_refs,
+        scan_team);
 }
 
 template <typename IdT>
@@ -1422,7 +1424,8 @@ void LocalGreedyClustererT<IdT>::prepare_basin_graph_from_predecoded_state(
     GreedyClusterWorkspaceT<IdT>& ws,
     BasinGraphStateT<IdT>& state,
     std::vector<AlignPairTaskT<IdT>>& out_tasks,
-    std::vector<BasinGraphPendingRef>& out_refs) const {
+    std::vector<BasinGraphPendingRef>& out_refs,
+    BasinScanTeam* scan_team) const {
     const int nthreads = static_cast<int>(std::max<size_t>(1, threads));
     size_t total_chars = 0;
     for (size_t i = 0; i < count; ++i) total_chars += state.views[i].size();
@@ -2022,7 +2025,50 @@ void LocalGreedyClustererT<IdT>::prepare_basin_graph_from_predecoded_state(
 
     const size_t hub_scratch_sz = std::max<size_t>(1, hub_slots.size());
     std::vector<PendingLocalTask> all_pending;
-    if (nthreads > 1 && (count >= 1024 || (profile_.fast_mode && count >= 128))) {
+    // Medium basins are prepared by one worker each. The hub index and
+    // accepted seeds are now immutable, so spare workers from the same
+    // team can query disjoint contiguous ranges. Avoid nested teams and
+    // bound the number of result buffers even for very long sequences.
+    const size_t blocks = scan_team && nthreads == 1 && omp_get_num_threads() > 1
+        ? std::min({count / 8, total_chars / 8192, size_t(2) * omp_get_num_threads()}) : 0;
+    if (blocks > 1) {
+        struct Results {
+            std::vector<VerifiedEdge> edges;
+            std::vector<PendingLocalTask> pending;
+        };
+        std::vector<Results> results(blocks);
+        const int owner = omp_get_thread_num();
+        #pragma omp taskgroup
+        {
+            for (size_t block = 0; block < blocks; ++block) {
+                const size_t begin = count * block / blocks, end = count * (block + 1) / blocks;
+                #pragma omp task shared(results, scan_one_node) firstprivate(scan_team, block, begin, end, hub_scratch_sz, owner)
+                {
+                    const int tid = omp_get_thread_num();
+                    auto& worker = scan_team->workers[tid];
+                    if (!worker.scratch)
+                        worker.scratch = std::make_unique<GreedyClusterWorkspace::ParallelThreadScratch>();
+                    auto& scratch = *worker.scratch;
+                    scratch.ensure_size(hub_scratch_sz);
+                    auto& r = results[block];
+                    for (size_t i = begin; i < end; ++i)
+                        scan_one_node(i, scratch, r.edges, r.pending);
+                    if (scan_team->finish) {
+                        ++worker.chunks;
+                        worker.members += end - begin;
+                        if (tid != owner) worker.assisted += end - begin;
+                        scan_team->finish->record(tid);
+                    }
+                }
+            }
+        }
+        // Use exactly the serial traversal order, independent of which
+        // worker ran each task or when it finished.
+        for (const auto& r : results) {
+            state.slot_edges.insert(state.slot_edges.end(), r.edges.begin(), r.edges.end());
+            all_pending.insert(all_pending.end(), r.pending.begin(), r.pending.end());
+        }
+    } else if (nthreads > 1 && (count >= 1024 || (profile_.fast_mode && count >= 128))) {
         if (ws.par_threads.size() < static_cast<size_t>(nthreads)) {
             ws.par_threads.resize(static_cast<size_t>(nthreads));
         }

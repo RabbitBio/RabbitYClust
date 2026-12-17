@@ -226,6 +226,8 @@ int main(int argc, char* argv[]) {
     bool ez_cache_profile = false;
     std::string ez_basin_weight = "members";
     bool ez_basin_profile = false;
+    bool ez_basin_scalar_first = false;
+    bool ez_basin_parallel_scan = false;
     uint32_t ez_mpi_mega_basin = 32768;
     bool ez_mpi_round_sync = false;
     bool ez_mpi_sharded_engine = false;
@@ -295,6 +297,10 @@ int main(int argc, char* argv[]) {
         ->check(CLI::IsMember({"members", "residues"}));
     sub_easy->add_flag("--mpi-basin-profile", ez_basin_profile,
         "Report per-rank FinalCluster kernel work and timings for each pass of distributed CC.");
+    sub_easy->add_flag("--mpi-basin-scalar-first", ez_basin_scalar_first,
+        "Run long scalar alignments first within medium distributed SetCover batches.");
+    sub_easy->add_flag("--mpi-basin-parallel-scan", ez_basin_parallel_scan,
+        "Share read-only hub-index queries among threads in medium distributed SetCover basins.");
     sub_easy->add_option("--mpi-mega-basin", ez_mpi_mega_basin, "Hub-Canopy stripping threshold for --mpi-sharded-engine (default 32768)");
     sub_easy->add_flag("--mpi-round-sync", ez_mpi_round_sync, "Synchronize sharded LSH after each round (canonical mode already does this)");
     sub_easy->add_flag("--mpi-coordinator", ez_mpi_coordinator,
@@ -552,7 +558,13 @@ int main(int argc, char* argv[]) {
         popts.blacklist_path = ez_blacklist;
         popts.output_format = ez_mmseqs_fmt ? yclust::OutputFormat::MmseqsRepMember
                                             : yclust::OutputFormat::YClustMemberRep;
-        const bool basin_requested = basin_option->count() || ez_basin_profile;
+        const bool medium_options = ez_basin_scalar_first || ez_basin_parallel_scan;
+        const bool basin_requested = basin_option->count() || ez_basin_profile || medium_options;
+        if (medium_options && (!popts.enable_dynamic_graph_set_cover ||
+            cl_mode != yclust::ClusterMode::SetCover || mode == yclust::CoverageMode::TargetShort)) {
+            std::cerr << "Medium basin scheduling requires dynamic SetCover.\n";
+            return 1;
+        }
         const bool delta_requested = ez_cc_delta_mib > 0;
         if (delta_requested && (ez_mpi_sharded_engine || ez_mpi_coordinator ||
                                 ez_components.ordered || ez_no_edge_val)) {
@@ -647,6 +659,8 @@ int main(int argc, char* argv[]) {
             dopts.cache_profile = ez_cache_profile;
             dopts.basin_by_residues = ez_basin_weight == "residues";
             dopts.basin_profile = ez_basin_profile;
+            dopts.basin_scalar_first = ez_basin_scalar_first;
+            dopts.basin_parallel_scan = ez_basin_parallel_scan;
             dopts.mpi_group_size = ez_mpi_group_size;
             dopts.mega_basin_threshold = ez_mpi_mega_basin;
             dopts.round_sync_lsh = ez_mpi_round_sync;

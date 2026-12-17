@@ -2,6 +2,7 @@
 
 #include "aastore/store.hpp"
 #include "yclust/align/batch_aligner.hpp"
+#include "yclust/align/dp_metrics.hpp"
 #include "yclust/cluster/edge_validator.hpp"
 #include "yclust/core/arena.hpp"
 #include "yclust/core/profile.hpp"
@@ -12,6 +13,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -96,6 +98,17 @@ struct GreedyClusterWorkspaceT : GreedyClusterWorkspaceBase {
 
 using GreedyClusterWorkspace = GreedyClusterWorkspaceT<LocalSeqId>;
 using GreedyClusterWorkspace64 = GreedyClusterWorkspaceT<SeqId64>;
+
+// Shared by one OpenMP team while preparing a wave of independent basins.
+// A helper uses scratch separate from its own suspended basin's workspace.
+struct BasinScanTeam {
+    struct Worker {
+        std::unique_ptr<GreedyClusterWorkspace::ParallelThreadScratch> scratch;
+        uint64_t chunks = 0, members = 0, assisted = 0;
+    };
+    std::vector<Worker> workers;
+    align::WorkerFinish* finish = nullptr;
+};
 
 struct GreedyClusterStats {
     uint64_t groups_clustered = 0;
@@ -234,7 +247,8 @@ public:
                              GreedyClusterWorkspaceT<IdT>& ws,
                              BasinGraphStateT<IdT>& state,
                              std::vector<AlignPairTaskT<IdT>>& out_tasks,
-                             std::vector<BasinGraphPendingRef>& out_refs) const;
+                             std::vector<BasinGraphPendingRef>& out_refs,
+                             BasinScanTeam* scan_team = nullptr) const;
 
     void prepare_predecoded_basin_graph(const IdT* sorted_ids,
                                         const std::string_view* views,
@@ -393,7 +407,8 @@ private:
         GreedyClusterWorkspaceT<IdT>& ws,
         BasinGraphStateT<IdT>& state,
         std::vector<AlignPairTaskT<IdT>>& out_tasks,
-        std::vector<BasinGraphPendingRef>& out_refs) const;
+        std::vector<BasinGraphPendingRef>& out_refs,
+        BasinScanTeam* scan_team = nullptr) const;
 
     SimilarityProfile profile_;
     const SeqProvider* provider_ = nullptr;

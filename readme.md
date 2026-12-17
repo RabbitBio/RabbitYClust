@@ -244,7 +244,16 @@ Stage times exclude nested stages. MPI times cover transfer and blocking in time
 
 The default `--mpi-basin-weight members` uses the number of members. The experimental `--mpi-basin-weight residues` sums the current pass's amino-acid lengths in 64 bits. Both options require at least two ranks, canonical validated CC and FinalCluster. Residue weighting restores original CC priorities after each round of competing hooks and sends one length with each child. It uses a separate cost histogram, with O(sqrt(R) + P) shared scheduling state per rank for R residues and P ranks. Local work lists still follow the same cardinality tiers and root tie order. Both schedules keep each basin intact.
 
+Two independent switches change work sharing within a rank during medium-basin graph SetCover. Both are off by default and require dynamic SetCover in canonical distributed CC with FinalCluster. They preserve each basin's owner, hub selection order and result indices. Neither switch changes the giant or micro tiers.
+
+- `--mpi-basin-parallel-scan` lets workers query an already constructed hub index for consecutive ranges of members. Each range writes its own results. The owner joins the tasks and appends them in member order before deduplication. A basin can use up to two ranges per worker, with at least eight members and about 8,192 residues on average per range. Small scans stay serial. Each worker reuses its own additional scratch across the medium tier.
+- `--mpi-basin-scalar-first` dispatches scalar fallbacks in descending estimated DP cell count before handing out existing SIMD chunks. Workers can start those chunks while other workers complete scalar alignments. This only affects the initial and residual batches, and keeps the original SIMD packet composition for a given task array.
+
 Add `--mpi-basin-profile` to either run to print one `[MPI basin]` line per rank per pass. Compare identical inputs, parameters and bindings. Repeat with profiling off for performance measurements. The profile adds timers and counters in the alignment kernels, plus a post-refinement length scan and a gather. The scan may cause extra file reads on file-backed runs.
+
+- `prepare_s`, `align_s`, `cover_s`, `residual_s` and `finish_s` measure graph preparation, initial alignments, initial SetCover, residual alignments and final assignment for medium waves. They include serial setup and result commits.
+- For each parallel region, `*_tail_s` averages the time from each worker's last recorded completion to the last worker's completion, then sums the averages across waves. This estimates finish-time spread. It excludes earlier idle intervals and MPI waits. `*_scalar_tail_s` only includes batches whose last reporting worker finished on a direct scalar fallback. `*_fallbacks` excludes internal retries within SIMD packets.
+- `scan_chunks` and `scan_members` cover split hub-index scans. `scan_assisted` counts those members whose scans ran on another worker in the same rank. Use the elapsed times to evaluate the benefit.
 
 - `members` and `residues` count the assigned non-singleton basins' members and their lengths once per pass. `dp` counts logical alignment requests. A request can be filtered, screened, evaluated exactly or retried with a wider band.
 - `estimated_cells` sums in-bounds cells before early exit for the kernel passes actually entered. `executed_cells` counts the valid cells through each lane's last active row. Both include screens and retries. `screen_cells` is a subset. The kernel estimate is available after execution and does not drive scheduling.
@@ -492,6 +501,8 @@ makeblastdb -in nr_cluster_seq.fasta -dbtype prot -parse_seqids -out nr_cluster_
 | `--mpi-cc-delta-mib` | `0` | Replicate up to this many MiB of root changes per rank at each CC round boundary. Zero disables the feature. |
 | `--mpi-basin-weight {members,residues}` | `members` | Distribute whole basins by member count or total amino acids in canonical distributed CC. |
 | `--mpi-basin-profile` | `false` | Collect per-rank FinalCluster alignment work and CPU and wall times for each pass. |
+| `--mpi-basin-parallel-scan` | `false` | Share medium-basin hub-index queries within a rank, then commit in member order. |
+| `--mpi-basin-scalar-first` | `false` | Dispatch scalar fallbacks before SIMD chunks in medium SetCover batches. |
 | `--mpi-mega-basin INT` | `32768` | Hub-Canopy stripping threshold for `--mpi-sharded-engine` only. Canonical MPI keeps each basin intact. |
 | `--mpi-coordinator` | `false` | Keep the graph and refinement on rank 0, distributing only eligible LSH alignment batches. |
 | `--mpi-sharded-engine` | `false` | Select the original distributed heuristic. Required for cascade checkpoints. |

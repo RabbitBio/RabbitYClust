@@ -249,7 +249,7 @@ def check_large_basins(args, root, fast):
         raise RuntimeError("Missing cross-shard super-bucket in {}".format(path))
 
 
-def check_basin_profile(path, weight, ranks=2):
+def check_basin_profile(path, weight, ranks=2, scalar_first=False, parallel_scan=False):
     """Validate per-pass counters independently of the kernel's screening and retries."""
     log = path / "run.log"
     text = log.read_text(errors="replace")
@@ -270,6 +270,29 @@ def check_basin_profile(path, weight, ranks=2):
                 raise RuntimeError("Pass {} {} total differs in {}".format(i, field, log))
     tiers = ("giant", "medium", "micro")
     for row in rows:
+        phases = ("prepare", "align", "cover", "residual", "finish")
+        chunks = int(row["scan_chunks"])
+        scanned = int(row["scan_members"])
+        if (int(row["parallel_scan"]) != int(parallel_scan)
+                or not 0 <= int(row["scan_assisted"]) <= scanned <= int(row["members"])
+                or not 0 <= chunks <= scanned or bool(chunks) != bool(scanned)
+                or (not parallel_scan and chunks)):
+            raise RuntimeError("Invalid shared scan counters in {}".format(log))
+        if int(row["scalar_first"]) != int(scalar_first):
+            raise RuntimeError("Wrong scalar dispatch policy in {}".format(log))
+        if sum(float(row[k + "_s"]) for k in phases) > float(row["medium_s"]) + 1e-7:
+            raise RuntimeError("Medium phase times exceed the tier time in {}".format(log))
+        for name in phases:
+            tail = float(row[name + "_tail_s"])
+            if not 0 <= tail <= float(row[name + "_s"]) + 1e-7:
+                raise RuntimeError("Invalid worker finish times in {}".format(log))
+            if name in ("align", "residual"):
+                last = int(row[name + "_scalar_last"])
+                batches = int(row[name + "_batches"])
+                if (not 0 <= last <= batches <= int(row["waves"])
+                        or last > int(row[name + "_fallbacks"])
+                        or not 0 <= float(row[name + "_scalar_tail_s"]) <= tail + 1e-7):
+                    raise RuntimeError("Invalid scalar batch diagnostics in {}".format(log))
         for suffix, total in (("dp", "dp"), ("cells", "executed_cells"), ("issued", "simd_issued")):
             if sum(int(row[t + "_" + suffix]) for t in tiers) != int(row[total]):
                 raise RuntimeError("Tier {} total differs in {}".format(total, log))
@@ -299,6 +322,32 @@ def check_basin_profile(path, weight, ranks=2):
     return rows
 
 
+def check_parallel_scan(args, root):
+    """Force graph construction for medium basins with no inherited edges."""
+    rng = random.Random(737)
+    alphabet = "ACDEFGHIKLMNPQRSTVWY"
+    fasta = root / "scan.fa"
+    with fasta.open("w") as out:
+        for family in range(5):
+            parent = "".join(rng.choices(alphabet, k=400))
+            for i in range(144):
+                seq = list(parent)
+                for pos in rng.sample(range(len(seq)), 12):
+                    seq[pos] = rng.choice(alphabet)
+                out.write(">item{}_{}\n{}\n".format(family, i, "".join(seq)))
+    for variant, extra in (("normal", []), ("fast-wide", ["--fast", "--force-64bit"])):
+        flags = ["--no-cascade", "--no-edge-inherit"] + extra
+        cpu, mpi = root / ("scan-cpu-" + variant), root / ("scan-mpi-" + variant)
+        expected = run(args, cpu, fasta, 0.90, 0, False, flags)
+        flags += ["--mpi-shm-size", "1", "--mpi-basin-profile", "--mpi-basin-parallel-scan"]
+        if run(args, mpi, fasta, 0.90, 2, False, flags) != expected:
+            raise RuntimeError("Parallel basin scan differs from CPU in {}".format(mpi))
+        check_lsh(cpu, mpi, require_buckets=False)
+        rows = check_basin_profile(mpi, "members", parallel_scan=True)
+        if args.threads > 1 and not any(int(r["scan_chunks"]) for r in rows):
+            raise RuntimeError("No parallel scans exercised in {}".format(mpi))
+
+
 def check_basin_weights(args, root, fasta):
     """Invert the order of giant, medium and micro basins under residue weighting."""
     mixed = root / "mixed-lengths.fa"
@@ -321,11 +370,13 @@ def check_basin_weights(args, root, fasta):
         path = root / ("mixed-" + weight)
         extra = ["--mpi-basin-profile"]
         if weight == "residues":
-            extra += ["--mpi-basin-weight", weight]
+            extra += ["--mpi-basin-weight", weight, "--mpi-basin-scalar-first"]
         if run(args, path, mixed, 0.90, 2, False, flags + extra) != reference:
             raise RuntimeError("Mixed-length basin output differs in {}".format(path))
         check_lsh(cpu, path, require_buckets=False)
-        rows = check_basin_profile(path, weight)
+        rows = check_basin_profile(path, weight, scalar_first=(weight == "residues"))
+        if not any(int(row["waves"]) for row in rows):
+            raise RuntimeError("No medium wave exercised in {}".format(path))
         actual = [tuple(int(row[k]) for k in ("basins", "members", "residues")) for row in rows]
         if actual != expected or "Giant basins: count=1 members=260 " not in (path / "run.log").read_text():
             raise RuntimeError("Incorrect mixed-tier placement in {}: {}".format(path, actual))
@@ -335,11 +386,12 @@ def check_basin_weights(args, root, fasta):
     cpu, mpi = root / "profile-cpu", root / "profile-residues"
     flags = ["--force-64bit"]
     reference = run(args, cpu, fasta, 0.50, 0, False, flags)
-    extra = ["--mpi-shm-size", "1", "--mpi-basin-weight", "residues", "--mpi-basin-profile"]
+    extra = ["--mpi-shm-size", "1", "--mpi-basin-weight", "residues", "--mpi-basin-profile",
+             "--mpi-basin-scalar-first", "--mpi-basin-parallel-scan"]
     if run(args, mpi, fasta, 0.50, 2, False, flags + extra) != reference:
         raise RuntimeError("Residue-weighted cascade output differs in {}".format(mpi))
     check_lsh(cpu, mpi)
-    rows = check_basin_profile(mpi, "residues")
+    rows = check_basin_profile(mpi, "residues", scalar_first=True, parallel_scan=True)
     if (len(rows) != 4 or any(int(r["executed_cells"]) for r in rows[:2])
             or not all(sum(int(r[k]) for r in rows[2:]) > 0
                        for k in ("dp", "estimated_cells", "executed_cells"))):
@@ -782,6 +834,7 @@ def main():
             check_push_cascade(args, root, fasta)
         if 2 in args.ranks:
             check_basin_weights(args, root, fasta)
+            check_parallel_scan(args, root)
             check_cache_modes(args, root)
             check_large_basins(args, root, True)
             check_large_basins(args, root, False)

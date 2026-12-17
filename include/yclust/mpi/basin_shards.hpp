@@ -29,7 +29,7 @@ class BasinShards {
     int shard(IdT id) const noexcept { return static_cast<int>(id % grid_.size()); }
 
     MemberShards<IdT> index_;
-    const bool by_residues_, profile_;
+    const bool by_residues_, profile_, scalar_first_, parallel_scan_;
 
     struct RankProfile {
         BasinProfile tiers;
@@ -81,6 +81,22 @@ class BasinShards {
             tier("giant", x.tiers.giant);
             tier("medium", x.tiers.medium);
             tier("micro", x.tiers.micro);
+            const auto& p = x.tiers;
+            out << " scalar_first=" << scalar_first_ << " waves=" << p.waves
+                << " parallel_scan=" << parallel_scan_ << " scan_chunks=" << p.scan_chunks
+                << " scan_members=" << p.scan_members << " scan_assisted=" << p.scan_assisted
+                << " prepare_s=" << p.prepare_s << " prepare_tail_s=" << p.prepare_tail_s
+                << " cover_s=" << p.cover_s << " cover_tail_s=" << p.cover_tail_s
+                << " finish_s=" << p.finish_s << " finish_tail_s=" << p.finish_tail_s;
+            const auto batch = [&](const char* name, double wall, const align::BatchProfile& b) {
+                out << ' ' << name << "_s=" << wall << ' ' << name << "_tail_s=" << b.tail_s
+                    << ' ' << name << "_batches=" << b.parallel_batches
+                    << ' ' << name << "_fallbacks=" << b.scalar_tasks
+                    << ' ' << name << "_scalar_last=" << b.scalar_last
+                    << ' ' << name << "_scalar_tail_s=" << b.scalar_tail_s;
+            };
+            batch("align", p.align_s, p.align);
+            batch("residual", p.residual_s, p.residual);
             std::cerr << out.str() << '\n';
         }
     }
@@ -192,8 +208,10 @@ class BasinShards {
 public:
     uint64_t assigned = 0;
     uint64_t inherited = 0;
-    explicit BasinShards(const MpiGrid& grid, bool by_residues = false, bool profile = false)
-        : grid_(grid), index_(grid), by_residues_(by_residues), profile_(profile) {}
+    explicit BasinShards(const MpiGrid& grid, bool by_residues = false, bool profile = false,
+                         bool scalar_first = false, bool parallel_scan = false)
+        : grid_(grid), index_(grid), by_residues_(by_residues), profile_(profile),
+          scalar_first_(scalar_first), parallel_scan_(parallel_scan) {}
 
     BasinSummary group(const ParentShards<IdT>& parents, const std::vector<IdT>* active,
                        int threads, bool local_active, const std::vector<uint32_t>& lengths) {
@@ -293,7 +311,7 @@ public:
         const BasinView<IdT> view{spans, members, &sorted, nullptr,
                                   settings.weighted ? meta.data() : nullptr, sorted.data(), sorted.size(),
                                   root ? root->negatives : cache.get(), reps, true,
-                                  profile_ ? &counters.tiers : nullptr};
+                                  profile_ ? &counters.tiers : nullptr, scalar_first_, parallel_scan_};
         BasinStats work;
         using Clock = std::chrono::steady_clock;
         const auto before = profile_ ? Clock::now() : Clock::time_point{};

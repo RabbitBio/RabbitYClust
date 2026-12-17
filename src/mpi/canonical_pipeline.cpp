@@ -372,8 +372,10 @@ public:
                        const OrdinalSource& source, const DistPipelineOptions& config, bool partitioned)
         : grid_(grid), provider_(provider), source_(source), opts_(config.base),
           threads_(static_cast<int>(opts_.threads)),
-          narrow_(grid, config.basin_by_residues, config.basin_profile),
-          wide_(grid, config.basin_by_residues, config.basin_profile),
+          narrow_(grid, config.basin_by_residues, config.basin_profile, config.basin_scalar_first,
+                  config.basin_parallel_scan),
+          wide_(grid, config.basin_by_residues, config.basin_profile, config.basin_scalar_first,
+                config.basin_parallel_scan),
           sizes_(grid.size()), starts_(grid.size()), parents32_(*this, grid), parents64_(*this, grid),
           front32_(grid, provider, source, opts_, parents32_.shards(), parents32_.components, narrow_),
           front64_(grid, provider, source, opts_, parents64_.shards(), parents64_.components, wide_),
@@ -563,10 +565,14 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
     std::vector<GlobalSeqId>& out_local_rep_of) {
     if (opts.coordinator && opts.sharded_engine)
         throw std::invalid_argument("Cannot combine the coordinator and sharded engines");
-    if ((opts.basin_by_residues || opts.basin_profile) &&
+    const bool medium_options = opts.basin_scalar_first || opts.basin_parallel_scan;
+    if ((opts.basin_by_residues || opts.basin_profile || medium_options) &&
         (opts.sharded_engine || grid.size() < 2 || opts.coordinator || !opts.base.enable_edge_validation ||
          !opts.base.enable_final_clustering || opts.base.component_mode != ComponentMode::ConnectedComponents))
         throw std::invalid_argument("MPI basin options require distributed validated CC and FinalCluster");
+    if (medium_options && (!opts.base.enable_dynamic_graph_set_cover ||
+        opts.base.cluster_mode != ClusterMode::SetCover || opts.base.cov_mode == CoverageMode::TargetShort))
+        throw std::invalid_argument("Medium basin scheduling requires dynamic SetCover");
     if (opts.cache_profile && (opts.sharded_engine || grid.size() < 2))
         throw std::invalid_argument("Cache profiling requires multi-rank canonical MPI");
     if (opts.cc_delta_bytes && (opts.sharded_engine || grid.size() < 2 || opts.coordinator ||
