@@ -265,6 +265,15 @@ public:
                              PulledPackedSeqBatch& out_batch,
                              int omp_threads = 1) const;
 
+    // Single-group collective, including ranks with no requests. Supply sorted,
+    // unique remote gids and exact residue_lengths in [1, 65534]. Each rank may
+    // request up to (8 Mi records)/size() and (1 GiB packed bytes)/size().
+    // Owners must provide a thread-safe lookup that rejects invalid local IDs.
+    // The reply lands directly in batch.packed_bytes in the input order.
+    void pull_known_5bit_sequences(PulledPackedSeqBatch& batch,
+                                   const LocalPackedLookupFn& local_lookup_fn,
+                                   int omp_threads = 1) const;
+
 private:
     int relay_lane_for_coord(GridCoord dst) const noexcept {
         return (dst.lane < min_lanes_) ? dst.lane : (dst.grp % min_lanes_);
@@ -292,6 +301,7 @@ private:
     std::vector<int> shm_to_world_;
     std::vector<int> world_to_shm_;
     mutable PipelineMetrics metrics_;
+    mutable ScratchArena known_reply_scratch_{0};
 };
 
 }  // namespace yclust::mpi

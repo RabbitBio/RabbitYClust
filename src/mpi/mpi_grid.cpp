@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <new>
 #include <numeric>
 #include <sstream>
@@ -757,6 +758,178 @@ void MpiGrid::route_2d_variable_bytes(const std::vector<uint64_t>& send_counts_p
     if (!tail_recv_payload.empty()) {
         std::memcpy(out_recv_buf.data() + out_wr, tail_recv_payload.data(), tail_recv_payload.size());
         out_wr += tail_recv_payload.size();
+    }
+}
+
+void MpiGrid::pull_known_5bit_sequences(PulledPackedSeqBatch& batch,
+                                        const LocalPackedLookupFn& local_lookup_fn,
+                                        int omp_threads) const {
+    // The destination rank already identifies the shard. Keep the exact length
+    // in the high 16 bits so the owner can check it even when two lengths round
+    // to the same packed size. No per-record response header is needed.
+    static_assert(kGlobalLocalBits <= 48u);
+    constexpr size_t kMaxRecords = 8u << 20;
+    constexpr auto packed_size = [](uint32_t len) { return (5u * len + 7u) >> 3; };
+    const size_t peers = static_cast<size_t>(size_);
+    const size_t n = batch.size();
+    const size_t max_records = kMaxRecords / peers;
+    const uint64_t max_bytes = kMaxSingleAlltoallBytes / peers;
+    std::vector<int> req_send, req_recv, req_sd, req_rd;
+    std::vector<int> reply_send, reply_recv, reply_sd, reply_rd;
+    std::unique_ptr<uint64_t[]> requests, incoming;
+
+    // Synchronize local failures (including allocation failures) before the
+    // next collective. An idle requester can still own other ranks' sequences.
+    bool invalid = num_groups_ != 1 || n > max_records || batch.residue_lengths.size() != n;
+    try {
+        if (!invalid) {
+            req_send.assign(peers, 0);
+            req_recv.resize(peers);
+            requests.reset(new uint64_t[n + 1]);
+            batch.byte_offsets.resize(n + 1);
+            batch.byte_offsets[0] = 0;
+            uint64_t bytes = 0;
+            for (size_t i = 0; i < n; ++i) {
+                const GlobalSeqId gid = batch.gids[i];
+                const size_t owner = shard_of(gid);
+                const uint32_t len = batch.residue_lengths[i];
+                if (gid == kInvalidGlobalId || owner >= peers || owner == static_cast<size_t>(rank_) ||
+                    (i && batch.gids[i - 1] >= gid) || !len || len >= kLengthOverflowSentinel) {
+                    invalid = true;
+                    break;
+                }
+                ++req_send[owner];
+                requests[i] = (static_cast<uint64_t>(len) << 48) | local_of(gid);
+                bytes += packed_size(len);
+                batch.byte_offsets[i + 1] = bytes;
+            }
+            invalid |= bytes > max_bytes;
+        }
+    } catch (...) {
+        invalid = true;
+    }
+    const uint64_t status = allreduce_max_u64(invalid ? 2u : (n ? 1u : 0u));
+    if (status == 2) throw CollectiveValidationError("Invalid known-length sequence pull request or allocation failure");
+    if (status == 0) {
+        batch.packed_bytes.clear();
+        return;
+    }
+    {
+        const auto clock = grid_call(&metrics_);
+        MPI_Alltoall(req_send.data(), 1, MPI_INT, req_recv.data(), 1, MPI_INT, base_comm_);
+    }
+
+    // Sorted GIDs give one contiguous range per owner. The reverse exchange
+    // can use the same ranges converted into byte offsets at each endpoint.
+    size_t m = 0;
+    try {
+        req_sd.resize(peers);
+        req_rd.resize(peers);
+        reply_send.resize(peers);
+        reply_recv.resize(peers);
+        reply_sd.resize(peers);
+        reply_rd.resize(peers);
+        size_t begin = 0;
+        for (size_t p = 0; p < peers; ++p) {
+            if (req_recv[p] < 0 || static_cast<size_t>(req_recv[p]) > max_records) {
+                invalid = true;
+                break;
+            }
+            req_sd[p] = static_cast<int>(begin);
+            req_rd[p] = static_cast<int>(m);
+            m += static_cast<size_t>(req_recv[p]);  // <= peers * max_records
+            const size_t end = begin + static_cast<size_t>(req_send[p]);
+            reply_rd[p] = static_cast<int>(batch.byte_offsets[begin]);
+            reply_recv[p] = static_cast<int>(batch.byte_offsets[end] - batch.byte_offsets[begin]);
+            begin = end;
+        }
+        incoming.reset(new uint64_t[m + 1]);
+    } catch (...) {
+        invalid = true;
+    }
+    if (allreduce_max_u64(invalid))
+        throw CollectiveValidationError("Invalid known-length sequence pull count or allocation failure");
+    metrics_.add_route_bytes(n * sizeof(uint64_t), m * sizeof(uint64_t));
+    for (int count : req_send) metrics_.add_route_message(count * sizeof(uint64_t));
+    {
+        const auto clock = grid_call(&metrics_);
+        MPI_Alltoallv(requests.get(), req_send.data(), req_sd.data(), MPI_UINT64_T,
+                      incoming.get(), req_recv.data(), req_rd.data(), MPI_UINT64_T, base_comm_);
+    }
+    requests.reset();
+
+    uint64_t send_bytes = 0;
+    uint8_t* reply = nullptr;
+    std::unique_ptr<uint8_t[]> large_reply;
+    try {
+        // One 32-bit offset per request, bounded by the aggregate 1 GiB cap.
+        std::unique_ptr<uint32_t[]> offsets(new uint32_t[m + 1]);
+        offsets[0] = 0;
+        for (size_t p = 0; p < peers; ++p) {
+            const size_t begin = static_cast<size_t>(req_rd[p]);
+            const size_t end = begin + static_cast<size_t>(req_recv[p]);
+            const uint64_t start = send_bytes;
+            for (size_t i = begin; i < end; ++i) {
+                send_bytes += packed_size(static_cast<uint32_t>(incoming[i] >> 48));
+                offsets[i + 1] = static_cast<uint32_t>(send_bytes);
+            }
+            if (send_bytes - start > max_bytes) {
+                invalid = true;
+                break;
+            }
+            reply_sd[p] = static_cast<int>(start);
+            reply_send[p] = static_cast<int>(send_bytes - start);
+        }
+        if (!invalid) {
+            // Reuse ordinary send buffers without zero-filling. A skewed batch
+            // should not leave a GiB allocated for the rest of the pipeline.
+            constexpr size_t kRetainBytes = 256u << 20;
+            if (send_bytes <= kRetainBytes) {
+                known_reply_scratch_.reset();
+                reply = known_reply_scratch_.allocate<uint8_t>(send_bytes);
+            } else {
+                known_reply_scratch_ = ScratchArena(0);
+                large_reply.reset(new uint8_t[send_bytes]);
+                reply = large_reply.get();
+            }
+            int mismatch = 0;
+            const int nt = std::max(1, omp_threads);
+            #pragma omp parallel for schedule(static) num_threads(nt) if(m >= 16384u && nt > 1) reduction(|:mismatch)
+            for (size_t i = 0; i < m; ++i) {
+                uint32_t len = 0;
+                const uint8_t* src = nullptr;
+                size_t bytes = 0;
+                try {
+                    local_lookup_fn(local_of(incoming[i]), len, src, bytes);
+                } catch (...) {
+                    mismatch = 1;
+                    continue;
+                }
+                if (!src || len != (incoming[i] >> 48) || bytes != offsets[i + 1] - offsets[i]) {
+                    mismatch = 1;
+                    continue;
+                }
+                std::memcpy(reply + offsets[i], src, bytes);
+            }
+            invalid = mismatch != 0;
+        }
+        incoming.reset();
+        const size_t bytes = static_cast<size_t>(batch.byte_offsets.back());
+        if (bytes > batch.packed_bytes.capacity()) batch.packed_bytes.clear();
+        if (!invalid) batch.packed_bytes.resize(bytes);
+    } catch (...) {
+        invalid = true;
+    }
+    if (allreduce_max_u64(invalid))
+        throw CollectiveValidationError("Known-length sequence pull lookup, length, byte count or allocation failure");
+    metrics_.add_route_bytes(send_bytes, batch.packed_bytes.size());
+    for (int count : reply_send) metrics_.add_route_message(count);
+    uint8_t dummy_send = 0, dummy_recv = 0;
+    {
+        const auto clock = grid_call(&metrics_);
+        MPI_Alltoallv(reply ? reply : &dummy_send, reply_send.data(), reply_sd.data(), MPI_BYTE,
+                      batch.packed_bytes.empty() ? &dummy_recv : batch.packed_bytes.data(),
+                      reply_recv.data(), reply_rd.data(), MPI_BYTE, base_comm_);
     }
 }
 

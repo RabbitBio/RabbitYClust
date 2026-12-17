@@ -122,6 +122,92 @@ void test_ultra_scale_seed_schedule() {
     YCLUST_MPI_REQUIRE(p1t.seed_plan.bits_per_slot == 4);
 }
 
+void test_flat_known_5bit_pull(int ranks) {
+    using yclust::mpi::DistSeqStore;
+    using yclust::mpi::PulledPackedSeqBatch;
+    // Force one group even for the three- and four-rank tests on a single host.
+    yclust::mpi::MpiGrid grid(MPI_COMM_WORLD, /*group_size_hint=*/ranks);
+    YCLUST_MPI_REQUIRE(grid.num_groups() == 1);
+
+    // Recreate each owner's prefix independently at the requester. Include a
+    // genuine local ID of zero and IDs that cannot be carried in 32 bits.
+    constexpr uint64_t high_bit = 1ULL << 40;
+    constexpr size_t hot_count = 16387;
+    auto append_prefix = [](PulledPackedSeqBatch& batch, int owner, size_t count) {
+        std::mt19937_64 rng(12345u + owner);
+        if (batch.byte_offsets.empty()) batch.byte_offsets.push_back(0);
+        for (size_t i = 0; i < count; ++i) {
+            const uint64_t lid = i == 0 ? 0 : high_bit + i;
+            const uint32_t len = i == 8 ? 65534u : 1u + static_cast<uint32_t>(i % 97);
+            batch.gids.push_back(yclust::make_global_id(owner, lid));
+            batch.residue_lengths.push_back(len);
+            const size_t pos = batch.packed_bytes.size();
+            batch.packed_bytes.resize(pos + DistSeqStore::packed_byte_length(len));
+            DistSeqStore::pack_5bit_sequence(random_protein(len, rng), batch.packed_bytes.data() + pos);
+            batch.byte_offsets.push_back(batch.packed_bytes.size());
+        }
+    };
+    PulledPackedSeqBatch local;
+    append_prefix(local, grid.rank(), hot_count);
+    auto lookup = [&](uint64_t lid, uint32_t& len, const uint8_t*& ptr, size_t& bytes) {
+        const size_t i = static_cast<size_t>(lid & ~high_bit);
+        if (i >= local.size() || yclust::local_of(local.gids[i]) != lid) {
+            len = 0;
+            ptr = nullptr;
+            bytes = 0;
+            return;
+        }
+        len = local.residue_lengths[i];
+        ptr = local.packed_ptr(i);
+        bytes = local.packed_size(i);
+    };
+    auto check_pull = [&](const PulledPackedSeqBatch& expected, int threads) {
+        YCLUST_MPI_REQUIRE(expected.size() <= (8u << 20) / ranks);
+        YCLUST_MPI_REQUIRE(expected.packed_bytes.size() <= (1u << 30) / ranks);
+        PulledPackedSeqBatch actual;
+        actual.gids = expected.gids;
+        actual.residue_lengths = expected.residue_lengths;
+        grid.pull_known_5bit_sequences(actual, lookup, threads);
+        YCLUST_MPI_REQUIRE(actual.gids == expected.gids);
+        YCLUST_MPI_REQUIRE(actual.residue_lengths == expected.residue_lengths);
+        YCLUST_MPI_REQUIRE(actual.byte_offsets == expected.byte_offsets);
+        YCLUST_MPI_REQUIRE(actual.packed_bytes == expected.packed_bytes);
+    };
+
+    PulledPackedSeqBatch empty;
+    empty.byte_offsets = {0};
+    check_pull(empty, 1);
+    if (ranks < 2) return;
+
+    // Rank zero serves overlapping requests without issuing any. The other
+    // ranks also pull shorter prefixes from distinct owners, in GID order.
+    PulledPackedSeqBatch expected = empty;
+    if (grid.rank() != 0) {
+        append_prefix(expected, 0, hot_count - grid.rank() % 3);
+        for (int owner = 1; owner < ranks; ++owner) {
+            if (owner != grid.rank()) append_prefix(expected, owner, 9 + (2 * owner + grid.rank()) % 5);
+        }
+    }
+    check_pull(expected, 2);
+
+    // Two and three residues both occupy two bytes. Only rank 1 supplies an
+    // incorrect length, but even ranks with no traffic must see the rejection.
+    PulledPackedSeqBatch valid = empty;
+    if (grid.rank() == 1) append_prefix(valid, 0, 3);
+    PulledPackedSeqBatch bad;
+    bad.gids = valid.gids;
+    bad.residue_lengths = valid.residue_lengths;
+    if (grid.rank() == 1) bad.residue_lengths[1] = 3;
+    bool rejected = false;
+    try {
+        grid.pull_known_5bit_sequences(bad, lookup, 2);
+    } catch (const yclust::mpi::CollectiveValidationError&) {
+        rejected = true;
+    }
+    YCLUST_MPI_REQUIRE(rejected);
+    check_pull(valid, 1);
+}
+
 void test_2d_grid_and_sharded_sv_uf() {
     // Force ragged 2D grid (`group_size_hint = 2`) so even P = 3 exercises ragged tail-lane Hop 3!
     yclust::mpi::MpiGrid grid(MPI_COMM_WORLD, 2);
@@ -838,6 +924,7 @@ int main(int argc, char* argv[]) {
     world_rank_dbg = session.world_rank();
 
     test_ultra_scale_seed_schedule();
+    test_flat_known_5bit_pull(session.world_size());
     test_2d_grid_and_sharded_sv_uf();
     yclust::mpi::DistPipelineOptions options{};
     test_end_to_end_modes_cascade_megabasin_shortfrag_and_ckpt(options);

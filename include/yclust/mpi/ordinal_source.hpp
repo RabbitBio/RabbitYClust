@@ -43,12 +43,14 @@ class OrdinalSource final : public SequenceSource {
     bool push_requested_;
     std::unique_ptr<BucketPush> push_;
     const bool parallel_buckets_, demand_requested_;
-    const int pull_threads_;
+    const int pull_threads_, window_batches_;
     static constexpr size_t index_bytes = sizeof(GlobalSeqId) + sizeof(uint32_t) + sizeof(uint64_t);
     static constexpr size_t batch_bytes = sizeof(PulledPackedSeqBatch) + sizeof(uint64_t);
     uint64_t prefetch_budget_ = 0;
     mutable uint64_t prefetched_ = 0, prefetched_bytes_ = 0, peak_prefetch_ = 0;
     mutable uint64_t bucket_records_ = 0, bucket_bytes_ = 0, bucket_waves_ = 0, bucket_fallbacks_ = 0;
+    mutable uint64_t bucket_windows_ = 0;
+    static constexpr size_t bucket_window_limit = 1u << 22;
 
     // Charge actual allocation capacities, even on a library that rounds up.
     // The directory already accounts for the terminal offset of each batch.
@@ -138,11 +140,15 @@ class OrdinalSource final : public SequenceSource {
     // Limit the incast at one owner even if every peer needs the same shard.
     bool pull_bucket(std::vector<BucketRequest>& requests, int status) const {
         const size_t ranks = grid_.size();
-        const size_t records = std::clamp<size_t>((8u << 20) / ranks, 1, 1u << 19);
-        const size_t limit = std::clamp<size_t>((1u << 30) / ranks, 1, 128u << 20);
-        std::vector<GlobalSeqId> gids;
+        const bool flat = grid_.num_groups() == 1;
+        // On a flat grid even an all-to-one wave fits in 1 GiB of packed
+        // replies and 8M requests. Keep the old limits for relay buffers.
+        const size_t records = std::min<size_t>((8u << 20) / ranks, size_t(window_batches_) << 19);
+        const size_t limit = std::min<size_t>((1u << 30) / ranks, window_batches_ > 1 ? 512u << 20 : 128u << 20);
         std::vector<size_t> cuts{0};
-        size_t distinct = 0;
+        std::vector<size_t> payloads;
+        size_t distinct = 0, admitted = 0;
+        uint64_t left = prefetch_budget_;
         if (!status) {
             if (pull_threads_ > 1 && requests.size() >= 16384) {
                 ips2ra::parallel::sort(requests.begin(), requests.end(),
@@ -151,29 +157,31 @@ class OrdinalSource final : public SequenceSource {
                 std::sort(requests.begin(), requests.end(),
                     [](const BucketRequest& a, const BucketRequest& b) { return a.gid < b.gid; });
             }
-            gids.reserve(std::min<uint64_t>(requests.size(), prefetch_budget_ / index_bytes));
             GlobalSeqId prev = kInvalidGlobalId;
-            uint64_t left = prefetch_budget_;
             size_t payload = 0;
-            for (const auto& r : requests) {
+            for (const auto r : requests) {
                 if (r.gid == prev) continue;
                 prev = r.gid;
                 ++distinct;
                 const size_t bytes = DistSeqStore::packed_byte_length(r.length);
                 // Oversize and clipped IDs still resolve through SequenceCache.
                 if (bytes > limit) continue;
-                const bool split = gids.size() - cuts.back() >= records || payload + bytes > limit;
-                const auto cost = bytes + index_bytes + ((split || gids.empty()) ? batch_bytes : 0);
+                const bool split = admitted - cuts.back() >= records || payload + bytes > limit;
+                const auto cost = bytes + index_bytes + ((split || !admitted) ? batch_bytes : 0);
                 if (cost > left) continue;
                 if (split) {
-                    cuts.push_back(gids.size());
+                    cuts.push_back(admitted);
+                    payloads.push_back(payload);
                     payload = 0;
                 }
-                gids.push_back(r.gid);
+                requests[admitted++] = r;
                 payload += bytes;
                 left -= cost;
             }
-            if (!gids.empty()) cuts.push_back(gids.size());
+            if (admitted) {
+                cuts.push_back(admitted);
+                payloads.push_back(payload);
+            }
         }
 
         // One global decision includes empty owners and propagates invalid
@@ -184,20 +192,61 @@ class OrdinalSource final : public SequenceSource {
         if (waves == UINT64_MAX - 1) return false;
         if (profile_) profile_->requests(requests.size(), distinct, 0);
         bucket_waves_ += waves;
-        batches_.reserve(cuts.size() - 1);
+        // Reuse the receive buffers across consecutive windows only when
+        // their entire capacity fits alongside all newly admitted records.
+        std::vector<PulledPackedSeqBatch> previous;
+        previous.swap(batches_);
+        const size_t local_waves = payloads.size();
+        previous.resize(flat ? std::min(previous.size(), local_waves) : 0);
+        for (size_t i = 0; i < previous.size(); ++i) {
+            auto& buf = previous[i].packed_bytes;
+            const size_t capacity = buf.capacity();
+            if (capacity < payloads[i] || capacity - payloads[i] > left)
+                std::vector<uint8_t>().swap(buf);
+            else
+                left -= capacity - payloads[i];
+        }
+        batches_.reserve(local_waves);
         if (batches_.capacity() > prefetch_budget_ / batch_bytes)
             std::vector<PulledPackedSeqBatch>().swap(batches_);
         uint64_t used = batches_.capacity() * batch_bytes;
-        const GlobalSeqId dummy = 0;
-        for (size_t k = 0; k < waves; ++k) {
-            const size_t count = k + 1 < cuts.size() ? cuts[k+1] - cuts[k] : 0;
+        const auto lookup = [&](uint64_t lid, uint32_t& len, const uint8_t*& data, size_t& bytes) {
+            if (lid >= store_.local_num_sequences()) {
+                len = 0;
+                data = nullptr;
+                bytes = 0;
+                return;
+            }
+            store_.packed_slice(lid, len, data, bytes);
+        };
+        for (size_t step = 0; step < waves; ++step) {
+            // Stagger sorted owner ranges. Ranks without a local wave still
+            // serve incoming requests and participate in validation.
+            const size_t k = step < local_waves ? (step + local_waves * grid_.rank() / ranks) % local_waves : local_waves;
+            const size_t count = k < local_waves ? cuts[k+1] - cuts[k] : 0;
             PulledPackedSeqBatch batch;
-            grid_.pull_5bit_sequences(count ? gids.data() + cuts[k] : &dummy, count,
-                [&](uint64_t lid, uint32_t& len, const uint8_t*& data, size_t& bytes) {
-                    store_.packed_slice(lid, len, data, bytes);
-                }, batch, pull_threads_);
+            std::vector<GlobalSeqId> relay;
+            auto& gids = flat ? batch.gids : relay;
+            gids.resize(count);
+            if (flat) batch.residue_lengths.resize(count);
+            #pragma omp parallel for schedule(static) num_threads(pull_threads_) if(count >= 16384 && pull_threads_ > 1)
+            for (size_t j = 0; j < count; ++j) {
+                const auto& r = requests[cuts[k]+j];
+                gids[j] = r.gid;
+                if (flat) batch.residue_lengths[j] = r.length;
+            }
+            if (flat) {
+                if (k < previous.size()) batch.packed_bytes.swap(previous[k].packed_bytes);
+                grid_.pull_known_5bit_sequences(batch, lookup, pull_threads_);
+            } else {
+                const GlobalSeqId dummy = 0;
+                grid_.pull_5bit_sequences(count ? relay.data() : &dummy, count, lookup, batch, pull_threads_);
+            }
             if (count) retain(std::move(batch), used);
         }
+        std::sort(batches_.begin(), batches_.end(), [](const auto& a, const auto& b) {
+            return a.gids.front() < b.gids.front();
+        });
         peak_prefetch_ = std::max(peak_prefetch_, used);
         return true;
     }
@@ -292,12 +341,14 @@ class OrdinalSource final : public SequenceSource {
 public:
     OrdinalSource(const MpiGrid& grid, const DistSeqStore& store, uint64_t budget, bool verbose,
                   bool prefetch_sequences = false, bool push_sequences = false,
-                  int threads = 1, bool parallel_buckets = false, bool bucket_on_demand = false)
+                  int threads = 1, bool parallel_buckets = false, bool bucket_on_demand = false,
+                  int window_batches = 8)
         : grid_(grid), store_(store), offsets_(store.shard_offsets()), push_requested_(push_sequences),
           parallel_buckets_(parallel_buckets), demand_requested_(bucket_on_demand),
           // Pulls are bounded batches. Avoid launching a full socket team per
           // 64K records. The grid also skips parallel loops on small inputs.
-          pull_threads_(parallel_buckets ? std::clamp(threads, 1, 16) : 1) {
+          pull_threads_(parallel_buckets ? std::clamp(threads, 1, 16) : 1),
+          window_batches_(grid.num_groups() == 1 ? std::clamp(window_batches, 1, 8) : 1) {
         if (grid.metrics().profiling()) checked_io(grid.comm(), [&] {
             profile_ = std::make_unique<CacheProfile>(grid.metrics());
         });
@@ -364,6 +415,10 @@ public:
     bool bucket_on_demand() const noexcept {
         return demand_requested_ && !push_requested_ && cache_ && prefetch_budget_;
     }
+    int bucket_window_batches() const noexcept { return bucket_on_demand() ? window_batches_ : 0; }
+    size_t bucket_window_rows() const noexcept {
+        return std::min(prefetch_rows(), size_t(window_batches_) << 19);
+    }
 
     bool needs_pull() const noexcept {
         return !store_.all_shards_local_or_shm() && (!cache_ || prefetch_budget_);
@@ -405,7 +460,9 @@ public:
             const auto bytes = grid_.allreduce_sum_u64(bucket_bytes_);
             if (!grid_.rank() && verbose)
                 std::cerr << "[MPI] Bucket pull: records=" << n << ", packed bytes=" << bytes
-                          << ", waves=" << bucket_waves_ << ", fallback_batches=" << bucket_fallbacks_ << '\n';
+                          << ", waves=" << bucket_waves_ << ", fallback_batches=" << bucket_fallbacks_
+                          << ", windows=" << bucket_windows_ << ", protocol="
+                          << (grid_.num_groups() == 1 ? "known-length" : "relay") << '\n';
         }
         const auto prefetched = grid_.allreduce_sum_u64(prefetched_);
         const auto packed = grid_.allreduce_sum_u64(prefetched_bytes_);
@@ -474,8 +531,8 @@ public:
     template<class Item>
     void prepare_bucket(const Item* items, size_t n) const {
         const auto previous_records = prefetched_, previous_bytes = prefetched_bytes_;
-        std::vector<PulledPackedSeqBatch>().swap(batches_);
-        int status = n && !items ? 2 : n > (1u << 19) ? 1 : 0;
+        ++bucket_windows_;
+        int status = n && !items ? 2 : n > bucket_window_limit ? 1 : 0;
         std::vector<BucketRequest> requests;
         if (!status) {
             requests.resize(n);

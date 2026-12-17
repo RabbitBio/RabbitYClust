@@ -586,6 +586,8 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
         throw std::invalid_argument("MPI bucket options require canonical distributed CC and edge validation");
     if (opts.bucket_on_demand && (!opts.prefetch_sequences || opts.push_sequences))
         throw std::invalid_argument("On-demand buckets require prefetch and exclude bucket push");
+    if (opts.bucket_window_batches < 1 || opts.bucket_window_batches > 8)
+        throw std::invalid_argument("Expected 1 to 8 compute batches per bucket window");
     if (opts.sharded_engine) return run_sharded(grid, store, opts, out_local_rep_of);
     if (!opts.checkpoint_dir.empty() || opts.resume)
         throw std::invalid_argument("MPI cascade checkpoints require --mpi-sharded-engine");
@@ -598,10 +600,11 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
     if (grid.size() > 1) grid.metrics().start(opts.base.verbose, opts.cache_profile);
     const OrdinalSource source(grid, store, opts.sequence_cache_bytes, opts.base.verbose,
                                opts.prefetch_sequences, opts.push_sequences, opts.base.threads,
-                               opts.parallel_buckets, opts.bucket_on_demand);
+                               opts.parallel_buckets, opts.bucket_on_demand, opts.bucket_window_batches);
     if (!grid.rank() && opts.base.verbose && (opts.parallel_buckets || opts.bucket_on_demand))
         std::cerr << "[MPI] Bucket options: parallel=" << source.parallel_buckets()
-                  << " on_demand=" << source.bucket_on_demand() << '\n';
+                  << " on_demand=" << source.bucket_on_demand()
+                  << " window_batches=" << source.bucket_window_batches() << '\n';
     // The distributed frontend carries exact lengths on the input and
     // bucket shards. Avoid a second, global compact-length table on rank 0.
     const bool distributed = grid.size() > 1 && !opts.coordinator && opts.base.enable_edge_validation &&

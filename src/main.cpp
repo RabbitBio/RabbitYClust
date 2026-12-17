@@ -224,6 +224,7 @@ int main(int argc, char* argv[]) {
     bool ez_mpi_push = false;
     bool ez_parallel_buckets = false;
     bool ez_bucket_on_demand = false;
+    int ez_bucket_window_batches = 8;
     int ez_cc_delta_mib = 0;
     bool ez_cache_profile = false;
     std::string ez_basin_weight = "members";
@@ -293,6 +294,9 @@ int main(int argc, char* argv[]) {
         "Parallelize deterministic bucket preparation and packed sequence responses.");
     sub_easy->add_flag("--mpi-bucket-on-demand", ez_bucket_on_demand,
         "Fetch surviving remote bucket members using known lengths. Requires --mpi-prefetch and excludes --mpi-push-sequences.");
+    auto* bucket_window_option = sub_easy->add_option("--mpi-bucket-window-batches", ez_bucket_window_batches,
+        "Max compute batches per on-demand transfer window on a flat MPI grid (1 to 8, default 8).")
+        ->check(CLI::Range(1, 8));
     sub_easy->add_option("--mpi-cc-delta-mib", ez_cc_delta_mib,
         "Maximum root-change payload replicated per rank at a CC round boundary in MiB "
         "(0 disables, index and temporary buffers extra).")->check(CLI::Range(0, 2047));
@@ -586,6 +590,10 @@ int main(int argc, char* argv[]) {
             std::cerr << "--mpi-push-sequences requires canonical distributed CC and edge validation.\n";
             return 1;
         }
+        if (bucket_window_option->count() && !ez_bucket_on_demand) {
+            std::cerr << "--mpi-bucket-window-batches requires --mpi-bucket-on-demand.\n";
+            return 1;
+        }
         const bool bucket_options = ez_parallel_buckets || ez_bucket_on_demand;
         if (bucket_options && (ez_mpi_sharded_engine || ez_mpi_coordinator || ez_components.ordered || ez_no_edge_val)) {
             std::cerr << "MPI bucket options require canonical distributed CC and edge validation.\n";
@@ -676,6 +684,7 @@ int main(int argc, char* argv[]) {
             dopts.push_sequences = ez_mpi_push;
             dopts.parallel_buckets = ez_parallel_buckets;
             dopts.bucket_on_demand = ez_bucket_on_demand;
+            dopts.bucket_window_batches = ez_bucket_window_batches;
             dopts.cc_delta_bytes = static_cast<uint64_t>(ez_cc_delta_mib) << 20;
             dopts.cache_profile = ez_cache_profile;
             dopts.basin_by_residues = ez_basin_weight == "residues";

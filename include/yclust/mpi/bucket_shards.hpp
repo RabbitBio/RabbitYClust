@@ -632,21 +632,37 @@ public:
         const size_t rows = source_.bucket_push() ? 0 : source_.prefetch_rows();
         const bool demand = source_.bucket_on_demand();
         const size_t max_items = direct || demand ? std::min<size_t>(1u << 19, rows ? rows : 1u << 19) : rows;
+        const size_t transfer_items = demand ? source_.bucket_window_rows() : max_items;
+        const auto compute_end = [&](size_t start) {
+            if (!max_items || start == ranges.size()) return ranges.size();
+            size_t stop = start + 1;
+            while (stop < ranges.size() &&
+                   ranges[stop].offset + ranges[stop].length - ranges[start].offset <= max_items)
+                ++stop;
+            return stop;
+        };
+        size_t prepared_end = 0;
         std::vector<IdT> fetch;
         for (size_t begin = 0; ; ) {
             const bool active = begin < ranges.size();
-            if (rows ? !grid_.allreduce_max_u64(active) : !active) break;
-            size_t end = ranges.size();
-            if (active && max_items) {
-                end = begin + 1;
-                while (end < ranges.size() &&
-                       ranges[end].offset + ranges[end].length - ranges[begin].offset <= max_items)
-                    ++end;
-            }
-            if (rows) {
+            if (!rows && !active) break;
+            const size_t end = compute_end(begin);
+            if (rows && begin == prepared_end) {
+                if (!grid_.allreduce_max_u64(active)) break;
                 auto timer = grid_.metrics().detail(MetricDetail::Fetch);
                 const auto first = active ? ranges[begin].offset : 0;
-                const auto last = active ? ranges[end-1].offset + ranges[end-1].length : 0;
+                // Combine only entire compute batches for a transfer. Local
+                // filtering and DP keep their old boundaries, including on a
+                // rank that exhausts its work before the other receivers.
+                prepared_end = end;
+                if (transfer_items > max_items) {
+                    for (int b = 1; b < source_.bucket_window_batches() && prepared_end < ranges.size(); ++b) {
+                        const auto next = compute_end(prepared_end);
+                        if (ranges[next-1].offset + ranges[next-1].length - first > transfer_items) break;
+                        prepared_end = next;
+                    }
+                }
+                const auto last = active ? ranges[prepared_end-1].offset + ranges[prepared_end-1].length : 0;
                 if (demand) {
                     source_.prepare_bucket(active ? items.data() + first : items.data(), last - first);
                 } else {

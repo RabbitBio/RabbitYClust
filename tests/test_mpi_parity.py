@@ -537,6 +537,8 @@ def check_cache_modes(args, root):
             records, payload, waves, fallback = map(int, counters.groups())
             if not records or payload != 640 * records or not waves or fallback:
                 raise RuntimeError("Expected one-pass on-demand transfers in {}".format(path))
+            if "protocol=known-length" not in (path / "run.log").read_text():
+                raise RuntimeError("Missing flat known-length protocol in {}".format(path))
         if mode == "push":
             check_bucket_push(path, record_bytes=640)
         tool = Path(__file__).resolve().parents[1] / "tools" / "mpi_cache_profile.py"
@@ -582,6 +584,7 @@ def check_component_flags(args, root, fasta):
             raise RuntimeError("Expected --mpi-sharded-engine to reject {}".format(flag))
 
     for flags, message in (
+            (["--mpi-bucket-window-batches", "2"], b"requires --mpi-bucket-on-demand"),
             (["--mpi-bucket-on-demand"], b"requires --mpi-prefetch"),
             (["--mpi-bucket-on-demand", "--mpi-prefetch", "--mpi-push-sequences"],
              b"excludes --mpi-push-sequences"),
