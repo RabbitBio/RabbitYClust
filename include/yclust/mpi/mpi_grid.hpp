@@ -53,6 +53,16 @@ struct GridCoord {
     int lane = 0;
 };
 
+// Accumulated per rank on the MPI thread. A transfer may run concurrently
+// with computation. wait_s is a subset of request_s + reply_s, not exposed
+// pipeline latency.
+struct BucketTransferStats {
+    double request_s = 0;  // Descriptor checks, counts and request exchange.
+    double pack_s = 0;     // Owner lookup, packing, reply allocation and checks.
+    double reply_s = 0;    // Direct exchange into the final buffer, no unpack.
+    double wait_s = 0;     // Time inside MPI_Wait for the two Ialltoallv calls.
+};
+
 // Packed variable-length 5-bit sequence response returned by `MpiGrid::pull_5bit_sequences`.
 struct PulledPackedSeqBatch {
     std::vector<GlobalSeqId> gids;          // Sorted unique GlobalSeqIds matching caller's request order
@@ -270,9 +280,15 @@ public:
     // request up to (8 Mi records)/size() and (1 GiB packed bytes)/size().
     // Owners must provide a thread-safe lookup that rejects invalid local IDs.
     // The reply lands directly in batch.packed_bytes in the input order.
+    // All ranks must choose the same transport. With nonblocking enabled,
+    // the MPI thread progresses both exchanges while workers use the other
+    // window. All requests complete before this method returns.
     void pull_known_5bit_sequences(PulledPackedSeqBatch& batch,
                                    const LocalPackedLookupFn& local_lookup_fn,
-                                   int omp_threads = 1) const;
+                                   int omp_threads = 1,
+                                   BucketTransferStats* stats = nullptr,
+                                   bool nonblocking = false,
+                                   int concurrent_rank_threads = 0) const;
 
 private:
     int relay_lane_for_coord(GridCoord dst) const noexcept {

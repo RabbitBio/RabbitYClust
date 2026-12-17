@@ -38,6 +38,8 @@ struct DistPipelineOptions {
     bool parallel_buckets = false;           // Parallel stable bucket preparation and packed responses
     bool bucket_on_demand = false;           // Fetch only surviving bucket members using known lengths
     int bucket_window_batches = 8;           // Max compute batches per on-demand window on a flat grid
+    bool bucket_overlap = false;             // Prefetch the next window during verification
+    bool bucket_profile = false;             // Measure on-demand transfer and compute intervals
 };
 
 class DistClusteringPipeline {

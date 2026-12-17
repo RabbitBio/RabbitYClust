@@ -70,6 +70,18 @@ public:
     };
     Detail detail(MetricDetail key) noexcept { return Detail(active_ ? &local_ : nullptr, key); }
 
+    // Only called after a window joins. Charge the worker's DP time once,
+    // leaving the uncovered transfer time in Filter. The MPI and Fetch
+    // counters remain inclusive and can overlap LocalDP.
+    void worker_dp(double seconds, uint64_t work, uint64_t largest) noexcept {
+        if (!active_) return;
+        auto& dp = local_.stages[static_cast<size_t>(MetricStage::LocalDP)];
+        active_->elapsed -= seconds;
+        dp.elapsed += seconds;
+        dp.work += work;
+        if (largest > dp.max_batch) dp.max_batch = largest;
+    }
+
     class Scope {
         PipelineMetrics& owner_;
         Sample* previous_;

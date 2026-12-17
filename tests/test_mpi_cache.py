@@ -78,7 +78,9 @@ def main():
             if prefetch:
                 extra += ["--mpi-prefetch"]
             if demand:
-                extra += ["--mpi-parallel-buckets", "--mpi-bucket-on-demand"]
+                # Try the pipeline with 64-bit ordinals and a length overflow.
+                # The mixed grid and resident cases must fall back safely.
+                extra += ["--mpi-parallel-buckets", "--mpi-bucket-on-demand", "--mpi-bucket-overlap"]
             if ranks == 3 and budget == 1:
                 # Ragged two-hop grid, including a length-only response leg.
                 extra += ["--mpi-group-size", "2"]

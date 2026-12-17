@@ -225,6 +225,8 @@ int main(int argc, char* argv[]) {
     bool ez_parallel_buckets = false;
     bool ez_bucket_on_demand = false;
     int ez_bucket_window_batches = 8;
+    bool ez_bucket_overlap = false;
+    bool ez_bucket_profile = false;
     int ez_cc_delta_mib = 0;
     bool ez_cache_profile = false;
     std::string ez_basin_weight = "members";
@@ -297,6 +299,10 @@ int main(int argc, char* argv[]) {
     auto* bucket_window_option = sub_easy->add_option("--mpi-bucket-window-batches", ez_bucket_window_batches,
         "Max compute batches per on-demand transfer window on a flat MPI grid (1 to 8, default 8).")
         ->check(CLI::Range(1, 8));
+    sub_easy->add_flag("--mpi-bucket-overlap", ez_bucket_overlap,
+        "Overlap remote sequence pulls with bucket verification on eligible windows. Requires --mpi-bucket-on-demand.");
+    sub_easy->add_flag("--mpi-bucket-profile", ez_bucket_profile,
+        "Report timing for on-demand bucket transfers and verification. Requires --mpi-bucket-on-demand.");
     sub_easy->add_option("--mpi-cc-delta-mib", ez_cc_delta_mib,
         "Maximum root-change payload replicated per rank at a CC round boundary in MiB "
         "(0 disables, index and temporary buffers extra).")->check(CLI::Range(0, 2047));
@@ -590,8 +596,10 @@ int main(int argc, char* argv[]) {
             std::cerr << "--mpi-push-sequences requires canonical distributed CC and edge validation.\n";
             return 1;
         }
-        if (bucket_window_option->count() && !ez_bucket_on_demand) {
-            std::cerr << "--mpi-bucket-window-batches requires --mpi-bucket-on-demand.\n";
+        if (!ez_bucket_on_demand && (bucket_window_option->count() || ez_bucket_overlap || ez_bucket_profile)) {
+            std::cerr << (ez_bucket_overlap ? "--mpi-bucket-overlap" :
+                          ez_bucket_profile ? "--mpi-bucket-profile" : "--mpi-bucket-window-batches")
+                      << " requires --mpi-bucket-on-demand.\n";
             return 1;
         }
         const bool bucket_options = ez_parallel_buckets || ez_bucket_on_demand;
@@ -685,6 +693,8 @@ int main(int argc, char* argv[]) {
             dopts.parallel_buckets = ez_parallel_buckets;
             dopts.bucket_on_demand = ez_bucket_on_demand;
             dopts.bucket_window_batches = ez_bucket_window_batches;
+            dopts.bucket_overlap = ez_bucket_overlap;
+            dopts.bucket_profile = ez_bucket_profile;
             dopts.cc_delta_bytes = static_cast<uint64_t>(ez_cc_delta_mib) << 20;
             dopts.cache_profile = ez_cache_profile;
             dopts.basin_by_residues = ez_basin_weight == "residues";

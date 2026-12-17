@@ -13,6 +13,7 @@
 #include <climits>
 #include <exception>
 #include <numeric>
+#include <optional>
 #include <type_traits>
 
 namespace yclust::mpi {
@@ -498,14 +499,12 @@ class BucketShards {
     // DP returns only accepted edges. Both CC commits wait until the entire
     // wave has been evaluated against the same component snapshot.
     void align_local(std::vector<std::vector<Task>>& lists, std::vector<Edge>& passed,
-                     EdgeValidationStats& stats) {
-        auto meter = grid_.metrics().scope(MetricStage::LocalDP);
+                     EdgeValidationStats& stats, int team) {
         const auto& p = plan_.profile;
         const auto before = passed.size();
         const auto pending = std::accumulate(lists.begin(), lists.end(), size_t{0},
             [](size_t n, const auto& v) { return n + v.size(); });
         if (!pending) return;
-        meter.add_work(pending);
         local_dp += pending;
         stats.pairs_banded_dp += pending;
         constexpr size_t tile = 1u << 18;
@@ -517,7 +516,7 @@ class BucketShards {
             if (!n) return;
             results.resize(n);
             align::align_banded_batch_provider_simd(provider_, batch.data(), results.data(), n,
-                p.similarity, p.coverage, lsh_alignment_coverage(p), FailSpanMode::None, threads_);
+                p.similarity, p.coverage, lsh_alignment_coverage(p), FailSpanMode::None, team, threads_);
             for (size_t i = 0; i < n; ++i) {
                 if (!results[i].passed) continue;
                 const auto& t = batch[i];
@@ -632,7 +631,7 @@ public:
         const size_t rows = source_.bucket_push() ? 0 : source_.prefetch_rows();
         const bool demand = source_.bucket_on_demand();
         const size_t max_items = direct || demand ? std::min<size_t>(1u << 19, rows ? rows : 1u << 19) : rows;
-        const size_t transfer_items = demand ? source_.bucket_window_rows() : max_items;
+        const size_t cap = demand ? source_.bucket_window_rows() : max_items;
         const auto compute_end = [&](size_t start) {
             if (!max_items || start == ranges.size()) return ranges.size();
             size_t stop = start + 1;
@@ -641,65 +640,173 @@ public:
                 ++stop;
             return stop;
         };
-        size_t prepared_end = 0;
-        std::vector<IdT> fetch;
-        for (size_t begin = 0; ; ) {
-            const bool active = begin < ranges.size();
-            if (!rows && !active) break;
-            const size_t end = compute_end(begin);
-            if (rows && begin == prepared_end) {
-                if (!grid_.allreduce_max_u64(active)) break;
-                auto timer = grid_.metrics().detail(MetricDetail::Fetch);
-                const auto first = active ? ranges[begin].offset : 0;
-                // Combine only entire compute batches for a transfer. Local
-                // filtering and DP keep their old boundaries, including on a
-                // rank that exhausts its work before the other receivers.
-                prepared_end = end;
-                if (transfer_items > max_items) {
-                    for (int b = 1; b < source_.bucket_window_batches() && prepared_end < ranges.size(); ++b) {
-                        const auto next = compute_end(prepared_end);
-                        if (ranges[next-1].offset + ranges[next-1].length - first > transfer_items) break;
-                        prepared_end = next;
+        // Only the transport groups multiple compute batches. Never split
+        // an existing span or move work across a CC snapshot boundary.
+        struct Window {
+            size_t start = 0, end = 0;
+            size_t stops[8]{};
+            int count = 0;
+        };
+        auto* worker = source_.bucket_worker();
+        auto* profile = demand ? source_.bucket_profile() : nullptr;
+        const auto window = [&](size_t start) {
+            Window w;
+            w.start = w.end = start;
+            if (start == ranges.size()) return w;
+            do {
+                const auto end = compute_end(w.end);
+                if (w.count && ranges[end-1].offset + ranges[end-1].length - ranges[start].offset > cap) break;
+                w.stops[w.count++] = w.end = end;
+            } while (w.end < ranges.size() && cap > max_items && w.count < source_.bucket_window_batches());
+            return w;
+        };
+        using Clock = BucketInterval::Clock;
+        BucketInterval work;
+        double dp_time = 0;
+        uint64_t dp_work = 0, largest = 0;
+        const auto compute = [&](const Window& w, bool async) {
+            if (!w.count) return;
+            if (profile) work.begin = Clock::now();
+            const int team = async ? threads_ - source_.progress_threads() : threads_;
+            size_t begin = w.start;
+            for (int b = 0; b < w.count; ++b) {
+                const size_t end = w.stops[b];
+                #pragma omp parallel num_threads(team)
+                {
+                    const int t = omp_get_thread_num();
+                    auto& ws = work_[t];
+                    std::vector<Edge> accepted;
+                    EdgeValidationStats stats{};
+                    #pragma omp for schedule(dynamic, 8)
+                    for (size_t i = begin; i < end; ++i) {
+                        const auto s = ranges[i];
+                        accepted.clear();
+                        ws.cur_bucket_ord = order[i];
+                        ws.cur_local_neg_seq = 0;
+                        const auto before = tasks[t].size();
+                        stats += validator.collect_gpu_tasks(items.data()+s.offset, s.length, ws, accepted, tasks[t]);
+                        stats.pairs_banded_dp -= tasks[t].size()-before;
+                        edges[t].insert(edges[t].end(), accepted.begin(), accepted.end());
                     }
+                    #pragma omp critical
+                    local += stats;
                 }
-                const auto last = active ? ranges[prepared_end-1].offset + ranges[prepared_end-1].length : 0;
-                if (demand) {
-                    source_.prepare_bucket(active ? items.data() + first : items.data(), last - first);
-                } else {
-                    fetch.clear();
-                    fetch.reserve(last - first);
-                    for (auto j = first; j < last; ++j) fetch.push_back(items[j].seq_id);
-                    source_.prepare(fetch.data(), fetch.size());
+                if (direct) {
+                    const auto start = Clock::now();
+                    const auto before = local_dp;
+                    if (async) {
+                        // This host and its OpenMP workers cannot enter MPI,
+                        // including MPI_Wtime and the ordinary stage scopes.
+                        align_local(tasks, aligned, local, team);
+                        dp_work += local_dp - before;
+                        largest = std::max(largest, local_dp - before);
+                    } else {
+                        auto timer = grid_.metrics().scope(MetricStage::LocalDP);
+                        align_local(tasks, aligned, local, team);
+                        timer.add_work(local_dp - before);
+                    }
+                    const double elapsed = std::chrono::duration<double>(Clock::now() - start).count();
+                    if (async) dp_time += elapsed;
+                    if (out) out->alignment_seconds += elapsed;
                 }
-                if (!active) continue;
+                begin = end;
             }
-            #pragma omp parallel num_threads(threads_)
-            {
-                const int t = omp_get_thread_num();
-                auto& ws = work_[t];
-                std::vector<Edge> accepted;
-                EdgeValidationStats stats{};
-                #pragma omp for schedule(dynamic, 8)
-                for (size_t i = begin; i < end; ++i) {
-                    const auto s = ranges[i];
-                    accepted.clear();
-                    ws.cur_bucket_ord = order[i];
-                    ws.cur_local_neg_seq = 0;
-                    const auto before = tasks[t].size();
-                    stats += validator.collect_gpu_tasks(items.data()+s.offset, s.length, ws, accepted, tasks[t]);
-                    stats.pairs_banded_dp -= tasks[t].size()-before;
-                    edges[t].insert(edges[t].end(), accepted.begin(), accepted.end());
+            if (profile) work.end = Clock::now();
+        };
+
+        std::vector<IdT> fetch;
+        std::vector<PulledPackedSeqBatch> standby;
+        Window current;
+        bool initial = true;
+        for (;;) {
+            const Window next = window(current.end);
+            // An exhausted rank still serves pulls for the other owners.
+            if (rows) {
+                const double start = profile ? MPI_Wtime() : 0.;
+                const auto active = grid_.allreduce_max_u64(next.count != 0);
+                if (profile) profile->gate += MPI_Wtime() - start;
+                if (!active) break;
+            } else if (!next.count) break;
+            const bool pipeline = worker && !initial;
+            const auto first = next.count ? ranges[next.start].offset : 0;
+            const auto last = next.count ? ranges[next.end-1].offset + ranges[next.end-1].length : 0;
+            BucketInterval io;
+            double retry = 0;
+            work = {};
+            if (rows) {
+                std::future<void> pending;
+                bool ready = true;
+                std::optional<BucketProgressPlace> place;
+                if (profile) io.begin = Clock::now();
+                try {
+                    auto timer = grid_.metrics().detail(MetricDetail::Fetch);
+                    if (demand) {
+                        std::function<bool()> start;
+                        if (pipeline) start = [&] {
+                            if (!current.count) return false;
+                            pending = worker->start([&] { compute(current, true); });
+                            place.emplace(threads_);
+                            return true;
+                        };
+                        ready = source_.prepare_bucket(next.count ? items.data() + first : items.data(),
+                            last - first, pipeline ? &standby : nullptr, start);
+                    } else {
+                        fetch.clear();
+                        fetch.reserve(last - first);
+                        for (auto j = first; j < last; ++j) fetch.push_back(items[j].seq_id);
+                        source_.prepare(fetch.data(), fetch.size());
+                    }
+                } catch (...) {
+                    if (pending.valid()) pending.wait();
+                    throw;
                 }
-                #pragma omp critical
-                local += stats;
+                if (profile) io.end = Clock::now();
+                place.reset();
+                if (pending.valid()) {
+                    try {
+                        pending.get();
+                    } catch (...) {
+                        // A worker error is rank-local. Do not let peers hang
+                        // in the next window's collective or commit.
+                        std::fprintf(stderr, "[MPI] rank %d bucket worker failed\n", grid_.rank());
+                        MPI_Abort(grid_.comm(), 1);
+                        throw;
+                    }
+                    if (profile) {
+                        ++profile->launched;
+                        profile->worker_dp_tasks += dp_work;
+                    }
+                    grid_.metrics().worker_dp(dp_time, dp_work, largest);
+                    dp_time = 0;
+                    dp_work = largest = 0;
+                } else if (pipeline) {
+                    compute(current, false);
+                }
+                if (!ready) {
+                    // A full-length pull or tight budget requires the whole
+                    // slot. Release the standby storage before retrying.
+                    std::vector<PulledPackedSeqBatch>().swap(standby);
+                    const auto start = Clock::now();
+                    auto timer = grid_.metrics().detail(MetricDetail::Fetch);
+                    source_.prepare_bucket(next.count ? items.data() + first : items.data(), last - first);
+                    if (profile) {
+                        ++profile->drained;
+                        // Both fetch intervals are disjoint from verification.
+                        retry = std::chrono::duration<double>(Clock::now() - start).count();
+                    }
+                } else if (pipeline) source_.advance_bucket(standby);
             }
-            if (direct) {
-                const double start = MPI_Wtime();
-                align_local(tasks, aligned, local);
-                if (out) out->alignment_seconds += MPI_Wtime() - start;
-            }
-            begin = end;
+            current = next;
+            if (!worker) compute(current, false);
+            if (profile) profile->record(io, work, initial, false, retry);
+            initial = false;
         }
+        if (worker && !initial) {
+            work = {};
+            compute(current, false);
+            if (profile) profile->record({}, work, false, true);
+        }
+        std::vector<PulledPackedSeqBatch>().swap(standby);
         if (direct) std::vector<std::vector<Task>>().swap(tasks);
         // Reuse ordinary buffers across rounds. Let large transient waves go
         // before the CC exchange and the next partition's receive buffers.

@@ -164,14 +164,21 @@ void test_flat_known_5bit_pull(int ranks) {
     auto check_pull = [&](const PulledPackedSeqBatch& expected, int threads) {
         YCLUST_MPI_REQUIRE(expected.size() <= (8u << 20) / ranks);
         YCLUST_MPI_REQUIRE(expected.packed_bytes.size() <= (1u << 30) / ranks);
-        PulledPackedSeqBatch actual;
-        actual.gids = expected.gids;
-        actual.residue_lengths = expected.residue_lengths;
-        grid.pull_known_5bit_sequences(actual, lookup, threads);
-        YCLUST_MPI_REQUIRE(actual.gids == expected.gids);
-        YCLUST_MPI_REQUIRE(actual.residue_lengths == expected.residue_lengths);
-        YCLUST_MPI_REQUIRE(actual.byte_offsets == expected.byte_offsets);
-        YCLUST_MPI_REQUIRE(actual.packed_bytes == expected.packed_bytes);
+        for (bool nonblocking : {false, true}) {
+            PulledPackedSeqBatch actual;
+            actual.gids = expected.gids;
+            actual.residue_lengths = expected.residue_lengths;
+            actual.packed_bytes.assign(16, 0xff);  // A reused buffer, including on an empty requester.
+            yclust::mpi::BucketTransferStats stats;
+            grid.pull_known_5bit_sequences(actual, lookup, threads, &stats, nonblocking);
+            YCLUST_MPI_REQUIRE(actual.gids == expected.gids);
+            YCLUST_MPI_REQUIRE(actual.residue_lengths == expected.residue_lengths);
+            YCLUST_MPI_REQUIRE(actual.byte_offsets == expected.byte_offsets);
+            YCLUST_MPI_REQUIRE(actual.packed_bytes == expected.packed_bytes);
+            YCLUST_MPI_REQUIRE(stats.request_s >= 0 && stats.pack_s >= 0 && stats.reply_s >= 0);
+            YCLUST_MPI_REQUIRE(stats.wait_s >= 0 && stats.wait_s <= stats.request_s + stats.reply_s + 1e-9);
+            if (!nonblocking) YCLUST_MPI_REQUIRE(stats.wait_s == 0);
+        }
     };
 
     PulledPackedSeqBatch empty;
@@ -194,17 +201,22 @@ void test_flat_known_5bit_pull(int ranks) {
     // incorrect length, but even ranks with no traffic must see the rejection.
     PulledPackedSeqBatch valid = empty;
     if (grid.rank() == 1) append_prefix(valid, 0, 3);
-    PulledPackedSeqBatch bad;
-    bad.gids = valid.gids;
-    bad.residue_lengths = valid.residue_lengths;
-    if (grid.rank() == 1) bad.residue_lengths[1] = 3;
-    bool rejected = false;
-    try {
-        grid.pull_known_5bit_sequences(bad, lookup, 2);
-    } catch (const yclust::mpi::CollectiveValidationError&) {
-        rejected = true;
+    for (bool nonblocking : {false, true}) {
+        // A zero length fails before request exchange. A mismatched length
+        // fails at the owner after request completion and before reply posting.
+        for (uint32_t bad_length : {0u, 3u}) {
+            auto bad = valid;
+            if (grid.rank() == 1) bad.residue_lengths[1] = bad_length;
+            bool rejected = false;
+            try {
+                grid.pull_known_5bit_sequences(bad, lookup, 2, nullptr, nonblocking);
+            } catch (const yclust::mpi::CollectiveValidationError&) {
+                rejected = true;
+            }
+            YCLUST_MPI_REQUIRE(rejected);
+        }
     }
-    YCLUST_MPI_REQUIRE(rejected);
+    // A clean transfer on the same communicator must still complete.
     check_pull(valid, 1);
 }
 

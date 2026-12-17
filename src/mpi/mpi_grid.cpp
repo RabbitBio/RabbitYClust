@@ -3,6 +3,7 @@
 #ifdef YCLUST_HAS_MPI
 
 #include "ips2ra.hpp"
+#include "yclust/mpi/bucket_pipeline.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -763,7 +764,35 @@ void MpiGrid::route_2d_variable_bytes(const std::vector<uint64_t>& send_counts_p
 
 void MpiGrid::pull_known_5bit_sequences(PulledPackedSeqBatch& batch,
                                         const LocalPackedLookupFn& local_lookup_fn,
-                                        int omp_threads) const {
+                                        int omp_threads,
+                                        BucketTransferStats* stats,
+                                        bool nonblocking, int concurrent_rank_threads) const {
+    double start = stats ? MPI_Wtime() : 0;
+    const auto mark = [&](double BucketTransferStats::*field) {
+        if (!stats) return;
+        const double now = MPI_Wtime();
+        stats->*field += now - start;
+        start = now;
+    };
+    // Keep the MPI request and all count/displacement arrays alive through
+    // completion. Only the FUNNELED thread enters MPI, including MPI_Wtime.
+    const auto exchange = [&](MPI_Datatype type, const void* src,
+                              const std::vector<int>& sends, const std::vector<int>& sd,
+                              void* dst, const std::vector<int>& recvs, const std::vector<int>& rd) {
+        const auto clock = grid_call(&metrics_);
+        if (!nonblocking) {
+            MPI_Alltoallv(src, sends.data(), sd.data(), type, dst, recvs.data(), rd.data(), type, base_comm_);
+            return;
+        }
+        MPI_Request req = MPI_REQUEST_NULL;
+        MPI_Ialltoallv(src, sends.data(), sd.data(), type, dst, recvs.data(), rd.data(), type, base_comm_, &req);
+        metrics_.add_grid_calls(1);
+        // The main thread is dedicated to progress during this transfer.
+        // Do not rely on a background progress engine or MPI_THREAD_MULTIPLE.
+        const double posted = stats ? MPI_Wtime() : 0;
+        MPI_Wait(&req, MPI_STATUS_IGNORE);
+        if (stats) stats->wait_s += MPI_Wtime() - posted;
+    };
     // The destination rank already identifies the shard. Keep the exact length
     // in the high 16 bits so the owner can check it even when two lengths round
     // to the same packed size. No per-record response header is needed.
@@ -812,6 +841,7 @@ void MpiGrid::pull_known_5bit_sequences(PulledPackedSeqBatch& batch,
     if (status == 2) throw CollectiveValidationError("Invalid known-length sequence pull request or allocation failure");
     if (status == 0) {
         batch.packed_bytes.clear();
+        mark(&BucketTransferStats::request_s);
         return;
     }
     {
@@ -851,12 +881,9 @@ void MpiGrid::pull_known_5bit_sequences(PulledPackedSeqBatch& batch,
         throw CollectiveValidationError("Invalid known-length sequence pull count or allocation failure");
     metrics_.add_route_bytes(n * sizeof(uint64_t), m * sizeof(uint64_t));
     for (int count : req_send) metrics_.add_route_message(count * sizeof(uint64_t));
-    {
-        const auto clock = grid_call(&metrics_);
-        MPI_Alltoallv(requests.get(), req_send.data(), req_sd.data(), MPI_UINT64_T,
-                      incoming.get(), req_recv.data(), req_rd.data(), MPI_UINT64_T, base_comm_);
-    }
+    exchange(MPI_UINT64_T, requests.get(), req_send, req_sd, incoming.get(), req_recv, req_rd);
     requests.reset();
+    mark(&BucketTransferStats::request_s);
 
     uint64_t send_bytes = 0;
     uint8_t* reply = nullptr;
@@ -894,22 +921,27 @@ void MpiGrid::pull_known_5bit_sequences(PulledPackedSeqBatch& batch,
             }
             int mismatch = 0;
             const int nt = std::max(1, omp_threads);
-            #pragma omp parallel for schedule(static) num_threads(nt) if(m >= 16384u && nt > 1) reduction(|:mismatch)
-            for (size_t i = 0; i < m; ++i) {
-                uint32_t len = 0;
-                const uint8_t* src = nullptr;
-                size_t bytes = 0;
-                try {
-                    local_lookup_fn(local_of(incoming[i]), len, src, bytes);
-                } catch (...) {
-                    mismatch = 1;
-                    continue;
+            #pragma omp parallel num_threads(nt) if(m >= 16384u && nt > 1) reduction(|:mismatch)
+            {
+                const int helper = omp_get_thread_num();
+                BucketProgressPlace place(helper ? concurrent_rank_threads : 0, helper);
+                #pragma omp for schedule(static)
+                for (size_t i = 0; i < m; ++i) {
+                    uint32_t len = 0;
+                    const uint8_t* src = nullptr;
+                    size_t bytes = 0;
+                    try {
+                        local_lookup_fn(local_of(incoming[i]), len, src, bytes);
+                    } catch (...) {
+                        mismatch = 1;
+                        continue;
+                    }
+                    if (!src || len != (incoming[i] >> 48) || bytes != offsets[i + 1] - offsets[i]) {
+                        mismatch = 1;
+                        continue;
+                    }
+                    std::memcpy(reply + offsets[i], src, bytes);
                 }
-                if (!src || len != (incoming[i] >> 48) || bytes != offsets[i + 1] - offsets[i]) {
-                    mismatch = 1;
-                    continue;
-                }
-                std::memcpy(reply + offsets[i], src, bytes);
             }
             invalid = mismatch != 0;
         }
@@ -924,13 +956,11 @@ void MpiGrid::pull_known_5bit_sequences(PulledPackedSeqBatch& batch,
         throw CollectiveValidationError("Known-length sequence pull lookup, length, byte count or allocation failure");
     metrics_.add_route_bytes(send_bytes, batch.packed_bytes.size());
     for (int count : reply_send) metrics_.add_route_message(count);
+    mark(&BucketTransferStats::pack_s);
     uint8_t dummy_send = 0, dummy_recv = 0;
-    {
-        const auto clock = grid_call(&metrics_);
-        MPI_Alltoallv(reply ? reply : &dummy_send, reply_send.data(), reply_sd.data(), MPI_BYTE,
-                      batch.packed_bytes.empty() ? &dummy_recv : batch.packed_bytes.data(),
-                      reply_recv.data(), reply_rd.data(), MPI_BYTE, base_comm_);
-    }
+    exchange(MPI_BYTE, reply ? reply : &dummy_send, reply_send, reply_sd,
+             batch.packed_bytes.empty() ? &dummy_recv : batch.packed_bytes.data(), reply_recv, reply_rd);
+    mark(&BucketTransferStats::reply_s);
 }
 
 void MpiGrid::pull_5bit_sequences(const GlobalSeqId* sorted_unique_req_gids,

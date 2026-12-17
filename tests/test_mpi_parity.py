@@ -79,6 +79,8 @@ def run(args, path, fasta, threshold, ranks, forced, extra=(), mode=0, coverage_
         raise RuntimeError("Unexpected opt-in basin profile in {}".format(log))
     if "--mpi-cache-profile" not in extra and ("[MPI cache]" in text or "[MPI traffic]" in text):
         raise RuntimeError("Unexpected opt-in cache profile in {}".format(log))
+    if "--mpi-bucket-profile" not in extra and "[MPI bucket profile]" in text:
+        raise RuntimeError("Unexpected opt-in bucket profile in {}".format(log))
     if "--mpi-push-sequences" not in extra and "[MPI] Bucket push:" in text:
         raise RuntimeError("Unexpected sequence push in {}".format(log))
     if "--mpi-cc-delta-mib" not in extra and "[MPI] CC flatten:" in text:
@@ -496,6 +498,20 @@ def check_cache_profile(path, mode):
         raise RuntimeError("Unexpected prefetch in {}".format(log))
 
 
+def check_bucket_profile(path, ranks, enabled):
+    """Require a worker launch, not a scheduling-dependent time intersection."""
+    log = path / "run.log"
+    rows = re.findall(r"\[MPI bucket profile\] rank=(\d+) enabled=([01]) windows=(\d+) overlapped=(\d+) launched=(\d+)",
+                      log.read_text(errors="replace"))
+    if sorted(int(row[0]) for row in rows) != list(range(ranks)):
+        raise RuntimeError("Missing or duplicate bucket profiles in {}".format(log))
+    if any(bool(int(active)) != enabled or not (int(overlap) <= int(launched) <= int(windows))
+           for _, active, windows, overlap, launched in rows):
+        raise RuntimeError("Invalid bucket overlap accounting in {}".format(log))
+    if any(int(row[4]) for row in rows) != enabled:
+        raise RuntimeError("Unexpected bucket overlap activity in {}".format(log))
+
+
 def check_cache_modes(args, root):
     # Each half exceeds 1 MiB packed, with identical partners on opposite ranks.
     # Constant 1,024-residue records give an independent 640-byte payload check.
@@ -514,22 +530,31 @@ def check_cache_modes(args, root):
     flags = ["--fast", "--no-cascade", "--no-edge-inherit", "-m", "2"]
     cpu = root / "cache-cpu"
     reference = run(args, cpu, fasta, 0.90, 0, False, flags)
-    for mode in ("shared", "file", "prefetch", "push", "demand"):
+    for mode in ("shared", "file", "prefetch", "push", "demand", "relay", "overlap"):
         path = root / ("cache-" + mode)
-        extra = flags + ["--mpi-cache-profile"]
+        extra = list(flags)
+        if mode not in ("relay", "overlap"):
+            extra.append("--mpi-cache-profile")
         if mode != "shared":
             extra += ["--mpi-shm-size", "1", "--mpi-cache-mib", "1"]
         if mode == "prefetch":
             extra.append("--mpi-prefetch")
         if mode == "push":
             extra.append("--mpi-push-sequences")
-        if mode == "demand":
-            extra += ["--mpi-parallel-buckets", "--mpi-prefetch", "--mpi-bucket-on-demand"]
+        demand = mode in ("demand", "relay", "overlap")
+        if demand or mode == "shared":
+            extra += ["--mpi-parallel-buckets", "--mpi-prefetch", "--mpi-bucket-on-demand",
+                      "--mpi-bucket-profile"]
+        if mode in ("shared", "relay", "overlap"):
+            extra.append("--mpi-bucket-overlap")
+        if mode == "relay":
+            extra += ["--mpi-group-size", "1"]
         if run(args, path, db, 0.90, 2, False, extra) != reference:
             raise RuntimeError("Cache profiling changed CPU output in {}".format(path))
         check_lsh(cpu, path)
-        check_cache_profile(path, "prefetch" if mode == "demand" else mode)
-        if mode == "demand":
+        if demand or mode == "shared":
+            check_bucket_profile(path, 2, enabled=mode == "overlap" and args.threads >= 2)
+        if demand:
             counters = re.search(r"Bucket pull: records=(\d+), packed bytes=(\d+), waves=(\d+), fallback_batches=(\d+)",
                                  (path / "run.log").read_text())
             if not counters:
@@ -537,10 +562,14 @@ def check_cache_modes(args, root):
             records, payload, waves, fallback = map(int, counters.groups())
             if not records or payload != 640 * records or not waves or fallback:
                 raise RuntimeError("Expected one-pass on-demand transfers in {}".format(path))
-            if "protocol=known-length" not in (path / "run.log").read_text():
-                raise RuntimeError("Missing flat known-length protocol in {}".format(path))
+            protocol = "relay" if mode == "relay" else "known-length"
+            if "protocol=" + protocol not in (path / "run.log").read_text():
+                raise RuntimeError("Missing {} protocol in {}".format(protocol, path))
         if mode == "push":
             check_bucket_push(path, record_bytes=640)
+        if "--mpi-cache-profile" not in extra:
+            continue
+        check_cache_profile(path, "prefetch" if demand else mode)
         tool = Path(__file__).resolve().parents[1] / "tools" / "mpi_cache_profile.py"
         summary = subprocess.check_output([sys.executable, str(tool), str(path / "run.log")])
         if b"sum_rank_est_remote_decode_ids" not in summary or b",BasinCompute," not in summary:
@@ -585,8 +614,10 @@ def check_component_flags(args, root, fasta):
 
     for flags, message in (
             (["--mpi-bucket-window-batches", "2"], b"requires --mpi-bucket-on-demand"),
+            (["--mpi-bucket-overlap"], b"--mpi-bucket-overlap requires --mpi-bucket-on-demand"),
+            (["--mpi-bucket-profile"], b"--mpi-bucket-profile requires --mpi-bucket-on-demand"),
             (["--mpi-bucket-on-demand"], b"requires --mpi-prefetch"),
-            (["--mpi-bucket-on-demand", "--mpi-prefetch", "--mpi-push-sequences"],
+            (["--mpi-bucket-on-demand", "--mpi-prefetch", "--mpi-bucket-overlap", "--mpi-push-sequences"],
              b"excludes --mpi-push-sequences"),
             (["--mpi-parallel-buckets", "--mpi-coordinator"], b"require canonical distributed CC"),
             (["--mpi-parallel-buckets", "--no-edge-validate"], b"require canonical distributed CC"),
@@ -689,9 +720,12 @@ def check_basin_execution(args, root, fasta):
         tiny.write_text(">a\nACDEFGHIKLMNPQRSTVWY\n>b\nACDEFGHIKLMNPQRSTVWY\n"
                         ">c\nGGGGGGGGGGGGGGGGGGGG\n>d\nPPPPPPPPPPPPPPPPPPPP\n")
         expected = run(args, root / "tiny-cpu", tiny, 0.90, 0, False)
-        actual = run(args, root / "tiny-mpi", tiny, 0.90, 4, False, ["--mpi-shm-size", "1"])
+        extra = ["--mpi-shm-size", "1", "--mpi-prefetch", "--mpi-bucket-on-demand",
+                 "--mpi-bucket-overlap", "--mpi-bucket-profile"]
+        actual = run(args, root / "tiny-mpi", tiny, 0.90, 4, False, extra)
         if expected != actual:
             raise RuntimeError("Single basin parity failed in {}".format(root))
+        check_bucket_profile(root / "tiny-mpi", 4, enabled=False)
 
 
 def check_cc_delta(path, width, budget_mib):
