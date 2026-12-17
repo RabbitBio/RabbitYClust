@@ -581,6 +581,11 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
     if (opts.push_sequences && (opts.sharded_engine || grid.size() < 2 || opts.coordinator ||
         !opts.base.enable_edge_validation || opts.base.component_mode != ComponentMode::ConnectedComponents))
         throw std::invalid_argument("Bucket push requires canonical distributed CC and edge validation");
+    if ((opts.parallel_buckets || opts.bucket_on_demand) && (opts.sharded_engine || grid.size() < 2 ||
+        opts.coordinator || !opts.base.enable_edge_validation || opts.base.component_mode != ComponentMode::ConnectedComponents))
+        throw std::invalid_argument("MPI bucket options require canonical distributed CC and edge validation");
+    if (opts.bucket_on_demand && (!opts.prefetch_sequences || opts.push_sequences))
+        throw std::invalid_argument("On-demand buckets require prefetch and exclude bucket push");
     if (opts.sharded_engine) return run_sharded(grid, store, opts, out_local_rep_of);
     if (!opts.checkpoint_dir.empty() || opts.resume)
         throw std::invalid_argument("MPI cascade checkpoints require --mpi-sharded-engine");
@@ -592,7 +597,11 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
                   << (store.all_shards_local_or_shm() ? " (shared input)" : " (partitioned input)") << '\n';
     if (grid.size() > 1) grid.metrics().start(opts.base.verbose, opts.cache_profile);
     const OrdinalSource source(grid, store, opts.sequence_cache_bytes, opts.base.verbose,
-                               opts.prefetch_sequences, opts.push_sequences);
+                               opts.prefetch_sequences, opts.push_sequences, opts.base.threads,
+                               opts.parallel_buckets, opts.bucket_on_demand);
+    if (!grid.rank() && opts.base.verbose && (opts.parallel_buckets || opts.bucket_on_demand))
+        std::cerr << "[MPI] Bucket options: parallel=" << source.parallel_buckets()
+                  << " on_demand=" << source.bucket_on_demand() << '\n';
     // The distributed frontend carries exact lengths on the input and
     // bucket shards. Avoid a second, global compact-length table on rank 0.
     const bool distributed = grid.size() > 1 && !opts.coordinator && opts.base.enable_edge_validation &&

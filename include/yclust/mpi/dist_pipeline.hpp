@@ -35,6 +35,8 @@ struct DistPipelineOptions {
     bool basin_profile = false;              // Per-pass, per-rank DP instrumentation
     bool basin_scalar_first = false;         // Dispatch scalar DP before SIMD in medium SetCover waves
     bool basin_parallel_scan = false;        // Share immutable hub-index scans within the rank
+    bool parallel_buckets = false;           // Parallel stable bucket preparation and packed responses
+    bool bucket_on_demand = false;           // Fetch only surviving bucket members using known lengths
 };
 
 class DistClusteringPipeline {

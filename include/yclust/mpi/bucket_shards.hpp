@@ -11,6 +11,7 @@
 
 #include <omp.h>
 #include <climits>
+#include <exception>
 #include <numeric>
 #include <type_traits>
 
@@ -45,6 +46,40 @@ class BucketShards {
     std::vector<uint64_t> ordinals_;
     std::vector<EdgeValidatorWorkspaceT<IdT>> work_;
     double initial_time_ = 0;
+
+    // The sorted entries stay in place. Compact only the labels and span
+    // descriptors, so no worker ever overwrites another worker's input.
+    struct RunBlock {
+        std::vector<RangeSpan> runs, slices;
+        size_t label_start = 0, span_start = 0;
+        BucketCounts counts{};
+        bool oversized = false;
+    };
+    std::vector<RunBlock> blocks_;
+    std::vector<IdT> labels_;
+    std::vector<uint32_t> lengths_;
+    struct WaveBuffer {
+        std::vector<BucketItemT<IdT>> items;
+        std::vector<RangeSpan> ranges;
+        std::vector<uint32_t> order;
+    } wave_buffer_;
+
+    // Allocation inside an OpenMP loop must not throw across the team
+    // boundary. The MPI main thread handles failure in partition().
+    template<class Fn>
+    void for_blocks(Fn fn) {
+        std::exception_ptr failure;
+        #pragma omp parallel for schedule(dynamic,1) num_threads(threads_)
+        for (size_t i = 0; i < blocks_.size(); ++i) {
+            try {
+                fn(i, blocks_[i]);
+            } catch (...) {
+                #pragma omp critical(yclust_bucket_block_failure)
+                { if (!failure) failure = std::current_exception(); }
+            }
+        }
+        if (failure) std::rethrow_exception(failure);
+    }
 
     // Range ownership makes (descending length, increasing rank, local
     // offset) identical to the CPU's (descending length, absolute offset).
@@ -89,9 +124,150 @@ class BucketShards {
         return off;
     }
 
+    // Keep the sorted input intact until all root membership tests finish.
+    void prune(RangeSpan& s, const IdT* labels, uint32_t round) {
+        auto* first = entries_.data() + s.offset;
+        for (uint32_t k = 0; k < s.length; ++k) {
+            const IdT root = labels ? labels[k] : first[k].sub;
+            first[k].key = root;
+            if (!round || root == first[k].sub) continue;
+            const auto it = std::lower_bound(first, first+s.length, root,
+                [](const Entry& e, IdT id) { return e.sub < id; });
+            if (it != first+s.length && it->sub == root && it->length >= first[k].length)
+                first[k].key = UINT64_MAX;
+        }
+        if (round) s.length = std::remove_if(first, first+s.length,
+            [](const Entry& e) { return e.key == UINT64_MAX; }) - first;
+    }
+
+    void slice(const RangeSpan& s, std::vector<RangeSpan>& dest) {
+        yclust::detail::slice_bucket(s, entries_.data()+s.offset,
+            [](const Entry& e) { return static_cast<IdT>(e.key); },
+            [](const Entry& e) { return e.real; },
+            [](const Entry& e) { return e.length; }, dest);
+    }
+
+    BucketCounts publish(const BucketCounts& local, const std::vector<uint32_t>& lengths) {
+        const uint64_t in[] = {local.collisions, local.large};
+        uint64_t totals[2]{};
+        grid_.allreduce_sum_u64_array(in, totals, 2);
+        const auto largest = static_cast<uint32_t>(grid_.allreduce_max_u64(local.largest));
+        return {totals[0], totals[1], number_spans(lengths, largest), largest};
+    }
+
+    BucketCounts group_parallel(uint32_t round, uint32_t part) {
+        auto timer = grid_.metrics().detail(MetricDetail::Runs);
+        constexpr size_t width = 1u << 15;
+        const auto n = entries_.size();
+        blocks_.resize((n + width - 1) / width);
+        // Adjacent blocks share a cut. Repeated cuts inside one large
+        // equal-key run create empty blocks and only the first scans it.
+        const auto cut = [&](size_t i) -> size_t {
+            if (i >= n) return n;
+            if (!i || entries_[i-1].key != entries_[i].key) return i;
+            return std::upper_bound(entries_.begin()+i, entries_.end(), entries_[i].key,
+                [](uint64_t k, const Entry& e) { return k < e.key; }) - entries_.begin();
+        };
+        for_blocks([&](size_t t, RunBlock& b) {
+            const size_t end = cut((t+1)*width);
+            b.runs.clear();
+            b.slices.clear();
+            b.label_start = 0;
+            b.oversized = false;
+            for (size_t i = cut(t*width); i < end;) {
+                size_t j = i + 1;
+                while (j < end && entries_[j].key == entries_[i].key) ++j;
+                if (j - i > UINT32_MAX) {
+                    b.oversized = true;
+                    break;
+                }
+                if (j - i >= 2) {
+                    b.runs.push_back({i, static_cast<uint32_t>(j-i)});
+                    b.label_start += j-i;
+                }
+                i = j;
+            }
+        });
+        size_t used = 0;
+        bool oversized = false;
+        for (auto& b : blocks_) {
+            oversized |= b.oversized;
+            const size_t count = b.label_start;
+            b.label_start = used;
+            used += count;
+        }
+        if (plan_.active > UINT32_MAX && grid_.allreduce_max_u64(oversized))
+            throw CollectiveValidationError("LSH bucket exceeds RangeSpan width");
+        const bool query = round || part;
+        if (query) {
+            labels_.resize(used);
+            for_blocks([&](size_t, const RunBlock& b) {
+                size_t pos = b.label_start;
+                for (const auto& s : b.runs)
+                    for (uint32_t k = 0; k < s.length; ++k)
+                        labels_[pos++] = entries_[s.offset+k].sub;
+            });
+        }
+        timer.next(MetricDetail::Labels);
+        if (query) parents_.resolve_labels(labels_, part == 0, threads_, true);
+        timer.next(MetricDetail::Prune);
+        for_blocks([&](size_t, RunBlock& b) {
+            size_t pos = b.label_start;
+            for (auto& s : b.runs) {
+                const auto len = s.length;
+                prune(s, query ? labels_.data()+pos : nullptr, round);
+                pos += len;
+            }
+        });
+        timer.next(MetricDetail::Spans);
+        for_blocks([&](size_t, RunBlock& b) {
+            b.counts = {};
+            for (const auto& s : b.runs) {
+                if (s.length < 2) continue;
+                ++b.counts.collisions;
+                b.counts.largest = std::max(b.counts.largest, s.length);
+                b.counts.large += s.length > 128;
+                if (s.length > limit) slice(s, b.slices);
+                else ++b.counts.spans;
+            }
+            b.counts.spans += b.slices.size();
+        });
+        BucketCounts local{};
+        for (auto& b : blocks_) {
+            b.span_start = local.spans;
+            local.spans += b.counts.spans;
+            local.collisions += b.counts.collisions;
+            local.large += b.counts.large;
+            local.largest = std::max(local.largest, b.counts.largest);
+        }
+        spans_.resize(local.spans);
+        lengths_.resize(local.spans);
+        for_blocks([&](size_t, const RunBlock& b) {
+            size_t pos = b.span_start, split = 0;
+            for (const auto& s : b.runs) {
+                if (s.length < 2) continue;
+                if (s.length <= limit) {
+                    spans_[pos] = s;
+                    lengths_[pos++] = s.length;
+                } else {
+                    // All slices stay inside their original key interval.
+                    // Number each by the length of its complete pruned run.
+                    while (split < b.slices.size() && b.slices[split].offset < s.offset+s.length) {
+                        spans_[pos] = b.slices[split++];
+                        lengths_[pos++] = s.length;
+                    }
+                }
+            }
+        });
+        return publish(local, lengths_);
+    }
+
     // Ignore singletons before requesting labels. An item is pruned iff its
     // current root belongs to this exact bucket and is at least as long.
     BucketCounts group(uint32_t round, uint32_t part) {
+        if (source_.parallel_buckets() && threads_ > 1 && entries_.size() >= 65536)
+            return group_parallel(round, part);
+        auto timer = grid_.metrics().detail(MetricDetail::Runs);
         spans_.clear();
         size_t used = 0;
         bool oversized = false;
@@ -116,24 +292,15 @@ class BucketShards {
         std::vector<IdT> labels(used);
         #pragma omp parallel for schedule(static) num_threads(threads_) if(used >= 16384)
         for (size_t i = 0; i < used; ++i) labels[i] = entries_[i].sub;
-        if (round || part) parents_.resolve_labels(labels, part == 0, threads_);
+        timer.next(MetricDetail::Labels);
+        if (round || part) parents_.resolve_labels(labels, part == 0, threads_, source_.parallel_buckets());
+        timer.next(MetricDetail::Prune);
         #pragma omp parallel for schedule(dynamic,256) num_threads(threads_) if(spans_.size() >= 4096)
         for (size_t b = 0; b < spans_.size(); ++b) {
             auto& s = spans_[b];
-            auto* first = entries_.data() + s.offset;
-            // Keep the sorted input intact until all root membership tests finish.
-            for (uint32_t k = 0; k < s.length; ++k) {
-                const IdT root = labels[s.offset+k];
-                first[k].key = root;
-                if (!round || root == first[k].sub) continue;
-                const auto it = std::lower_bound(first, first+s.length, root,
-                    [](const Entry& e, IdT id) { return e.sub < id; });
-                if (it != first+s.length && it->sub == root && it->length >= first[k].length)
-                    first[k].key = UINT64_MAX;
-            }
-            if (round) s.length = std::remove_if(first, first+s.length,
-                [](const Entry& e) { return e.key == UINT64_MAX; }) - first;
+            prune(s, labels.data()+s.offset, round);
         }
+        timer.next(MetricDetail::Spans);
         std::vector<IdT>().swap(labels);
         std::vector<RangeSpan> raw;
         raw.swap(spans_);
@@ -146,19 +313,72 @@ class BucketShards {
             ++local.collisions;
             local.largest = std::max(local.largest, s.length);
             local.large += s.length > 128;
-            if (s.length > limit) {
-                yclust::detail::slice_bucket(s, entries_.data()+s.offset,
-                    [](const Entry& e) { return static_cast<IdT>(e.key); },
-                    [](const Entry& e) { return e.real; },
-                    [](const Entry& e) { return e.length; }, spans_);
-            } else spans_.push_back(s);
+            if (s.length > limit) slice(s, spans_);
+            else spans_.push_back(s);
             lengths.resize(spans_.size(), s.length);
         }
-        const uint64_t in[] = {local.collisions, local.large};
-        uint64_t totals[2]{};
-        grid_.allreduce_sum_u64_array(in, totals, 2);
-        const auto largest = static_cast<uint32_t>(grid_.allreduce_max_u64(local.largest));
-        return {totals[0], totals[1], number_spans(lengths, largest), largest};
+        return publish(local, lengths);
+    }
+
+    void collect_parallel(unsigned wave, unsigned waves, WaveBuffer& out) {
+        struct Counts { size_t spans = 0, items = 0; };
+        constexpr size_t width = 4096;
+        const size_t blocks = (spans_.size()+width-1)/width;
+        std::vector<Counts> offsets(blocks);
+        const int nt = static_cast<int>(std::min<size_t>(threads_, blocks));
+        #pragma omp parallel for schedule(static) num_threads(nt)
+        for (size_t b = 0; b < blocks; ++b) {
+            Counts count{};
+            for (size_t i = b*width; i < std::min((b+1)*width, spans_.size()); ++i) {
+                if (ordinals_[i] % waves != wave) continue;
+                ++count.spans;
+                count.items += spans_[i].head_count + spans_[i].length;
+            }
+            offsets[b] = count;
+        }
+        Counts total{};
+        for (auto& off : offsets) {
+            const auto count = off;
+            off = total;
+            total.spans += count.spans;
+            total.items += count.items;
+        }
+        const bool prepare = !source_.bucket_push() && source_.needs_pull() && !source_.prefetch_rows();
+        const bool pull = prepare && source_.wants_ids();
+        std::vector<IdT> ids(pull ? total.items : 0), roots(wave ? total.items : 0);
+        out.ranges.resize(total.spans);
+        out.order.resize(total.spans);
+        out.items.resize(total.items);
+        // Prefix offsets keep the wave byte-for-byte ordered by input span,
+        // including the duplicated heads on every slice of a large bucket.
+        #pragma omp parallel for schedule(dynamic,1) num_threads(nt)
+        for (size_t b = 0; b < blocks; ++b) {
+            size_t slot = offsets[b].spans, pos = offsets[b].items;
+            const auto append = [&](uint64_t first, uint32_t n) {
+                for (uint32_t k = 0; k < n; ++k) {
+                    const auto& e = entries_[first+k];
+                    out.items[pos] = {e.real, static_cast<IdT>(e.key),
+                        static_cast<uint16_t>(std::min<uint32_t>(kLengthOverflowSentinel, e.length)), e.pos};
+                    if (wave) roots[pos] = e.sub;
+                    if (pull) ids[pos] = e.real;
+                    ++pos;
+                }
+            };
+            for (size_t i = b*width; i < std::min((b+1)*width, spans_.size()); ++i) {
+                if (ordinals_[i] % waves != wave) continue;
+                const auto& s = spans_[i];
+                out.ranges[slot] = {pos, s.head_count + s.length};
+                out.order[slot++] = static_cast<uint32_t>(ordinals_[i] / waves);
+                append(s.head_offset, s.head_count);
+                append(s.offset, s.length);
+            }
+        }
+        if (wave) {
+            parents_.resolve_labels(roots, false, threads_, true);
+            #pragma omp parallel for schedule(static) num_threads(nt)
+            for (size_t i = 0; i < total.items; ++i) out.items[i].prior_root = roots[i];
+        }
+        if (prepare) source_.prepare(ids.data(), ids.size());
     }
 
     // Rebuild only the requested wave. The preceding wave may have changed
@@ -196,7 +416,7 @@ class BucketShards {
             append(s.offset, s.length);
         }
         if (wave) {
-            parents_.resolve_labels(roots, false, threads_);
+            parents_.resolve_labels(roots, false, threads_, source_.parallel_buckets());
             for (size_t i = 0; i < items.size(); ++i) items[i].prior_root = roots[i];
         }
         if (prepare) source_.prepare(ids.data(), ids.size());
@@ -380,10 +600,17 @@ public:
     void filter(unsigned wave, unsigned waves, NegativePairCache* neg, RootPairNegCache* root_neg,
                 FilteredWave<IdT>* out) try {
         auto meter = grid_.metrics().scope(MetricStage::Filter);
-        std::vector<BucketItemT<IdT>> items;
-        std::vector<RangeSpan> ranges;
-        std::vector<uint32_t> order;
-        collect(wave, waves, items, ranges, order);
+        WaveBuffer temporary;
+        const bool parallel = source_.parallel_buckets() && threads_ > 1 && spans_.size() >= 16384;
+        auto& data = parallel ? wave_buffer_ : temporary;
+        auto& items = data.items;
+        auto& ranges = data.ranges;
+        auto& order = data.order;
+        {
+            auto timer = grid_.metrics().detail(MetricDetail::Collect);
+            if (parallel) collect_parallel(wave, waves, data);
+            else collect(wave, waves, items, ranges, order);
+        }
         filtered += ranges.size();
         meter.add_work(ranges.size());
         cache_.prepare(items, ranges, plan_.profile, provider_, neg, root_neg);
@@ -403,7 +630,8 @@ public:
         // case every rank participates until the last local group finishes.
         // No CC mutation or negative cache update is visible between groups.
         const size_t rows = source_.bucket_push() ? 0 : source_.prefetch_rows();
-        const size_t max_items = direct ? std::min<size_t>(1u << 19, rows ? rows : 1u << 19) : rows;
+        const bool demand = source_.bucket_on_demand();
+        const size_t max_items = direct || demand ? std::min<size_t>(1u << 19, rows ? rows : 1u << 19) : rows;
         std::vector<IdT> fetch;
         for (size_t begin = 0; ; ) {
             const bool active = begin < ranges.size();
@@ -416,14 +644,17 @@ public:
                     ++end;
             }
             if (rows) {
-                fetch.clear();
-                if (active) {
-                    const auto first = ranges[begin].offset;
-                    const auto last = ranges[end-1].offset + ranges[end-1].length;
-                    fetch.reserve(last-first);
+                auto timer = grid_.metrics().detail(MetricDetail::Fetch);
+                const auto first = active ? ranges[begin].offset : 0;
+                const auto last = active ? ranges[end-1].offset + ranges[end-1].length : 0;
+                if (demand) {
+                    source_.prepare_bucket(active ? items.data() + first : items.data(), last - first);
+                } else {
+                    fetch.clear();
+                    fetch.reserve(last - first);
                     for (auto j = first; j < last; ++j) fetch.push_back(items[j].seq_id);
+                    source_.prepare(fetch.data(), fetch.size());
                 }
-                source_.prepare(fetch.data(), fetch.size());
                 if (!active) continue;
             }
             #pragma omp parallel num_threads(threads_)
@@ -454,9 +685,12 @@ public:
             begin = end;
         }
         if (direct) std::vector<std::vector<Task>>().swap(tasks);
-        std::vector<BucketItemT<IdT>>().swap(items);
-        std::vector<RangeSpan>().swap(ranges);
-        std::vector<uint32_t>().swap(order);
+        // Reuse ordinary buffers across rounds. Let large transient waves go
+        // before the CC exchange and the next partition's receive buffers.
+        if (!parallel || items.capacity()*sizeof(BucketItemT<IdT>) +
+                         ranges.capacity()*sizeof(RangeSpan) +
+                         order.capacity()*sizeof(uint32_t) > (512ULL << 20))
+            data = {};
 
         const auto join = [&](auto& dst, auto&& get) {
             size_t n = 0;
@@ -521,6 +755,10 @@ public:
         std::vector<Entry>().swap(entries_);
         std::vector<RangeSpan>().swap(spans_);
         std::vector<uint64_t>().swap(ordinals_);
+        std::vector<RunBlock>().swap(blocks_);
+        std::vector<IdT>().swap(labels_);
+        std::vector<uint32_t>().swap(lengths_);
+        wave_buffer_ = {};
         std::vector<EdgeValidatorWorkspaceT<IdT>>().swap(work_);
         return seconds;
     }

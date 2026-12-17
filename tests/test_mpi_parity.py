@@ -514,7 +514,7 @@ def check_cache_modes(args, root):
     flags = ["--fast", "--no-cascade", "--no-edge-inherit", "-m", "2"]
     cpu = root / "cache-cpu"
     reference = run(args, cpu, fasta, 0.90, 0, False, flags)
-    for mode in ("shared", "file", "prefetch", "push"):
+    for mode in ("shared", "file", "prefetch", "push", "demand"):
         path = root / ("cache-" + mode)
         extra = flags + ["--mpi-cache-profile"]
         if mode != "shared":
@@ -523,10 +523,20 @@ def check_cache_modes(args, root):
             extra.append("--mpi-prefetch")
         if mode == "push":
             extra.append("--mpi-push-sequences")
+        if mode == "demand":
+            extra += ["--mpi-parallel-buckets", "--mpi-prefetch", "--mpi-bucket-on-demand"]
         if run(args, path, db, 0.90, 2, False, extra) != reference:
             raise RuntimeError("Cache profiling changed CPU output in {}".format(path))
         check_lsh(cpu, path)
-        check_cache_profile(path, mode)
+        check_cache_profile(path, "prefetch" if mode == "demand" else mode)
+        if mode == "demand":
+            counters = re.search(r"Bucket pull: records=(\d+), packed bytes=(\d+), waves=(\d+), fallback_batches=(\d+)",
+                                 (path / "run.log").read_text())
+            if not counters:
+                raise RuntimeError("Missing on-demand counters")
+            records, payload, waves, fallback = map(int, counters.groups())
+            if not records or payload != 640 * records or not waves or fallback:
+                raise RuntimeError("Expected one-pass on-demand transfers in {}".format(path))
         if mode == "push":
             check_bucket_push(path, record_bytes=640)
         tool = Path(__file__).resolve().parents[1] / "tools" / "mpi_cache_profile.py"
@@ -570,6 +580,18 @@ def check_component_flags(args, root, fasta):
         result = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         if not result.returncode or b"--mpi-sharded-engine does not support" not in result.stdout:
             raise RuntimeError("Expected --mpi-sharded-engine to reject {}".format(flag))
+
+    for flags, message in (
+            (["--mpi-bucket-on-demand"], b"requires --mpi-prefetch"),
+            (["--mpi-bucket-on-demand", "--mpi-prefetch", "--mpi-push-sequences"],
+             b"excludes --mpi-push-sequences"),
+            (["--mpi-parallel-buckets", "--mpi-coordinator"], b"require canonical distributed CC"),
+            (["--mpi-parallel-buckets", "--no-edge-validate"], b"require canonical distributed CC"),
+            (["--mpi-parallel-buckets"], b"require at least two MPI ranks")):
+        cmd = [args.mpi, "easy-cluster", "-i", str(fasta), "-o", str(root / "invalid.tsv")] + flags
+        result = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if not result.returncode or message not in result.stdout:
+            raise RuntimeError("Expected rejection of {}: {!r}".format(flags, result.stdout))
 
 
 def check_options(args, root, fasta):

@@ -15,6 +15,12 @@ enum class MetricStage : size_t {
     BasinSchedule, BasinPrepare, BasinCompute, Refinement, CommandWait, Other, ProfileScan, Count
 };
 
+// Orthogonal subdivisions of Partition and Filter. Keep the original parent
+// stage clocks and payload accounting intact for cross-version comparisons.
+enum class MetricDetail : size_t {
+    Index, Exchange, Sort, Runs, Labels, Prune, Spans, Collect, Fetch, Count
+};
+
 // MPI_THREAD_FUNNELED: only the main thread changes stages or records work.
 // A stage accounts for its own time, excluding nested stages. No per-stage
 // collectives or per-task timers are needed. All ranks report once at the end.
@@ -28,6 +34,7 @@ class PipelineMetrics {
     };
     struct Snapshot {
         std::array<Sample, static_cast<size_t>(MetricStage::Count)> stages{};
+        std::array<double, static_cast<size_t>(MetricDetail::Count)> details{};
         uint64_t rss_kib = 0;
     } local_;
     Sample* active_ = nullptr;
@@ -43,6 +50,26 @@ class PipelineMetrics {
     }
 
 public:
+    class Detail {
+        Snapshot* target_;
+        MetricDetail key_;
+        double start_;
+    public:
+        Detail(Snapshot* target, MetricDetail key) noexcept
+            : target_(target), key_(key), start_(target ? MPI_Wtime() : 0) {}
+        Detail(const Detail&) = delete;
+        Detail& operator=(const Detail&) = delete;
+        void next(MetricDetail key) noexcept {
+            if (!target_) return;
+            const double now = MPI_Wtime();
+            target_->details[static_cast<size_t>(key_)] += now - start_;
+            key_ = key;
+            start_ = now;
+        }
+        ~Detail() { next(key_); }
+    };
+    Detail detail(MetricDetail key) noexcept { return Detail(active_ ? &local_ : nullptr, key); }
+
     class Scope {
         PipelineMetrics& owner_;
         Sample* previous_;

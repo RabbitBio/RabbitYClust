@@ -3,6 +3,7 @@
 #ifdef YCLUST_HAS_MPI
 
 #include "yclust/mpi/mpi_grid.hpp"
+#include "ips2ra.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -259,15 +260,17 @@ class ParentShards {
         }
     }
 
-    // Sorted unique requests are contiguous by owner. Replace each completed
-    // slice with the replies in the reverse exchange. An owner may be queried
-    // by every rank, so cap the total it accepts, not just each sender's count.
-    void resolve_remote(std::vector<IdT>& queries) const {
+    // Requests are contiguous by owner. Replace each completed slice with
+    // the replies in the reverse exchange. Cap each owner's total intake
+    // even if every rank sends a full batch to that one owner.
+    void exchange_labels(IdT* queries, std::vector<int>& send, int threads) const {
         const int ranks = grid_.size();
-        std::vector<int> send(ranks), offsets(ranks), pending(ranks);
-        for (const auto id : queries) ++send[owner(id)];
+        std::vector<int> offsets(ranks), pending(ranks);
         std::exclusive_scan(send.begin(), send.end(), offsets.begin(), 0);
-        MPI_Alltoall(send.data(), 1, MPI_INT, pending.data(), 1, MPI_INT, grid_.comm());
+        {
+            auto call = grid_.metrics().mpi();
+            MPI_Alltoall(send.data(), 1, MPI_INT, pending.data(), 1, MPI_INT, grid_.comm());
+        }
 
         const uint64_t peak = grid_.allreduce_max_u64(
             std::accumulate(pending.begin(), pending.end(), uint64_t{0}));
@@ -282,15 +285,93 @@ class ParentShards {
                 accepted += recv[r];
             }
             // In the usual single-round case all send counts are already known.
-            if (peak > batch_limit)
+            if (peak > batch_limit) {
+                auto call = grid_.metrics().mpi();
                 MPI_Alltoall(recv.data(), 1, MPI_INT, send.data(), 1, MPI_INT, grid_.comm());
+            }
             incoming.resize(accepted);
-            MPI_Alltoallv(queries.data(), send.data(), offsets.data(), datatype(),
-                          incoming.data(), recv.data(), starts.data(), datatype(), grid_.comm());
-            for (auto& id : incoming) id = parents_[id - first_];
-            MPI_Alltoallv(incoming.data(), recv.data(), starts.data(), datatype(),
-                          queries.data(), send.data(), offsets.data(), datatype(), grid_.comm());
+            {
+                auto call = grid_.metrics().mpi();
+                MPI_Alltoallv(queries, send.data(), offsets.data(), datatype(),
+                              incoming.data(), recv.data(), starts.data(), datatype(), grid_.comm());
+            }
+            if (threads > 1 && accepted >= 16384) {
+                const int nt = std::min(threads, (accepted + 4095) / 4096);
+                #pragma omp parallel for schedule(static) num_threads(nt)
+                for (int i = 0; i < accepted; ++i) incoming[i] = parents_[incoming[i] - first_];
+            } else {
+                for (auto& id : incoming) id = parents_[id - first_];
+            }
+            {
+                auto call = grid_.metrics().mpi();
+                MPI_Alltoallv(incoming.data(), recv.data(), starts.data(), datatype(),
+                              queries, send.data(), offsets.data(), datatype(), grid_.comm());
+            }
             for (int r = 0; r < ranks; ++r) offsets[r] += send[r];
+        }
+    }
+
+    void resolve_remote(std::vector<IdT>& queries, int threads = 1) const {
+        std::vector<int> send(grid_.size());
+        for (const auto id : queries) ++send[owner(id)];
+        exchange_labels(queries.data(), send, threads);
+    }
+
+    // A flat lookup needs exactly one hop. At bucket formation each sketch
+    // contributes its sub-ID at most once, before any pivot gets duplicated
+    // by bucket slicing. Group by owner instead of sorting all IDs. Even if
+    // a caller supplies duplicates, each query has a separate reply slot.
+    void resolve_flat(std::vector<IdT>& labels, int threads, uint64_t peak) const {
+        const int ranks = grid_.size();
+        const size_t capacity = std::min<size_t>(labels.size(), batch_limit);
+        std::vector<IdT> queries(capacity);
+        std::vector<uint32_t> slots(capacity);
+        std::vector<int> send(ranks);
+        const size_t stride = (size_t(ranks) + 15) & ~size_t{15};
+        // Limit histogram scratch to one batch of counters for large grids.
+        const int max_tiles = std::max(1, std::min(threads, int(batch_limit / stride)));
+        std::vector<int> cursor;
+        for (size_t start = 0; start < peak; start += batch_limit) {
+            const size_t n = start < labels.size() ? std::min(capacity, labels.size()-start) : 0;
+            const int tiles = std::min(max_tiles, std::max(1, int((n + 8191) / 8192)));
+            cursor.assign(stride * tiles, 0);
+            #pragma omp parallel for schedule(static) num_threads(tiles) if(tiles > 1)
+            for (int t = 0; t < tiles; ++t) {
+                auto* hist = cursor.data() + t * stride;
+                for (size_t i = n*t/tiles; i < n*(t+1)/tiles; ++i) {
+                    const IdT id = labels[start+i];
+                    if (id < first_ || id-first_ >= parents_.size()) ++hist[owner(id)];
+                }
+            }
+            int total = 0;
+            for (int r = 0; r < ranks; ++r) {
+                const int first = total;
+                for (int t = 0; t < tiles; ++t) {
+                    auto& p = cursor[t*stride+r];
+                    const int count = p;
+                    p = total;
+                    total += count;
+                }
+                send[r] = total - first;
+            }
+            #pragma omp parallel for schedule(static) num_threads(tiles) if(tiles > 1)
+            for (int t = 0; t < tiles; ++t) {
+                auto* pos = cursor.data() + t * stride;
+                for (size_t i = n*t/tiles; i < n*(t+1)/tiles; ++i) {
+                    auto& id = labels[start+i];
+                    if (id >= first_ && id-first_ < parents_.size()) {
+                        id = parents_[id-first_];
+                    } else {
+                        const int k = pos[owner(id)]++;
+                        queries[k] = id;
+                        slots[k] = static_cast<uint32_t>(i);
+                    }
+                }
+            }
+            if (!grid_.allreduce_max_u64(total)) continue;
+            exchange_labels(queries.data(), send, threads);
+            #pragma omp parallel for schedule(static) num_threads(tiles) if(tiles > 1)
+            for (int i = 0; i < total; ++i) labels[start+slots[i]] = queries[i];
         }
     }
 
@@ -332,7 +413,7 @@ public:
     // Collective read-only walk for independently routed LSH buckets.
     // No writer is active between the start and end of a wave. Empty ranks
     // continue serving requests. resolve_remote expects IDs in owner order.
-    void resolve_labels(std::vector<IdT>& labels, bool flat, int threads) const {
+    void resolve_labels(std::vector<IdT>& labels, bool flat, int threads, bool parallel_buckets = false) const {
         if (shared_) {
             #pragma omp parallel for schedule(static) num_threads(threads) if(labels.size() >= 16384)
             for (size_t i = 0; i < labels.size(); ++i) {
@@ -348,6 +429,7 @@ public:
         std::vector<IdT> queries;
         std::vector<uint32_t> walk;
         const auto peak = grid_.allreduce_max_u64(labels.size());
+        if (parallel_buckets && flat) return resolve_flat(labels, threads, peak);
         for (size_t start = 0; start < peak; start += batch_limit) {
             const auto count = start < labels.size() ? std::min<size_t>(batch_limit, labels.size()-start) : 0;
             walk.resize(count);
@@ -370,11 +452,16 @@ public:
                     }
                 }
                 if (!grid_.allreduce_max_u64(refs.size())) break;
-                std::sort(refs.begin(), refs.end(), [](const Ref& a, const Ref& b) { return a.id < b.id; });
+                // Multi-hop walks can coalesce on the same remote parent.
+                // Retain one query per distinct ID even on the parallel path.
+                if (parallel_buckets && threads > 1 && refs.size() >= 65536)
+                    ips2ra::parallel::sort(refs.begin(), refs.end(), [](const Ref& r) { return r.id; }, threads);
+                else
+                    std::sort(refs.begin(), refs.end(), [](const Ref& a, const Ref& b) { return a.id < b.id; });
                 queries.clear();
                 for (const auto& r : refs)
                     if (queries.empty() || queries.back() != r.id) queries.push_back(r.id);
-                resolve_remote(queries);
+                resolve_remote(queries, parallel_buckets ? threads : 1);
                 walk.clear();
                 size_t k = 0;
                 for (size_t i = 0; i < refs.size(); ++i) {

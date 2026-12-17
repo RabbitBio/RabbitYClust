@@ -80,6 +80,12 @@ void check(const yclust::mpi::MpiGrid& grid) {
     // A later batch can replace an earlier parent before compression.
     write({6}, {4});
     read({15, 6, 6, 11}, {6, 4, 4, 3});
+    {
+        std::vector<IdT> labels;
+        if (root) labels = {16, 11, 0, 7, 16};
+        parents.resolve_labels(labels, false, 2, true);
+        if (root) require(labels == std::vector<IdT>{4, 3, 4, 7, 4}, "wrong multi-hop reply order");
+    }
     require(parents.flatten_and_count() == 12, "forest root count");
     range(1, 16, [](size_t i) -> size_t {
         if (i == 6 || i == 15 || i == 16) return 4;
@@ -142,6 +148,17 @@ void check(const yclust::mpi::MpiGrid& grid) {
         parents.write(root ? ids.data() : nullptr, root ? values.data() : nullptr, n);
     }
     require(parents.flatten_and_count() == batch, "multi-batch root count");
+    // Two full senders query the same owner, including repeated IDs and
+    // a partial second batch. The idle rank must still serve both waves.
+    {
+        std::vector<IdT> labels(root ? 0 : batch + 23);
+        for (size_t i = 0; i < labels.size(); ++i) labels[i] = (i * 13) % 65521;
+        if (!labels.empty()) labels.back() = count - 1;
+        const auto input = labels;
+        parents.resolve_labels(labels, true, 4, true);
+        for (size_t i = 0; i < labels.size(); ++i)
+            require(labels[i] == input[i] % batch, "flat replies changed position or value");
+    }
     for (size_t start = 0; start < count; start += batch)
         range(start, std::min(batch, count - start), [](size_t i) { return i % batch; });
     if (ranks >= 10) {

@@ -298,6 +298,18 @@ void PipelineMetrics::report(MPI_Comm comm) try {
            " MPI seconds include transfer and blocking in timed calls. Stage times exclude nested stages.\n"
         << std::fixed << std::setprecision(6);
     std::vector<double> times(size);
+    constexpr const char* details[] = {
+        "Index", "Exchange", "Sort", "Runs", "Labels", "Prune", "Spans", "Collect", "Fetch"
+    };
+    static_assert(sizeof(details) / sizeof(*details) == static_cast<size_t>(MetricDetail::Count));
+    for (size_t i = 0; i < local_.details.size(); ++i) {
+        for (int r = 0; r < size; ++r) times[r] = all[r].details[i];
+        std::sort(times.begin(), times.end());
+        if (times.back() == 0) continue;
+        out << "[MPI buckets] step=" << details[i] << " max_s=" << times.back()
+            << " median_s=" << (times[(size-1)/2] + times[size/2]) * 0.5
+            << " min_s=" << times.front() << '\n';
+    }
     for (size_t i = 0; i < local_.stages.size(); ++i) {
         uint64_t work = 0, sent = 0, received = 0;
         Sample peak{};

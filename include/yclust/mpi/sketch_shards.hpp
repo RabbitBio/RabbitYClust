@@ -111,6 +111,7 @@ public:
     }
 
     void partition(uint32_t round, uint32_t part, std::vector<Entry>& out) try {
+        auto timer = grid_.metrics().detail(MetricDetail::Index);
         if (!sketcher_ || part >= parts_ || round >= sketcher_->num_hashes() / band_)
             throw CollectiveValidationError("Invalid distributed sketch partition");
         const uint32_t base = spill_ ? round & ~7u : round;
@@ -126,6 +127,7 @@ public:
         });
         out.clear();
         if (push_) push_->clear();
+        timer.next(MetricDetail::Exchange);
         std::vector<uint64_t> bounds;
         const uint64_t largest = raw_minima_ && grid_.size() > 1
             ? sample_ranges(lane, part, prefix, bounds)
@@ -134,6 +136,7 @@ public:
         else exchange<FullPacket>(lane, part, prefix, largest, bounds, out);
 
         // Neither the grid's relay order nor the radix sort is stable.
+        timer.next(MetricDetail::Sort);
         if (out.size() < 2) return;
         ips2ra::parallel::sort(out.begin(), out.end(),
                                [](const Entry& r) { return r.key; }, threads_);

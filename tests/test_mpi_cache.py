@@ -18,6 +18,11 @@ def fixture(path):
     alphabet = "ACDEFGHIKLMNPQRSTVWY"
     families = ["".join(rng.choices(alphabet, k=1280 + i % 13)) for i in range(2048)]
     with path.open("w") as out:
+        # Put a duplicate pair on opposite shards so the surviving bucket
+        # needs a remote length that cannot be stored in compact_len.
+        long_sequence = "".join(rng.choices(alphabet, k=70003))
+        long_record = ">long length overflow\n{}\n".format(long_sequence)
+        out.write(long_record)
         for copy in range(2):
             for i, seq in enumerate(families):
                 if copy:
@@ -26,9 +31,7 @@ def fixture(path):
                         variant[j] = "A" if seq[j] != "A" else "G"
                     seq = "".join(variant)
                 out.write(">family{}_{} source copy {}\n{}\n".format(i, copy, copy, seq))
-        # Both records land on a remote shard. One requires the overflow table.
-        long_record = ">long length overflow\n{}\n".format("".join(rng.choices(alphabet, k=70003)))
-        out.write(long_record)
+        out.write(">long_copy length overflow\n{}\n".format(long_sequence))
         out.write(">short below minimum\nACD\n")
     return long_record.encode("ascii")
 
@@ -67,17 +70,26 @@ def main():
     if long_record not in (root / "cpu" / "representatives.fa").read_bytes():
         raise RuntimeError("Missing long representative or its description")
     for ranks in (2, 3):  # Repartition across archive boundaries, then load one shard per rank.
-        for budget, prefetch in ((256, True), (1, False), (1, True)):
-            path = root / "np{}-{}MiB{}".format(ranks, budget, "-prefetch" if prefetch else "")
+        for budget, prefetch, demand in ((256, True, False), (1, False, False), (1, True, False),
+                                          (1, True, True), (256, True, True)):
+            path = root / "np{}-{}MiB{}{}".format(ranks, budget, "-prefetch" if prefetch else "",
+                                                  "-demand" if demand else "")
             extra = flags + ["--mpi-shm-size", "1", "--mpi-cache-mib", str(budget)]
             if prefetch:
                 extra += ["--mpi-prefetch"]
+            if demand:
+                extra += ["--mpi-parallel-buckets", "--mpi-bucket-on-demand"]
             if ranks == 3 and budget == 1:
                 # Ragged two-hop grid, including a length-only response leg.
                 extra += ["--mpi-group-size", "2"]
             hashes = run(args, path, db, 0.90, ranks, False, extra)
             text = (path / "run.log").read_text(errors="replace")
             file_cache = "Sequence cache: file" in text
+            if demand and ("Bucket options: parallel=1 on_demand={}".format(int(file_cache)) not in text
+                           or ("Bucket pull:" in text) != file_cache):
+                raise RuntimeError("Unexpected bucket path in {}".format(path))
+            if demand and file_cache and not re.search(r"fallback_batches=[1-9]", text):
+                raise RuntimeError("Missing length-overflow fallback in {}".format(path))
             if file_cache != (budget == 1):
                 raise RuntimeError("Unexpected sequence cache path in {}".format(path))
             if file_cache:
