@@ -79,6 +79,8 @@ def run(args, path, fasta, threshold, ranks, forced, extra=(), mode=0, coverage_
         raise RuntimeError("Unexpected opt-in basin profile in {}".format(log))
     if "--mpi-cache-profile" not in extra and ("[MPI cache]" in text or "[MPI traffic]" in text):
         raise RuntimeError("Unexpected opt-in cache profile in {}".format(log))
+    if "--mpi-push-sequences" not in extra and "[MPI] Bucket push:" in text:
+        raise RuntimeError("Unexpected sequence push in {}".format(log))
     if forced or ranks > 1:
         if ranks > 1 and "--mpi-coordinator" not in extra:
             shards = re.findall(r"Parent shard on rank 0: (\d+) of (\d+) \((\d+) bytes/ID\)", text)
@@ -349,6 +351,24 @@ def check_basin_weights(args, root, fasta):
         raise RuntimeError("Profile summary mixed cascade passes in {}".format(mpi))
 
 
+def check_bucket_push(path, record_bytes=None):
+    """Prove the split-node fixture actually used the pushed payload for filtering."""
+    log = path / "run.log"
+    text = log.read_text(errors="replace")
+    counters = re.findall(r"\[MPI\] Bucket push: records=(\d+), packed bytes=(\d+)", text)
+    if len(counters) != 1:
+        raise RuntimeError("Missing or duplicate bucket push totals in {}".format(log))
+    records, packed = map(int, counters[0])
+    if not records or not packed or (record_bytes and packed != record_bytes * records):
+        raise RuntimeError("Invalid pushed payload size in {}".format(log))
+    # Coordinator replay and basin refinement can still consult the original source.
+    filters = [dict(token.split("=", 1) for token in line.split()[2:])
+               for line in text.splitlines() if line.startswith("[MPI cache] ") and " stage=Filter " in line]
+    if (not any(int(row["remote_decodes"]) for row in filters)
+            or any(int(row[k]) for row in filters for k in ("file_decodes", "file_lengths", "requested"))):
+        raise RuntimeError("Expected remote filter decodes without file reads or pulls in {}".format(log))
+
+
 def check_cache_profile(path, mode):
     """Reconcile the two-rank profile with independent stage and cache totals."""
     log = path / "run.log"
@@ -440,17 +460,21 @@ def check_cache_modes(args, root):
     flags = ["--fast", "--no-cascade", "--no-edge-inherit", "-m", "2"]
     cpu = root / "cache-cpu"
     reference = run(args, cpu, fasta, 0.90, 0, False, flags)
-    for mode in ("shared", "file", "prefetch"):
+    for mode in ("shared", "file", "prefetch", "push"):
         path = root / ("cache-" + mode)
         extra = flags + ["--mpi-cache-profile"]
         if mode != "shared":
             extra += ["--mpi-shm-size", "1", "--mpi-cache-mib", "1"]
         if mode == "prefetch":
             extra.append("--mpi-prefetch")
+        if mode == "push":
+            extra.append("--mpi-push-sequences")
         if run(args, path, db, 0.90, 2, False, extra) != reference:
             raise RuntimeError("Cache profiling changed CPU output in {}".format(path))
         check_lsh(cpu, path)
         check_cache_profile(path, mode)
+        if mode == "push":
+            check_bucket_push(path, record_bytes=640)
         tool = Path(__file__).resolve().parents[1] / "tools" / "mpi_cache_profile.py"
         summary = subprocess.check_output([sys.executable, str(tool), str(path / "run.log")])
         if b"sum_rank_est_remote_decode_ids" not in summary or b",BasinCompute," not in summary:
@@ -591,6 +615,18 @@ def check_basin_execution(args, root, fasta):
             raise RuntimeError("Single basin parity failed in {}".format(root))
 
 
+def check_push_cascade(args, root, fasta):
+    """Mix shared and remote records with variable lengths and 64-bit cascade ordinals."""
+    cpu, push = root / "push-cpu", root / "push-resident"
+    flags = ["--force-64bit", "--radix-bits", "1"]
+    expected = run(args, cpu, fasta, 0.50, 0, False, flags)
+    extra = ["--mpi-shm-size", "2", "--mpi-cache-profile", "--mpi-push-sequences"]
+    if run(args, push, fasta, 0.50, 3, False, flags + extra) != expected:
+        raise RuntimeError("Pushed cascade output differs from CPU in {}".format(push))
+    check_lsh(cpu, push)
+    check_bucket_push(push)
+
+
 def wave_input(root, count):
     # Production uses four waves only from 5M rows and 32,768 collision buckets.
     # Short records keep the row count high without adding DP work. Identical
@@ -716,6 +752,8 @@ def main():
     if not args.fasta:
         check_component_flags(args, root, fasta)
         check_basin_execution(args, root, fasta)
+        if 3 in args.ranks:
+            check_push_cascade(args, root, fasta)
         if 2 in args.ranks:
             check_basin_weights(args, root, fasta)
             check_cache_modes(args, root)

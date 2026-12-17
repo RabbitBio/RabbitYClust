@@ -2,6 +2,7 @@
 
 #ifdef YCLUST_HAS_MPI
 
+#include "yclust/mpi/bucket_push.hpp"
 #include "yclust/mpi/checked_io.hpp"
 #include "yclust/mpi/cache_profile.hpp"
 #include "yclust/mpi/dist_store.hpp"
@@ -38,6 +39,8 @@ class OrdinalSource final : public SequenceSource {
     mutable std::vector<PulledPackedSeqBatch> batches_;
     std::unique_ptr<CacheProfile> profile_;
     std::unique_ptr<SequenceCache> cache_;
+    bool push_requested_;
+    std::unique_ptr<BucketPush> push_;
     static constexpr size_t index_bytes = sizeof(GlobalSeqId) + sizeof(uint32_t) + sizeof(uint64_t);
     uint64_t prefetch_budget_ = 0;
     mutable uint64_t prefetched_ = 0, prefetched_bytes_ = 0, peak_prefetch_ = 0;
@@ -180,6 +183,7 @@ class OrdinalSource final : public SequenceSource {
         if (Decode ? store_.try_local_or_shm_packed_slice(gid, len, data, bytes)
                    : store_.try_local_or_shm_length(gid, len))
             return shard_of(gid) == store_.my_shard_id() ? SequencePath::Local : SequencePath::Shared;
+        if (push_ && push_->find(id, data, len)) return SequencePath::Batch;
         if (cache_ && !prefetch_budget_) return SequencePath::File;
         if (!cache_ && grid_.rank() == 0) {
             const auto& copy = replicas_.at(shard_of(gid));
@@ -205,8 +209,8 @@ class OrdinalSource final : public SequenceSource {
 
 public:
     OrdinalSource(const MpiGrid& grid, const DistSeqStore& store, uint64_t budget, bool verbose,
-                  bool prefetch_sequences = false)
-        : grid_(grid), store_(store), offsets_(store.shard_offsets()) {
+                  bool prefetch_sequences = false, bool push_sequences = false)
+        : grid_(grid), store_(store), offsets_(store.shard_offsets()), push_requested_(push_sequences) {
         if (grid.metrics().profiling()) checked_io(grid.comm(), [&] {
             profile_ = std::make_unique<CacheProfile>(grid.metrics());
         });
@@ -227,6 +231,12 @@ public:
                 bytes += packed[r];
                 if (!grid.rank()) bytes += 24;  // Final offset and replica padding
             }
+        }
+        // The receiver knows which shared windows it actually mapped.
+        if (push_requested_) {
+            checked_io(grid.comm(), [&] { push_ = std::make_unique<BucketPush>(grid, store); });
+            MPI_Alltoall(missing_.data(), 1, MPI_UINT8_T, push_->destinations.data(),
+                         1, MPI_UINT8_T, grid.comm());
         }
         // Rank 0 keeps a length and offset per record. A worker can retain
         // all missing records in a single basin pass, including their GIDs.
@@ -262,6 +272,8 @@ public:
         supply_coordinator();
     }
 
+    BucketPush* bucket_push() const noexcept { return push_.get(); }
+
     bool needs_pull() const noexcept {
         return !store_.all_shards_local_or_shm() && (!cache_ || prefetch_budget_);
     }
@@ -282,6 +294,12 @@ public:
     }
 
     void report_cache(bool verbose) const {
+        if (push_requested_) {
+            const auto n = grid_.allreduce_sum_u64(push_ ? push_->records : 0);
+            const auto bytes = grid_.allreduce_sum_u64(push_ ? push_->packed_bytes : 0);
+            if (!grid_.rank() && verbose)
+                std::cerr << "[MPI] Bucket push: records=" << n << ", packed bytes=" << bytes << '\n';
+        }
         if (!cache_) return;
         const auto stats = cache_->stats();
         const auto peak = grid_.allreduce_max_u64(stats.resident_pages);

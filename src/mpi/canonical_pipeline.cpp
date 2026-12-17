@@ -558,6 +558,9 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
         throw std::invalid_argument("MPI basin options require distributed validated CC and FinalCluster");
     if (opts.cache_profile && (opts.sharded_engine || grid.size() < 2))
         throw std::invalid_argument("Cache profiling requires multi-rank canonical MPI");
+    if (opts.push_sequences && (opts.sharded_engine || grid.size() < 2 || opts.coordinator ||
+        !opts.base.enable_edge_validation || opts.base.component_mode != ComponentMode::ConnectedComponents))
+        throw std::invalid_argument("Bucket push requires canonical distributed CC and edge validation");
     if (opts.sharded_engine) return run_sharded(grid, store, opts, out_local_rep_of);
     if (!opts.checkpoint_dir.empty() || opts.resume)
         throw std::invalid_argument("MPI cascade checkpoints require --mpi-sharded-engine");
@@ -569,7 +572,7 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
                   << (store.all_shards_local_or_shm() ? " (shared input)" : " (partitioned input)") << '\n';
     if (grid.size() > 1) grid.metrics().start(opts.base.verbose, opts.cache_profile);
     const OrdinalSource source(grid, store, opts.sequence_cache_bytes, opts.base.verbose,
-                               opts.prefetch_sequences);
+                               opts.prefetch_sequences, opts.push_sequences);
     // The distributed frontend carries exact lengths on the input and
     // bucket shards. Avoid a second, global compact-length table on rank 0.
     const bool distributed = grid.size() > 1 && !opts.coordinator && opts.base.enable_edge_validation &&

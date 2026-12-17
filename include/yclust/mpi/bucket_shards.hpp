@@ -166,7 +166,8 @@ class BucketShards {
     void collect(unsigned wave, unsigned waves, std::vector<BucketItemT<IdT>>& items,
                  std::vector<RangeSpan>& ranges, std::vector<uint32_t>& order) {
         std::vector<IdT> ids;
-        const bool pull = source_.wants_ids() && !source_.prefetch_rows();
+        const bool prepare = !source_.bucket_push() && source_.needs_pull() && !source_.prefetch_rows();
+        const bool pull = prepare && source_.wants_ids();
         size_t count = 0;
         for (size_t i = 0; i < spans_.size(); ++i) {
             if (ordinals_[i] % waves != wave) continue;
@@ -198,7 +199,7 @@ class BucketShards {
             parents_.resolve_labels(roots, false, threads_);
             for (size_t i = 0; i < items.size(); ++i) items[i].prior_root = roots[i];
         }
-        if (source_.needs_pull() && !source_.prefetch_rows()) source_.prepare(ids.data(), ids.size());
+        if (prepare) source_.prepare(ids.data(), ids.size());
     }
 
     // The reference DP deduplication and negative replay depend on the
@@ -401,7 +402,7 @@ public:
         // much more data than can be reserved for one owner pull. In this
         // case every rank participates until the last local group finishes.
         // No CC mutation or negative cache update is visible between groups.
-        const size_t rows = source_.prefetch_rows();
+        const size_t rows = source_.bucket_push() ? 0 : source_.prefetch_rows();
         const size_t max_items = direct ? std::min<size_t>(1u << 19, rows ? rows : 1u << 19) : rows;
         std::vector<IdT> fetch;
         for (size_t begin = 0; ; ) {

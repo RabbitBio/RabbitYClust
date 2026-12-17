@@ -45,7 +45,7 @@ public:
     };
 
     SketchShards(const MpiGrid& grid, const OrdinalSource& source, const PipelineOptions& opts)
-        : grid_(grid), input_(source.input_shards()), opts_(opts),
+        : grid_(grid), input_(source.input_shards()), push_(source.bucket_push()), opts_(opts),
           threads_(static_cast<int>(std::max<size_t>(1, opts.threads))) {}
     ~SketchShards() { close_spill(); }
     SketchShards(const SketchShards&) = delete;
@@ -58,6 +58,7 @@ public:
     const std::vector<uint32_t>& local_lengths() const noexcept { return lengths_; }
 
     void clear() noexcept {
+        if (push_) push_->clear();
         close_spill();
         sketcher_.reset();
         blacklist_ = {};
@@ -124,6 +125,7 @@ public:
             }
         });
         out.clear();
+        if (push_) push_->clear();
         std::vector<uint64_t> bounds;
         const uint64_t largest = raw_minima_ && grid_.size() > 1
             ? sample_ranges(lane, part, prefix, bounds)
@@ -172,6 +174,7 @@ private:
     static constexpr size_t chunk = 1u << 15;
     const MpiGrid& grid_;
     const DistSeqStore& input_;
+    BucketPush* const push_;
     const PipelineOptions& opts_;
     const int threads_;
     SimilarityProfile profile_;
@@ -538,8 +541,17 @@ private:
         // relay can serve two destination lanes per group. Final bucket
         // storage, unlike these transient buffers, depends on the actual skew.
         const size_t peers = grid_.size();
-        const size_t per_peer = std::max<size_t>(1, (512ULL << 20) / sizeof(Packet) / peers);
+        // Push uses bytes (excluding the small per-slice headers). A record
+        // larger than the peer allowance travels alone and is never split.
+        const size_t per_peer = std::max<size_t>(1, (512ULL << 20) / peers / (push_ ? 1 : sizeof(Packet)));
         std::vector<Packet> send, recv;
+        const auto real = [](const Packet& x) {
+            if constexpr (std::is_same_v<Packet, SubsetPacket>) return x.real;
+            else return x.sub;
+        };
+        const auto cost = [&](int dst, const Packet& x) -> size_t {
+            return push_ ? sizeof(Packet) + push_->payload(dst, x.length) : 1;
+        };
         const auto mask = (uint64_t{1} << shift_) - 1;
         const auto owner = [&](const Packet& x) noexcept {
             const auto key = x.packed >> 16;
@@ -552,13 +564,13 @@ private:
             const size_t end = std::min(prefix.back(), start+wave);
             // Global bound: all ranks take the same collective path, including
             // empty owners. Small jobs need neither histograms nor extra MPI.
-            const bool check = std::min<size_t>(wave, largest-start) > per_peer;
+            const bool check = push_ || std::min<size_t>(wave, largest-start) > per_peer;
             std::vector<size_t> cuts;
             checked_io(grid_.comm(), [&] {
                 send.resize(start < end ? end-start : 0);
                 if (send.empty()) return;
-                const bool count = send.size() > per_peer;
-                std::vector<uint32_t> loads(count ? peers * threads_ : 0);
+                const bool count = push_ || send.size() > per_peer;
+                std::vector<size_t> loads(count ? peers * threads_ : 0);
                 const size_t first = std::upper_bound(prefix.begin(), prefix.end(), start)-prefix.begin()-1;
                 const size_t stop = std::lower_bound(prefix.begin(), prefix.end(), end)-prefix.begin();
                 parallel(stop-first, [&](size_t j) {
@@ -581,7 +593,10 @@ private:
                         x.sub = row.sub;
                         x.length = lengths_[i];
                         if constexpr (std::is_same_v<Packet, SubsetPacket>) x.real = active_[i];
-                        if (hist) ++hist[owner(x)];
+                        if (hist) {
+                            const int dst = owner(x);
+                            hist[dst] += cost(dst, x);
+                        }
                     }
                 });
                 if (!count) return;
@@ -594,11 +609,12 @@ private:
                 std::fill_n(loads.begin(), peers, 0);
                 for (size_t i = 0; i < send.size(); ++i) {
                     const int dst = owner(send[i]);
-                    if (loads[dst] == per_peer) {
+                    const size_t weight = cost(dst, send[i]);
+                    if (loads[dst] && loads[dst] + weight > per_peer) {
                         cuts.push_back(i);
                         std::fill_n(loads.begin(), peers, 0);
                     }
-                    ++loads[dst];
+                    loads[dst] += weight;
                 }
             });
             const size_t steps = check ? grid_.allreduce_max_u64(cuts.size()) + 1 : 1;
@@ -606,6 +622,11 @@ private:
             for (size_t s = 0; s < steps; ++s) {
                 const size_t stop = s < cuts.size() ? cuts[s] : send.size();
                 const Packet* ptr = begin < stop ? send.data()+begin : nullptr;
+                if (push_) {
+                    push_->route(ptr, stop-begin, owner, real, threads_);
+                    begin = stop;
+                    continue;
+                }
                 grid_.route_2d_pods(ptr, stop-begin, owner, recv, threads_);
                 begin = stop;
                 const size_t old = out.size();
@@ -613,12 +634,11 @@ private:
                 #pragma omp parallel for schedule(static) num_threads(threads_) if(recv.size() >= 65536)
                 for (size_t i = 0; i < recv.size(); ++i) {
                     const auto& x = recv[i];
-                    IdT real = x.sub;
-                    if constexpr (std::is_same_v<Packet, SubsetPacket>) real = x.real;
-                    out[old+i] = {x.packed >> 16, x.sub, real, x.length, static_cast<uint16_t>(x.packed)};
+                    out[old+i] = {x.packed >> 16, x.sub, real(x), x.length, static_cast<uint16_t>(x.packed)};
                 }
             }
         }
+        if (push_) push_->unpack<Packet>(real, out, threads_);
     }
 };
 
