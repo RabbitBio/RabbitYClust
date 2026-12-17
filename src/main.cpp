@@ -222,6 +222,7 @@ int main(int argc, char* argv[]) {
     int ez_mpi_cache_mib = 4096;
     bool ez_mpi_prefetch = false;
     bool ez_mpi_push = false;
+    int ez_cc_delta_mib = 0;
     bool ez_cache_profile = false;
     std::string ez_basin_weight = "members";
     bool ez_basin_profile = false;
@@ -284,6 +285,9 @@ int main(int argc, char* argv[]) {
         "Use part of the file-backed cache to prefetch remote sequences from MPI owners.");
     sub_easy->add_flag("--mpi-push-sequences", ez_mpi_push,
         "Include remote 5-bit sequences in canonical MPI bucket transfers (extra partition memory).");
+    sub_easy->add_option("--mpi-cc-delta-mib", ez_cc_delta_mib,
+        "Maximum root-change payload replicated per rank at a CC round boundary in MiB "
+        "(0 disables, index and temporary buffers extra).")->check(CLI::Range(0, 2047));
     sub_easy->add_flag("--mpi-cache-profile", ez_cache_profile,
         "Report sequence access, file cache and communication counters by rank and stage.");
     auto* basin_option = sub_easy->add_option("--mpi-basin-weight", ez_basin_weight,
@@ -549,6 +553,12 @@ int main(int argc, char* argv[]) {
         popts.output_format = ez_mmseqs_fmt ? yclust::OutputFormat::MmseqsRepMember
                                             : yclust::OutputFormat::YClustMemberRep;
         const bool basin_requested = basin_option->count() || ez_basin_profile;
+        const bool delta_requested = ez_cc_delta_mib > 0;
+        if (delta_requested && (ez_mpi_sharded_engine || ez_mpi_coordinator ||
+                                ez_components.ordered || ez_no_edge_val)) {
+            std::cerr << "--mpi-cc-delta-mib requires canonical distributed CC and edge validation.\n";
+            return 1;
+        }
         if (basin_requested && (ez_mpi_sharded_engine || ez_mpi_coordinator ||
                                 ez_components.ordered || ez_no_edge_val || ez_no_final)) {
             std::cerr << "MPI basin options require canonical distributed CC, edge validation and FinalCluster.\n";
@@ -579,7 +589,7 @@ int main(int argc, char* argv[]) {
         }
 #ifndef YCLUST_HAS_MPI
         if (ez_mpi_coordinator || ez_mpi_sharded_engine || ez_force_mpi || ez_sharded_output ||
-            mpi_cache_requested || basin_requested) {
+            mpi_cache_requested || basin_requested || delta_requested) {
             std::cerr << "This command requires a build with MPI enabled.\n";
             return 1;
         }
@@ -587,6 +597,10 @@ int main(int argc, char* argv[]) {
         const auto t_wall0 = std::chrono::steady_clock::now();
 
 #ifdef YCLUST_HAS_MPI
+        if (delta_requested && mpi_session.world_size() < 2) {
+            std::cerr << "--mpi-cc-delta-mib requires at least two MPI ranks.\n";
+            return 1;
+        }
         if (basin_requested && mpi_session.world_size() < 2) {
             std::cerr << "MPI basin options require at least two MPI ranks.\n";
             return 1;
@@ -629,6 +643,7 @@ int main(int argc, char* argv[]) {
             dopts.sequence_cache_bytes = static_cast<uint64_t>(ez_mpi_cache_mib) << 20;
             dopts.prefetch_sequences = ez_mpi_prefetch;
             dopts.push_sequences = ez_mpi_push;
+            dopts.cc_delta_bytes = static_cast<uint64_t>(ez_cc_delta_mib) << 20;
             dopts.cache_profile = ez_cache_profile;
             dopts.basin_by_residues = ez_basin_weight == "residues";
             dopts.basin_profile = ez_basin_profile;

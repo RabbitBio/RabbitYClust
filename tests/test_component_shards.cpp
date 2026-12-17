@@ -174,6 +174,96 @@ bool check(const yclust::mpi::MpiGrid& grid, bool shared) {
 }
 
 template<class IdT>
+void check_incremental(const yclust::mpi::MpiGrid& grid, uint64_t budget) {
+    using Edge = yclust::OrderedEdge<IdT>;
+    yclust::mpi::ParentShards<IdT> parents(grid);
+    yclust::mpi::ComponentShards<IdT> cc(grid, parents);
+    cc.enable_incremental(budget, 3);
+    std::vector<uint32_t> lengths;
+    std::vector<Edge> history;
+    size_t previous = 0;
+    auto reset = [&](std::vector<uint32_t> fresh) {
+        lengths = std::move(fresh);
+        previous = lengths.size();
+        history.clear();
+        parents.reset(previous);
+        cc.reset();
+    };
+    auto window = [&](const std::vector<Edge>& edges) {
+        cc.connect(grid.rank() ? nullptr : edges.data(), edges.size(),
+                   [&](IdT id) { return lengths.at(id); });
+        history.insert(history.end(), edges.begin(), edges.end());
+    };
+    auto finish = [&]() {
+        const auto incremental = cc.incremental_rounds(), fallback = cc.fallback_rounds();
+        const auto count = cc.flatten_and_count();
+        const auto expected = reference(lengths, history);
+        size_t roots = 0;
+        for (size_t i = 0; i < expected.size(); ++i) roots += expected[i] == i;
+        require(count == roots, "incremental component count differs from graph traversal");
+        const auto first = parents.begin_id(grid.rank());
+        for (size_t i = 0; i < parents.local_size(); ++i)
+            require(parents.local_data()[i] == expected[first + i], "stale incremental root label");
+        if (!parents.shared()) {
+            const bool fits = (previous - roots) <= budget / (2 * sizeof(IdT));
+            require(cc.last_changed() == previous - roots && cc.last_incremental() == fits,
+                    "wrong incremental CC accounting");
+            require(cc.incremental_rounds() == incremental + fits &&
+                    cc.fallback_rounds() == fallback + !fits, "unexpected CC flatten path");
+        }
+        previous = roots;
+    };
+
+    reset({42, 42});  // An empty parent shard must participate in the three-rank test.
+    window({{1, 0}});
+    finish();
+    reset({1, 125, 1, 1, 120, 1, 1, 1, 1, 87, 1, 1, 120, 1, 1, 71, 1, 1});
+    finish();  // No edges or priorities yet in this pass.
+    window({{15, 0}, {15, 6}, {15, 16}, {9, 3}, {9, 10}, {9, 14}, {4, 5}, {4, 7}, {4, 17}});
+    finish();
+    // Root 15 loses to 9, then 9 receives competing proposals from 12 and 4.
+    // The untouched members 0, 6 and 16 must all reach the lower-ID winner 4.
+    window({{15, 9}, {9, 15}, {15, 9}});
+    std::vector<IdT> probes{0, 6, 16};
+    parents.resolve_labels(probes, false, 1);
+    require(probes == std::vector<IdT>{9, 9, 9}, "stale labels between CC windows");
+    window({{9, 12}, {9, 4}, {12, 9}});
+    finish();
+    window({{0, 12}, {7, 15}, {9, 9}});  // Redundant edges and a loop.
+    finish();
+    finish();  // Empty round must not apply the previous changes twice.
+    window({{17, 1}});  // Only one rank receives the bridge to a longer root.
+    finish();
+
+    // Close a deep chain without any intervening shortcut.
+    reset(std::vector<uint32_t>(25, 42));
+    for (IdT i = 24; i > 0; --i) window({{i, static_cast<IdT>(i - 1)}});
+    finish();
+
+    // The final bridge traverses a chain deeper than the internal shortcut
+    // threshold. Intermediate compression must preserve all pending changes.
+    reset(std::vector<uint32_t>(25, 42));
+    window({{24, 23}});
+    finish();
+    for (IdT i = 23; i > 1; --i) window({{i, static_cast<IdT>(i - 1)}});
+    window({{24, 0}});
+    finish();
+    if (budget == (1ULL << 20)) {
+        // Trigger parallel insertion, multi-hop resolution and local scans
+        // with exact-budget 64-bit records. One owner has no changes.
+        constexpr IdT n = 32768;
+        reset(std::vector<uint32_t>(3 * n, 42));
+        std::vector<Edge> bridges(n);
+        for (IdT i = 0; i < n; ++i) bridges[i] = {2 * n + i, n + i};
+        window(bridges);
+        for (IdT i = 0; i < n; ++i) bridges[i] = {n + i, i};
+        window(bridges);
+        finish();
+    }
+    reset({});
+}
+
+template<class IdT>
 void check_edge_prefix(const yclust::mpi::MpiGrid& grid) {
     using Edge = yclust::VerifiedEdgeT<IdT>;
     struct Source final : yclust::SequenceSource {
@@ -366,6 +456,10 @@ int main(int argc, char** argv) {
     if (!check<uint32_t>(grid, shared) || !check<uint64_t>(grid, shared)) {
         if (!grid.rank()) std::cout << "Shared windows unavailable, skipping shared CC test.\n";
         return 77;
+    }
+    for (uint64_t budget : {1ULL, 24ULL, 48ULL, 1ULL << 20}) {
+        check_incremental<uint32_t>(grid, budget);
+        check_incremental<uint64_t>(grid, budget);
     }
     check_edge_prefix<uint32_t>(grid);
     check_edge_prefix<uint64_t>(grid);

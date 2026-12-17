@@ -106,8 +106,15 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor, 
         uint64_t flatten_and_count() override {
             const double start = MPI_Wtime();
             batches_.graph_command<IdT>(Op::Flatten);
-            const auto result = data_.flatten_and_count();
-            flatten_seconds += MPI_Wtime() - start;
+            const auto result = components.flatten_and_count();
+            const double elapsed = MPI_Wtime() - start;
+            flatten_seconds += elapsed;
+            if (batches_.opts_.verbose && components.incremental_enabled() && !data_.shared()) {
+                std::fprintf(stderr, "[MPI] CC flatten: path=%s changed=%llu payload_bytes=%llu seconds=%.6f\n",
+                             components.last_incremental() ? "delta" : "full",
+                             static_cast<unsigned long long>(components.last_changed()),
+                             static_cast<unsigned long long>(components.last_delta_bytes()), elapsed);
+            }
             return result;
         }
         void serve(const Header& h) {
@@ -116,7 +123,7 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor, 
             case Op::Read: data_.read(nullptr, nullptr, h.count); break;
             case Op::Write: data_.write(nullptr, nullptr, h.count); break;
             case Op::Range: data_.read_range(h.offset, nullptr, h.count); break;
-            case Op::Flatten: data_.flatten_and_count(); break;
+            case Op::Flatten: components.flatten_and_count(); break;
             default: throw std::logic_error("Invalid MPI parent command");
             }
         }
@@ -375,6 +382,10 @@ public:
           state64_(grid, source.input_shards(), parents64_.shards(), threads_, opts_.verbose, announce<uint64_t>()) {
         parents32_.components.preserve_lengths(config.basin_by_residues);
         parents64_.components.preserve_lengths(config.basin_by_residues);
+        if (partitioned_ && config.cc_delta_bytes) {
+            parents32_.components.enable_incremental(config.cc_delta_bytes, threads_);
+            parents64_.components.enable_incremental(config.cc_delta_bytes, threads_);
+        }
     }
 
     CascadeShards<uint32_t>& cascade(uint32_t) override { return state32_; }
@@ -558,6 +569,9 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
         throw std::invalid_argument("MPI basin options require distributed validated CC and FinalCluster");
     if (opts.cache_profile && (opts.sharded_engine || grid.size() < 2))
         throw std::invalid_argument("Cache profiling requires multi-rank canonical MPI");
+    if (opts.cc_delta_bytes && (opts.sharded_engine || grid.size() < 2 || opts.coordinator ||
+        !opts.base.enable_edge_validation || opts.base.component_mode != ComponentMode::ConnectedComponents))
+        throw std::invalid_argument("Incremental CC requires canonical distributed CC and edge validation");
     if (opts.push_sequences && (opts.sharded_engine || grid.size() < 2 || opts.coordinator ||
         !opts.base.enable_edge_validation || opts.base.component_mode != ComponentMode::ConnectedComponents))
         throw std::invalid_argument("Bucket push requires canonical distributed CC and edge validation");

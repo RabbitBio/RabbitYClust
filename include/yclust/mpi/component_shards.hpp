@@ -6,6 +6,7 @@
 #include "yclust/mpi/checked_io.hpp"
 #include "yclust/mpi/dist_store.hpp"
 #include "yclust/mpi/parent_shards.hpp"
+#include "yclust/mpi/root_delta.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -31,6 +32,10 @@ class ComponentShards {
     std::vector<uint32_t> priority_;
     bool ready_ = false;
     bool preserve_lengths_ = false;
+    RootDelta<IdT> delta_;
+    uint64_t lost_in_pass_ = 0, last_changed_ = 0;
+    uint64_t incremental_rounds_ = 0, fallback_rounds_ = 0;
+    bool last_incremental_ = false;
 
     static bool better(IdT a, uint32_t la, IdT b, uint32_t lb) noexcept {
         return la > lb || (la == lb && a < b);
@@ -160,8 +165,41 @@ public:
     void preserve_lengths(bool enabled) noexcept { preserve_lengths_ = enabled; }
     const std::vector<uint32_t>& lengths() const noexcept { return priority_; }
 
+    void enable_incremental(uint64_t bytes, int threads = 1) noexcept { delta_.enable(bytes, threads); }
+    bool incremental_enabled() const noexcept { return delta_.enabled(); }
+    bool last_incremental() const noexcept { return last_incremental_; }
+    uint64_t last_changed() const noexcept { return last_changed_; }
+    uint64_t last_delta_bytes() const noexcept {
+        return last_incremental_ ? last_changed_ * 2 * sizeof(IdT) : 0;
+    }
+    uint64_t incremental_rounds() const noexcept { return incremental_rounds_; }
+    uint64_t fallback_rounds() const noexcept { return fallback_rounds_; }
+
+    // Only the round boundary consumes the journal. Mid-window shortcuts
+    // still call ParentShards directly and keep the same round open.
+    uint64_t flatten_and_count() {
+        if (!delta_.enabled() || parents_.shared()) return parents_.flatten_and_count();
+        last_incremental_ = delta_.try_apply(grid_, parents_.first_, parents_.parents_, last_changed_);
+        delta_.clear();
+        if (last_changed_ > parents_.total_ - lost_in_pass_)
+            throw CollectiveValidationError("CC lost more roots than available");
+        lost_in_pass_ += last_changed_;
+        const uint64_t roots = parents_.total_ - lost_in_pass_;
+        if (last_incremental_) {
+            ++incremental_rounds_;
+        } else {
+            ++fallback_rounds_;
+            if (parents_.flatten_and_count() != roots)
+                throw CollectiveValidationError("CC hook count disagrees with full flatten");
+        }
+        return roots;
+    }
+
     void reset() {
         ready_ = false;
+        delta_.release();
+        lost_in_pass_ = last_changed_ = 0;
+        last_incremental_ = false;
         std::vector<uint32_t>().swap(priority_);
     }
 
@@ -329,6 +367,7 @@ public:
                 const IdT k = static_cast<IdT>(h.child - parents_.first_);
                 if (local[k] == h.child) {
                     hooked.push_back(k);
+                    if (delta_.enabled() && !parents_.shared()) delta_.record(k);
                     if (preserve_lengths_) original_lengths.push_back(priority_[k]);
                 }
                 if (better(h.target, h.length, local[k], priority_[k])) {

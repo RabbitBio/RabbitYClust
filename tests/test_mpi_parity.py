@@ -81,6 +81,8 @@ def run(args, path, fasta, threshold, ranks, forced, extra=(), mode=0, coverage_
         raise RuntimeError("Unexpected opt-in cache profile in {}".format(log))
     if "--mpi-push-sequences" not in extra and "[MPI] Bucket push:" in text:
         raise RuntimeError("Unexpected sequence push in {}".format(log))
+    if "--mpi-cc-delta-mib" not in extra and "[MPI] CC flatten:" in text:
+        raise RuntimeError("Unexpected incremental CC in {}".format(log))
     if forced or ranks > 1:
         if ranks > 1 and "--mpi-coordinator" not in extra:
             shards = re.findall(r"Parent shard on rank 0: (\d+) of (\d+) \((\d+) bytes/ID\)", text)
@@ -615,6 +617,21 @@ def check_basin_execution(args, root, fasta):
             raise RuntimeError("Single basin parity failed in {}".format(root))
 
 
+def check_cc_delta(path, width, budget_mib):
+    text = (path / "run.log").read_text(errors="replace")
+    changes = re.findall(r"\[MPI\] CC flatten: path=(\w+) changed=(\d+) payload_bytes=(\d+)", text)
+    merges = re.findall(r"merged=(\d+) -> components=", text)
+    if not changes or len(changes) != len(merges):
+        raise RuntimeError("Missing CC round diagnostics in {}".format(path))
+    for (mode, changed, payload), merged in zip(changes, merges):
+        size = 2 * width * int(merged)
+        fits = size <= budget_mib * (1 << 20)
+        if (changed != merged or mode != ("delta" if fits else "full")
+                or int(payload) != (size if fits else 0)):
+            raise RuntimeError("Unexpected CC round diagnostics in {}".format(path))
+    return [mode for mode, _, _ in changes]
+
+
 def check_push_cascade(args, root, fasta):
     """Mix shared and remote records with variable lengths and 64-bit cascade ordinals."""
     cpu, push = root / "push-cpu", root / "push-resident"
@@ -625,6 +642,12 @@ def check_push_cascade(args, root, fasta):
         raise RuntimeError("Pushed cascade output differs from CPU in {}".format(push))
     check_lsh(cpu, push)
     check_bucket_push(push)
+    delta = root / "push-delta"
+    extra += ["--mpi-cc-delta-mib", "1", "--mpi-basin-weight", "residues"]
+    if run(args, delta, fasta, 0.50, 3, False, flags + extra) != expected:
+        raise RuntimeError("Incremental CC cascade differs from CPU in {}".format(delta))
+    check_lsh(cpu, delta)
+    check_cc_delta(delta, 8, 1)
 
 
 def wave_input(root, count):
@@ -674,10 +697,13 @@ def check_multi_wave(args, root):
     flags = ["--no-cascade", "--no-final-cluster", "-m", "2", "-k", "8", "--alphabet-size", "20"]
     cpu, mpi = root / "cpu", root / "mpi"
     reference = run(args, cpu, fasta, 0.70, 0, False, flags)
-    actual = run(args, mpi, fasta, 0.70, 2, False, flags + ["--mpi-shm-size", "1"])
+    actual = run(args, mpi, fasta, 0.70, 2, False,
+                 flags + ["--mpi-shm-size", "1", "--mpi-cc-delta-mib", "1"])
     if reference != actual:
         raise RuntimeError("Multi-wave output mismatch in {}".format(root))
     rounds = check_lsh(cpu, mpi)
+    if check_cc_delta(mpi, 4, 1) != ["full", "delta"]:
+        raise RuntimeError("Missing dense to sparse CC transition in {}".format(root))
     if (len(rounds) != 2 or any(int(re.search(r"buckets=(\d+)", r)[1]) < 32768 for r in rounds)
             or not re.search(r"neg_hit=[1-9]", rounds[1])):
         raise RuntimeError("Multi-wave cache path not exercised in {}".format(root))
