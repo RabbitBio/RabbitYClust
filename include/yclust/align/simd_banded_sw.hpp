@@ -39,6 +39,27 @@ enum class FailSpanMode : uint8_t {
 
 namespace yclust::align {
 
+// A round worker has its own thread budget for provider-backed alignment.
+// Its inner team's primary thread shares this TLS, so also check the level.
+class ScopedRoundWorker {
+public:
+    explicit ScopedRoundWorker(bool enable = true) noexcept : previous_(worker_level_) {
+        worker_level_ = enable && omp_get_active_level() == 1 && omp_get_max_active_levels() > 1
+                            ? omp_get_level() : -1;
+    }
+    ~ScopedRoundWorker() { worker_level_ = previous_; }
+    ScopedRoundWorker(const ScopedRoundWorker&) = delete;
+    ScopedRoundWorker& operator=(const ScopedRoundWorker&) = delete;
+
+    static bool can_parallelize() noexcept {
+        return !omp_in_parallel() || (worker_level_ >= 0 && worker_level_ == omp_get_level());
+    }
+
+private:
+    inline static thread_local int worker_level_ = -1;
+    int previous_;
+};
+
 namespace detail {
 
 constexpr int16_t kSimdNegInf  = -32000;
@@ -2294,14 +2315,15 @@ inline uint16_t compute_sort_bin(uint16_t bw, uint32_t ql, uint32_t tl, int32_t 
 inline void counting_sort_order_items(const OrderBinItem* in,
                                       size_t n,
                                       std::vector<OrderBinItem>& out,
-                                      int eff_threads) {
+                                      int eff_threads,
+                                      bool allow_parallel = !omp_in_parallel()) {
     out.resize(n);
     if (n <= 1) {
         if (n == 1) out[0] = in[0];
         return;
     }
 
-    if (n < 16384 || eff_threads <= 1 || omp_in_parallel()) {
+    if (n < 16384 || eff_threads <= 1 || !allow_parallel) {
         uint16_t min_b = in[0].bin;
         uint16_t max_b = in[0].bin;
         for (size_t i = 1; i < n; ++i) {
@@ -2328,9 +2350,9 @@ inline void counting_sort_order_items(const OrderBinItem* in,
     const int T = std::min<int>(eff_threads, static_cast<int>((n + 4095) / 4096));
     std::vector<uint32_t> tls_counts(static_cast<size_t>(T) * kNumSortBins, 0u);
 
-    #pragma omp parallel num_threads(T)
-    {
-        const int tid = omp_get_thread_num();
+    // Use the same logical slices for both passes even if a nested team shrinks.
+    #pragma omp parallel for schedule(static, 1) num_threads(T)
+    for (int tid = 0; tid < T; ++tid) {
         const size_t s0 = (n * static_cast<size_t>(tid)) / static_cast<size_t>(T);
         const size_t s1 = (n * static_cast<size_t>(tid + 1)) / static_cast<size_t>(T);
         uint32_t* my_c = tls_counts.data() + static_cast<size_t>(tid) * kNumSortBins;
@@ -2349,9 +2371,8 @@ inline void counting_sort_order_items(const OrderBinItem* in,
         }
     }
 
-    #pragma omp parallel num_threads(T)
-    {
-        const int tid = omp_get_thread_num();
+    #pragma omp parallel for schedule(static, 1) num_threads(T)
+    for (int tid = 0; tid < T; ++tid) {
         const size_t s0 = (n * static_cast<size_t>(tid)) / static_cast<size_t>(T);
         const size_t s1 = (n * static_cast<size_t>(tid + 1)) / static_cast<size_t>(T);
         uint32_t* my_off = tls_counts.data() + static_cast<size_t>(tid) * kNumSortBins;
@@ -2656,18 +2677,18 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
     constexpr IdT kInvId = invalid_seq_id<IdT>();
     if (count == 0) return;
     const int eff_threads = std::max(1, nthreads);
+    const bool allow_parallel = eff_threads > 1 && ScopedRoundWorker::can_parallelize();
 
     std::vector<detail::OrderBinItem> raw_simd;
     std::vector<uint32_t> fallback_idx;
 
-    if (count >= 2048 && eff_threads > 1 && !omp_in_parallel()) {
+    if (count >= 2048 && allow_parallel) {
         const int T = std::min<int>(eff_threads, static_cast<int>((count + 2047) / 2048));
         std::vector<std::vector<detail::OrderBinItem>> thr_simd(static_cast<size_t>(T));
         std::vector<std::vector<uint32_t>> thr_fb(static_cast<size_t>(T));
 
-        #pragma omp parallel num_threads(T)
-        {
-            const int tid = omp_get_thread_num();
+        #pragma omp parallel for schedule(static, 1) num_threads(T)
+        for (int tid = 0; tid < T; ++tid) {
             const size_t s0 = (count * static_cast<size_t>(tid)) / static_cast<size_t>(T);
             const size_t s1 = (count * static_cast<size_t>(tid + 1)) / static_cast<size_t>(T);
             auto& my_s = thr_simd[static_cast<size_t>(tid)];
@@ -2749,7 +2770,7 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
     }
 
     std::vector<detail::OrderBinItem> active_simd;
-    detail::counting_sort_order_items(raw_simd.data(), raw_simd.size(), active_simd, eff_threads);
+    detail::counting_sort_order_items(raw_simd.data(), raw_simd.size(), active_simd, eff_threads, allow_parallel);
     std::vector<detail::OrderBinItem>().swap(raw_simd);
 
     std::vector<detail::PacketSpan> packets;
@@ -2772,7 +2793,7 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
             // arenas (zero `mmap`/`munmap` faults across LSH rounds!), and L1-resident (`24 KiB`) per-chunk
             // hash deduplication + `input_sorted = true` block fetch!
             const size_t num_chunks = (packets.size() + pkts_per_chunk - 1) / pkts_per_chunk;
-            #pragma omp parallel num_threads(eff_threads) if(!omp_in_parallel() && eff_threads > 1 && num_chunks >= 2)
+            #pragma omp parallel num_threads(eff_threads) if(allow_parallel && num_chunks >= 2)
             {
                 thread_local ScratchArena seq_arena(2048ULL * 1024);
                 thread_local ScratchArena dp_arena(512ULL * 1024);
@@ -2896,12 +2917,11 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
                     }
                 };
 
-                if (wave_items >= 1024 && eff_threads > 1 && !omp_in_parallel()) {
+                if (wave_items >= 1024 && allow_parallel) {
                     const int T = std::min<int>(eff_threads, static_cast<int>((wave_items + 511) / 512));
                     std::vector<std::vector<IdT>> thr_uniq(static_cast<size_t>(T));
-                    #pragma omp parallel num_threads(T)
-                    {
-                        const int tid = omp_get_thread_num();
+                    #pragma omp parallel for schedule(static, 1) num_threads(T)
+                    for (int tid = 0; tid < T; ++tid) {
                         const size_t i0 = item_beg + ((wave_items * static_cast<size_t>(tid)) / static_cast<size_t>(T));
                         const size_t i1 = item_beg + ((wave_items * static_cast<size_t>(tid + 1)) / static_cast<size_t>(T));
                         auto& my_u = thr_uniq[static_cast<size_t>(tid)];
@@ -3020,7 +3040,7 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
                 }
 
                 size_t total_chars = 0;
-                #pragma omp parallel for schedule(static) num_threads(eff_threads) reduction(+:total_chars) if(U >= 2048 && !omp_in_parallel() && eff_threads > 1)
+                #pragma omp parallel for schedule(static) num_threads(eff_threads) reduction(+:total_chars) if(U >= 2048 && allow_parallel)
                 for (size_t u = 0; u < U; ++u) {
                     const IdT id = uniq_ids[u];
                     total_chars += provider.length(id);
@@ -3034,7 +3054,7 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
                 wave_seq_arena.ensure_capacity(total_chars + U * sizeof(char*) + 65536);
                 provider.fetch_into_arena(
                     uniq_ids.data(), U, wave_seq_arena, uniq_views.data(), wave_id_sc,
-                    /*input_sorted=*/true, (!omp_in_parallel() && eff_threads > 1) ? static_cast<size_t>(eff_threads) : size_t{1});
+                    /*input_sorted=*/true, allow_parallel ? static_cast<size_t>(eff_threads) : size_t{1});
 
                 auto lookup_view = [&](IdT id) noexcept -> std::string_view {
                     size_t h = hash_id(id);
@@ -3044,7 +3064,7 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
 
                 const size_t wave_pkts   = wp1 - wp0;
                 const size_t wave_chunks = (wave_pkts + pkts_per_chunk - 1) / pkts_per_chunk;
-                const bool par_wave      = (!omp_in_parallel() && eff_threads > 1 && wave_chunks >= 2);
+                const bool par_wave      = allow_parallel && wave_chunks >= 2;
 
                 #pragma omp parallel num_threads(eff_threads) if(par_wave)
                 {
@@ -3083,7 +3103,7 @@ inline void align_banded_batch_provider_simd(const SeqProvider& provider,
     }
 
     if (!fallback_idx.empty()) {
-        #pragma omp parallel num_threads(eff_threads) if(!omp_in_parallel() && eff_threads > 1 && fallback_idx.size() >= 4)
+        #pragma omp parallel num_threads(eff_threads) if(allow_parallel && fallback_idx.size() >= 4)
         {
             ScratchArena seq_arena(2ULL * 1024 * 1024);
             ScratchArena dp_arena(4ULL * 1024 * 1024);

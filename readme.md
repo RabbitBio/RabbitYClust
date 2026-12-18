@@ -187,6 +187,42 @@ When clustering billions of sequences on bounded-RAM nodes, point `--tmp-dir` to
 
 Use `--ordered-uf` to reproduce the previous default. The ordered test compares the shorter and longer root lengths at each merge. It already skips the test for `--cov-mode 1` or `--cluster-mode 1`. To reproduce a previous ablation that used `--no-uf-root-length-limit`, pass both flags. Changing the construction method can change basin membership and the final TSV. The `[UF]` log identifies the selected mode and effective length ratio for each pass.
 
+**Experimental OpenMP round batching.** Both `cluster` and `easy-cluster` accept
+`--lsh-round-batch 1` (original algorithm), `2` (B2), `4` (B4), `8` (B8) or
+`all` (B-All). In B4, for example, up to four consecutive LSH rounds evaluate
+candidates against the same connected components and rejection caches.
+Accepted edges can link components immediately, but workers only see updated
+labels and cache entries at the next batch. B-All groups all rounds of each cascade
+pass separately. Changing the batch size can change which pairs are verified,
+the basin sizes and the final assignments.
+
+Use `--lsh-round-workers 1` (default) to process the rounds of a batch in
+sequence while retaining OpenMP parallelism within each round. Set it to `0`
+for up to four concurrent rounds or a larger value to specify the limit. The
+rounds share the `-t` thread budget. For example, to evaluate B4 with up to
+two rounds in parallel on 32 CPU threads, run
+
+```bash
+./build/yclust easy-cluster -i proteins.aastore -o b4.tsv -t 32 \
+  --lsh-round-batch 4 --lsh-round-workers 2
+```
+
+B2 through B-All require a single OpenMP process, default CC and edge
+validation. They exclude MPI options, distributed input, `--gpu`,
+`--ordered-uf`, `--no-edge-validate` and row-spilled sketches. Block streaming
+is supported if the current columns fit in memory. Each concurrent round
+has its own sort buffers, candidate vectors and edge storage. The memory
+limit for preloading sequences does not bound all of this scratch space.
+
+Batching evaluates the early stop rule at batch boundaries using the mean
+merge yield per round. The total round count can therefore change. The
+round number in the log is the last zero-based index in the batch. The
+grouping timer measures wall time, while the overlapping filter and align
+timers report mean worker contributions per concurrent group. Streaming
+sketch time is included in the grouping timer. Set `YCLUST_OMP_DP_METRICS=1`
+for LSH kernel cell counts during CPU diagnosis. This adds instrumentation
+overhead. See [the A5000 experiments](tools/route_b/README.md).
+
 Default CPU-only MPI uses the same sketch schedule, bucket validation rules, deterministic connected components (CC) and refinement tiers as OpenMP. With multiple ranks and edge validation enabled, each input owner sketches its active records. Each hash-range owner constructs complete buckets and filters candidates. Rank 0 drives the pass and wave boundaries. The ordered Union-Find control and runs with edge validation disabled keep the coordinator's bucket generator.
 
 | Stage | Work done on multiple ranks | State on rank 0 |
@@ -507,6 +543,8 @@ makeblastdb -in nr_cluster_seq.fasta -dbtype prot -parse_seqids -out nr_cluster_
 | `-k, --kmer-weight INT` | `0` (auto) | Manual k-mer / spaced-seed weight override in `[5, 14]`. |
 | `--alphabet-size INT` | `0` (auto) | Manual reduced alphabet override (`12`, `15`, or `20`). |
 | `-m, --num-hashes INT` | `0` (auto) | Manual LSH round / hash column override. |
+| `--lsh-round-batch {1,2,4,8,all}` | `1` | Experimental OpenMP rounds per component snapshot. `1` retains the original algorithm and `all` groups a whole pass. |
+| `--lsh-round-workers INT` | `1` | Maximum concurrent rounds within a batch. `1` processes rounds sequentially. Automatic scheduling (`0`) and limits above `1` require batching. |
 | `--radix-bits INT` | `0` (auto) | Manual MSB radix partition bits (`2^b` partitions; auto-scales up to `11` bits = `2,048` partitions). |
 | `-b, --blacklist PATH` | None | Optional high-frequency seed blacklist file. |
 | `--stream-sketch-rows` | `false` | Force `0 B/seq` 8-lane paged radix-spill sketching regardless of sequence count. |

@@ -62,6 +62,51 @@ struct ComponentFlags {
     }
 };
 
+struct LshRoundFlags {
+    std::string batch = "1";
+    uint32_t workers = 1;
+
+    void add_to(CLI::App& command) {
+        command.add_option("--lsh-round-batch", batch,
+            "Experimental OpenMP LSH rounds per component snapshot (default 1 = original, all = full pass). "
+            "Requires default CC and edge validation. Incompatible with GPU and MPI.")
+            ->check(CLI::IsMember({"1", "2", "4", "8", "all"}));
+        command.add_option("--lsh-round-workers", workers,
+            "Max concurrent rounds within a batch (default 1 = sequential rounds, 0 = auto). "
+            "Shares the thread budget set by -t.")
+            ->check(CLI::NonNegativeNumber);
+    }
+
+    bool apply(yclust::PipelineOptions& opts, bool multi_rank, const CLI::App& command,
+               const std::string& input) const {
+        if (batch == "1") {
+            if (workers == 1) return true;
+            std::cerr << "--lsh-round-workers other than 1 requires --lsh-round-batch 2, 4, 8 or all.\n";
+            return false;
+        }
+        if (opts.use_gpu || opts.component_mode != yclust::ComponentMode::ConnectedComponents ||
+            !opts.enable_edge_validation) {
+            std::cerr << "Batched LSH rounds exclude --gpu, --ordered-uf and --no-edge-validate.\n";
+            return false;
+        }
+        // Include MPI tuning flags that by themselves do not select the distributed engine.
+        const auto& options = command.parse_order();
+        const bool mpi_flag = std::any_of(options.begin(), options.end(), [](const CLI::Option* opt) {
+            const auto name = opt->get_name();
+            return name.rfind("--mpi-", 0) == 0 || name == "--force-mpi" || name == "--sharded-output" ||
+                   name == "--checkpoint-dir" || name == "--resume";
+        });
+        namespace fs = std::filesystem;
+        if (multi_rank || mpi_flag || (fs::is_directory(input) && fs::exists(fs::path(input) / "manifest.txt"))) {
+            std::cerr << "Batched LSH rounds require single-process OpenMP without MPI options or distributed input.\n";
+            return false;
+        }
+        opts.lsh_round_batch = batch == "all" ? 0U : static_cast<uint32_t>(std::stoul(batch));
+        opts.lsh_round_workers = workers;
+        return true;
+    }
+};
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -148,6 +193,7 @@ int main(int argc, char* argv[]) {
     size_t cl_threads = default_threads;
     bool cl_no_edge_val = false;
     ComponentFlags cl_components;
+    LshRoundFlags cl_rounds;
     bool cl_no_final = false;
     bool cl_mmseqs_fmt = false;
     bool cl_fast = false;
@@ -174,6 +220,7 @@ int main(int argc, char* argv[]) {
     sub_cluster->add_option("-t,--threads", cl_threads, "Number of worker threads (default 1)");
     sub_cluster->add_flag("--no-edge-validate", cl_no_edge_val, "Disable per-round bad-edge breaking");
     cl_components.add_to(*sub_cluster);
+    cl_rounds.add_to(*sub_cluster);
     sub_cluster->add_flag("-f,--no-final-cluster", cl_no_final, "Disable Phase 4 intra-basin greedy refinement");
     sub_cluster->add_flag("--mmseqs-tsv", cl_mmseqs_fmt, "Output `<rep>\\t<member>` order instead of `<member>\\t<rep>`");
     sub_cluster->add_flag("--fast", cl_fast, "Fast linear O(L) ungapped + 1-shift splice mode for s >= 0.85 (skips banded SW DP)");
@@ -200,6 +247,7 @@ int main(int argc, char* argv[]) {
     size_t ez_threads = default_threads;
     bool ez_no_edge_val = false;
     ComponentFlags ez_components;
+    LshRoundFlags ez_rounds;
     bool ez_no_final = false;
     bool ez_no_cascade = false;
     bool ez_consolidate_reps = false;
@@ -266,6 +314,7 @@ int main(int argc, char* argv[]) {
     sub_easy->add_option("-t,--threads", ez_threads, "Number of worker threads per process (default 1)");
     sub_easy->add_flag("--no-edge-validate", ez_no_edge_val, "Disable per-round bad-edge breaking");
     ez_components.add_to(*sub_easy);
+    ez_rounds.add_to(*sub_easy);
     sub_easy->add_flag("-f,--no-final-cluster", ez_no_final, "Disable Phase 4 intra-basin greedy refinement");
     sub_easy->add_flag("--no-cascade", ez_no_cascade, "Disable automatic micro-core cascade for s < 0.75");
     sub_easy->add_flag("--consolidate-reps", ez_consolidate_reps, "Run exhaustive sliding-window representative consolidation (for small dereplicated sparse sets)");
@@ -329,6 +378,12 @@ int main(int argc, char* argv[]) {
     sub_easy->add_flag("--force-mpi", ez_force_mpi, "Force MPI distributed engine even when world_size == 1");
 
     CLI11_PARSE(app, argc, argv);
+
+#ifdef YCLUST_HAS_MPI
+    const bool multi_rank = mpi_session.world_size() > 1;
+#else
+    const bool multi_rank = false;
+#endif
 
     if (*sub_makedb) {
 #ifdef YCLUST_HAS_MPI
@@ -472,8 +527,6 @@ int main(int argc, char* argv[]) {
                                       : 0ULL;
         sp_opts.preload_names = (nm_bytes > 0ULL && nm_bytes <= (1ULL << 30));
 
-        yclust::SeqProvider provider(cl_db, sp_opts);
-
         yclust::PipelineOptions popts{};
         popts.similarity = cl_sim;
         popts.coverage = cl_cov;
@@ -493,7 +546,9 @@ int main(int argc, char* argv[]) {
         popts.spill_dir = fs::path(cl_db).parent_path().string();
         popts.output_format = cl_mmseqs_fmt ? yclust::OutputFormat::MmseqsRepMember
                                             : yclust::OutputFormat::YClustMemberRep;
+        if (!cl_rounds.apply(popts, multi_rank, *sub_cluster, cl_db)) return 1;
 
+        yclust::SeqProvider provider(cl_db, sp_opts);
         yclust::DualWidthIdBuffer rep_of;
         auto stats = yclust::ClusteringPipeline::run_from_sketch_file(provider, cl_sketch, popts, rep_of);
         stats.output_seconds = 0.0;
@@ -574,6 +629,7 @@ int main(int argc, char* argv[]) {
         popts.blacklist_path = ez_blacklist;
         popts.output_format = ez_mmseqs_fmt ? yclust::OutputFormat::MmseqsRepMember
                                             : yclust::OutputFormat::YClustMemberRep;
+        if (!ez_rounds.apply(popts, multi_rank, *sub_easy, ez_in)) return 1;
         const bool medium_options = ez_basin_scalar_first || ez_basin_parallel_scan;
         const bool basin_requested = basin_option->count() || ez_basin_profile || medium_options;
         if (medium_options && (!popts.enable_dynamic_graph_set_cover ||

@@ -27,6 +27,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <exception>
 #include <cstring>
 #include <iomanip>
 #include <iostream>
@@ -2224,7 +2226,9 @@ void execute_single_pass(const SeqProvider& provider,
     const auto parent_at = [&](IdT i) noexcept {
         return shared ? shared[i] : sub_uf.direct_parent(i);
     };
+    std::vector<IdT> frozen;
     const auto find_read = [&](IdT i) noexcept {
+        if (!frozen.empty()) return frozen[i];
         return shared ? detail::shared_root<false>(shared, i) : sub_uf.find(i);
     };
     const auto find_ordered = [&](IdT i) noexcept {
@@ -2294,14 +2298,7 @@ void execute_single_pass(const SeqProvider& provider,
         stats_accum.used_row_spill_sketch = true;
     }
 
-    std::vector<PackedSketch> col_buf1;
-    std::vector<PackedSketch> col_buf2;
     auto* buckets = opts.bucket_executor;
-    if (!buckets && !use_row_spill_sketch) {
-        col_buf1.resize(static_cast<size_t>(sub_n));
-        if (r_band >= 2) col_buf2.resize(static_cast<size_t>(sub_n));
-    }
-
     // Auto-select MSB radix streaming bits (scaled up to 11 bits = 2,048 partitions for 10B..30B!)
     uint32_t radix_bits = opts.radix_bits;
     const uint32_t max_radix_bits = use_row_spill_sketch ? 11u : 8u;
@@ -2331,15 +2328,11 @@ void execute_single_pass(const SeqProvider& provider,
             sketch_src.sketch_sec_accum());
     }
 
-    std::vector<RoundSortEntry> sort_entries;
-    if (!buckets) sort_entries.reserve(static_cast<size_t>((sub_n >> radix_bits) + 4096));
-    std::vector<RangeSpan> collision_buckets;
-    std::vector<size_t> thread_counts(static_cast<size_t>(nthreads + 1), 0);
-
     // Once a partition has been grouped its hash keys are dead. Reuse those
     // slots for the direct parents used by pruning/pivots, then for wave roots.
     // Repeated head pivots still issue each find in the CPU's logical order.
-    auto cache_parents = [&](size_t first, size_t stride, size_t end, bool direct, bool halve) {
+    auto cache_parents = [&](auto& sort_entries, const auto& collision_buckets,
+                             size_t first, size_t stride, size_t end, bool direct, bool halve) {
         std::vector<IdT> ids, values;
         std::vector<RoundSortEntry*> dest;
         auto flush = [&] {
@@ -2381,11 +2374,6 @@ void execute_single_pass(const SeqProvider& provider,
         (enable_lsh_neg_caches && opts.enable_root_neg_cache && sub_n >= 5000000ULL)
             ? std::make_unique<RootPairNegCache>(neg_log2)
             : nullptr;
-    AnchorEdgeValidatorT<IdT> validator(prof, provider, neg_cache.get(), root_neg_cache.get());
-    // Allocate per-thread 8 MiB validator workspaces ONCE across all rounds & up to 2,048 radix partitions!
-    std::vector<EdgeValidatorWorkspaceT<IdT>> thread_vws(
-        opts.enable_edge_validation && !buckets ? static_cast<size_t>(nthreads) : size_t{0});
-
     const bool run_final_clustering = opts.enable_final_clustering && cluster_mode_runs_final(prof.cluster_mode);
     const bool collect_verified_edges = run_final_clustering && opts.enable_lsh_edge_inheritance;
     // Bound `lsh_verified_edges` + `FinalCluster` edge partitioning (`tagged` + `basin_edges`) strictly within
@@ -2462,24 +2450,116 @@ void execute_single_pass(const SeqProvider& provider,
             : ((prof.similarity >= 0.80f) ? 0.0035 : 0.0075);
     const uint32_t req_stalled_streak = (stop_t >= 0.35) ? 2u : 3u;
 
+    struct PrecompNegSlot {
+        uint32_t slot = 0;
+        uint8_t is_root = 0;
+        uint64_t val = 0;
+    };
+
+    // Replays ordered `PrecompNegSlot` entries across 64 disjoint contiguous L2 cache stripes
+    // (`512 KiB` per stripe at `neg_log2 = 22`), preserving 100% bit-exact `-t 1` cache state!
+    auto replay_neg_slots_deterministic = [&](const std::vector<PrecompNegSlot>& entries) {
+        if (entries.empty()) return;
+        if (entries.size() < 16384 || nthreads == 1 || neg_log2 < 8) {
+            for (const auto& en : entries) {
+                if (en.is_root == 0) {
+                    neg_cache->store_entry(en.slot, en.val);
+                } else if (root_neg_cache != nullptr) {
+                    root_neg_cache->record_tag_exclusive(en.slot, en.val);
+                }
+            }
+            return;
+        }
+        constexpr size_t kNumStripes = detail::kCacheStripes;
+        const size_t stripe_shift = neg_log2 - detail::kCacheStripeBits;
+        #pragma omp parallel for schedule(static, 1) num_threads(nthreads)
+        for (size_t p = 0; p < kNumStripes; ++p) {
+            for (const auto& en : entries) {
+                if ((static_cast<size_t>(en.slot) >> stripe_shift) != p) continue;
+                if (en.is_root == 0) {
+                    neg_cache->store_entry(en.slot, en.val);
+                } else if (root_neg_cache != nullptr) {
+                    root_neg_cache->record_tag_exclusive(en.slot, en.val);
+                }
+            }
+        }
+    };
+
     const auto t_group_start = std::chrono::steady_clock::now();
     const std::string lsh_label = pass_tag.empty() ? "LSH Grouping" : ("LSH " + pass_tag);
     ProgressBar lsh_bar(lsh_label,
                         static_cast<uint64_t>(target_rounds) * static_cast<uint64_t>(num_partitions),
                         opts.verbose && opts.show_progress);
 
-    for (uint32_t round = 0; round < target_rounds; ++round) {
-        const auto t_r0 = std::chrono::steady_clock::now();
+    // Each batch observes a frozen partition and negative cache. The live CC
+    // can accept edges immediately because its links are monotone and invisible
+    // to the workers. Replay order-sensitive metadata in logical round order.
+    const bool batched = opts.lsh_round_batch != 1;
+    if (batched && (!cc || !opts.enable_edge_validation || store || buckets || cascade ||
+                    opts.lsh_executor || gpu_aligner || use_row_spill_sketch))
+        throw std::invalid_argument("Round batching requires local CPU CC with in-memory sketch columns");
+    const uint32_t batch_size = std::max(1u, opts.lsh_round_batch ? opts.lsh_round_batch : target_rounds);
+    const uint32_t lane_count = std::max(1u, std::min({target_rounds, batch_size,
+        opts.lsh_round_workers ? opts.lsh_round_workers : 4u, static_cast<uint32_t>(nthreads)}));
+    if (lane_count > 1 && (omp_in_parallel() || omp_get_thread_limit() < nthreads))
+        throw std::invalid_argument("Round workers need a top-level OpenMP thread budget of at least -t");
+    if (batched && opts.verbose) {
+        std::cerr << "  [RoundBatch] width=" << batch_size << " workers=" << lane_count
+                  << " threads=" << nthreads << " planned=" << target_rounds << '\n';
+    }
+    struct RoundLane {
+        std::vector<PackedSketch> col_buf1, col_buf2;
+        std::vector<RoundSortEntry> sort_entries;
+        std::vector<RangeSpan> collision_buckets;
+        std::vector<size_t> thread_counts;
+        std::vector<EdgeValidatorWorkspaceT<IdT>> thread_vws;
+        std::vector<PrecompNegSlot> negatives;
+        std::vector<VerEdgeId> retained;
+        EdgeValidationStats vst{};
+        uint64_t count = 0, large = 0;
+        uint32_t largest = 0;
+        double filter_s = 0, align_s = 0;
+        std::exception_ptr error;
+    };
+    std::vector<RoundLane> lanes(lane_count);
+    for (auto& lane : lanes) {
+        if (!buckets && !use_row_spill_sketch) {
+            lane.col_buf1.resize(sub_n);
+            if (r_band >= 2) lane.col_buf2.resize(sub_n);
+        }
+        if (!buckets) lane.sort_entries.reserve((sub_n >> radix_bits) + 4096);
+    }
+    if (batched) frozen.resize(sub_n);
+    const size_t snapshot_size = batched && neg_cache ? (size_t{1} << neg_log2) : 0;
+    std::vector<uint64_t> pair_slots(snapshot_size), root_slots(root_neg_cache ? snapshot_size : 0);
+    NegativePairCache pair_view(neg_log2, NegativeCacheSnapshot{pair_slots.data()});
+    RootPairNegCache root_view(neg_log2, NegativeCacheSnapshot{root_slots.data()});
+    AnchorEdgeValidatorT<IdT> validator(prof, provider,
+        pair_slots.empty() ? neg_cache.get() : &pair_view,
+        root_slots.empty() ? root_neg_cache.get() : &root_view);
+
+    auto round_key = [&](uint32_t r) {
+        return SketchRoundKey(prof, sub_n, avail_cols, r_band, r,
+                              sketch_src.is_block_streamed(), opts.enable_length_pos_keying);
+    };
+    auto run_round = [&](uint32_t round, RoundLane& lane, int nthreads,
+                         std::vector<VerEdgeId>& lsh_verified_edges, size_t max_verified_edges) {
+        auto& col_buf1 = lane.col_buf1;
+        auto& col_buf2 = lane.col_buf2;
+        auto& sort_entries = lane.sort_entries;
+        auto& collision_buckets = lane.collision_buckets;
+        auto& thread_counts = lane.thread_counts;
+        auto& thread_vws = lane.thread_vws;
+        thread_counts.resize(nthreads + 1);
+        if (opts.enable_edge_validation && !buckets && thread_vws.size() < size_t(nthreads))
+            thread_vws.resize(nthreads);
+        auto record_negatives = [&](const std::vector<PrecompNegSlot>& entries) {
+            if (batched) lane.negatives.insert(lane.negatives.end(), entries.begin(), entries.end());
+            else replay_neg_slots_deterministic(entries);
+        };
         double round_filter_s = 0.0;
         double round_align_s = 0.0;
-
-        const SketchRoundKey rule(prof, sub_n, avail_cols, r_band, round,
-                                  sketch_src.is_block_streamed(), opts.enable_length_pos_keying);
-        if (!buckets && !use_row_spill_sketch) {
-            sketch_src.load_column(rule.col0, col_buf1.data(), sub_n, nthreads);
-            if (r_band >= 2)
-                sketch_src.load_column(rule.col0 + 1, col_buf2.data(), sub_n, nthreads);
-        }
+        const auto rule = round_key(round);
         auto compute_band_hkey = [&](uint64_t sidx, uint16_t& out_pos16) noexcept -> uint64_t {
             const auto first = col_buf1[sidx];
             out_pos16 = first.pos16();
@@ -2498,7 +2578,7 @@ void execute_single_pass(const SeqProvider& provider,
             const bool need_roots = cc && part != 0;
             const bool preserve_paths = !cc && part + 1 < num_partitions;
             const auto pruning_label = [&](IdT id) noexcept {
-                return need_roots ? find_read(id) : parent_at(id);
+                return need_roots || batched ? find_read(id) : parent_at(id);
             };
             size_t num_spans = 0;
             if (buckets) {
@@ -2534,7 +2614,7 @@ void execute_single_pass(const SeqProvider& provider,
                 // Restore canonical ascending `seq_id` order inside each collision bucket and apply
                 // exact zero-allocation same-bucket `direct_parent` pruning (`r_hkey == hkey`)!
                 if (parents && round > 0)
-                    cache_parents(0, 1, collision_buckets.size(), !need_roots, false);
+                    cache_parents(sort_entries, collision_buckets, 0, 1, collision_buckets.size(), !need_roots, false);
                 #pragma omp parallel for schedule(dynamic, 64) num_threads(nthreads)
                 for (size_t bi = 0; bi < collision_buckets.size(); ++bi) {
                     auto& cb = collision_buckets[bi];
@@ -2606,10 +2686,12 @@ void execute_single_pass(const SeqProvider& provider,
                     return true;
                 };
 
+                int actual_threads = 0;
                 std::fill(thread_counts.begin(), thread_counts.end(), 0);
                 #pragma omp parallel num_threads(nthreads)
                 {
                     const int tid = omp_get_thread_num();
+                    if (tid == 0) actual_threads = omp_get_num_threads();
                     size_t my_cnt = 0;
                     #pragma omp for schedule(static)
                     for (uint64_t idx = 0; idx < sub_n; ++idx) {
@@ -2619,6 +2701,9 @@ void execute_single_pass(const SeqProvider& provider,
                     }
                     thread_counts[static_cast<size_t>(tid + 1)] = my_cnt;
                 }
+                // ips2ra requires the full requested team for its barriers.
+                if (batched && actual_threads != nthreads)
+                    throw std::runtime_error("Round worker did not receive its OpenMP team");
 
                 for (int t = 0; t < nthreads; ++t) {
                     thread_counts[static_cast<size_t>(t + 1)] += thread_counts[static_cast<size_t>(t)];
@@ -2725,7 +2810,7 @@ void execute_single_pass(const SeqProvider& provider,
                     }
                     std::vector<RangeSpan> expanded;
                     expanded.reserve(collision_buckets.size() + num_super * 8);
-                    if (parents) cache_parents(0, 1, num_super, !need_roots, false);
+                    if (parents) cache_parents(sort_entries, collision_buckets, 0, 1, num_super, !need_roots, false);
                     for (size_t bi = 0; bi < num_super; ++bi) {
                         const RangeSpan sp = collision_buckets[bi];
                         detail::slice_bucket(sp, sort_entries.data() + sp.offset,
@@ -2865,41 +2950,6 @@ void execute_single_pass(const SeqProvider& provider,
                 std::thread bg_gpu_thread;
                 double align_only_wall_s = 0.0;
 
-                struct PrecompNegSlot {
-                    uint32_t slot = 0;
-                    uint8_t is_root = 0;
-                    uint64_t val = 0;
-                };
-
-                // Replays ordered `PrecompNegSlot` entries across 64 disjoint contiguous L2 cache stripes
-                // (`512 KiB` per stripe at `neg_log2 = 22`), preserving 100% bit-exact `-t 1` cache state!
-                auto replay_neg_slots_deterministic = [&](const std::vector<PrecompNegSlot>& entries) {
-                    if (entries.empty()) return;
-                    if (entries.size() < 16384 || nthreads == 1 || neg_log2 < 8) {
-                        for (const auto& en : entries) {
-                            if (en.is_root == 0) {
-                                neg_cache->store_entry(en.slot, en.val);
-                            } else if (root_neg_cache != nullptr) {
-                                root_neg_cache->record_tag_exclusive(en.slot, en.val);
-                            }
-                        }
-                        return;
-                    }
-                    constexpr size_t kNumStripes = detail::kCacheStripes;
-                    const size_t stripe_shift = neg_log2 - detail::kCacheStripeBits;
-                    #pragma omp parallel for schedule(static, 1) num_threads(nthreads)
-                    for (size_t p = 0; p < kNumStripes; ++p) {
-                        for (const auto& en : entries) {
-                            if ((static_cast<size_t>(en.slot) >> stripe_shift) != p) continue;
-                            if (en.is_root == 0) {
-                                neg_cache->store_entry(en.slot, en.val);
-                            } else if (root_neg_cache != nullptr) {
-                                root_neg_cache->record_tag_exclusive(en.slot, en.val);
-                            }
-                        }
-                    }
-                };
-
                 auto edge_order = [&](const VerEdgeId& a, const VerEdgeId& b) noexcept {
                     const uint32_t lua = provider.length(a.u);
                     const uint32_t lva = provider.length(a.v);
@@ -3015,7 +3065,7 @@ void execute_single_pass(const SeqProvider& provider,
                         }
                         if (collect_verified_edges && flushed_edges + lsh_verified_edges.size() < max_verified_edges) {
                             lsh_verified_edges.push_back(ve);
-                            if (lsh_verified_edges.size() == BasinExecutor::window) flush_retained();
+                            if (split && lsh_verified_edges.size() == BasinExecutor::window) flush_retained();
                         }
                     }
                     commit();
@@ -3226,7 +3276,7 @@ void execute_single_pass(const SeqProvider& provider,
                                 for (size_t k = 0; k < cnt; ++k) collect_local(neg_slots, k);
                             }
                         }
-                        replay_neg_slots_deterministic(neg_slots);
+                        record_negatives(neg_slots);
                     }
 
                     round_vst.pairs_banded_accepted += wave_accepted;
@@ -3256,7 +3306,7 @@ void execute_single_pass(const SeqProvider& provider,
                     } else {
                         align::align_banded_batch_provider_simd(
                             provider, wb.tasks.data(), wb.results.data(), cnt,
-                            prof.similarity, prof.coverage, lsh_cov_mode, fmode, nthreads, requested_threads);
+                            prof.similarity, prof.coverage, lsh_cov_mode, fmode, nthreads, batched ? 32 : requested_threads);
                     }
                 };
 
@@ -3279,13 +3329,19 @@ void execute_single_pass(const SeqProvider& provider,
                                               remaining, flushed_edges, align_only_wall_s});
                     } else {
                         const size_t wave_buckets = (w < nb) ? ((nb - 1 - w) / num_waves + 1) : 0;
+                        // Unsorted waves need stable packet order. Use numbered
+                        // blocks so that threads can still share the largest
+                        // buckets at the beginning of the sorted span list.
+                        constexpr size_t block_buckets = 64;
+                        const bool raw_blocks = batched && raw_lsh_wave(sub_n, r_band, num_waves);
+                        if (raw_blocks)
+                            thread_dp_tasks.resize((wave_buckets + block_buckets - 1) / block_buckets);
                         const bool flat = part == 0 && w == 0;
                         const bool cached = parents || (preserve_paths && !flat);
-                        if (cached) cache_parents(w, num_waves, nb, flat, preserve_paths);
+                        if (cached) cache_parents(sort_entries, collision_buckets, w, num_waves, nb, flat, preserve_paths);
                         #pragma omp parallel num_threads(filter_threads)
                         {
                             const size_t tid = static_cast<size_t>(omp_get_thread_num());
-                            auto& my_tasks = thread_dp_tasks[tid];
                             auto& my_ungapped = thread_ungapped[tid];
                             EdgeValidatorWorkspaceT<IdT>& vws = thread_vws[tid];
                             vws.defer_neg_cache_writes = (neg_cache != nullptr);
@@ -3294,8 +3350,7 @@ void execute_single_pass(const SeqProvider& provider,
                             std::vector<VerEdgeId> ungapped_edges;
                             EdgeValidationStats local_vst{};
 
-                            #pragma omp for schedule(dynamic, 1)
-                            for (size_t wi = 0; wi < wave_buckets; ++wi) {
+                            const auto visit_bucket = [&](size_t wi, auto& my_tasks) {
                                 const size_t bi = w + wi * num_waves;
                                 const auto& span = collision_buckets[bi];
                                 const uint32_t hc = span.head_count;
@@ -3332,6 +3387,19 @@ void execute_single_pass(const SeqProvider& provider,
                                 if (!ungapped_edges.empty()) {
                                     my_ungapped.insert(my_ungapped.end(), ungapped_edges.begin(), ungapped_edges.end());
                                 }
+                            };
+                            if (raw_blocks) {
+                                #pragma omp for schedule(dynamic, 1)
+                                for (size_t block = 0; block < thread_dp_tasks.size(); ++block) {
+                                    const size_t begin = block * block_buckets;
+                                    const size_t end = std::min(begin + block_buckets, wave_buckets);
+                                    for (size_t wi = begin; wi < end; ++wi)
+                                        visit_bucket(wi, thread_dp_tasks[block]);
+                                }
+                            } else {
+                                #pragma omp for schedule(dynamic, 1)
+                                for (size_t wi = 0; wi < wave_buckets; ++wi)
+                                    visit_bucket(wi, thread_dp_tasks[tid]);
                             }
 
                             #pragma omp critical
@@ -3429,15 +3497,14 @@ void execute_single_pass(const SeqProvider& provider,
                     for (const auto& v : thread_dp_tasks) wave_task_cnt += v.size();
                     if (wave_task_cnt > 0) {
                         if (!buckets && wave_task_cnt >= 8192ULL && filter_threads > 1) {
-                            std::vector<size_t> tk_off(static_cast<size_t>(filter_threads + 1), 0);
-                            for (int t = 0; t < filter_threads; ++t) {
-                                tk_off[static_cast<size_t>(t + 1)] =
-                                    tk_off[static_cast<size_t>(t)] + thread_dp_tasks[static_cast<size_t>(t)].size();
+                            std::vector<size_t> tk_off(thread_dp_tasks.size() + 1, 0);
+                            for (size_t t = 0; t < thread_dp_tasks.size(); ++t) {
+                                tk_off[t + 1] = tk_off[t] + thread_dp_tasks[t].size();
                             }
                             cur_buf.tasks.resize(wave_task_cnt);
                             #pragma omp parallel for schedule(static, 1) num_threads(filter_threads)
-                            for (int t = 0; t < filter_threads; ++t) {
-                                auto& v = thread_dp_tasks[static_cast<size_t>(t)];
+                            for (size_t t = 0; t < thread_dp_tasks.size(); ++t) {
+                                auto& v = thread_dp_tasks[t];
                                 if (!v.empty()) {
                                     std::copy(v.begin(), v.end(),
                                               cur_buf.tasks.begin() + static_cast<ptrdiff_t>(tk_off[static_cast<size_t>(t)]));
@@ -3504,7 +3571,7 @@ void execute_single_pass(const SeqProvider& provider,
                                     def_slots[k] = PrecompNegSlot{static_cast<uint32_t>(rs), 1, rtag};
                                 }
                             }
-                            replay_neg_slots_deterministic(def_slots);
+                            record_negatives(def_slots);
                         } else if (def_cnt > 0) {
                             for (auto& ws : thread_vws) ws.deferred_neg_updates.clear();
                         }
@@ -3571,6 +3638,102 @@ void execute_single_pass(const SeqProvider& provider,
             row_spill_engine->release_lane(round & 7u);
         }
 
+        lane.vst = round_vst;
+        lane.count = round_bucket_count;
+        lane.large = round_large_buckets;
+        lane.largest = round_max_bucket;
+        lane.align_s = round_align_s;
+        lane.filter_s = round_filter_s;
+    };
+
+    const bool profile_cells = !store && !buckets && !gpu_aligner && !opts.lsh_executor &&
+                               std::getenv("YCLUST_OMP_DP_METRICS") != nullptr;
+    if (profile_cells) align::DpMetrics::start();
+    for (uint32_t first = 0; first < target_rounds; ) {
+        const auto t_r0 = std::chrono::steady_clock::now();
+        const uint32_t width = std::min(batch_size, target_rounds - first);
+        const uint32_t round = first + width - 1;
+        EdgeValidationStats round_vst{};
+        uint64_t round_bucket_count = 0, round_large_buckets = 0;
+        uint32_t round_max_bucket = 0;
+        double round_filter_s = 0.0, round_align_s = 0.0;
+        if (batched) {
+            #pragma omp parallel for schedule(static) num_threads(nthreads)
+            for (size_t i = 0; i < frozen.size(); ++i)
+                frozen[i] = parent_at(static_cast<IdT>(i));  // flat at the previous boundary
+            if (first && snapshot_size) {
+                #pragma omp parallel for schedule(static) num_threads(nthreads)
+                for (size_t i = 0; i < snapshot_size; ++i) {
+                    pair_slots[i] = neg_cache->load_entry(i);
+                    if (root_neg_cache) root_slots[i] = root_neg_cache->load_entry(i);
+                }
+            }
+        }
+        for (uint32_t r = first; r <= round; ) {
+            const int workers = static_cast<int>(std::min(lane_count, round + 1 - r));
+            // The streamed sketch owns one mutable eight-column block. Load
+            // columns serially (each parallel inside), then release the teams.
+            if (!buckets && !use_row_spill_sketch) {
+                for (int w = 0; w < workers; ++w) {
+                    const auto key = round_key(r + w);
+                    sketch_src.load_column(key.col0, lanes[w].col_buf1.data(), sub_n, nthreads);
+                    if (r_band >= 2)
+                        sketch_src.load_column(key.col0 + 1, lanes[w].col_buf2.data(), sub_n, nthreads);
+                }
+            }
+            const size_t available = max_verified_edges - lsh_verified_edges.size();
+            if (workers == 1) {
+                run_round(r, lanes[0], nthreads, batched ? lanes[0].retained : lsh_verified_edges,
+                          batched ? available : max_verified_edges);
+            } else {
+                // libgomp 8 tracks nested parallelism separately from the
+                // active-level limit. Save and restore both legacy and new ICVs.
+                const int nested = omp_get_nested();
+                const int levels = omp_get_max_active_levels(), dynamic = omp_get_dynamic();
+                if (!nested) omp_set_nested(1);
+                omp_set_max_active_levels(2);
+                omp_set_dynamic(0);
+                #pragma omp parallel for schedule(static, 1) num_threads(workers)
+                for (int w = 0; w < workers; ++w) {
+                    const int team = nthreads / workers + (w < nthreads % workers);
+                    align::ScopedRoundWorker guard(true);
+                    omp_set_num_threads(team);
+                    try {
+                        if (omp_get_num_threads() != workers)
+                            throw std::runtime_error("OpenMP did not allocate all requested round workers");
+                        run_round(r + w, lanes[w], team, lanes[w].retained, available);
+                    } catch (...) {
+                        lanes[w].error = std::current_exception();
+                    }
+                }
+                omp_set_dynamic(dynamic);
+                if (!nested) omp_set_nested(0);
+                omp_set_max_active_levels(levels);
+            }
+            for (int w = 0; w < workers; ++w) {
+                auto& lane = lanes[w];
+                if (lane.error) std::rethrow_exception(lane.error);
+                if (batched) {
+                    const size_t keep = std::min(max_verified_edges - lsh_verified_edges.size(),
+                                                 lane.retained.size());
+                    lsh_verified_edges.insert(lsh_verified_edges.end(), lane.retained.begin(),
+                                              lane.retained.begin() + keep);
+                    lane.retained.clear();
+                    replay_neg_slots_deterministic(lane.negatives);
+                    lane.negatives.clear();
+                }
+                round_vst += lane.vst;
+                round_bucket_count += lane.count;
+                round_large_buckets += lane.large;
+                round_max_bucket = std::max(round_max_bucket, lane.largest);
+                // Concurrent worker phases overlap. Attribute their mean
+                // contribution, and measure total grouping wall time directly.
+                round_align_s += lane.align_s / workers;
+                round_filter_s += lane.filter_s / workers;
+            }
+            r += workers;
+        }
+        first += width;
         if (!store) sub_uf.flatten_all(nthreads);
         const uint64_t cur_components = store ? store->flatten_and_count() : sub_uf.count_sets(nthreads);
         const uint64_t newly_merged = (prev_components >= cur_components)
@@ -3609,17 +3772,18 @@ void execute_single_pass(const SeqProvider& provider,
         }
 
         prev_components = cur_components;
-        ++stats_accum.rounds_executed;
+        stats_accum.rounds_executed += width;
 
         const double merge_ratio =
             static_cast<double>(newly_merged) / static_cast<double>(std::max<uint64_t>(1ULL, cur_components));
         const double dp_yield =
             static_cast<double>(newly_merged) / static_cast<double>(std::max<uint64_t>(1ULL, round_vst.pairs_banded_dp));
+        // For B, check the average yield per round only at a batch boundary.
         const bool low_merge_round =
-            (merge_ratio <= early_stop_tau) ||
-            (sub_n >= 20000000ULL && round_vst.pairs_banded_dp >= 32768ULL &&
-             dp_yield <= dp_yield_tau && merge_ratio <= 3.5 * early_stop_tau);
-        stalled_streak = low_merge_round ? (stalled_streak + 1) : 0;
+            (merge_ratio <= width * early_stop_tau) ||
+            (sub_n >= 20000000ULL && round_vst.pairs_banded_dp >= width * 32768ULL &&
+             dp_yield <= dp_yield_tau && merge_ratio <= width * 3.5 * early_stop_tau);
+        stalled_streak = low_merge_round ? (stalled_streak + width) : 0;
 
         if (sub_n >= 8192 && round + 1 >= min_rounds_before_stop && stalled_streak >= req_stalled_streak) {
             stats_accum.early_stopped = true;
@@ -3635,6 +3799,11 @@ void execute_single_pass(const SeqProvider& provider,
             lsh_bar.redraw();
         }
     }
+    if (profile_cells) {
+        const auto cells = align::DpMetrics::stop();
+        std::cerr << "  [LSH-DP] estimated_cells=" << cells.estimated_cells
+                  << " simd_cells=" << cells.simd_cells << " scalar_cells=" << cells.scalar_cells << '\n';
+    }
     lsh_bar.finish();
     if (opts.verbose) {
         std::cerr << "  [UF] min_root_ratio=" << std::to_string(uf_min_span_ratio)
@@ -3648,11 +3817,8 @@ void execute_single_pass(const SeqProvider& provider,
     if (buckets) stats_accum.sketch_seconds += buckets->finish();
     row_spill_engine.reset();
     sketch_src.release_buffers();
-    std::vector<EdgeValidatorWorkspaceT<IdT>>().swap(thread_vws);
-    std::vector<PackedSketch>().swap(col_buf1);
-    std::vector<PackedSketch>().swap(col_buf2);
-    std::vector<RoundSortEntry>().swap(sort_entries);
-    std::vector<RangeSpan>().swap(collision_buckets);
+    lanes.clear();
+    std::vector<IdT>().swap(frozen);
     root_neg_cache.reset();
 
     stats_accum.grouping_seconds += std::chrono::duration<double>(

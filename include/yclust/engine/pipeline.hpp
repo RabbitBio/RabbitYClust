@@ -52,6 +52,8 @@ struct PipelineOptions {
     uint8_t alphabet_override = 0;      // 0 = profile auto; 12, 15, or 20
     uint32_t max_rounds_override = 0;   // 0 = use profile.num_hashes
     uint32_t hashes_per_band_override = 0;
+    uint32_t lsh_round_batch = 1;      // 1 = original path, 0 = all rounds of this pass
+    uint32_t lsh_round_workers = 1;    // Concurrent round limit per batch, 0 = auto
     uint32_t radix_bits = 0;            // 0 = auto from memory_limit_bytes; B > 0 streams 2^B MSB hash partitions
     size_t threads = 1;
     uint64_t memory_limit_bytes = 32ULL * 1024 * 1024 * 1024;
