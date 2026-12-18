@@ -69,3 +69,16 @@ records. Large TSVs are removed after hashing unless a discrepancy is detected.
 The report contains per-pass counts, accuracy deltas in percentage points, all
 timings, paired speedups and reproducibility checks. A single configuration has
 status `single` until another completed configuration verifies its output.
+
+To examine differences between pairwise and macro recall, run the following
+diagnostic after all 20 full audits. It uses the existing evaluation NumPy
+environment. For each threshold it recomputes the hits and macro recall,
+checks both against the auditor, and divides the valid queries into the
+top 1% by number of true neighbors and the remaining queries. Ties use FASTA
+order. Contributions in `report/degree.csv` use the full denominator, so the
+two groups sum to the overall change from A.
+
+```bash
+envdir="$HOME/nr_latest_202612/s40_bench/paper_v1_fHe6Cg/evalenv"
+OPENBLAS_NUM_THREADS=1 "$envdir/bin/python" src/tools/route_b/degree.py 90 70 50 40
+```
