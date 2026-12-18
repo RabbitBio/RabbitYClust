@@ -66,19 +66,26 @@ struct LshRoundFlags {
     std::string batch = "1";
     uint32_t workers = 1;
 
-    void add_to(CLI::App& command) {
+    void add_to(CLI::App& command, bool supports_replication = false) {
         command.add_option("--lsh-round-batch", batch,
-            "Experimental OpenMP LSH rounds per component snapshot (default 1 = original, all = full pass). "
-            "Requires default CC and edge validation. Incompatible with GPU and MPI.")
+            std::string("Experimental LSH rounds per component snapshot (default 1 = original, all = full pass). "
+                        "Requires CPU, default CC and edge validation. ") +
+            (supports_replication ? "Use OpenMP or distribute rounds across ranks with --mpi-replicate-input."
+                                  : "OpenMP only."))
             ->check(CLI::IsMember({"1", "2", "4", "8", "all"}));
         command.add_option("--lsh-round-workers", workers,
-            "Max concurrent rounds within a batch (default 1 = sequential rounds, 0 = auto). "
-            "Shares the thread budget set by -t.")
+            std::string("Max concurrent rounds per process within a batch (default 1, 0 = auto). "
+                        "Shares the thread budget set by -t.") +
+            (supports_replication ? " MPI requires 1 round per rank." : ""))
             ->check(CLI::NonNegativeNumber);
     }
 
     bool apply(yclust::PipelineOptions& opts, bool multi_rank, const CLI::App& command,
-               const std::string& input) const {
+               const std::string& input, bool replicate_input = false) const {
+        if (replicate_input && workers != 1) {
+            std::cerr << "--mpi-replicate-input requires --lsh-round-workers 1. Use -t for threads per rank.\n";
+            return false;
+        }
         if (batch == "1") {
             if (workers == 1) return true;
             std::cerr << "--lsh-round-workers other than 1 requires --lsh-round-batch 2, 4, 8 or all.\n";
@@ -97,8 +104,10 @@ struct LshRoundFlags {
                    name == "--checkpoint-dir" || name == "--resume";
         });
         namespace fs = std::filesystem;
-        if (multi_rank || mpi_flag || (fs::is_directory(input) && fs::exists(fs::path(input) / "manifest.txt"))) {
-            std::cerr << "Batched LSH rounds require single-process OpenMP without MPI options or distributed input.\n";
+        if (!replicate_input && (multi_rank || mpi_flag ||
+            (fs::is_directory(input) && fs::exists(fs::path(input) / "manifest.txt")))) {
+            std::cerr << "Batched LSH rounds require single-process OpenMP or multi-rank easy-cluster "
+                         "with --mpi-replicate-input.\n";
             return false;
         }
         opts.lsh_round_batch = batch == "all" ? 0U : static_cast<uint32_t>(std::stoul(batch));
@@ -267,6 +276,7 @@ int main(int argc, char* argv[]) {
     bool ez_stream_sketch_rows = false;
     int ez_mpi_group_size = 0;
     int ez_mpi_shm_size = 0;
+    bool ez_mpi_replicate_input = false;
     int ez_mpi_cache_mib = 4096;
     bool ez_mpi_prefetch = false;
     bool ez_mpi_push = false;
@@ -314,7 +324,7 @@ int main(int argc, char* argv[]) {
     sub_easy->add_option("-t,--threads", ez_threads, "Number of worker threads per process (default 1)");
     sub_easy->add_flag("--no-edge-validate", ez_no_edge_val, "Disable per-round bad-edge breaking");
     ez_components.add_to(*sub_easy);
-    ez_rounds.add_to(*sub_easy);
+    ez_rounds.add_to(*sub_easy, true);
     sub_easy->add_flag("-f,--no-final-cluster", ez_no_final, "Disable Phase 4 intra-basin greedy refinement");
     sub_easy->add_flag("--no-cascade", ez_no_cascade, "Disable automatic micro-core cascade for s < 0.75");
     sub_easy->add_flag("--consolidate-reps", ez_consolidate_reps, "Run exhaustive sliding-window representative consolidation (for small dereplicated sparse sets)");
@@ -334,6 +344,10 @@ int main(int argc, char* argv[]) {
     sub_easy->add_flag("--stream-sketch-rows", ez_stream_sketch_rows, "Force 0 B/seq 8-lane radix-spill row-streaming sketch");
     sub_easy->add_option("--mpi-group-size", ez_mpi_group_size, "MPI 2D grid intra-group size hint (0 = auto)");
     sub_easy->add_option("--mpi-shm-size", ez_mpi_shm_size, "Max intra-node shared-memory group size (0 = auto hardware node)");
+    sub_easy->add_flag("--mpi-replicate-input", ez_mpi_replicate_input,
+        "Share one full packed sequence replica per node. Requires at least two MPI ranks, CPU, default CC "
+        "and edge validation. Add --lsh-round-batch 2, 4, 8 or all to distribute rounds across ranks "
+        "with one active round and -t threads per rank.");
     auto* cache_option = sub_easy->add_option("--mpi-cache-mib", ez_mpi_cache_mib,
         "Remote sequence cache per canonical MPI rank in MiB (default 4096, minimum 1). "
         "Use a shared .dist_aastore for larger inputs.")->check(CLI::PositiveNumber);
@@ -358,7 +372,8 @@ int main(int argc, char* argv[]) {
     sub_easy->add_flag("--mpi-cache-profile", ez_cache_profile,
         "Report sequence access, file cache and communication counters by rank and stage.");
     auto* basin_option = sub_easy->add_option("--mpi-basin-weight", ez_basin_weight,
-        "Whole-basin scheduling weight in distributed CC: members (default) or residues.")
+        "Whole-basin scheduling weight in distributed CC: members (default) or residues. "
+        "MPI batched LSH rounds require members.")
         ->check(CLI::IsMember({"members", "residues"}));
     sub_easy->add_flag("--mpi-basin-profile", ez_basin_profile,
         "Report per-rank FinalCluster kernel work and timings for each pass of distributed CC.");
@@ -629,7 +644,32 @@ int main(int argc, char* argv[]) {
         popts.blacklist_path = ez_blacklist;
         popts.output_format = ez_mmseqs_fmt ? yclust::OutputFormat::MmseqsRepMember
                                             : yclust::OutputFormat::YClustMemberRep;
-        if (!ez_rounds.apply(popts, multi_rank, *sub_easy, ez_in)) return 1;
+        if (ez_mpi_replicate_input) {
+            if (ez_mpi_sharded_engine || ez_mpi_coordinator || ez_components.ordered || ez_no_edge_val ||
+                ez_use_gpu || ez_stream_sketch_rows) {
+                std::cerr << "--mpi-replicate-input excludes --mpi-sharded-engine, --mpi-coordinator, "
+                             "--ordered-uf, --no-edge-validate, --gpu and --stream-sketch-rows.\n";
+                return 1;
+            }
+            if (ez_mpi_round_sync || sub_easy->count("--mpi-mega-basin")) {
+                std::cerr << "--mpi-replicate-input excludes --mpi-round-sync and --mpi-mega-basin.\n";
+                return 1;
+            }
+            if (cache_option->count() || ez_cache_profile || ez_mpi_prefetch || ez_mpi_push ||
+                ez_bucket_on_demand || bucket_window_option->count() || ez_bucket_overlap || ez_bucket_profile) {
+                std::cerr << "--mpi-replicate-input excludes --mpi-cache-mib, --mpi-cache-profile, "
+                             "--mpi-prefetch, --mpi-push-sequences, --mpi-bucket-on-demand "
+                             "and its window, overlap and profiling options.\n";
+                return 1;
+            }
+            if (ez_rounds.batch != "1" && (ez_parallel_buckets || sub_easy->count("--mpi-cc-delta-mib") ||
+                                          ez_basin_weight == "residues")) {
+                std::cerr << "MPI batched LSH rounds exclude --mpi-parallel-buckets, --mpi-cc-delta-mib "
+                             "and --mpi-basin-weight residues.\n";
+                return 1;
+            }
+        }
+        if (!ez_rounds.apply(popts, multi_rank, *sub_easy, ez_in, ez_mpi_replicate_input)) return 1;
         const bool medium_options = ez_basin_scalar_first || ez_basin_parallel_scan;
         const bool basin_requested = basin_option->count() || ez_basin_profile || medium_options;
         if (medium_options && (!popts.enable_dynamic_graph_set_cover ||
@@ -687,7 +727,7 @@ int main(int argc, char* argv[]) {
             return 1;
         }
 #ifndef YCLUST_HAS_MPI
-        if (ez_mpi_coordinator || ez_mpi_sharded_engine || ez_force_mpi || ez_sharded_output ||
+        if (ez_mpi_replicate_input || ez_mpi_coordinator || ez_mpi_sharded_engine || ez_force_mpi || ez_sharded_output ||
             mpi_cache_requested || basin_requested || delta_requested) {
             std::cerr << "This command requires a build with MPI enabled.\n";
             return 1;
@@ -696,6 +736,10 @@ int main(int argc, char* argv[]) {
         const auto t_wall0 = std::chrono::steady_clock::now();
 
 #ifdef YCLUST_HAS_MPI
+        if (ez_mpi_replicate_input && !multi_rank) {
+            std::cerr << "--mpi-replicate-input requires at least two MPI ranks.\n";
+            return 1;
+        }
         if (delta_requested && mpi_session.world_size() < 2) {
             std::cerr << "--mpi-cc-delta-mib requires at least two MPI ranks.\n";
             return 1;
@@ -714,12 +758,14 @@ int main(int argc, char* argv[]) {
             return 1;
         }
         const bool run_mpi_easy =
-            mpi_session.world_size() > 1 || ez_mpi_coordinator || ez_force_mpi || ez_sharded_output || ez_mpi_sharded_engine || mpi_cache_requested ||
+            multi_rank || ez_mpi_replicate_input || ez_mpi_coordinator || ez_force_mpi || ez_sharded_output ||
+            ez_mpi_sharded_engine || mpi_cache_requested ||
             (fs::is_directory(ez_in) && fs::exists(fs::path(ez_in) / "manifest.txt"));
         if (run_mpi_easy) try {
             yclust::mpi::MpiGrid grid(MPI_COMM_WORLD, ez_mpi_group_size, ez_mpi_shm_size);
             yclust::mpi::DistIngestOptions ing_opts{};
             ing_opts.threads = ez_threads;
+            ing_opts.publish_shm = !(ez_mpi_replicate_input && grid.num_nodes() > 1);
             // Defer FASTA / AAStore / DistAAStore sequence headers until output writing so LSH & FinalCluster
             // run with 0 B/seq header RAM across the cluster (streaming .gz loads headers in single pass).
             ing_opts.load_names = false;
@@ -743,6 +789,7 @@ int main(int argc, char* argv[]) {
             dopts.base.show_progress = popts.show_progress && grid.rank() == 0;
             dopts.sharded_engine = ez_mpi_sharded_engine;
             dopts.coordinator = ez_mpi_coordinator;
+            dopts.replicate_input = ez_mpi_replicate_input;
             dopts.sequence_cache_bytes = static_cast<uint64_t>(ez_mpi_cache_mib) << 20;
             dopts.prefetch_sequences = ez_mpi_prefetch;
             dopts.push_sequences = ez_mpi_push;

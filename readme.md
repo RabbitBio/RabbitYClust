@@ -187,7 +187,7 @@ When clustering billions of sequences on bounded-RAM nodes, point `--tmp-dir` to
 
 Use `--ordered-uf` to reproduce the previous default. The ordered test compares the shorter and longer root lengths at each merge. It already skips the test for `--cov-mode 1` or `--cluster-mode 1`. To reproduce a previous ablation that used `--no-uf-root-length-limit`, pass both flags. Changing the construction method can change basin membership and the final TSV. The `[UF]` log identifies the selected mode and effective length ratio for each pass.
 
-**Experimental OpenMP round batching.** Both `cluster` and `easy-cluster` accept
+**Experimental round batching.** Both `cluster` and `easy-cluster` accept
 `--lsh-round-batch 1` (original algorithm), `2` (B2), `4` (B4), `8` (B8) or
 `all` (B-All). In B4, for example, up to four consecutive LSH rounds evaluate
 candidates against the same connected components and rejection caches.
@@ -196,7 +196,7 @@ labels and cache entries at the next batch. B-All groups all rounds of each casc
 pass separately. Changing the batch size can change which pairs are verified,
 the basin sizes and the final assignments.
 
-Use `--lsh-round-workers 1` (default) to process the rounds of a batch in
+In OpenMP, use `--lsh-round-workers 1` (default) to process the rounds of a batch in
 sequence while retaining OpenMP parallelism within each round. Set it to `0`
 for up to four concurrent rounds or a larger value to specify the limit. The
 rounds share the `-t` thread budget. For example, to evaluate B4 with up to
@@ -207,9 +207,8 @@ two rounds in parallel on 32 CPU threads, run
   --lsh-round-batch 4 --lsh-round-workers 2
 ```
 
-B2 through B-All require a single OpenMP process, default CC and edge
-validation. They exclude MPI options, distributed input, `--gpu`,
-`--ordered-uf`, `--no-edge-validate` and row-spilled sketches. Block streaming
+B2 through B-All require CPU execution, default CC and edge validation.
+Multi-rank runs require `easy-cluster --mpi-replicate-input`. Block streaming
 is supported if the current columns fit in memory. Each concurrent round
 has its own sort buffers, candidate vectors and edge storage. The memory
 limit for preloading sequences does not bound all of this scratch space.
@@ -222,6 +221,44 @@ timers report mean worker contributions per concurrent group. Streaming
 sketch time is included in the grouping timer. Set `YCLUST_OMP_DP_METRICS=1`
 for LSH kernel cell counts during CPU diagnosis. This adds instrumentation
 overhead. See [the A5000 experiments](tools/route_b/README.md).
+
+**Experimental MPI input replication.** Add `--mpi-replicate-input` to a
+multi-rank CPU `easy-cluster` run to share one complete packed sequence
+database per node (P11.0). With the default batch size of 1, this retains
+distributed bucket processing. With B2, B4, B8 or B-All, ranks work on
+different LSH rounds (P11.1). For example, these two commands select B4
+with four rounds in each full batch.
+
+```bash
+./build/yclust easy-cluster -i proteins.fa -o omp.tsv -s 0.90 -t 18 \
+  --lsh-round-batch 4 --rep-fasta omp.fa
+mpirun -np 4 ./build-mpi/yclust easy-cluster -i proteins.fa -o mpi.tsv -s 0.90 -t 18 \
+  --mpi-replicate-input --lsh-round-batch 4 --rep-fasta mpi.fa
+cmp omp.tsv mpi.tsv && cmp omp.fa mpi.fa
+```
+
+Give each MPI rank `-t` CPU cores and leave `--lsh-round-workers` at 1.
+Two ranks process B4 in two waves using the same frozen state. With more
+than four ranks, surplus ranks still join the collective operations.
+Validated edges feed distributed CC. Inheritance limits and rejection
+cache updates follow logical round order. Early stopping is checked once
+per batch. The target is identical output to OpenMP at the **same batch
+size**, including representative IDs and output order.
+
+The input replica includes offsets, compact lengths, overflow records and
+packed residues. It must fit the per-node `--memory-limit` in GiB (32 by
+default). Allow additional memory for the original input shards during
+transfer and for per-rank sketches, snapshots, caches and working buffers.
+Check the capacity of the MPI shared-memory backing store. On one node
+the original shared mapping can be reused. The output writer still needs
+sequence names. P11.1 keeps cascade coordination and the direct assignment
+table on rank 0. Neither path can split a single replica across nodes.
+
+Replication requires the default MPI engine, CC and edge validation. It
+excludes GPU execution, forced row spill and remote cache, push and bucket
+fetch flags. MPI round batching also excludes row-spilled sketches,
+`--mpi-parallel-buckets`, `--mpi-cc-delta-mib` and
+`--mpi-basin-weight residues`. The default MPI path below is unchanged.
 
 Default CPU-only MPI uses the same sketch schedule, bucket validation rules, deterministic connected components (CC) and refinement tiers as OpenMP. With multiple ranks and edge validation enabled, each input owner sketches its active records. Each hash-range owner constructs complete buckets and filters candidates. Rank 0 drives the pass and wave boundaries. The ordered Union-Find control and runs with edge validation disabled keep the coordinator's bucket generator.
 

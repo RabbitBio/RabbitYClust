@@ -1,4 +1,6 @@
 #include "yclust/mpi/dist_pipeline.hpp"
+#include "yclust/engine/round_executor.hpp"
+#include "yclust/mpi/round_shards.hpp"
 #include "yclust/mpi/checked_io.hpp"
 #include "yclust/mpi/component_shards.hpp"
 #include "yclust/mpi/basin_shards.hpp"
@@ -21,8 +23,8 @@ namespace {
 
 // Once a command has begun, other ranks may already be inside a collective.
 // A single-rank allocation failure cannot use the normal command shutdown.
-[[noreturn]] void abort_allocation(const MpiGrid& grid, const std::exception& err) {
-    std::fprintf(stderr, "[MPI] rank %d failed to allocate pipeline storage: %s\n", grid.rank(), err.what());
+[[noreturn]] void abort_pipeline(const MpiGrid& grid, const char* reason) {
+    std::fprintf(stderr, "[MPI] rank %d failed during pipeline execution: %s\n", grid.rank(), reason);
     MPI_Abort(grid.comm(), 1);
     std::abort();
 }
@@ -30,10 +32,10 @@ namespace {
 // All collectives are driven by the MPI initialization thread. Each
 // instruction names the original ID width, even for an empty worker slice.
 class DistributedBatches final : public LshBatchExecutor, public BasinExecutor, public BucketExecutor,
-                                 public CascadeExecutor {
+                                 public CascadeExecutor, public RoundExecutor {
     enum class Op : uint8_t {
         Align, Retain, Unite, Connect, Refine, Stop, Fail, Reset, Read, Write, Range, Flatten, Group,
-        BeginBuckets, Partition, Filter, FinishBuckets, Cascade
+        BeginBuckets, Partition, Filter, FinishBuckets, Cascade, Rounds
     };
     struct Header {
         int count;
@@ -136,6 +138,106 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor, 
     bool partitioned_;
     CascadeShards<uint32_t> state32_;
     CascadeShards<uint64_t> state64_;
+
+    // The normal command loop owns pass transitions and FinalCluster.
+    // During LSH all ranks temporarily run the same CPU round driver.
+    bool in_rounds_ = false;
+    template<class IdT>
+    class Channel final : public RoundChannel<IdT> {
+        DistributedBatches& b;
+        const MpiGrid& grid;
+        using Neg = RoundNegative;
+
+        void pass(RoundPlan& plan, const std::vector<IdT>* active, std::vector<IdT>& copy) {
+            static_assert(std::is_trivially_copyable_v<RoundPlan>);
+            MPI_Bcast(&plan, sizeof(plan), MPI_BYTE, 0, grid.comm());
+            if (!plan.subset) return;
+            if (grid.rank()) copy.resize(plan.active);
+            const auto type = sizeof(IdT) == 4 ? MPI_UINT32_T : MPI_UINT64_T;
+            for (uint64_t start = 0; start < plan.active; start += 1u << 20) {
+                const int n = std::min<uint64_t>(plan.active - start, 1u << 20);
+                IdT* data = grid.rank() ? copy.data() : const_cast<IdT*>(active->data());
+                MPI_Bcast(data + start, n, type, 0, grid.comm());
+            }
+        }
+    public:
+        explicit Channel(DistributedBatches& batches) : b(batches), grid(batches.grid_) {}
+
+        void start(const RoundPlan& plan, const std::vector<IdT>* active) override {
+            b.in_rounds_ = true;
+            b.graph_command<IdT>(Op::Rounds);
+            RoundPlan message = plan;
+            std::vector<IdT> unused;
+            pass(message, active, unused);
+            if (b.opts_.verbose)
+                std::cerr << "[MPI] Round teams: ranks=" << grid.size() << " active=" << plan.active
+                          << " batch=" << (b.opts_.lsh_round_batch ? b.opts_.lsh_round_batch : plan.columns)
+                          << " threads/rank=" << b.threads_ << '\n';
+        }
+
+        void serve() {
+            b.in_rounds_ = true;
+            RoundPlan plan{};
+            std::vector<IdT> active;
+            pass(plan, nullptr, active);
+            auto local = b.opts_;
+            local.round_executor = &b;
+            execute_round_worker<IdT>(b.provider_, local, plan, plan.subset ? &active : nullptr);
+        }
+
+        void snapshot(std::vector<IdT>& frozen) override {
+            round_labels(grid, b.parents(IdT{}).shards(), frozen, b.threads_);
+        }
+
+        size_t commit(const std::vector<IdT>* active, std::vector<OrderedEdge<IdT>>& edges,
+                      const std::vector<VerifiedEdgeT<IdT>>& retained, size_t remaining,
+                      RoundSummary& summary, const std::vector<Neg>& negative,
+                      const ReplayNegatives& replay) override {
+            struct Report { RoundSummary summary; uint64_t updates; };
+            static_assert(std::is_trivially_copyable_v<Report> && std::is_trivially_copyable_v<Neg>);
+            const Report mine{summary, negative.size()};
+            std::vector<Report> all(grid.size());
+            MPI_Allgather(&mine, sizeof(mine), MPI_BYTE, all.data(), sizeof(mine), MPI_BYTE, grid.comm());
+            // Time CC and edge routing after the slowest round has arrived.
+            const double start = MPI_Wtime();
+            b.evaluations_[static_cast<size_t>(BatchStage::Lsh)] += summary.vst.pairs_banded_dp;
+            b.union_edges_ += round_connect(grid, b.parents(IdT{}).components, b.provider_, active, edges, b.threads_);
+            const auto kept = round_retain(grid, b.shards<IdT>(), retained, remaining, b.threads_);
+            b.merge_seconds_ += MPI_Wtime() - start;
+            summary = {};
+            // Cache slots are order-sensitive. Replay the logical stream on
+            // each replica. No MPI call originates from an OpenMP worker.
+            std::vector<Neg> block;
+            constexpr size_t window = 1u << 18;
+            for (int r = 0; r < grid.size(); ++r) {
+                const auto& row = all[r].summary;
+                summary.vst += row.vst;
+                summary.count += row.count;
+                summary.large += row.large;
+                summary.largest = std::max(summary.largest, row.largest);
+                summary.filter_s += row.filter_s;
+                summary.align_s += row.align_s;
+                for (uint64_t offset = 0; offset < all[r].updates; offset += window) {
+                    const size_t n = std::min<uint64_t>(window, all[r].updates - offset);
+                    block.resize(n);
+                    if (r == grid.rank()) std::copy_n(negative.data() + offset, n, block.data());
+                    MPI_Bcast(block.data(), static_cast<int>(n * sizeof(Neg)), MPI_BYTE, r, grid.comm());
+                    replay(block);
+                }
+            }
+            return kept;
+        }
+
+        uint64_t flatten() override {
+            auto& owner = b.parents(IdT{});
+            const double t = MPI_Wtime();
+            const auto count = owner.components.flatten_and_count();
+            owner.flatten_seconds += MPI_Wtime() - t;
+            return count;
+        }
+    };
+    Channel<uint32_t> rounds32_{*this};
+    Channel<uint64_t> rounds64_{*this};
 
     template<class IdT>
     auto announce() {
@@ -264,7 +366,16 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor, 
 
     template<class IdT>
     void handle_graph(const Header& h) {
-        if (h.op == Op::BeginBuckets || h.op == Op::Partition ||
+        if (h.op == Op::Rounds) {
+            try {
+                channel(IdT{}).serve();
+            } catch (const std::exception& e) {
+                // A peer may still be inside a different round collective.
+                abort_pipeline(grid_, e.what());
+            } catch (...) {
+                abort_pipeline(grid_, "unhandled worker exception during round exchange");
+            }
+        } else if (h.op == Op::BeginBuckets || h.op == Op::Partition ||
             h.op == Op::Filter || h.op == Op::FinishBuckets)
             bucket_command<IdT>(h);
         else if (h.op == Op::Cascade) cascade(IdT{}).serve(h.action, h.count, h.offset);
@@ -390,6 +501,12 @@ public:
         }
     }
 
+    int rank() const override { return grid_.rank(); }
+    int size() const override { return grid_.size(); }
+    Channel<uint32_t>& channel(uint32_t) override { return rounds32_; }
+    Channel<uint64_t>& channel(uint64_t) override { return rounds64_; }
+    void finish_rounds() override { in_rounds_ = false; }
+    bool in_rounds() const { return in_rounds_; }
     CascadeShards<uint32_t>& cascade(uint32_t) override { return state32_; }
     CascadeShards<uint64_t>& cascade(uint64_t) override { return state64_; }
 
@@ -505,9 +622,9 @@ public:
                 } else if (h.wide) exchange<AlignPairTask64>(h, nullptr, nullptr);
                 else exchange<AlignPairTask>(h, nullptr, nullptr);
             } catch (const std::bad_alloc& err) {
-                abort_allocation(grid_, err);
+                abort_pipeline(grid_, err.what());
             } catch (const std::length_error& err) {
-                abort_allocation(grid_, err);
+                abort_pipeline(grid_, err.what());
             } catch (const CollectiveValidationError&) {
                 // Rank zero unwinds to stop(true), so receive the final header.
                 Header failed{};
@@ -565,6 +682,14 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
     std::vector<GlobalSeqId>& out_local_rep_of) {
     if (opts.coordinator && opts.sharded_engine)
         throw std::invalid_argument("Cannot combine the coordinator and sharded engines");
+    const bool round_teams = opts.base.lsh_round_batch != 1;
+    if (opts.replicate_input && (grid.size() < 2 || opts.sharded_engine || opts.coordinator ||
+        !opts.base.enable_edge_validation || opts.base.component_mode != ComponentMode::ConnectedComponents ||
+        opts.prefetch_sequences || opts.push_sequences || opts.bucket_on_demand || opts.base.stream_sketch_rows))
+        throw std::invalid_argument("Replicas require canonical multi-rank CC without remote fetch options");
+    if (round_teams && (!opts.replicate_input || opts.base.lsh_round_workers != 1 ||
+        opts.basin_by_residues || opts.cc_delta_bytes || opts.parallel_buckets))
+        throw std::invalid_argument("Distributed round batches require local replicas and one round per rank");
     const bool medium_options = opts.basin_scalar_first || opts.basin_parallel_scan;
     if ((opts.basin_by_residues || opts.basin_profile || medium_options) &&
         (opts.sharded_engine || grid.size() < 2 || opts.coordinator || !opts.base.enable_edge_validation ||
@@ -595,6 +720,19 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
         throw std::invalid_argument("MPI cascade checkpoints require --mpi-sharded-engine");
     if (opts.base.use_gpu)
         throw std::invalid_argument("The canonical MPI path is CPU only");
+    if (opts.replicate_input) {
+        // All current similarity profiles default to one hash per band. The
+        // first pass has the largest active set, including in cascade mode.
+        const auto band = std::max(1u, opts.base.hashes_per_band_override);
+        if (round_teams && needs_row_spill(store.global_num_sequences(), band, opts.base.memory_limit_bytes))
+            throw CollectiveValidationError("MPI round teams need resident sketch columns. "
+                                            "Increase --memory-limit or use --lsh-round-batch 1.");
+        store.replicate_input(grid, opts.base.threads, opts.base.memory_limit_bytes);
+        if (grid.allreduce_max_u64(!store.all_shards_local_or_shm()))
+            throw CollectiveValidationError("Incomplete local replica after input exchange");
+        if (!grid.rank() && opts.base.verbose)
+            std::cerr << "[MPI] Replica ready: all sequence reads local, nodes=" << grid.num_nodes() << '\n';
+    }
     if (grid.rank() == 0 && opts.base.verbose)
         std::cerr << "[MPI] CPU decision order, "
                   << (opts.coordinator || grid.size() == 1 ? "coordinator graph" : "sharded parents, edges and whole basins")
@@ -610,11 +748,11 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
                   << " window_batches=" << source.bucket_window_batches() << '\n';
     // The distributed frontend carries exact lengths on the input and
     // bucket shards. Avoid a second, global compact-length table on rank 0.
-    const bool distributed = grid.size() > 1 && !opts.coordinator && opts.base.enable_edge_validation &&
+    const bool distributed = !round_teams && grid.size() > 1 && !opts.coordinator && opts.base.enable_edge_validation &&
                              opts.base.component_mode == ComponentMode::ConnectedComponents;
     std::optional<SeqProvider> input;
     checked_io(grid.comm(), [&] {
-        input.emplace(source, opts.base.threads, distributed || grid.rank() != 0,
+        input.emplace(source, opts.base.threads, distributed || round_teams || grid.rank() != 0,
                       opts.base.memory_limit_bytes, store.global_residues());
     });
     const auto& provider = *input;
@@ -628,7 +766,8 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
             cpu.cascade_executor = &batches;
         }
         if (grid.size() > 1) {
-            cpu.lsh_executor = &batches;
+            if (round_teams) cpu.round_executor = &batches;
+            else cpu.lsh_executor = &batches;
             if (!opts.coordinator) {
                 cpu.refinement_executor = &batches;
                 cpu.basin_executor = &batches;
@@ -637,10 +776,15 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
         try {
             stats = ClusteringPipeline::run_end_to_end(provider, cpu, representatives);
         } catch (const std::bad_alloc& err) {
-            abort_allocation(grid, err);
+            abort_pipeline(grid, err.what());
         } catch (const std::length_error& err) {
-            abort_allocation(grid, err);
+            abort_pipeline(grid, err.what());
+        } catch (const std::exception& err) {
+            if (batches.in_rounds()) abort_pipeline(grid, err.what());
+            batches.stop(true);
+            throw;
         } catch (...) {
+            if (batches.in_rounds()) abort_pipeline(grid, "unhandled coordinator exception during round exchange");
             batches.stop(true);
             throw;
         }

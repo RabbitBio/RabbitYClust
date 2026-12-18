@@ -4,6 +4,7 @@
 #include "yclust/engine/cascade_store.hpp"
 #include "yclust/engine/bucket_slices.hpp"
 #include "yclust/engine/sketch_round.hpp"
+#include "yclust/engine/round_executor.hpp"
 #include "yclust/engine/lsh_team.hpp"
 
 #include "ips2ra.hpp"
@@ -2198,7 +2199,7 @@ void execute_single_pass(const SeqProvider& provider,
     // Keep one team size across LSH rounds. Do not change the OpenMP defaults
     // or the placement selected by the caller. Large, streamed and distributed
     // passes retain their existing scheduling and cache behavior.
-    const bool local_pass = !opts.lsh_executor && !opts.basin_executor && !opts.refinement_executor &&
+    const bool local_pass = !opts.round_executor && !opts.lsh_executor && !opts.basin_executor && !opts.refinement_executor &&
         !opts.use_gpu && !external_gpu_aligner && opts.enable_edge_validation &&
         !sketch_src.is_block_streamed() && provider.storage_mode() == aastore::StorageMode::FullMemory &&
         sub_n < 5000000ULL;
@@ -2219,10 +2220,14 @@ void execute_single_pass(const SeqProvider& provider,
     // engine can reject a validated edge based on the two current roots.
     const bool cc = opts.component_mode == ComponentMode::ConnectedComponents;
     auto* store = opts.basin_executor ? &opts.basin_executor->parents(IdT{}) : nullptr;
-    WaitFreeUnionFindT<IdT> sub_uf(store ? 0 : sub_n);
-    if (store) store->reset(sub_n);
+    auto* teams = opts.round_executor;
+    auto* channel = teams ? &teams->channel(IdT{}) : nullptr;
+    WaitFreeUnionFindT<IdT> sub_uf(store || teams ? 0 : sub_n);
+    if (store && !teams) store->reset(sub_n);
     IdT* const shared = store ? store->shared_data() : nullptr;
-    auto* const parents = shared ? nullptr : store;  // Only remote owners need packing.
+    // Round teams have a read-only label snapshot throughout LSH. The
+    // coordinator returns to the sharded parent reader before refinement.
+    auto* parents = shared || teams ? nullptr : store;
     const auto parent_at = [&](IdT i) noexcept {
         return shared ? shared[i] : sub_uf.direct_parent(i);
     };
@@ -2281,19 +2286,11 @@ void execute_single_pass(const SeqProvider& provider,
                                        ? std::min<uint32_t>(max_bands, opts.max_rounds_override / std::max<uint32_t>(1, r_band))
                                        : max_bands;
 
-    // Decide whether to activate Zero-Resident (`0 B/seq`) 8-Lane Paged Radix-Spill Row-Streaming Sketch:
-    // Automatically triggers at ultra-scale (`72 B/seq * sub_n` exceeds 50% of memory budget, e.g., 10B..30B!)
-    // or whenever `--stream-sketch-rows` is set!
-    const uint64_t row_resident_bytes = sub_n * 72ULL;
-    const uint64_t sketch_ram_budget =
-        (opts.memory_limit_bytes > 0)
-            ? std::max<uint64_t>(2ULL << 30, (opts.memory_limit_bytes * 3ULL) / 4ULL)
-            : UINT64_MAX;
+    // Row spill is available for single-hash bands on streamed sketches.
     const bool use_row_spill_sketch =
         sketch_src.is_block_streamed() &&
         (sketch_src.raw_sketcher() != nullptr) &&
-        (r_band == 1u) &&
-        (opts.stream_sketch_rows || (row_resident_bytes > sketch_ram_budget));
+        ((r_band == 1u && opts.stream_sketch_rows) || needs_row_spill(sub_n, r_band, opts.memory_limit_bytes));
     if (use_row_spill_sketch) {
         stats_accum.used_row_spill_sketch = true;
     }
@@ -2397,7 +2394,7 @@ void execute_single_pass(const SeqProvider& provider,
             lsh_verified_edges.clear();
         }
     };
-    if (collect_verified_edges && max_verified_edges > 0) {
+    if (!teams && collect_verified_edges && max_verified_edges > 0) {
         const uint64_t init_res =
             std::min<uint64_t>({sub_n / 2 + 1024, 32ULL << 20, static_cast<uint64_t>(max_verified_edges)});
         lsh_verified_edges.reserve(opts.basin_executor ? std::min<size_t>(BasinExecutor::window, init_res) : init_res);
@@ -2450,11 +2447,7 @@ void execute_single_pass(const SeqProvider& provider,
             : ((prof.similarity >= 0.80f) ? 0.0035 : 0.0075);
     const uint32_t req_stalled_streak = (stop_t >= 0.35) ? 2u : 3u;
 
-    struct PrecompNegSlot {
-        uint32_t slot = 0;
-        uint8_t is_root = 0;
-        uint64_t val = 0;
-    };
+    using PrecompNegSlot = RoundNegative;
 
     // Replays ordered `PrecompNegSlot` entries across 64 disjoint contiguous L2 cache stripes
     // (`512 KiB` per stripe at `neg_log2 = 22`), preserving 100% bit-exact `-t 1` cache state!
@@ -2495,19 +2488,20 @@ void execute_single_pass(const SeqProvider& provider,
     // can accept edges immediately because its links are monotone and invisible
     // to the workers. Replay order-sensitive metadata in logical round order.
     const bool batched = opts.lsh_round_batch != 1;
-    if (batched && (!cc || !opts.enable_edge_validation || store || buckets || cascade ||
+    if (batched && (!cc || !opts.enable_edge_validation || (store && !teams) || buckets || cascade ||
                     opts.lsh_executor || gpu_aligner || use_row_spill_sketch))
-        throw std::invalid_argument("Round batching requires local CPU CC with in-memory sketch columns");
+        throw std::invalid_argument("Round batching requires CPU CC with resident sketch columns");
     const uint32_t batch_size = std::max(1u, opts.lsh_round_batch ? opts.lsh_round_batch : target_rounds);
     const uint32_t lane_count = std::max(1u, std::min({target_rounds, batch_size,
         opts.lsh_round_workers ? opts.lsh_round_workers : 4u, static_cast<uint32_t>(nthreads)}));
     if (lane_count > 1 && (omp_in_parallel() || omp_get_thread_limit() < nthreads))
         throw std::invalid_argument("Round workers need a top-level OpenMP thread budget of at least -t");
     if (batched && opts.verbose) {
-        std::cerr << "  [RoundBatch] width=" << batch_size << " workers=" << lane_count
-                  << " threads=" << nthreads << " planned=" << target_rounds << '\n';
+        const auto workers = teams ? std::min<uint32_t>(teams->size(), batch_size) : lane_count;
+        std::cerr << "  [RoundBatch] width=" << batch_size << " workers=" << workers
+                  << (teams ? " threads/rank=" : " threads=") << nthreads << " planned=" << target_rounds << '\n';
     }
-    struct RoundLane {
+    struct RoundLane : RoundSummary {
         std::vector<PackedSketch> col_buf1, col_buf2;
         std::vector<RoundSortEntry> sort_entries;
         std::vector<RangeSpan> collision_buckets;
@@ -2515,10 +2509,7 @@ void execute_single_pass(const SeqProvider& provider,
         std::vector<EdgeValidatorWorkspaceT<IdT>> thread_vws;
         std::vector<PrecompNegSlot> negatives;
         std::vector<VerEdgeId> retained;
-        EdgeValidationStats vst{};
-        uint64_t count = 0, large = 0;
-        uint32_t largest = 0;
-        double filter_s = 0, align_s = 0;
+        std::vector<OrderedEdge<IdT>> connections;
         std::exception_ptr error;
     };
     std::vector<RoundLane> lanes(lane_count);
@@ -3016,7 +3007,15 @@ void execute_single_pass(const SeqProvider& provider,
                 auto commit_edge_slice = [&](const VerEdgeId* ptr, size_t len) {
                     // Local CC uses monotone atomic links. The set of edges
                     // retained for FinalCluster still follows the global order.
-                    if (cc && !store) {
+                    if (teams) {
+                        // CC needs every edge, even past the inheritance cap.
+                        const size_t first = lane.connections.size();
+                        lane.connections.resize(first + len);
+                        #pragma omp parallel for schedule(static) num_threads(nthreads) if(len >= 16384)
+                        for (size_t k = 0; k < len; ++k)
+                            lane.connections[first + k] = {lookup_sub_idx(ptr[k].u), lookup_sub_idx(ptr[k].v)};
+                        if (!collect_verified_edges || lsh_verified_edges.size() >= max_verified_edges) return;
+                    } else if (cc && !store) {
                         #pragma omp parallel for schedule(static) num_threads(nthreads) if(len >= 16384)
                         for (size_t k = 0; k < len; ++k) {
                             const auto& e = ptr[k];
@@ -3026,7 +3025,7 @@ void execute_single_pass(const SeqProvider& provider,
                             return;
                     }
                     std::vector<OrderedEdge<IdT>> ordered;
-                    const bool split = opts.basin_executor != nullptr;
+                    const bool split = opts.basin_executor != nullptr && !teams;
                     if (split) ordered.reserve(std::min(len, BasinExecutor::window));
                     const auto commit = [&] {
                         if (ordered.empty()) return;
@@ -3646,7 +3645,8 @@ void execute_single_pass(const SeqProvider& provider,
         lane.filter_s = round_filter_s;
     };
 
-    const bool profile_cells = !store && !buckets && !gpu_aligner && !opts.lsh_executor &&
+    size_t distributed_retained = 0;
+    const bool profile_cells = !teams && !store && !buckets && !gpu_aligner && !opts.lsh_executor &&
                                std::getenv("YCLUST_OMP_DP_METRICS") != nullptr;
     if (profile_cells) align::DpMetrics::start();
     for (uint32_t first = 0; first < target_rounds; ) {
@@ -3658,9 +3658,13 @@ void execute_single_pass(const SeqProvider& provider,
         uint32_t round_max_bucket = 0;
         double round_filter_s = 0.0, round_align_s = 0.0;
         if (batched) {
-            #pragma omp parallel for schedule(static) num_threads(nthreads)
-            for (size_t i = 0; i < frozen.size(); ++i)
-                frozen[i] = parent_at(static_cast<IdT>(i));  // flat at the previous boundary
+            if (channel) {
+                channel->snapshot(frozen);
+            } else {
+                #pragma omp parallel for schedule(static) num_threads(nthreads)
+                for (size_t i = 0; i < frozen.size(); ++i)
+                    frozen[i] = parent_at(static_cast<IdT>(i));
+            }
             if (first && snapshot_size) {
                 #pragma omp parallel for schedule(static) num_threads(nthreads)
                 for (size_t i = 0; i < snapshot_size; ++i) {
@@ -3670,6 +3674,35 @@ void execute_single_pass(const SeqProvider& provider,
             }
         }
         for (uint32_t r = first; r <= round; ) {
+            if (teams) {
+                // Rank order is logical round order within this tile. If a
+                // batch spans several tiles, its labels and caches stay frozen.
+                const uint32_t count = std::min<uint32_t>(teams->size(), round + 1 - r);
+                const uint32_t slot = static_cast<uint32_t>(teams->rank());
+                auto& lane = lanes.front();
+                const size_t remaining = max_verified_edges - distributed_retained;
+                static_cast<RoundSummary&>(lane) = {};
+                if (slot < count) {
+                    const auto key = round_key(r + slot);
+                    sketch_src.load_column(key.col0, lane.col_buf1.data(), sub_n, nthreads);
+                    if (r_band >= 2)
+                        sketch_src.load_column(key.col0 + 1, lane.col_buf2.data(), sub_n, nthreads);
+                    run_round(r + slot, lane, nthreads, lane.retained, remaining);
+                }
+                distributed_retained += channel->commit(active_ids, lane.connections, lane.retained,
+                    remaining, lane, lane.negatives, replay_neg_slots_deterministic);
+                lane.connections.clear();
+                lane.retained.clear();
+                lane.negatives.clear();
+                round_vst += lane.vst;
+                round_bucket_count += lane.count;
+                round_large_buckets += lane.large;
+                round_max_bucket = std::max(round_max_bucket, lane.largest);
+                round_align_s += lane.align_s / count;
+                round_filter_s += lane.filter_s / count;
+                r += count;
+                continue;
+            }
             const int workers = static_cast<int>(std::min(lane_count, round + 1 - r));
             // The streamed sketch owns one mutable eight-column block. Load
             // columns serially (each parallel inside), then release the teams.
@@ -3734,8 +3767,9 @@ void execute_single_pass(const SeqProvider& provider,
             r += workers;
         }
         first += width;
-        if (!store) sub_uf.flatten_all(nthreads);
-        const uint64_t cur_components = store ? store->flatten_and_count() : sub_uf.count_sets(nthreads);
+        if (!store && !teams) sub_uf.flatten_all(nthreads);
+        const uint64_t cur_components = channel ? channel->flatten() :
+            (store ? store->flatten_and_count() : sub_uf.count_sets(nthreads));
         const uint64_t newly_merged = (prev_components >= cur_components)
                                           ? (prev_components - cur_components)
                                           : 0;
@@ -3823,6 +3857,11 @@ void execute_single_pass(const SeqProvider& provider,
 
     stats_accum.grouping_seconds += std::chrono::duration<double>(
         std::chrono::steady_clock::now() - t_group_start).count();
+    if (teams) {
+        teams->finish_rounds();
+        if (teams->rank()) return;
+        parents = shared ? nullptr : store;
+    }
 
     // ---- Phase 4: Final Intra-Basin Clustering (Sparse Homology Graph + Dynamic Set-Cover / Greedy) ----
     nthreads = requested_threads;
@@ -6598,9 +6637,8 @@ bool should_use_streaming_sketch(uint64_t n_seqs, uint32_t eff_m, const Pipeline
     if (opts.stream_sketch_rows) return true;
     if ((n_seqs >= 20000000ULL && eff_m > 16u) || (n_seqs >= 100000000ULL && eff_m > 8u)) return true;
     if (opts.memory_limit_bytes > 0) {
-        const uint64_t sketch_ram_budget =
-            std::max<uint64_t>(2ULL << 30, (opts.memory_limit_bytes * 3ULL) / 4ULL);
-        if (n_seqs * 72ULL > sketch_ram_budget) return true;
+        const uint64_t sketch_ram_budget = sketch_resident_budget(opts.memory_limit_bytes);
+        if (n_seqs > sketch_ram_budget / 72) return true;
         if (n_seqs * static_cast<uint64_t>(std::max<uint32_t>(1u, eff_m)) * sizeof(PackedSketch) >
             sketch_ram_budget) {
             return true;
@@ -6654,6 +6692,17 @@ PipelineStats run_from_sketch_file_impl(
     summarize_final_clusters<IdT>(out_rep_of, opts.threads, stats);
     stats.total_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return stats;
+}
+
+// Wake round workers before building the sketch. Each rank uses its own
+// node's read-only sequences and the coordinator's exact pass parameters.
+template<class IdT>
+void start_round_workers(const PipelineOptions& opts, const SimilarityProfile& profile,
+                         uint64_t n, const std::vector<IdT>* active, bool last, bool streamed) {
+    if (!opts.round_executor || !n) return;
+    opts.basin_executor->parents(IdT{}).reset(n);
+    opts.round_executor->channel(IdT{}).start(
+        {profile, n, opts.max_rounds_override, active != nullptr, streamed, last}, active);
 }
 
 template <typename IdT>
@@ -6727,6 +6776,7 @@ PipelineStats run_end_to_end_impl(
         PipelineOptions pass_opts = opts;
         pass_opts.max_rounds_override = eff_m0;
         const bool stream_sk0 = should_use_streaming_sketch(total_n, eff_m0, pass_opts);
+        start_round_workers<IdT>(pass_opts, target_prof, total_n, nullptr, true, stream_sk0);
         if (stream_sk0 || opts.bucket_executor) {
             StreamingBlockSketchSource<IdT> stream_src(provider, nullptr, target_prof, sb_opts, &stats.sketch_seconds, stream_sk0);
             execute_single_pass<IdT>(
@@ -6856,6 +6906,8 @@ PipelineStats run_end_to_end_impl(
                 "Pass " + std::to_string(si + 1) + "/" + std::to_string(stages.size());
 
             std::vector<IdT> stg_rep_sub;
+            start_round_workers<IdT>(stg_opts, stg_prof, cur_n, si ? &active_reps : nullptr,
+                                     is_last, should_use_streaming_sketch(cur_n, eff_m, stg_opts));
             if (cascade) {
                 // The bucket executor sketches the local subset. No subset
                 // matrix, dense inverse or pass-wide output is needed here.
@@ -8038,6 +8090,46 @@ double write_rep_fasta_impl(const SeqProvider& provider,
 }
 
 }  // namespace
+
+template<class IdT>
+void execute_round_worker(const SeqProvider& provider, const PipelineOptions& config,
+                          const RoundPlan& plan, const std::vector<IdT>* active) {
+    auto opts = config;
+    opts.similarity = plan.profile.similarity;
+    opts.coverage = plan.profile.coverage;
+    opts.cov_mode = plan.profile.cov_mode;
+    opts.max_rounds_override = plan.columns;
+    opts.verbose = opts.show_progress = false;
+    PipelineStats stats{};
+    std::vector<IdT> unused;
+    KmerBlacklist blacklist;
+    if (plan.last && !opts.blacklist_path.empty())
+        blacklist.load_from_file(opts.blacklist_path, plan.profile);
+    SketchBuildOptions sb{};
+    sb.min_seq_len = opts.min_seq_len;
+    sb.num_hashes_override = plan.columns;
+    sb.threads = opts.threads;
+    sb.show_progress = false;
+    sb.blacklist = blacklist.empty() ? nullptr : &blacklist;
+    if (plan.streamed) {
+        StreamingBlockSketchSource<IdT> src(provider, active, plan.profile, sb, &stats.sketch_seconds);
+        execute_single_pass<IdT>(provider, src, plan.profile, opts, active, unused, stats, plan.last);
+    } else {
+        SketchMatrix matrix;
+        if (active)
+            matrix = build_subset_sketch_matrix<IdT>(provider, *active, plan.profile, opts.min_seq_len,
+                plan.columns, sb.blacklist, opts.threads, false, "", stats.sketch_seconds);
+        else
+            KHFSketcher(plan.profile, sb).build_all(provider, matrix);
+        MemorySketchSource src(matrix);
+        execute_single_pass<IdT>(provider, src, plan.profile, opts, active, unused, stats, plan.last);
+    }
+}
+
+template void execute_round_worker<uint32_t>(const SeqProvider&, const PipelineOptions&,
+    const RoundPlan&, const std::vector<uint32_t>*);
+template void execute_round_worker<uint64_t>(const SeqProvider&, const PipelineOptions&,
+    const RoundPlan&, const std::vector<uint64_t>*);
 
 PipelineStats ClusteringPipeline::run_from_sketch_file(
     const SeqProvider& provider,

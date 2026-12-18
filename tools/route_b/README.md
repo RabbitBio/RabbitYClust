@@ -1,4 +1,49 @@
-# A5000 OpenMP round experiments
+# A5000 CPU round experiments
+
+## P11 MPI parity
+
+Use two separate Release builds with the same compiler. The OpenMP build
+below acts as the reference and runs without the MPI launcher.
+
+```bash
+source /opt/rh/gcc-toolset-14/enable
+export PATH=/usr/lib64/openmpi/bin:$PATH
+export LD_LIBRARY_PATH=/usr/lib64/openmpi/lib:${LD_LIBRARY_PATH:-}
+for mode in OFF ON; do
+  cmake -S src -B "build-$mode" -DCMAKE_BUILD_TYPE=Release \
+    -DYCLUST_ENABLE_MPI="$mode" -DYCLUST_ENABLE_CUDA=OFF \
+    -DYCLUST_BUILD_TESTS=ON -DYCLUST_BUILD_BENCHMARKS=OFF \
+    -DPython3_EXECUTABLE="$(command -v python3.12)"
+  cmake --build "build-$mode" -j 10
+done
+parity=(python3.12 src/tools/route_b/test_mpi.py --omp build-OFF/yclust --mpi build-ON/yclust)
+"${parity[@]}" --out tiny
+"${parity[@]}" --out wide --wide --shm-size 1 --ranks 3 --cases b4 legacy
+"${parity[@]}" --input 1m_nr.fa --out nr90 --threads 18 --shm-size 2
+"${parity[@]}" --input 1m_nr.fa --out nr50 --threads 18 --shm-size 2 --threshold 0.50 --cases b4 legacy
+"${parity[@]}" --input 10m_nr.fa --out nr10 --threads 18 --shm-size 2 --ranks 4 --cases b4 legacy
+```
+
+`legacy` means default per-round CC with MPI input replication (P11.0).
+The other MPI cases combine replication and round scheduling (P11.1).
+Every case gets its own OpenMP reference using the same logical batch size.
+The script checks ordered TSV and representative FASTA bytes, including
+descriptions. It retains the exact command, input and executable hashes,
+logs and both output hashes. Use `--reuse` to resume an unchanged run.
+Python 3.11 or newer and an Open MPI compatible launcher are required.
+The MPI CTest target also exercises the synthetic fixture in single-process
+and multi-process modes with the same MPI-enabled binary.
+
+The synthetic input covers ties, indels, length boundaries and incomplete
+batches. The harness checks that ranks exit cleanly on an insufficient
+replica budget and incompatible round settings. The 3-rank test forces
+64-bit IDs and B4 scheduling in two waves.
+With four ranks and `--shm-size 2`, two independent shared-memory groups
+exchange data on one physical host. The harness checks actual replica traffic.
+This layout tests correctness only. For production leave the group size on
+automatic and bind ranks to separate sets of physical cores.
+
+## Original OpenMP study
 
 This directory accompanies the experimental CPU path based on P10 at `15286b6`.
 The scripts assume a dedicated A5000 with two Xeon Platinum 8373C sockets and physical

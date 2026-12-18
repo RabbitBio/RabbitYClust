@@ -96,6 +96,11 @@ public:
                                   const std::filesystem::path& input_path,
                                   const DistIngestOptions& opts = {});
 
+    // Collective after ingestion, before constructing readers. Only sequence
+    // data is replicated. Ownership and output headers stay on the input cuts.
+    // The budget bounds the complete per-node image (0 = no explicit bound).
+    void replicate_input(const MpiGrid& grid, size_t threads, uint64_t budget_bytes);
+
     // Build a sharded `.dist_aastore` directory on disk (`group_XXXX/shard_YYYYYY.bin` + `manifest.txt`).
     static DistStoreStats build_dist_aastore(const MpiGrid& grid,
                                              const std::filesystem::path& fasta_input,

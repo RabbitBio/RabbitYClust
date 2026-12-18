@@ -3,6 +3,7 @@
 #include "yclust/align/exact_sw.hpp"
 #include "yclust/core/arena.hpp"
 #include "yclust/engine/pipeline.hpp"
+#include "yclust/engine/round_executor.hpp"
 #include "yclust/store/seq_provider.hpp"
 
 #include <cstdlib>
@@ -24,6 +25,14 @@
     } while (0)
 
 namespace {
+
+// Check the same row-spill boundary that MPI uses before replicating input.
+constexpr uint64_t budget_4g = 4ULL << 30;
+constexpr uint64_t resident_rows = (3ULL << 30) / 72;
+static_assert(!yclust::needs_row_spill(resident_rows, 1, budget_4g));
+static_assert(yclust::needs_row_spill(resident_rows + 1, 1, budget_4g));
+static_assert(!yclust::needs_row_spill(50000000, 2, budget_4g));
+static_assert(!yclust::needs_row_spill(50000000, 1, 0));
 
 std::string random_protein(size_t len, std::mt19937_64& rng) {
     constexpr const char* kAA = "ACDEFGHIKLMNPQRSTVWY";

@@ -165,6 +165,18 @@ public:
     void preserve_lengths(bool enabled) noexcept { preserve_lengths_ = enabled; }
     const std::vector<uint32_t>& lengths() const noexcept { return priority_; }
 
+    // Replicated rounds know the full active order on every rank. Read
+    // priority lengths directly on the owner of each parent shard.
+    template<class Length>
+    void initialize_replica(Length length, int threads) {
+        if (ready_) return;
+        priority_.resize(parents_.local_size());
+        #pragma omp parallel for schedule(static) num_threads(threads) if(priority_.size() >= 16384)
+        for (size_t i = 0; i < priority_.size(); ++i)
+            priority_[i] = length(static_cast<IdT>(parents_.first_ + i));
+        ready_ = true;
+    }
+
     void enable_incremental(uint64_t bytes, int threads = 1) noexcept { delta_.enable(bytes, threads); }
     bool incremental_enabled() const noexcept { return delta_.enabled(); }
     bool last_incremental() const noexcept { return last_incremental_; }

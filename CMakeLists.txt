@@ -252,6 +252,13 @@ if(YCLUST_BUILD_TESTS)
         )
         find_package(Python3 COMPONENTS Interpreter QUIET)
         if(Python3_Interpreter_FOUND)
+            if(Python3_VERSION VERSION_GREATER_EQUAL 3.11)
+                add_test(NAME Stage4MpiReplicaParity
+                    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/route_b/test_mpi.py
+                        --omp $<TARGET_FILE:yclust> --mpi $<TARGET_FILE:yclust>)
+                set_tests_properties(Stage4MpiReplicaParity PROPERTIES
+                    ENVIRONMENT "MPIRUN=${MPIEXEC_EXECUTABLE}" LABELS "mpi" RUN_SERIAL TRUE TIMEOUT 240)
+            endif()
             add_test(NAME Stage4MpiOutputParity
                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mpi_parity.py
                     --mpi $<TARGET_FILE:yclust>

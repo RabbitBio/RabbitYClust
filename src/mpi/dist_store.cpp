@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
@@ -431,6 +432,222 @@ void DistSeqStore::publish_shm_window(const MpiGrid& grid, size_t threads) {
     int global_all_shm_ok = 0;
     MPI_Allreduce(&local_shm_ready, &global_all_shm_ok, 1, MPI_INT, MPI_MIN, grid.comm());
     all_shards_local_or_shm_ = (global_all_shm_ok == 1 && grid.num_nodes() == 1);
+}
+
+void DistSeqStore::replicate_input(const MpiGrid& grid, size_t threads, uint64_t budget_bytes) {
+    const double start = MPI_Wtime();
+    const MPI_Comm comm = grid.comm();
+    const bool leader = grid.shm_rank() == 0;
+    const char* flag = std::getenv("YCLUST_TEST_FORCE_REPLICA_COPY");
+    const bool force = grid.allreduce_max_u64(flag && std::strcmp(flag, "1") == 0) != 0;
+
+    // Each shard keeps its original offset origin and local overflow IDs.
+    // There is one small directory per rank, no per-rank global length table.
+    struct Segment {
+        uint64_t offsets, lengths, overflow, packed, end;
+    };
+    using Metadata = std::array<uint64_t, 3>;
+    const Metadata mine{local_packed_bytes_, overflow_lengths_.size(), uint64_t(grid.shm_node_id())};
+    std::vector<Metadata> metadata;
+    std::vector<Segment> layout;
+    std::vector<ShmPeerView> views;
+    checked_io(comm, [&] {
+        if (shard_global_offsets_.size() != size_t(grid.size()) + 1 || shard_id_ != ShardId(grid.rank()) ||
+            !offsets_ptr_ || (local_n_ && !clens_ptr_) || (local_packed_bytes_ && !packed_ptr_) ||
+            offsets_ptr_[0] || offsets_ptr_[local_n_] != local_packed_bytes_)
+            throw std::runtime_error("Invalid input shard for MPI replication");
+        metadata.resize(grid.size());
+        layout.resize(grid.size());
+        views.resize(grid.size());
+    });
+    MPI_Allgather(mine.data(), 3, MPI_UINT64_T, metadata.data(), 3, MPI_UINT64_T, comm);
+
+    uint64_t bytes = 0, packed = 0, receive = 0;
+    bool complete = grid.size() == 1 || all_shards_local_or_shm_;
+    checked_io(comm, [&] {
+        constexpr uint64_t limit = std::min<uint64_t>(std::numeric_limits<MPI_Aint>::max(),
+                                                       std::numeric_limits<std::ptrdiff_t>::max());
+        const auto reserve = [&](uint64_t count, size_t unit) {
+            const auto begin = bytes;
+            if (limit - bytes < 63 || count > (limit - bytes - 63) / unit)
+                throw std::length_error("MPI input replica exceeds addressable memory");
+            bytes = align_up_64(bytes + count * unit);
+            return begin;
+        };
+        for (int r = 0; r < grid.size(); ++r) {
+            const auto [payload, overflow, node] = metadata[r];
+            const auto n = shard_global_offsets_[r + 1] - shard_global_offsets_[r];
+            if (n > kGlobalLocalMask + 1 || overflow > n || node >= uint64_t(grid.num_nodes()) ||
+                payload > limit - 16)
+                throw std::length_error("Invalid MPI input replica dimensions");
+            if (r != grid.rank() && n && (size_t(r) >= shm_peers_.size() ||
+                !shm_peers_[r].valid || shm_peers_[r].local_n != n))
+                complete = false;
+            auto& s = layout[r];
+            s.offsets = reserve(n + 1, sizeof(uint64_t));
+            s.lengths = reserve(n, sizeof(uint16_t));
+            s.overflow = reserve(overflow, sizeof(ShmOverflowEntry));
+            s.packed = reserve(payload + 16, 1);
+            s.end = bytes;
+            packed += payload;
+            if (node != mine[2]) receive += s.end - s.offsets;
+        }
+        if (budget_bytes && bytes > budget_bytes)
+            throw std::length_error("MPI input replica requires " + std::to_string(bytes) +
+                " bytes per node, exceeding budget " + std::to_string(budget_bytes));
+    });
+    const auto report = [&](const char* path, uint64_t received) {
+        const auto peak = grid.allreduce_max_u64(received);
+        const double elapsed = grid.allreduce_max_f64(MPI_Wtime() - start);
+        if (grid.rank() == 0)
+            std::fprintf(stderr, "[MPI] Input replica: path=%s nodes=%d bytes/node=%llu packed=%llu "
+                         "max_received/node=%llu seconds=%.6f\n", path, grid.num_nodes(),
+                         static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(packed),
+                         static_cast<unsigned long long>(peak), elapsed);
+    };
+    if (!force && !grid.allreduce_max_u64(!complete)) {
+        all_shards_local_or_shm_ = true;
+        report(grid.size() == 1 ? "reuse-local" : "reuse-shm", 0);
+        return;
+    }
+
+    // --mpi-shm-size can place several independent replicas on the same
+    // physical host. Account for all of its shared windows before first touch.
+    MPI_Comm host = MPI_COMM_NULL;
+    MPI_Comm_split_type(comm, MPI_COMM_TYPE_SHARED, grid.rank(), MPI_INFO_NULL, &host);
+    const uint64_t shared = leader && grid.shm_size() > 1 ? 1 : 0;
+    uint64_t copies = 0;
+    MPI_Allreduce(&shared, &copies, 1, MPI_UINT64_T, MPI_SUM, host);
+    MPI_Comm_free(&host);
+    checked_io(comm, [&] {
+        if (!shared) return;
+        struct statvfs fs{};
+        if (::statvfs("/dev/shm", &fs) != 0 || !fs.f_frsize ||
+            (bytes + (1ULL << 20) + 4096ULL * grid.shm_size() - 1) / fs.f_frsize >= fs.f_bavail / copies)
+            throw std::runtime_error("Insufficient /dev/shm space for MPI input replica (" +
+                                     std::to_string(bytes) + " bytes per group, " +
+                                     std::to_string(copies) + " shared groups on host)");
+    });
+    struct Transfer {
+        MPI_Comm leaders = MPI_COMM_NULL;
+        MPI_Win window = MPI_WIN_NULL;
+        bool locked = false;
+        ~Transfer() {
+            if (locked) MPI_Win_unlock_all(window);
+            if (window != MPI_WIN_NULL) MPI_Win_free(&window);
+            if (leaders != MPI_COMM_NULL) MPI_Comm_free(&leaders);
+        }
+    } transfer;
+    // The grid numbers nodes in leader order, even with interleaved rank maps.
+    MPI_Comm_split(comm, leader ? 0 : MPI_UNDEFINED, grid.shm_node_id(), &transfer.leaders);
+    if (leader) MPI_Comm_set_errhandler(transfer.leaders, MPI_ERRORS_RETURN);
+    MPI_Comm allocation = MPI_COMM_NULL;
+    MPI_Comm_dup(grid.shm_comm(), &allocation);
+    MPI_Comm_set_errhandler(allocation, MPI_ERRORS_RETURN);
+    void* local = nullptr;
+    const int status = MPI_Win_allocate_shared(leader ? static_cast<MPI_Aint>(bytes) : 0, 1,
+                                               MPI_INFO_NULL, allocation, &local, &transfer.window);
+    MPI_Comm_free(&allocation);
+    if (grid.allreduce_max_u64(status != MPI_SUCCESS || transfer.window == MPI_WIN_NULL))
+        throw CollectiveValidationError("MPI input replica shared window allocation failed");
+
+    const MPI_Win win = transfer.window;
+    MPI_Win_set_errhandler(win, MPI_ERRORS_RETURN);
+    void* ptr = nullptr;
+    int unit = 0, found = 0;
+    int* model = nullptr;
+    MPI_Aint capacity = 0;
+    const bool valid = MPI_Win_get_attr(win, MPI_WIN_MODEL, &model, &found) == MPI_SUCCESS &&
+        found && model && *model == MPI_WIN_UNIFIED &&
+        MPI_Win_shared_query(win, 0, &capacity, &unit, &ptr) == MPI_SUCCESS &&
+        ptr && capacity == static_cast<MPI_Aint>(bytes) && unit == 1 &&
+        reinterpret_cast<uintptr_t>(ptr) % alignof(uint64_t) == 0;
+    if (grid.allreduce_max_u64(!valid))
+        throw CollectiveValidationError("MPI input replica requires a unified shared memory window");
+    transfer.locked = MPI_Win_lock_all(MPI_MODE_NOCHECK, win) == MPI_SUCCESS;
+    if (grid.allreduce_max_u64(!transfer.locked))
+        throw CollectiveValidationError("Cannot lock MPI input replica window");
+    const auto publish = [&] {
+        const int before = MPI_Win_sync(win);
+        MPI_Barrier(grid.shm_comm());
+        const int after = MPI_Win_sync(win);
+        if (grid.allreduce_max_u64(before != MPI_SUCCESS || after != MPI_SUCCESS))
+            throw CollectiveValidationError("Cannot publish MPI input replica pages");
+    };
+
+    auto* base = static_cast<uint8_t*>(ptr);
+    const int nt = static_cast<int>(std::clamp<size_t>(threads, 1, std::numeric_limits<int>::max()));
+    // Spread first touch over local NUMA domains. Also initialize all alignment
+    // gaps and the 16-byte tail padding before transmitting raw byte ranges.
+    constexpr uint64_t block = 1ULL << 20;
+    const uint64_t blocks = (bytes + block - 1) / block;
+    const uint64_t first_block = grid.shm_rank(), stride = grid.shm_size();
+    #pragma omp parallel for schedule(static) num_threads(nt) if(blocks > 1 && nt > 1)
+    for (uint64_t i = first_block; i < blocks; i += stride)
+        std::memset(base + i * block, 0, std::min(block, bytes - i * block));
+    publish();
+
+    const auto& s = layout[grid.rank()];
+    const auto copy = [&](uint64_t offset, const void* src, uint64_t n) {
+        #pragma omp parallel for schedule(static) num_threads(nt) if(n > block && nt > 1)
+        for (uint64_t i = 0; i < n; i += block)
+            std::memcpy(base + offset + i, static_cast<const uint8_t*>(src) + i, std::min(block, n - i));
+    };
+    copy(s.offsets, offsets_ptr_, (local_n_ + 1) * sizeof(uint64_t));
+    copy(s.lengths, clens_ptr_, local_n_ * sizeof(uint16_t));
+    copy(s.packed, packed_ptr_, local_packed_bytes_);
+    auto* ov = reinterpret_cast<ShmOverflowEntry*>(base + s.overflow);
+    size_t count = 0;
+    for (const auto& [lid, len] : overflow_lengths_) ov[count++] = {lid, len, 0};
+    std::sort(ov, ov + count, [](const auto& a, const auto& b) { return a.local_id < b.local_id; });
+    publish();
+
+    // Exactly one receiver per node. Broadcast directly into its shared image
+    // in chunks below the signed MPI count limit, with no per-rank staging.
+    bool failed = false;
+    if (leader) {
+        constexpr uint64_t chunk = 32ULL << 20;
+        for (int r = 0; r < grid.size(); ++r) {
+            const auto& part = layout[r];
+            for (uint64_t i = part.offsets; i < part.end; i += chunk) {
+                const auto n = static_cast<int>(std::min(chunk, part.end - i));
+                if (MPI_Bcast(base + i, n, MPI_BYTE, int(metadata[r][2]), transfer.leaders) != MPI_SUCCESS)
+                    failed = true;
+            }
+        }
+    }
+    publish();
+    transfer.locked = false;
+    if (MPI_Win_unlock_all(win) != MPI_SUCCESS) failed = true;
+    if (grid.allreduce_max_u64(failed))
+        throw CollectiveValidationError("MPI input replica broadcast failed");
+    checked_io(comm, [&] {
+        for (int r = 0; r < grid.size(); ++r) {
+            const auto& part = layout[r];
+            auto& v = views[r];
+            v.local_n = shard_global_offsets_[r + 1] - shard_global_offsets_[r];
+            v.ov_count = metadata[r][1];
+            v.offsets_ptr = reinterpret_cast<const uint64_t*>(base + part.offsets);
+            v.clens_ptr = reinterpret_cast<const uint16_t*>(base + part.lengths);
+            v.ov_ptr = reinterpret_cast<const ShmOverflowEntry*>(base + part.overflow);
+            v.packed_ptr = base + part.packed;
+            if (v.offsets_ptr[0] != 0 || v.offsets_ptr[v.local_n] != metadata[r][0])
+                throw std::runtime_error("Invalid offsets after MPI input replica transfer");
+            v.valid = true;
+        }
+    });
+    free_shm_window();
+    shm_win_ = std::exchange(transfer.window, MPI_WIN_NULL);
+    shm_peers_.swap(views);
+    const auto& own = shm_peers_[shard_id_];
+    offsets_ptr_ = own.offsets_ptr;
+    clens_ptr_ = own.clens_ptr;
+    packed_ptr_ = own.packed_ptr;
+    all_shards_local_or_shm_ = true;
+    std::vector<uint64_t>().swap(seq_byte_offsets_);
+    std::vector<uint16_t>().swap(compact_lengths_);
+    std::vector<uint8_t>().swap(packed_data_);
+    report(force ? "forced-copy" : "copy", receive);
 }
 
 bool DistSeqStore::try_local_or_shm_length(GlobalSeqId gid, uint32_t& out_residue_len) const noexcept {
