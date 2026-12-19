@@ -14,7 +14,8 @@ Set the following variables only on the benchmark command.
 | `YCLUST_AA_MODE=full` | Use the normal storage policy. Check for `resident=1` with a packed database that fits the memory limit. |
 | `YCLUST_AA_MODE=sync` | Force partial storage. Finish loading the current batch before starting its validation. |
 | `YCLUST_AA_MODE=async` | Same batch assignment, within each wave prepare batch i+1 while validating batch i. |
-| `YCLUST_AA_DIRECT=1` | Open packed.bin with O_DIRECT in all three modes, including the full preload. Failure to enable it is fatal. |
+| `YCLUST_AA_MODE=scan` | Scan packed.bin once per LSH validation wave and verify ready buckets while the scan advances. This requires a single radix partition. |
+| `YCLUST_AA_DIRECT=1` | Open packed.bin with O_DIRECT in all four modes, including the full preload. Failure to enable it is fatal. |
 | `YCLUST_AA_IO_BASE=112` | Pin the I/O team to consecutive Linux CPUs starting here. Use only on a matching topology. |
 
 With the variables unset, the original storage policy and scheduler apply.
@@ -33,7 +34,7 @@ bytes. Keep the name and metadata files in this check. Repeat the fincore
 check on packed.bin after each run.
 
 ```sh
-mode=async  # repeat separately for sync and full, with cold input each time
+mode=async  # repeat separately for scan, sync and full, with cold input each time
 mkdir "$out/$mode"
 OMP_NUM_THREADS=128 OMP_DYNAMIC=false OMP_PLACES=cores OMP_PROC_BIND=close \
 YCLUST_AA_MODE="$mode" YCLUST_AA_DIRECT=1 YCLUST_AA_IO_BASE=112 \
@@ -51,14 +52,15 @@ times. Equal cluster counts alone do not establish output equality.
 ## Scheduling and interpretation
 
 - The metadata gate selects bucket representatives before any ungapped or
-  banded validation. Eligible bucket spans are striped across three slots
+  banded validation. In sync and async modes, eligible spans use three slots
   in sorted order. A distinct ID is loaded once per slot. A head repeated
   across slots can be read more than once. Loads use AAStore's sorted
   get_into interface, with a 16 KiB merge gap and a 1 MiB range limit.
-- Both disk modes reserve 16 readers and use 112 verification threads on
+- All disk modes reserve 16 readers and use 112 verification threads on
   this host. The in-memory control uses the original thread policy.
-  All three use 128 cores for the full job. The comparison isolating
-  prefetch is sync versus async.
+  All four use 128 cores for the full job. The comparison isolating
+  prefetch alone is sync versus async. Comparing async and scan also
+  changes the read plan, decode policy and bucket readiness order.
 - The wave holds the original component snapshot until all slots finish.
   Ungapped edges are committed first and aligned edges next. I/O order
   never assigns sequence IDs or breaks ties.
@@ -67,7 +69,7 @@ times. Equal cluster counts alone do not establish output equality.
   interval including task handling and barriers. Sum both columns before
   dividing. The ratio describes temporal overlap. Use the paired wall
   times separately to report observed savings.
-- `load` includes request deduplication, allocation and decoding. The first
+- For sync and async, `load` includes request deduplication, allocation and decoding. The first
   slot cannot overlap validation in its wave. `wait` measures elapsed time
   waiting for the preparation futures, including the first slot.
 - The streaming sketch is inside LSH time. The final refinement gathers
@@ -77,3 +79,29 @@ times. Equal cluster counts alone do not establish output equality.
 - This is a measurement prototype. Each active slot uses a dense lookup
   table, and the final gather can occupy tens of GB. No memory bound for
   multi-billion sequence databases follows from this experiment.
+
+## Single forward scan
+
+Under `YCLUST_AA_MODE=scan`, mark the union of IDs selected by the metadata
+gate in one bitmap. A bucket waits for the largest ID it needs. Assign it
+to that ID's stripe. Keep all its representatives, including shared heads.
+The scanner uses up to 24 consecutive ID stripes. Each stripe reads the
+next contiguous byte range, with up to 16 independent 2 MiB preads in
+flight. Calls may complete out of order within a stripe. Consecutive
+stripes share the last partial 20 KiB block in RAM to keep both 4 KiB
+direct I/O boundaries and 5-byte codec groups aligned.
+
+The scanner only decodes selected sequences and publishes each immutable
+prefix via a future. The consumer can coalesce completed stripes and begin
+validation while the producer advances. A slow bucket or a busy compute
+team cannot force a reread. The full set of decoded candidates remains
+live until the end of the wave. Peak candidate storage can therefore
+approach the size of the uncompressed database on a dense workload.
+
+Check the per-wave values of `bytes` against the size of packed.bin.
+`unique` and `residues` count each selected ID once per wave. For scan,
+`plan` includes marking, decoded layout and bucket grouping. `load` counts
+the elapsed scan and selective decode time. `[AA scan]` records report
+the half-open stripe range [from, to) released to the compute team.
+Per-wave read counts exclude the initial sampling, streaming sketches,
+final refinement and representative FASTA output.

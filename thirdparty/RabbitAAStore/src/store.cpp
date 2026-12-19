@@ -530,6 +530,37 @@ uint64_t Store::sequence_length(SequenceId id) const {
     return impl_->sequence_length(id);
 }
 
+uint64_t Store::sequence_offset(SequenceId id) const {
+    return impl_->metadata_.start_position(id);
+}
+
+void Store::read_packed(uint64_t offset, size_t bytes, void* dst) const {
+    const auto size = packed_bytes();
+    if (offset > size || bytes > size - offset) {
+        throw std::out_of_range("packed byte range exceeds store");
+    }
+    if (!bytes) return;
+    if (!dst) throw std::invalid_argument("null packed read destination");
+    const auto resident = impl_->resident_bytes();
+    if (offset < resident) {
+        const auto* data = storage_mode() == StorageMode::FullMemory
+            ? impl_->full_packed_.data() : impl_->prefix_packed_.data();
+        const size_t copied = std::min<uint64_t>(bytes, resident - offset);
+        std::memcpy(dst, data + offset, copied);
+        offset += copied;
+        bytes -= copied;
+        dst = static_cast<char*>(dst) + copied;
+    }
+    if (bytes) pread_exact(impl_->packed_descriptor_, dst, bytes, offset);
+}
+
+void Store::decode_packed(const uint8_t* src, uint64_t residue_offset,
+                          uint64_t length, char* dst) {
+    if (!length) return;
+    if (!src || !dst) throw std::invalid_argument("null packed decode buffer");
+    decode_packed_5bit_range(src, residue_offset, length, dst);
+}
+
 uint64_t Store::name_length(SequenceId id) const {
     return impl_->name_length(id);
 }

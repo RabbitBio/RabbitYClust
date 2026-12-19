@@ -17,6 +17,46 @@
 
 namespace yclust {
 
+namespace aa_io {
+
+inline int cpu_base(int io_threads) {
+    if (io_threads < 1) throw std::invalid_argument("Need at least one I/O thread");
+    int base = -1;
+    if (const auto* value = std::getenv("YCLUST_AA_IO_BASE")) {
+        char* end = nullptr;
+        const auto cpu = std::strtol(value, &end, 10);
+        if (end == value || *end || cpu < 0 || cpu > CPU_SETSIZE - io_threads)
+            throw std::invalid_argument("Invalid CPU range for YCLUST_AA_IO_BASE");
+        base = static_cast<int>(cpu);
+    }
+    return base;
+}
+
+// Linux CPU IDs on the benchmark host are consecutive, one hardware
+// thread per core. Restore the runtime's placement even for a reused team.
+struct Binding {
+    std::atomic<int>& error;
+    cpu_set_t saved;
+    bool changed = false;
+    Binding(int base, std::atomic<int>& err) noexcept : error(err) {
+        if (base < 0) return;
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        CPU_SET(base + omp_get_thread_num(), &mask);
+        if (::sched_getaffinity(0, sizeof(saved), &saved) != 0 ||
+            ::sched_setaffinity(0, sizeof(mask), &mask) != 0)
+            error.store(errno);
+        else
+            changed = true;
+    }
+    ~Binding() {
+        if (changed && ::sched_setaffinity(0, sizeof(saved), &saved) != 0)
+            error.store(errno);
+    }
+};
+
+} // namespace aa_io
+
 // A read-only view of a selected set of AAStore sequences. Keep the original
 // IDs so that scoring and tie breaks never depend on the physical read order.
 // Each pipeline slot owns a separate instance. Finish all readers of this
@@ -41,15 +81,7 @@ public:
     }
 
     void load(std::vector<aastore::SequenceId> ids, int io_threads) {
-        if (io_threads < 1) throw std::invalid_argument("Need at least one I/O thread");
-        int base = -1;
-        if (const auto* value = std::getenv("YCLUST_AA_IO_BASE")) {
-            char* end = nullptr;
-            const auto cpu = std::strtol(value, &end, 10);
-            if (end == value || *end || cpu < 0 || cpu > CPU_SETSIZE - io_threads)
-                throw std::invalid_argument("Invalid CPU range for YCLUST_AA_IO_BASE");
-            base = static_cast<int>(cpu);
-        }
+        const int base = aa_io::cpu_base(io_threads);
         std::atomic<int> bind_error{0};
         const auto check_binding = [&] {
             if (const int err = bind_error.load())
@@ -64,7 +96,7 @@ public:
         bool invalid = false;
         #pragma omp parallel num_threads(io_threads) reduction(||:invalid)
         {
-            Binding binding(base, bind_error);
+            aa_io::Binding binding(base, bind_error);
             #pragma omp for schedule(static)
             for (size_t i = 0; i < ids.size(); ++i) {
                 const auto id = ids[i];
@@ -94,7 +126,7 @@ public:
         uint64_t total = 0;
         #pragma omp parallel num_threads(io_threads) reduction(+:total)
         {
-            Binding binding(base, bind_error);
+            aa_io::Binding binding(base, bind_error);
             #pragma omp for schedule(static)
             for (size_t c = 0; c < chunks; ++c) {
                 size_t bytes = 0, count = 0;
@@ -124,7 +156,7 @@ public:
         std::exception_ptr error;
         #pragma omp parallel num_threads(io_threads)
         {
-            Binding binding(base, bind_error);
+            aa_io::Binding binding(base, bind_error);
             std::vector<aastore::SequenceId> ordered;
             std::vector<char*> targets;
             #pragma omp for schedule(dynamic, 1)
@@ -153,29 +185,6 @@ public:
     }
 
 private:
-    // Linux CPU IDs on the benchmark host are consecutive, one hardware
-    // thread per core. Restore the runtime's placement even for a reused team.
-    struct Binding {
-        std::atomic<int>& error;
-        cpu_set_t saved;
-        bool changed = false;
-        Binding(int base, std::atomic<int>& err) noexcept : error(err) {
-            if (base < 0) return;
-            cpu_set_t mask;
-            CPU_ZERO(&mask);
-            CPU_SET(base + omp_get_thread_num(), &mask);
-            if (::sched_getaffinity(0, sizeof(saved), &saved) != 0 ||
-                ::sched_setaffinity(0, sizeof(mask), &mask) != 0)
-                error.store(errno);
-            else
-                changed = true;
-        }
-        ~Binding() {
-            if (changed && ::sched_setaffinity(0, sizeof(saved), &saved) != 0)
-                error.store(errno);
-        }
-    };
-
     const SeqProvider& backing_;
     std::vector<char*, aastore::NoInitAllocator<char*>> by_id_;
     std::vector<char, aastore::NoInitAllocator<char>> pool_;

@@ -3336,8 +3336,15 @@ void execute_single_pass(const SeqProvider& provider,
                                                         provider.compact_length(e.seq_id), e.pos16};
                             }
                         };
-                        aa_window::stream<IdT>(provider, prof, nb, nthreads, requested_threads,
-                            round, part, make_bucket, thread_ungapped, staged_aligned, round_vst, align_only_wall_s);
+                        if (std::string(std::getenv("YCLUST_AA_MODE")) == "scan") {
+                            if (num_partitions != 1)
+                                throw std::invalid_argument("Scan requires a single radix partition");
+                            aa_window::scan_wave<IdT>(provider, prof, nb, nthreads, requested_threads,
+                                round, part, make_bucket, thread_ungapped, staged_aligned, round_vst, align_only_wall_s);
+                        } else {
+                            aa_window::stream<IdT>(provider, prof, nb, nthreads, requested_threads,
+                                round, part, make_bucket, thread_ungapped, staged_aligned, round_vst, align_only_wall_s);
+                        }
                     } else if (buckets) {
                         const size_t remaining = collect_verified_edges
                             ? max_verified_edges - flushed_edges - lsh_verified_edges.size() : 0;

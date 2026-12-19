@@ -160,6 +160,14 @@ public:
     bool has_names() const noexcept;
     bool has_descriptions() const noexcept;
     uint64_t sequence_length(SequenceId id) const;
+    // Absolute residue offset. The sentinel id == size() gives total_residues().
+    uint64_t sequence_offset(SequenceId id) const;
+    // Read an arbitrary byte interval of packed.bin, including unaligned ranges.
+    void read_packed(uint64_t offset, size_t bytes, void* dst) const;
+    // src starts at a complete group of eight residues (a five-byte boundary).
+    // The offset and length are in residues, relative to that buffer.
+    static void decode_packed(const uint8_t* src, uint64_t residue_offset,
+                              uint64_t length, char* dst);
     uint64_t name_length(SequenceId id) const;
     uint64_t description_length(SequenceId id) const;
     const char* decode_kernel_name() const noexcept;
