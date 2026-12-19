@@ -103,7 +103,7 @@ void scan_wave(const SeqProvider& file, const SimilarityProfile& prof, size_t n,
                int threads, int layout, unsigned round, unsigned part, MakeBucket make_bucket,
                std::vector<std::vector<VerifiedEdgeT<IdT>>>& ungapped,
                std::vector<VerifiedEdgeT<IdT>>& aligned, EdgeValidationStats& stats,
-               double& align_seconds) {
+               double& align_seconds, bool native) {
     const auto start = Clock::now();
     const auto before = aastore::direct_io::snapshot();
     const int io = readers(threads), team = std::max(1, threads-io);
@@ -139,7 +139,7 @@ void scan_wave(const SeqProvider& file, const SimilarityProfile& prof, size_t n,
         #pragma omp critical(aa_stats)
         stats += rejected;
     }
-    source.prepare(threads);
+    source.prepare(threads, native);
     std::vector<size_t> cuts(stripes + 1);
     for (auto s : last) if (s != skipped) ++cuts[s+1];
     std::partial_sum(cuts.begin(), cuts.end(), cuts.begin());
@@ -149,7 +149,7 @@ void scan_wave(const SeqProvider& file, const SimilarityProfile& prof, size_t n,
         if (last[i] != skipped) order[pos[last[i]]++] = i;
     const auto planned = Clock::now();
     const SeqProvider cached(source, 1, true);
-    struct Prefix { Clock::time_point at; uint64_t ids, bytes; };
+    struct Prefix { Clock::time_point at; uint64_t ids, bytes, ranges; };
     std::vector<std::promise<Prefix>> slots(stripes);
     std::vector<std::future<Prefix>> ready;
     for (auto& slot : slots) ready.emplace_back(slot.get_future());
@@ -159,10 +159,21 @@ void scan_wave(const SeqProvider& file, const SimilarityProfile& prof, size_t n,
     auto reader = std::async(std::launch::async, [&] {
         size_t sent = 0;
         try {
-            source.scan(io, [&](size_t s, uint64_t ids, uint64_t bytes) {
-                slots[s].set_value({Clock::now(), ids, bytes});
+            const auto publish = [&](size_t s, uint64_t ids, uint64_t bytes, uint64_t ranges) {
+                if (s != sent || s >= stripes) throw std::logic_error("Unexpected ready prefix");
+                slots[s].set_value({Clock::now(), ids, bytes, ranges});
                 ++sent;
-            });
+            };
+            if (native) {
+                source.native_ready(io, [&](size_t s, uint64_t ids, uint64_t ranges) {
+                    publish(s, ids, 0, ranges);
+                });
+            } else {
+                source.scan(io, [&](size_t s, uint64_t ids, uint64_t bytes) {
+                    publish(s, ids, bytes, 0);
+                });
+            }
+            if (sent != stripes) throw std::logic_error("Missing ready prefix");
         } catch (...) {
             for (; sent < stripes; ++sent) slots[sent].set_exception(std::current_exception());
             throw;
@@ -171,20 +182,24 @@ void scan_wave(const SeqProvider& file, const SimilarityProfile& prof, size_t n,
     double wait = 0, first = 0, compute = 0;
     uint64_t dp = 0;
     size_t blocks = 0;
-    Prefix prefix{planned,0,0};
+    Prefix prefix{planned,0,0,0};
+    uint64_t published_ids = 0;
     std::vector<std::pair<Clock::time_point,Clock::time_point>> work;
     for (size_t s = 0; s < stripes;) {
         const auto t = Clock::now();
         const auto previous = prefix;
         const auto from = s;
-        uint64_t ids = 0;
+        uint64_t ids = 0, ranges = 0;
         do {
             prefix = ready[s++].get();
             ids += prefix.ids;
+            ranges += prefix.ranges;
         } while (s < stripes && ready[s].wait_for(std::chrono::seconds(0)) == std::future_status::ready);
         const double stalled = elapsed(t);
         wait += stalled;
         if (!from) first = stalled;
+        source.expose(s);
+        published_ids += ids;
         Clock::time_point a{}, b{};
         const auto count = validate_block<IdT>(cached, prof, team, layout, make_bucket,
             cuts[from], cuts[s], 1, order.data(), nullptr, ungapped, aligned, stats,
@@ -193,20 +208,23 @@ void scan_wave(const SeqProvider& file, const SimilarityProfile& prof, size_t n,
         ++blocks;
         dp += count;
         compute += elapsed(a,b);
-        std::fprintf(stderr, "[AA scan] round=%u from=%zu to=%zu ids=%llu dp=%zu bytes=%llu"
+        std::fprintf(stderr, "[AA %s] round=%u from=%zu to=%zu ids=%llu dp=%zu %s=%llu"
             " buckets=%zu load=%.6f wait=%.6f compute=%.6f\n",
-            round, from, s, (unsigned long long)ids, count,
-            (unsigned long long)(prefix.bytes-previous.bytes), cuts[s]-cuts[from],
+            native ? "ready" : "scan", round, from, s, (unsigned long long)ids, count,
+            native ? "ranges" : "bytes", (unsigned long long)(native ? ranges : prefix.bytes-previous.bytes),
+            cuts[s]-cuts[from],
             elapsed(previous.at,prefix.at), stalled, elapsed(a,b));
     }
     reader.get();
+    if (published_ids != source.unique())
+        throw std::logic_error("Published ID count differs from request union");
     double load_overlap = 0;
     for (const auto& interval : work)
         load_overlap += std::max(0., elapsed(interval.first, std::min(interval.second,prefix.at)));
     stats.pairs_banded_accepted += aligned.size();
     stats.validated_edges += aligned.size();
     const auto end = aastore::direct_io::snapshot();
-    if (aastore::direct_io::enabled() && end.bytes-before.bytes != file.packed_bytes())
+    if (!native && aastore::direct_io::enabled() && end.bytes-before.bytes != file.packed_bytes())
         throw std::logic_error("Expected one packed-file scan per LSH round");
     std::fprintf(stderr, "[AA wave] round=%u part=%u batches=%zu requested=%llu unique=%llu residues=%llu dp=%llu"
         " bytes=%llu calls=%llu io=%.6f io_overlap=%.6f plan=%.6f load=%.6f load_overlap=%.6f"

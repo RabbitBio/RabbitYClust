@@ -15,7 +15,8 @@ Set the following variables only on the benchmark command.
 | `YCLUST_AA_MODE=sync` | Force partial storage. Finish loading the current batch before starting its validation. |
 | `YCLUST_AA_MODE=async` | Same batch assignment, within each wave prepare batch i+1 while validating batch i. |
 | `YCLUST_AA_MODE=scan` | Scan packed.bin once per LSH validation wave and verify ready buckets while the scan advances. This requires a single radix partition. |
-| `YCLUST_AA_DIRECT=1` | Open packed.bin with O_DIRECT in all four modes, including the full preload. Failure to enable it is fatal. |
+| `YCLUST_AA_MODE=ready` | Submit one selected-ID bitmap to AAStore and publish decoded prefixes as merged ranges complete. Use a single radix partition. |
+| `YCLUST_AA_DIRECT=1` | Open packed.bin with O_DIRECT in all modes, including the full preload. Failure to enable it is fatal. |
 | `YCLUST_AA_IO_BASE=112` | Pin the I/O team to consecutive Linux CPUs starting here. Use only on a matching topology. |
 
 With the variables unset, the original storage policy and scheduler apply.
@@ -34,7 +35,7 @@ bytes. Keep the name and metadata files in this check. Repeat the fincore
 check on packed.bin after each run.
 
 ```sh
-mode=async  # repeat separately for scan, sync and full, with cold input each time
+mode=async  # repeat separately for ready, scan, sync and full, with cold input each time
 mkdir "$out/$mode"
 OMP_NUM_THREADS=128 OMP_DYNAMIC=false OMP_PLACES=cores OMP_PROC_BIND=close \
 YCLUST_AA_MODE="$mode" YCLUST_AA_DIRECT=1 YCLUST_AA_IO_BASE=112 \
@@ -58,7 +59,7 @@ times. Equal cluster counts alone do not establish output equality.
   get_into interface, with a 16 KiB merge gap and a 1 MiB range limit.
 - All disk modes reserve 16 readers and use 112 verification threads on
   this host. The in-memory control uses the original thread policy.
-  All four use 128 cores for the full job. The comparison isolating
+  All modes use 128 cores for the full job. The comparison isolating
   prefetch alone is sync versus async. Comparing async and scan also
   changes the read plan, decode policy and bucket readiness order.
 - The wave holds the original component snapshot until all slots finish.
@@ -105,3 +106,38 @@ the elapsed scan and selective decode time. `[AA scan]` records report
 the half-open stripe range [from, to) released to the compute team.
 Per-wave read counts exclude the initial sampling, streaming sketches,
 final refinement and representative FASTA output.
+
+## AAStore range plan with ordered ready notifications
+
+Use `YCLUST_AA_MODE=ready` with the same command and binding options. The
+caller allocates the output pool for the union of all selected IDs and
+submits the bitmap, destinations and 24 exclusive ID boundaries to
+`aastore::Store::get_into_ready`. AAStore expands the bitmap in increasing
+ID order, calls the native byte range planner once (16 KiB maximum gap,
+1 MiB range limit) and issues positional reads from a shared work queue.
+A merged range can serve several adjacent batches. Its first batch owns
+it, so publication boundaries do not add I/O. Parallel readers may finish
+out of order. A callback publishes a prefix only after all earlier ranges
+have finished decoding. The API currently supports file-backed pread.
+
+The consumer waits for the next prefix via a future, coalesces any other
+prefixes already available and invokes the same validator as the scan
+experiment. A bucket is ready after the highest selected ID it needs
+has been published. All decoded data remain live for the entire wave.
+The order and number of callbacks are fixed. The number of verification
+blocks depends on the relative speed of the reader and consumer.
+
+`[AA ready]` reports coalesced intervals [from, to), with the number of
+IDs, DP tasks, buckets and newly completed ranges for each interval.
+`[AA wave] load` includes planning within AAStore, reading and decoding.
+Only outstanding pread calls count towards `io`. Exclude sketch building,
+final clustering and output from this overlap calculation.
+
+A standalone library test is in
+`thirdparty/RabbitAAStore/tests/ready_test.cpp`. Build it with C++17,
+pthread, the AAStore public headers and the built libaastore.a. Pass an
+empty test directory on a filesystem supporting direct reads. Run in
+separate processes with `YCLUST_AA_DIRECT=0` and `YCLUST_AA_DIRECT=1`.
+The test covers shared ranges across cuts, sparse and empty batches,
+publication ordering, immediate comparison of decoded bytes and error
+propagation.

@@ -3336,11 +3336,13 @@ void execute_single_pass(const SeqProvider& provider,
                                                         provider.compact_length(e.seq_id), e.pos16};
                             }
                         };
-                        if (std::string(std::getenv("YCLUST_AA_MODE")) == "scan") {
+                        const std::string mode(std::getenv("YCLUST_AA_MODE"));
+                        if (mode == "scan" || mode == "ready") {
                             if (num_partitions != 1)
-                                throw std::invalid_argument("Scan requires a single radix partition");
+                                throw std::invalid_argument("Prefix loading requires one radix partition");
                             aa_window::scan_wave<IdT>(provider, prof, nb, nthreads, requested_threads,
-                                round, part, make_bucket, thread_ungapped, staged_aligned, round_vst, align_only_wall_s);
+                                round, part, make_bucket, thread_ungapped, staged_aligned, round_vst,
+                                align_only_wall_s, mode == "ready");
                         } else {
                             aa_window::stream<IdT>(provider, prof, nb, nthreads, requested_threads,
                                 round, part, make_bucket, thread_ungapped, staged_aligned, round_vst, align_only_wall_s);

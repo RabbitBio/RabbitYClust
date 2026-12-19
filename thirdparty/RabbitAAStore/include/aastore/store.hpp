@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <new>
@@ -183,6 +184,16 @@ public:
     BatchStats get_into(const std::vector<SequenceId>& ids,
                         const std::vector<char*>& outputs,
                         const ReadOptions& options = {}) const;
+    // One pread plan over all selected IDs, in increasing order. Bit i of
+    // word w selects ID 64*w+i. Each by_id[id] must have length(id) writable
+    // bytes. Publish contiguous completed prefixes (exclusive ends in cuts)
+    // with the batch index, selected ID count and count of new read ranges.
+    // The callback runs serially on a worker. Consumers must synchronize
+    // with it before accessing a prefix; keep unpublished buffers alive.
+    void get_into_ready(const std::vector<uint64_t>& selected, char* const* by_id,
+                        const std::vector<uint64_t>& cuts, const ReadOptions& options,
+                        const std::function<void(size_t, uint64_t, uint64_t)>& publish,
+                        const std::function<void(size_t)>& init_worker) const;
     Batch sequential_get(SequenceId first_sequence,
                          SequenceId end_sequence,
                          const ReadOptions& options = {}) const;

@@ -4,8 +4,8 @@
 
 namespace yclust {
 
-// One producer scans packed.bin in increasing ID order. After publishing a
-// stripe both the addresses and the decoded bytes in its prefix are immutable.
+// One producer loads physical stripes or follows AAStore's merged range plan.
+// After publication the decoded bytes in each prefix remain immutable.
 class ScanSource final : public SequenceSource {
     static constexpr size_t chunk = 4096; // sequence IDs per decode task
     static constexpr size_t quantum = 5 * 4096; // page and codec-group boundary
@@ -22,12 +22,14 @@ public:
     uint64_t size() const noexcept override { return n_; }
     uint32_t length(uint64_t id) const override { return file_.length(id); }
     void decode(uint64_t id, char* dst) const override {
-        if (id >= n_ || !by_id_[id])
+        if (id >= visible_end_ || !by_id_[id])
             throw std::out_of_range("Missing sequence in scan prefix");
         std::memcpy(dst, by_id_[id], length(id));
     }
     size_t stripes() const { return (chunks_ + stride_ - 1) / stride_; }
     size_t stripe(size_t id) const { return id / (stride_ * chunk); }
+    // Consumer only, after future::get and before entering its OpenMP team.
+    void expose(size_t count) { visible_end_ = std::min(n_, count * stride_ * chunk); }
     uint64_t unique() const { return unique_; }
     uint64_t residues() const { return offsets_.back(); }
 
@@ -38,7 +40,7 @@ public:
     }
 
     // Compute the exact decoded allocation for the union of all selected IDs.
-    void prepare(int threads) {
+    void prepare(int threads, bool native) {
         by_id_.resize(n_);
         uint64_t count = 0;
         #pragma omp parallel for num_threads(threads) schedule(static) reduction(+:count)
@@ -52,6 +54,43 @@ public:
         for (size_t i = 1; i <= chunks_; ++i) offsets_[i] += offsets_[i-1];
         unique_ = count;
         decoded_.resize_uninitialized(std::max<size_t>(1, residues()));
+        if (native) {
+            #pragma omp parallel for num_threads(threads) schedule(static)
+            for (size_t c = 0; c < chunks_; ++c) {
+                auto* dst = decoded_.data() + offsets_[c];
+                visit(c, [&](size_t id) {
+                    by_id_[id] = dst;
+                    dst += length(id);
+                });
+            }
+        }
+    }
+
+    // The bitmap is the union over all surviving buckets. Notification cuts
+    // affect publication only. They never split an AAStore request range.
+    template<class Publish>
+    void native_ready(int io, Publish publish) {
+        const int base = aa_io::cpu_base(io);
+        aastore::ReadOptions opts;
+        opts.threads = io;
+        opts.io_backend = aastore::IoBackend::Pread;
+        opts.input_sorted = true;
+        opts.merge_gap_bytes = 16384;
+        opts.max_merged_range_bytes = 1u << 20;
+        std::vector<uint64_t> cuts(stripes());
+        for (size_t s = 0; s < stripes(); ++s)
+            cuts[s] = std::min(n_, (s + 1) * stride_ * chunk);
+        // These workers, including the producer itself, live only for this load.
+        const auto bind = [base, io](size_t tid) {
+            if (base < 0) return;
+            if (tid >= static_cast<size_t>(io)) throw std::out_of_range("Invalid reader index");
+            cpu_set_t mask;
+            CPU_ZERO(&mask);
+            CPU_SET(base + tid, &mask);
+            if (::sched_setaffinity(0, sizeof(mask), &mask))
+                throw std::system_error(errno, std::generic_category(), "AAStore reader affinity");
+        };
+        store_.get_into_ready(marks_, by_id_.data(), cuts, opts, publish, bind);
     }
 
     // Read disjoint consecutive 2 MiB extents, with up to io requests in
@@ -145,6 +184,7 @@ private:
     std::vector<char*, aastore::NoInitAllocator<char*>> by_id_;
     aastore::ByteArena decoded_;
     uint64_t unique_ = 0;
+    size_t visible_end_ = 0;
 };
 
 } // namespace yclust

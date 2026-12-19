@@ -9,10 +9,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <unistd.h>
@@ -603,6 +605,133 @@ BatchStats Store::get_into(const std::vector<SequenceId>& ids,
                            const std::vector<char*>& outputs,
                            const ReadOptions& options) const {
     return get_into(ids, outputs.data(), outputs.size(), options);
+}
+
+void Store::get_into_ready(
+        const std::vector<uint64_t>& selected, char* const* by_id,
+        const std::vector<uint64_t>& cuts, const ReadOptions& options,
+        const std::function<void(size_t, uint64_t, uint64_t)>& publish,
+        const std::function<void(size_t)>& init_worker) const {
+    options.validate();
+    if (storage_mode() != StorageMode::NoMemory || options.io_backend == IoBackend::IoUring)
+        throw std::invalid_argument("ready batches require file-backed pread");
+    const uint64_t n = size();
+    if (selected.size() != n / 64 + (n % 64 != 0) ||
+        (n % 64 && (selected.back() >> (n % 64))))
+        throw std::invalid_argument("invalid selected ID bitmap");
+    if (!n && cuts.empty()) return;
+    if (!publish || cuts.empty() || !cuts.front() || cuts.back() != n ||
+        std::adjacent_find(cuts.begin(), cuts.end(), std::greater_equal<uint64_t>()) != cuts.end())
+        throw std::invalid_argument("invalid ready batch boundaries or callback");
+
+    // Prefix counts assign disjoint, already-sorted output slices to workers.
+    const size_t workers = std::min(options.threads, selected.size());
+    const auto word = [&](size_t t) { return selected.size() * t / workers; };
+    std::vector<size_t> offsets(workers + 1);
+    for (size_t t = 0; t < workers; ++t) {
+        size_t count = 0;
+        for (size_t i = word(t); i < word(t + 1); ++i)
+            count += __builtin_popcountll(selected[i]);
+        offsets[t + 1] = offsets[t] + count;
+    }
+    if (offsets.back() && !by_id)
+        throw std::invalid_argument("missing ready batch destinations");
+    SequenceRequests requests(offsets.back());
+    std::vector<std::exception_ptr> errors(workers);
+    run_indexed_workers(workers, [&](size_t t) noexcept {
+        try {
+            if (init_worker) init_worker(t);
+            size_t pos = offsets[t];
+            for (size_t i = word(t); i < word(t + 1); ++i) {
+                for (uint64_t bits = selected[i]; bits; bits &= bits - 1) {
+                    const uint64_t id = i * 64 + __builtin_ctzll(bits);
+                    const auto start = sequence_offset(id);
+                    const auto length = sequence_offset(id + 1) - start;
+                    if (length && !by_id[id])
+                        throw std::invalid_argument("null ready batch destination");
+                    requests[pos++] = SequenceRequest{
+                        id, static_cast<size_t>(id), start, length};
+                }
+            }
+        } catch (...) {
+            errors[t] = std::current_exception();
+        }
+    });
+    rethrow_worker_errors(errors);
+
+    // The native serial planner merges the whole sorted stream directly
+    // without an extra extent array, even across publication boundaries.
+    auto planner = options;
+    planner.threads = 1;
+    const auto plan = plan_byte_ranges(requests, planner);
+    struct BatchEnd { size_t requests, ranges; };
+    std::vector<BatchEnd> ends(cuts.size());
+    std::vector<std::atomic<size_t>> pending(cuts.size());
+    size_t req = 0, range = 0;
+    for (size_t b = 0; b < cuts.size(); ++b) {
+        req = std::lower_bound(requests.begin() + req, requests.end(), cuts[b],
+            [](const SequenceRequest& r, uint64_t id) { return r.sequence_id < id; })
+            - requests.begin();
+        const size_t first = range;
+        // A cross-cut range belongs to its first batch. Its other outputs
+        // are decoded early and will never be scheduled again.
+        while (range < plan.ranges.size() && plan.ranges[range].request_begin < req)
+            ++range;
+        ends[b] = {req, range};
+        pending[b].store(range - first, std::memory_order_relaxed);
+    }
+
+    std::atomic<size_t> next{0};
+    std::atomic<bool> cancelled{false};
+    std::mutex publication;
+    size_t prefix = 0;
+    const auto release_ready = [&] {
+        std::lock_guard<std::mutex> guard(publication);
+        // Each acquire observes the writes of every decoder in that batch
+        // via the release sequence on pending. Also flush any empty cuts.
+        while (prefix < cuts.size() && !cancelled.load(std::memory_order_relaxed) &&
+               pending[prefix].load(std::memory_order_acquire) == 0) {
+            const auto prev = prefix ? ends[prefix - 1] : BatchEnd{0, 0};
+            try {
+                publish(prefix, ends[prefix].requests - prev.requests,
+                        ends[prefix].ranges - prev.ranges);
+            } catch (...) {
+                cancelled.store(true, std::memory_order_relaxed);
+                throw;
+            }
+            ++prefix;
+        }
+    };
+    run_indexed_workers(workers, [&](size_t t) noexcept {
+        try {
+            if (init_worker) init_worker(t);
+            if (t == 0) release_ready();
+            std::vector<uint8_t, NoInitAllocator<uint8_t>> buffer;
+            size_t b = 0;
+            while (!cancelled.load(std::memory_order_relaxed)) {
+                const size_t index = next.fetch_add(1, std::memory_order_relaxed);
+                if (index >= plan.ranges.size()) break;
+                while (index >= ends[b].ranges) ++b;
+                const auto& r = plan.ranges[index];
+                const auto bytes = r.end - r.begin;
+                if (bytes > buffer.max_size()) throw std::length_error("packed range too large");
+                if (bytes > buffer.size()) buffer.resize(bytes);
+                pread_exact(impl_->packed_descriptor_, buffer.data(), bytes, r.begin);
+                for (size_t i = r.request_begin; i < r.request_end; ++i) {
+                    const auto& request = requests[i];
+                    decode_request_from_extent(request, buffer.data(), r.begin, r.end,
+                        by_id[request.output_position], false);
+                }
+                if (pending[b].fetch_sub(1, std::memory_order_acq_rel) == 1)
+                    release_ready();
+            }
+        } catch (...) {
+            cancelled.store(true, std::memory_order_relaxed);
+            errors[t] = std::current_exception();
+        }
+    });
+    rethrow_worker_errors(errors);
+    if (prefix != cuts.size()) throw std::logic_error("incomplete ready batch publication");
 }
 
 Batch Store::sequential_get(SequenceId first_sequence,
