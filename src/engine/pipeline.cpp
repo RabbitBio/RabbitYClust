@@ -6,6 +6,7 @@
 #include "yclust/engine/sketch_round.hpp"
 #include "yclust/engine/round_executor.hpp"
 #include "yclust/engine/lsh_team.hpp"
+#include "yclust/engine/aa_window.hpp"
 
 #include "ips2ra.hpp"
 #include "yclust/align/banded_align.hpp"
@@ -3319,7 +3320,25 @@ void execute_single_pass(const SeqProvider& provider,
                     std::vector<std::vector<VerEdgeId>> thread_ungapped(static_cast<size_t>(filter_threads));
 
                     std::vector<DeferredNegCacheUpdateT<IdT>> distributed_updates;
-                    if (buckets) {
+                    std::vector<VerEdgeId> staged_aligned;
+                    if (aa_window::disk()) {
+                        if (!raw_lsh_wave(sub_n, r_band, num_waves) || neg_cache || root_neg_cache ||
+                            buckets || batched || gpu_aligner || active_ids || parents || !cc ||
+                            opts.lsh_executor || !is_final_pass || prof.similarity < 0.85f)
+                            throw std::invalid_argument("Disk experiment requires a raw single-pass CPU wave, >=50M, s>=0.85");
+                        const auto make_bucket = [&](size_t i, std::vector<BucketItemId>& items) {
+                            const auto& span = collision_buckets[i];
+                            const auto hc = span.head_count;
+                            items.resize(hc + span.length);
+                            for (size_t j = 0; j < items.size(); ++j) {
+                                const auto& e = sort_entries[j < hc ? span.head_offset+j : span.offset+j-hc];
+                                items[j] = BucketItemId{e.seq_id, find_read(e.seq_id),
+                                                        provider.compact_length(e.seq_id), e.pos16};
+                            }
+                        };
+                        aa_window::stream<IdT>(provider, prof, nb, nthreads, requested_threads,
+                            round, part, make_bucket, thread_ungapped, staged_aligned, round_vst, align_only_wall_s);
+                    } else if (buckets) {
                         const size_t remaining = collect_verified_edges
                             ? max_verified_edges - flushed_edges - lsh_verified_edges.size() : 0;
                         buckets->filter(w, num_waves, neg_cache.get(), root_neg_cache.get(),
@@ -3492,6 +3511,9 @@ void execute_single_pass(const SeqProvider& provider,
                         }
                     }
 
+                    // No window can publish its own edges early. Commit only
+                    // after the live wave's complete ungapped edge stream.
+                    if (!staged_aligned.empty()) apply_deterministic_unions(staged_aligned);
                     size_t wave_task_cnt = cur_buf.tasks.size();
                     for (const auto& v : thread_dp_tasks) wave_task_cnt += v.size();
                     if (wave_task_cnt > 0) {
@@ -4174,10 +4196,31 @@ void execute_single_pass(const SeqProvider& provider,
     sub_uf.reset(0, 1);
     const BasinView<IdT> view{basins, root_pairs, active_ids, global_to_sub.empty() ? nullptr : global_to_sub.data(),
                               subtree_meta, subtree_sorted_ids, subtree_sorted_cnt, neg_cache.get(), out_active_rep};
-    const auto metrics = opts.basin_executor
-        ? opts.basin_executor->refine(prof, view)
-        : refine_basin_tiers(provider, prof, opts, view, basin_edges, basin_edge_off, gpu_aligner,
-                             pass_tag, total_basin_seqs);
+    const auto refine = [&](const SeqProvider& local) {
+        return refine_basin_tiers(local, prof, opts, view, basin_edges, basin_edge_off,
+                                  gpu_aligner, pass_tag, total_basin_seqs);
+    };
+    const auto metrics = [&] {
+        if (opts.basin_executor) return opts.basin_executor->refine(prof, view);
+        if (!aa_window::disk()) return refine(provider);
+        // Same synchronous gather for both disk modes. This 100M probe
+        // stages only the non-singletons, outside the LSH overlap metric.
+        const auto t = aa_window::Clock::now();
+        const auto initial = aastore::direct_io::snapshot();
+        std::vector<aastore::SequenceId> needed;
+        needed.reserve(total_basin_seqs);
+        for (const auto& span : basins)
+            for (size_t k = 0; k < span.length; ++k)
+                needed.push_back(view.ordinal(root_pairs[span.offset+k].seq_id));
+        WindowSource snapshot(provider);
+        snapshot.load(std::move(needed), aa_window::readers(nthreads));
+        const auto after = aastore::direct_io::snapshot();
+        std::fprintf(stderr, "[AA final] unique=%llu bytes=%llu io=%.6f load=%.6f\n",
+            (unsigned long long)snapshot.unique(), (unsigned long long)(after.bytes-initial.bytes),
+            (after.active_ns-initial.active_ns)*1e-9, aa_window::elapsed(t));
+        SeqProvider local(snapshot, 1, true);
+        return refine(local);
+    }();
     const auto total_dp = metrics.dp;
     const auto fast_stars = metrics.fast_stars;
     const auto max_single_basin_ms = metrics.max_ms;

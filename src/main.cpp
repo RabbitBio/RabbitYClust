@@ -1,4 +1,5 @@
 #include "aastore/store.hpp"
+#include "aastore/direct_io.hpp"
 #include "CLI11.hpp"
 #include "yclust/core/profile.hpp"
 #include "yclust/core/simd.hpp"
@@ -892,6 +893,12 @@ int main(int argc, char* argv[]) {
         yclust::SeqProviderOptions sp_opts{};
         sp_opts.memory_limit_bytes = popts.memory_limit_bytes;
         sp_opts.io_threads = ez_threads;
+        const char* aa_mode = std::getenv("YCLUST_AA_MODE");
+        if (aa_mode && std::string(aa_mode) != "full") {
+            if (std::string(aa_mode) != "sync" && std::string(aa_mode) != "async")
+                throw std::invalid_argument("Unknown AAStore benchmark mode");
+            sp_opts.memory_limit_bytes = 0;
+        }
         std::error_code ec_nm;
         const uint64_t nm_bytes = fs::exists(db_path / "names.bin", ec_nm)
                                       ? fs::file_size(db_path / "names.bin", ec_nm)
@@ -899,11 +906,21 @@ int main(int argc, char* argv[]) {
         sp_opts.preload_names = (nm_bytes > 0ULL && nm_bytes <= (1ULL << 30));
 
         yclust::SeqProvider provider(db_path, sp_opts);
+        auto log_io = [&](const char* after) {
+            if (!aa_mode) return;
+            const auto io = aastore::direct_io::snapshot();
+            std::cerr << "[AA totals] after=" << after << " direct=" << aastore::direct_io::enabled()
+                      << " resident=" << (provider.storage_mode() == aastore::StorageMode::FullMemory)
+                      << " bytes=" << io.bytes << " calls=" << io.calls
+                      << " active_ns=" << io.active_ns << " overlap_ns=" << io.overlap_ns << "\n";
+        };
+        log_io("open");
 
         if (popts.spill_dir.empty()) popts.spill_dir = db_path.parent_path().string();
 
         yclust::DualWidthIdBuffer rep_of;
         auto stats = yclust::ClusteringPipeline::run_end_to_end(provider, popts, rep_of);
+        log_io("cluster");
         stats.output_seconds = 0.0;
         if (!ez_out.empty()) {
             stats.output_seconds += yclust::ClusteringPipeline::write_cluster_tsv(
@@ -914,6 +931,7 @@ int main(int argc, char* argv[]) {
                 provider, rep_of, ez_rep_fasta, ez_threads, popts.show_progress);
         }
 
+        log_io("output");
         if (created_temp_db && !ez_keep_db) {
             fs::remove_all(db_path);
         }

@@ -1,0 +1,79 @@
+# CPU experiment for AAStore reads during edge validation
+
+This branch adds opt-in paths for a Linux, CPU-only, single-pass run of
+`easy-cluster` on an existing AAStore. The tested configuration is 100M NR,
+similarity 0.90, coverage 0.80, coverage mode 0, cluster mode 0, 128 physical
+cores and 32 GiB for the pipeline's memory-limit option. This option is a
+planning input. It does not cap the process RSS.
+
+Build the Release target with MPI, CUDA and AAStore io_uring disabled.
+Set the following variables only on the benchmark command.
+
+| Variable | Meaning |
+|---|---|
+| `YCLUST_AA_MODE=full` | Use the normal storage policy. Check for `resident=1` with a packed database that fits the memory limit. |
+| `YCLUST_AA_MODE=sync` | Force partial storage. Finish loading the current batch before starting its validation. |
+| `YCLUST_AA_MODE=async` | Same batch assignment, within each wave prepare batch i+1 while validating batch i. |
+| `YCLUST_AA_DIRECT=1` | Open packed.bin with O_DIRECT in all three modes, including the full preload. Failure to enable it is fatal. |
+| `YCLUST_AA_IO_BASE=112` | Pin the I/O team to consecutive Linux CPUs starting here. Use only on a matching topology. |
+
+With the variables unset, the original storage policy and scheduler apply.
+The disk experiment is restricted to the uncapped CPU raw wave path with a
+single hash per band, no round batching and no negative caches. Use the 100M
+configuration above. Smaller inputs or different pipeline options can select
+a different path and are outside this experiment.
+
+## Example
+
+Use an otherwise idle host with logical CPUs 0 through 127 mapping to physical
+cores, one thread per core. Make a cold start for every command, including the
+reference. On an isolated copy of the input, flush the four files, issue
+POSIX_FADV_DONTNEED for each, and check that fincore reports zero resident
+bytes. Keep the name and metadata files in this check. Repeat the fincore
+check on packed.bin after each run.
+
+```sh
+mode=async  # repeat separately for sync and full, with cold input each time
+mkdir "$out/$mode"
+OMP_NUM_THREADS=128 OMP_DYNAMIC=false OMP_PLACES=cores OMP_PROC_BIND=close \
+YCLUST_AA_MODE="$mode" YCLUST_AA_DIRECT=1 YCLUST_AA_IO_BASE=112 \
+taskset -c 0-127 ./yclust easy-cluster -i "$db" \
+    -o "$out/$mode/out.tsv" --rep-fasta "$out/$mode/reps.fa" \
+    --tmp-dir "$out/$mode" -t 128 -s 0.90 --cov 0.80 --cov-mode 0 \
+    --cluster-mode 0 --memory-limit 32 --no-progress
+```
+
+Check the three `[AA totals]` records for direct=1 and the expected residency.
+Compare both output files with cmp against a reference produced by the
+unmodified binary. Compare the per-round counters after stripping elapsed
+times. Equal cluster counts alone do not establish output equality.
+
+## Scheduling and interpretation
+
+- The metadata gate selects bucket representatives before any ungapped or
+  banded validation. Eligible bucket spans are striped across three slots
+  in sorted order. A distinct ID is loaded once per slot. A head repeated
+  across slots can be read more than once. Loads use AAStore's sorted
+  get_into interface, with a 16 KiB merge gap and a 1 MiB range limit.
+- Both disk modes reserve 16 readers and use 112 verification threads on
+  this host. The in-memory control uses the original thread policy.
+  All three use 128 cores for the full job. The comparison isolating
+  prefetch is sync versus async.
+- The wave holds the original component snapshot until all slots finish.
+  Ungapped edges are committed first and aligned edges next. I/O order
+  never assigns sequence IDs or breaks ties.
+- `[AA wave] io` integrates time with one or more packed-file preads in
+  progress. `io_overlap` measures the intersection with the validation
+  interval including task handling and barriers. Sum both columns before
+  dividing. The ratio describes temporal overlap. Use the paired wall
+  times separately to report observed savings.
+- `load` includes request deduplication, allocation and decoding. The first
+  slot cannot overlap validation in its wave. `wait` measures elapsed time
+  waiting for the preparation futures, including the first slot.
+- The streaming sketch is inside LSH time. The final refinement gathers
+  all non-singleton basin members in a separate synchronous step. FASTA
+  output also reads representative sequences in partial storage mode.
+  Both phases are outside the overlap counters.
+- This is a measurement prototype. Each active slot uses a dense lookup
+  table, and the final gather can occupy tens of GB. No memory bound for
+  multi-billion sequence databases follows from this experiment.

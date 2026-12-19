@@ -348,25 +348,16 @@ EdgeValidationStats AnchorEdgeValidatorT<IdT>::validate_bucket(
 }
 
 template <typename IdT>
-EdgeValidationStats AnchorEdgeValidatorT<IdT>::collect_gpu_tasks(
-    const BucketItemT<IdT>* items,
-    size_t count,
-    EdgeValidatorWorkspaceT<IdT>& ws,
-    std::vector<VerifiedEdgeT<IdT>>& out_ungapped_edges,
-    std::vector<AlignPairTaskT<IdT>>& out_gpu_tasks) const {
-    using Edge = VerifiedEdgeT<IdT>;
-    using Task = AlignPairTaskT<IdT>;
-    const bool defer = ws.defer_neg_cache_writes || (neg_cache_ && neg_cache_->read_only()) ||
-                       (root_neg_cache_ && root_neg_cache_->read_only());
-    EdgeValidationStats st{};
-    if (count <= 1) return st;
+bool AnchorEdgeValidatorT<IdT>::prepare_candidates(
+    const BucketItemT<IdT>* items, size_t count, EdgeValidatorWorkspaceT<IdT>& ws,
+    EdgeValidationStats& st) const {
+    if (count <= 1) return false;
     ++st.buckets_seen;
 
     if (!select_representatives(items, count, ws.dedup_items, ws.group_orig_root)) {
         ++st.buckets_same_root_skipped;
-        return st;
+        return false;
     }
-    const auto num_prior_groups = static_cast<uint32_t>(ws.group_orig_root.size());
     const size_t m = ws.dedup_items.size();
 
     const CoverageMode basin_cov_mode =
@@ -392,9 +383,31 @@ EdgeValidationStats AnchorEdgeValidatorT<IdT>::collect_gpu_tasks(
     }
     if (!any_viable_pair) {
         ++st.buckets_meta_pruned;
-        return st;
+        return false;
     }
 
+    return true;
+}
+
+template <typename IdT>
+EdgeValidationStats AnchorEdgeValidatorT<IdT>::collect_gpu_tasks(
+    const BucketItemT<IdT>* items,
+    size_t count,
+    EdgeValidatorWorkspaceT<IdT>& ws,
+    std::vector<VerifiedEdgeT<IdT>>& out_ungapped_edges,
+    std::vector<AlignPairTaskT<IdT>>& out_gpu_tasks) const {
+    using Edge = VerifiedEdgeT<IdT>;
+    using Task = AlignPairTaskT<IdT>;
+    const bool defer = ws.defer_neg_cache_writes || (neg_cache_ && neg_cache_->read_only()) ||
+                       (root_neg_cache_ && root_neg_cache_->read_only());
+    EdgeValidationStats st{};
+    if (!prepare_candidates(items, count, ws, st)) return st;
+    const auto num_prior_groups = static_cast<uint32_t>(ws.group_orig_root.size());
+    const size_t m = ws.dedup_items.size();
+    const CoverageMode basin_cov_mode =
+        (profile_.cluster_mode == ClusterMode::ConnectedComponent)
+            ? profile_.cov_mode
+            : CoverageMode::Bidirectional;
     ws.arena.reset();
     size_t total_seq_bytes = 0;
     ws.fetch_ids.resize(m);

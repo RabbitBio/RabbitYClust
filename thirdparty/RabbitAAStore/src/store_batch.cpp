@@ -2,6 +2,7 @@
 
 #include "byte_range_planner.hpp"
 #include "io_uring_backend.hpp"
+#include "aastore/direct_io.hpp"
 #include "metadata.hpp"
 #include "read_timer.hpp"
 
@@ -726,7 +727,12 @@ void fill_batch_from_store(const StoreReadContext& store,
         return;
     }
 
-    if (execute_uring_batch(
+    // Direct reads use aligned positional I/O. An unaligned io_uring
+    // request would fail or bypass the direct-read instrumentation.
+    if (direct_io::enabled() && options.io_backend == IoBackend::IoUring) {
+        throw std::invalid_argument("O_DIRECT requires the pread backend");
+    }
+    if (!direct_io::enabled() && execute_uring_batch(
             store.packed_descriptor, &options, layout.threads, &plan,
             &decode_ctx, &cache_hit_ctx, &cache.miss_groups,
             &cache.misses, &batch.stats)) {

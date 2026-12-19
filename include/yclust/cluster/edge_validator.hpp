@@ -329,6 +329,11 @@ public:
                                         EdgeValidatorWorkspaceT<IdT>& ws,
                                         std::vector<std::pair<IdT, IdT>>& out_edges) const;
 
+    // Metadata-only prefix of collect_gpu_tasks. On success, dedup_items
+    // contains the exact set of representatives to fetch for this bucket.
+    bool prepare_candidates(const BucketItemT<IdT>* items, size_t count,
+                            EdgeValidatorWorkspaceT<IdT>& ws, EdgeValidationStats& stats) const;
+
     EdgeValidationStats collect_gpu_tasks(const BucketItemT<IdT>* items,
                                           size_t count,
                                           EdgeValidatorWorkspaceT<IdT>& ws,

@@ -1,4 +1,5 @@
 #include "aastore/store.hpp"
+#include "aastore/direct_io.hpp"
 
 #include "byte_range_planner.hpp"
 #include "codec.hpp"
@@ -137,13 +138,28 @@ struct Store::Impl {
                   ? StorageMode::FullMemory : StorageMode::PartialMemory),
           index_load_mode_(options.index_load_mode) {
         const std::filesystem::path packed_path = path / "packed.bin";
-        packed_descriptor_ = ::open(
-            packed_path.c_str(), O_RDONLY | O_CLOEXEC);
+        int flags = O_RDONLY | O_CLOEXEC;
+        if (direct_io::enabled()) {
+#if defined(__linux__) && defined(O_DIRECT)
+            flags |= O_DIRECT;
+#else
+            throw std::runtime_error("YCLUST_AA_DIRECT requires Linux O_DIRECT");
+#endif
+        }
+        packed_descriptor_ = ::open(packed_path.c_str(), flags);
         if (packed_descriptor_ < 0) {
             throw std::runtime_error("cannot open " + packed_path.string() +
                                      ": " + std::strerror(errno));
         }
         try {
+#if defined(__linux__) && defined(O_DIRECT)
+            if (direct_io::enabled()) {
+                const int actual = ::fcntl(packed_descriptor_, F_GETFL);
+                if (actual < 0 || !(actual & O_DIRECT)) {
+                    throw std::runtime_error("O_DIRECT not enabled on packed.bin");
+                }
+            }
+#endif
             if (file_size(packed_descriptor_) < metadata_.packed_bytes()) {
                 throw std::runtime_error(
                     "packed.bin is shorter than metadata");
