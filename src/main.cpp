@@ -896,7 +896,8 @@ int main(int argc, char* argv[]) {
         const char* aa_mode = std::getenv("YCLUST_AA_MODE");
         if (aa_mode && std::string(aa_mode) != "full") {
             if (std::string(aa_mode) != "sync" && std::string(aa_mode) != "async" &&
-                std::string(aa_mode) != "scan" && std::string(aa_mode) != "ready")
+                std::string(aa_mode) != "scan" && std::string(aa_mode) != "ready" &&
+                std::string(aa_mode) != "pairs")
                 throw std::invalid_argument("Unknown AAStore benchmark mode");
             sp_opts.memory_limit_bytes = 0;
         }

@@ -2,6 +2,7 @@
 
 #include "aastore/direct_io.hpp"
 #include "yclust/align/simd_banded_sw.hpp"
+#include "yclust/engine/aa_pair_schedule.hpp"
 #include "yclust/engine/bucket_executor.hpp"
 #include "yclust/store/scan_source.hpp"
 
@@ -12,6 +13,7 @@
 #include <memory>
 #include <numeric>
 #include <string>
+#include <sys/resource.h>
 
 namespace yclust::aa_window {
 
@@ -42,20 +44,23 @@ size_t validate_block(const SeqProvider& cached, const SimilarityProfile& prof,
                       const size_t* order, const uint8_t* eligible,
                       std::vector<std::vector<VerifiedEdgeT<IdT>>>& ungapped,
                       std::vector<VerifiedEdgeT<IdT>>& aligned, EdgeValidationStats& stats,
-                      double& align_seconds, Clock::time_point& last_begin, Clock::time_point& last_end) {
+                      double& align_seconds, Clock::time_point& last_begin, Clock::time_point& last_end,
+                      PairSchedule<IdT>* pairs = nullptr) {
     using Edge = VerifiedEdgeT<IdT>;
     using Task = AlignPairTaskT<IdT>;
     AnchorEdgeValidatorT<IdT> validator(prof, cached);
     std::vector<std::vector<Task>> local(team);
+    uint64_t hits = 0;
     last_begin = Clock::now();
     aastore::direct_io::begin_compute();
-    #pragma omp parallel num_threads(team)
+    #pragma omp parallel num_threads(team) reduction(+:hits)
     {
         const int tid = omp_get_thread_num();
         auto& tasks = local[tid];
         EdgeValidatorWorkspaceT<IdT> ws;
         std::vector<BucketItemT<IdT>> items;
         std::vector<Edge> good;
+        std::vector<Edge> reused;
         EdgeValidationStats work{};
         #pragma omp for schedule(dynamic, 32)
         for (size_t j = first; j < stop; j += step) {
@@ -63,12 +68,21 @@ size_t validate_block(const SeqProvider& cached, const SimilarityProfile& prof,
             if (eligible && !eligible[i]) continue;
             make_bucket(i, items);
             good.clear();
+            const size_t begin = tasks.size();
             work += validator.collect_gpu_tasks(items.data(), items.size(), ws, good, tasks);
+            if (pairs) hits += pairs->consume(i, begin, tasks, reused);
             ungapped[tid].insert(ungapped[tid].end(), good.begin(), good.end());
         }
         #pragma omp critical(aa_stats)
-        stats += work;
+        {
+            stats += work;
+            if (!reused.empty()) {
+                pairs->passed_hits += reused.size();
+                aligned.insert(aligned.end(), reused.begin(), reused.end());
+            }
+        }
     }
+    if (pairs) pairs->reused += hits;
     const auto dp_start = Clock::now();
     std::vector<size_t> offsets(team + 1, 0);
     for (int i = 0; i < team; ++i) offsets[i+1] = offsets[i] + local[i].size();
@@ -78,22 +92,26 @@ size_t validate_block(const SeqProvider& cached, const SimilarityProfile& prof,
     for (int i = 0; i < team; ++i)
         std::copy(local[i].begin(), local[i].end(), tasks.begin()+offsets[i]);
     local.clear();
-    std::vector<AlignPairResult> results(count);
-    if (count) {
-        align::align_banded_batch_provider_simd(cached, tasks.data(), results.data(), count,
+    // Retire SIMD scratch and outcome buffers in bounded pair batches even
+    // when the final stripe releases tens of millions of tasks at once.
+    const size_t batch = pairs ? size_t{1} << 21 : count;
+    for (size_t k = 0; k < count; k += batch) {
+        const size_t n = std::min(batch, count-k);
+        std::vector<AlignPairResult> results(n);
+        align::align_banded_batch_provider_simd(cached, tasks.data()+k, results.data(), n,
             prof.similarity, prof.coverage, lsh_alignment_coverage(prof),
             FailSpanMode::None, team, layout);
-    }
-    for (size_t i = 0; i < count; ++i) {
-        if (!results[i].passed) continue;
-        auto u = tasks[i].query_id, v = tasks[i].target_id;
-        if (u > v) std::swap(u,v);
-        aligned.push_back({u, v, pack_identity_q15(results[i].identity), 0});
+        for (size_t i = 0; i < n; ++i) {
+            if (!results[i].passed) continue;
+            auto u = tasks[k+i].query_id, v = tasks[k+i].target_id;
+            if (u > v) std::swap(u,v);
+            aligned.push_back({u, v, pack_identity_q15(results[i].identity), 0});
+        }
     }
     aastore::direct_io::end_compute();
     last_end = Clock::now();
     align_seconds += elapsed(dp_start,last_end);
-    return count;
+    return count + hits;
 }
 
 // No stale roots or partial commits: every bucket uses the same snapshot.
@@ -103,16 +121,22 @@ void scan_wave(const SeqProvider& file, const SimilarityProfile& prof, size_t n,
                int threads, int layout, unsigned round, unsigned part, MakeBucket make_bucket,
                std::vector<std::vector<VerifiedEdgeT<IdT>>>& ungapped,
                std::vector<VerifiedEdgeT<IdT>>& aligned, EdgeValidationStats& stats,
-               double& align_seconds, bool native) {
+               double& align_seconds, bool native, bool pair_mode = false) {
     const auto start = Clock::now();
     const auto before = aastore::direct_io::snapshot();
     const int io = readers(threads), team = std::max(1, threads-io);
     if (file.raw_store().resident_bytes())
         throw std::invalid_argument("Scan needs a nonresident AAStore");
     ScanSource source(file);
+    std::unique_ptr<PairSchedule<IdT>> pairs;
+    if (pair_mode) {
+        pairs = std::make_unique<PairSchedule<IdT>>(n);
+        source.enable_retirement();
+    }
     const size_t stripes = source.stripes();
     constexpr uint8_t skipped = 255;
     std::vector<uint8_t> last(n, skipped);
+    std::vector<uint8_t> preview(pair_mode ? n : 0);
     uint64_t requested = 0;
     AnchorEdgeValidatorT<IdT> plan(prof, file);
     #pragma omp parallel num_threads(threads) reduction(+:requested)
@@ -131,10 +155,14 @@ void scan_wave(const SeqProvider& file, const SimilarityProfile& prof, size_t n,
             size_t tail = 0;
             requested += ws.dedup_items.size();
             for (const auto& it : ws.dedup_items) {
-                source.select(it.seq_id);
+                if (!pairs) source.select(it.seq_id);
                 tail = std::max<size_t>(tail, it.seq_id);
             }
             last[i] = static_cast<uint8_t>(source.stripe(tail));
+            if (pairs) {
+                for (const auto& it : ws.dedup_items) source.select_until(it.seq_id, last[i]);
+                preview[i] = ws.dedup_items.size() >= 8;
+            }
         }
         #pragma omp critical(aa_stats)
         stats += rejected;
@@ -145,8 +173,15 @@ void scan_wave(const SeqProvider& file, const SimilarityProfile& prof, size_t n,
     std::partial_sum(cuts.begin(), cuts.end(), cuts.begin());
     auto pos = cuts;
     std::vector<size_t> order(cuts.back());
-    for (size_t i = 0; i < n; ++i)
-        if (last[i] != skipped) order[pos[last[i]]++] = i;
+    for (size_t i = 0; i < n; ++i) {
+        if (last[i] == skipped) continue;
+        order[pos[last[i]]++] = i;
+        if (pairs && preview[i]) pairs->schedule(i, last[i]);
+    }
+    if (pairs) {
+        std::vector<uint8_t>().swap(preview);
+        std::vector<uint8_t>().swap(last);
+    }
     const auto planned = Clock::now();
     const SeqProvider cached(source, 1, true);
     struct Prefix { Clock::time_point at; uint64_t ids, bytes, ranges; };
@@ -184,6 +219,8 @@ void scan_wave(const SeqProvider& file, const SimilarityProfile& prof, size_t n,
     size_t blocks = 0;
     Prefix prefix{planned,0,0,0};
     uint64_t published_ids = 0;
+    uint64_t released = 0, speculative_ns = 0;
+    double early_s = 0., retire_s = 0.;
     std::vector<std::pair<Clock::time_point,Clock::time_point>> work;
     for (size_t s = 0; s < stripes;) {
         const auto t = Clock::now();
@@ -194,26 +231,54 @@ void scan_wave(const SeqProvider& file, const SimilarityProfile& prof, size_t n,
             prefix = ready[s++].get();
             ids += prefix.ids;
             ranges += prefix.ranges;
-        } while (s < stripes && ready[s].wait_for(std::chrono::seconds(0)) == std::future_status::ready);
+        } while (!pairs && s < stripes && ready[s].wait_for(std::chrono::seconds(0)) == std::future_status::ready);
         const double stalled = elapsed(t);
         wait += stalled;
         if (!from) first = stalled;
         source.expose(s);
         published_ids += ids;
         Clock::time_point a{}, b{};
+        const uint64_t prior_hits = pairs ? pairs->reused : 0;
         const auto count = validate_block<IdT>(cached, prof, team, layout, make_bucket,
             cuts[from], cuts[s], 1, order.data(), nullptr, ungapped, aligned, stats,
-            align_seconds, a, b);
+            align_seconds, a, b, pairs.get());
         work.emplace_back(a,b);
         ++blocks;
         dp += count;
         compute += elapsed(a,b);
+        double preview_time = 0.;
+        if (pairs) {
+            const auto r = Clock::now();
+            const auto freed = source.retire_before(s);
+            released += freed;
+            retire_s += elapsed(r);
+            size_t early = 0;
+            // The mandatory queue always takes priority. Never start a new
+            // provisional pass when the next prefix is already available.
+            if (s < stripes && pairs->pending(s) &&
+                ready[s].wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                const auto snap = aastore::direct_io::snapshot();
+                const auto t0 = Clock::now();
+                aastore::direct_io::begin_compute();
+                early = pairs->predict(s, source, cached, prof, team, layout, make_bucket);
+                aastore::direct_io::end_compute();
+                const auto t1 = Clock::now();
+                speculative_ns += aastore::direct_io::snapshot().overlap_ns - snap.overlap_ns;
+                preview_time = elapsed(t0,t1);
+                work.emplace_back(t0,t1);
+                compute += preview_time;
+                early_s += preview_time;
+            }
+            std::fprintf(stderr, "[AA pair block] round=%u to=%zu predicted=%zu hits=%llu freed=%llu preview=%.6f\n",
+                round, s, early, (unsigned long long)(pairs->reused-prior_hits),
+                (unsigned long long)freed, preview_time);
+        }
         std::fprintf(stderr, "[AA %s] round=%u from=%zu to=%zu ids=%llu dp=%zu %s=%llu"
             " buckets=%zu load=%.6f wait=%.6f compute=%.6f\n",
-            native ? "ready" : "scan", round, from, s, (unsigned long long)ids, count,
+            pairs ? "pairs" : native ? "ready" : "scan", round, from, s, (unsigned long long)ids, count,
             native ? "ranges" : "bytes", (unsigned long long)(native ? ranges : prefix.bytes-previous.bytes),
             cuts[s]-cuts[from],
-            elapsed(previous.at,prefix.at), stalled, elapsed(a,b));
+            elapsed(previous.at,prefix.at), stalled, elapsed(a,b)+preview_time);
     }
     reader.get();
     if (published_ids != source.unique())
@@ -224,6 +289,17 @@ void scan_wave(const SeqProvider& file, const SimilarityProfile& prof, size_t n,
     stats.pairs_banded_accepted += aligned.size();
     stats.validated_edges += aligned.size();
     const auto end = aastore::direct_io::snapshot();
+    if (pairs) {
+        if (released != source.residues() || pairs->reused > pairs->predicted || pairs->reused > dp)
+            throw std::logic_error("Pair window accounting mismatch");
+        struct rusage usage{};
+        ::getrusage(RUSAGE_SELF, &usage);
+        std::fprintf(stderr, "[AA pair totals] round=%u predicted=%llu hits=%llu passed_hits=%llu"
+            " actual_dp=%llu freed=%llu preview=%.6f preview_overlap=%.6f retire=%.6f hwm_kib=%ld\n",
+            round, (unsigned long long)pairs->predicted, (unsigned long long)pairs->reused,
+            (unsigned long long)pairs->passed_hits, (unsigned long long)(dp+pairs->predicted-pairs->reused),
+            (unsigned long long)released, early_s, speculative_ns*1e-9, retire_s, usage.ru_maxrss);
+    }
     if (!native && aastore::direct_io::enabled() && end.bytes-before.bytes != file.packed_bytes())
         throw std::logic_error("Expected one packed-file scan per LSH round");
     std::fprintf(stderr, "[AA wave] round=%u part=%u batches=%zu requested=%llu unique=%llu residues=%llu dp=%llu"

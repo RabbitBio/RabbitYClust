@@ -2,6 +2,9 @@
 
 #include "yclust/store/window_source.hpp"
 
+#include <array>
+#include <sys/mman.h>
+
 namespace yclust {
 
 // One producer loads physical stripes or follows AAStore's merged range plan.
@@ -22,7 +25,7 @@ public:
     uint64_t size() const noexcept override { return n_; }
     uint32_t length(uint64_t id) const override { return file_.length(id); }
     void decode(uint64_t id, char* dst) const override {
-        if (id >= visible_end_ || !by_id_[id])
+        if (id >= visible_end_ || (retirement_ && last_use_[id] < retired_) || !by_id_[id])
             throw std::out_of_range("Missing sequence in scan prefix");
         std::memcpy(dst, by_id_[id], length(id));
     }
@@ -39,8 +42,47 @@ public:
         marks_[id / 64] |= mask;
     }
 
+    // Enable before the parallel selection pass. IDs can be shared across
+    // buckets and must survive through their last consumer, not just the
+    // first one to become ready.
+    void enable_retirement() {
+        last_use_.assign(n_, 0);
+        retirement_ = true;
+    }
+
+    void select_until(size_t id, size_t last_stripe) {
+        if (!retirement_ || id >= n_ || last_stripe >= stripes())
+            throw std::out_of_range("Invalid scan lifetime");
+        select(id);
+        auto& last = last_use_[id];
+        const auto wanted = static_cast<uint8_t>(last_stripe);
+        auto old = __atomic_load_n(&last, __ATOMIC_RELAXED);
+        while (old < wanted && !__atomic_compare_exchange_n(
+                &last, &old, wanted, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    }
+
+    // Consumer only, after joining all validation workers for this prefix.
+    // The producer publishes a stripe only after completing all writes to its
+    // IDs. A later stripe never writes an earlier lifetime's mapping. Keep
+    // by_id_ immutable and check the lifetime before touching its pointers.
+    uint64_t retire_before(size_t count) {
+        if (!retirement_) return 0;
+        if (count > stripes() || std::min(n_, count * stride_ * chunk) > visible_end_)
+            throw std::logic_error("Cannot retire an unpublished scan stripe");
+        uint64_t released = 0;
+        while (retired_ < count) {
+            released += groups_[retired_].release();
+            ++retired_;
+        }
+        return released;
+    }
+
     // Compute the exact decoded allocation for the union of all selected IDs.
     void prepare(int threads, bool native) {
+        if (retirement_ && !native)
+            throw std::invalid_argument("Retirement requires native ready batches");
+        using Counts = std::array<size_t, max_stripes>;
+        std::vector<Counts> starts(retirement_ ? chunks_ : 0, Counts{});
         by_id_.resize(n_);
         uint64_t count = 0;
         #pragma omp parallel for num_threads(threads) schedule(static) reduction(+:count)
@@ -48,11 +90,43 @@ public:
             std::fill(by_id_.begin() + c * chunk,
                       by_id_.begin() + std::min((c+1)*chunk, n_), nullptr);
             size_t bytes = 0;
-            visit(c, [&](size_t id) { bytes += length(id); ++count; });
+            visit(c, [&](size_t id) {
+                const auto len = length(id);
+                if (retirement_) {
+                    // Even an empty or repeated selection cannot retire before
+                    // the physical stripe providing this sequence is ready.
+                    auto& last = last_use_[id];
+                    last = std::max(last, static_cast<uint8_t>(c / stride_));
+                    starts[c][last] += len;
+                }
+                bytes += len;
+                ++count;
+            });
             offsets_[c+1] = bytes;
         }
         for (size_t i = 1; i <= chunks_; ++i) offsets_[i] += offsets_[i-1];
         unique_ = count;
+        if (retirement_) {
+            Counts totals{};
+            for (auto& row : starts) {
+                for (size_t s = 0; s < stripes(); ++s) {
+                    const size_t bytes = row[s];
+                    row[s] = totals[s];
+                    totals[s] += bytes;
+                }
+            }
+            retired_ = visible_end_ = 0;
+            for (size_t s = 0; s < stripes(); ++s) groups_[s].allocate(totals[s]);
+            #pragma omp parallel for num_threads(threads) schedule(static)
+            for (size_t c = 0; c < chunks_; ++c) {
+                visit(c, [&](size_t id) {
+                    const auto s = last_use_[id];
+                    by_id_[id] = groups_[s].data + starts[c][s];
+                    starts[c][s] += length(id);
+                });
+            }
+            return;
+        }
         decoded_.resize_uninitialized(std::max<size_t>(1, residues()));
         if (native) {
             #pragma omp parallel for num_threads(threads) schedule(static)
@@ -168,6 +242,34 @@ public:
     }
 
 private:
+    // Explicit anonymous mappings avoid allocator-dependent retention of
+    // multi-GB decoded buffers. Report logical bytes, excluding page padding.
+    struct Group {
+        char* data = nullptr;
+        size_t bytes = 0;
+        Group() = default;
+        Group(const Group&) = delete;
+        Group& operator=(const Group&) = delete;
+        ~Group() { if (data) ::munmap(data, std::max<size_t>(1, bytes)); }
+        void allocate(size_t n) {
+            release();
+            auto* ptr = ::mmap(nullptr, std::max<size_t>(1, n), PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (ptr == MAP_FAILED)
+                throw std::system_error(errno, std::generic_category(), "mmap scan stripe");
+            data = static_cast<char*>(ptr);
+            bytes = n;
+        }
+        size_t release() {
+            if (data && ::munmap(data, std::max<size_t>(1, bytes)) != 0)
+                throw std::system_error(errno, std::generic_category(), "munmap scan stripe");
+            data = nullptr;
+            const size_t released = bytes;
+            bytes = 0;
+            return released;
+        }
+    };
+
     template<class F>
     void visit(size_t c, F fn) const {
         const size_t end = std::min(marks_.size(), (c+1) * (chunk / 64));
@@ -183,6 +285,10 @@ private:
     std::vector<size_t> offsets_;
     std::vector<char*, aastore::NoInitAllocator<char*>> by_id_;
     aastore::ByteArena decoded_;
+    std::array<Group, max_stripes> groups_;
+    std::vector<uint8_t> last_use_;
+    bool retirement_ = false;
+    size_t retired_ = 0;
     uint64_t unique_ = 0;
     size_t visible_end_ = 0;
 };
