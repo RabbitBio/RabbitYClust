@@ -356,7 +356,14 @@ mpirun -np "$P" ./build_mpi/yclust easy-cluster \
 
 Use `--keep-descriptions` at both build and clustering time if representative FASTA descriptions are needed. Each rank still loads its own compressed slice into RAM. Building the archive skips the extra shared-memory copy. For multiple ranks per node, allow for both heap and shared copies during clustering startup, or use `--mpi-shm-size 1` to disable sharing.
 
-`--mpi-cache-mib` sets the per-rank budget for remote sequence payloads and their indexes in canonical MPI (default 4096 MiB, minimum 1). Local and shared-memory records always take precedence. When the largest possible remote set fits, the coordinator receives its missing shards and workers pull records for each work unit. If any rank would exceed the budget, convert FASTA, gzip and single-node AAStore inputs to a shared `.dist_aastore` first. Without this backing store a job over budget stops before transferring the replica.
+`--mpi-cache-mib` sets the per-rank budget for remote sequence payloads and their indexes in canonical MPI (default 4096 MiB, minimum 1). Local and shared-memory records always take precedence. **By default**, when the largest possible remote set fits, the coordinator receives its missing shards and workers pull records for each work unit. Above that limit the default path requires a shared `.dist_aastore`.
+
+**Experimental sharded input with MPI RMA.** Add `--mpi-sequence-rma` to keep
+each packed shard on its owner and read remote sequences in bounded batches.
+This skips the coordinator copy even on small inputs and accepts ordinary
+AAStore input. Add `--mpi-bucket-overlap` to prefetch during verification.
+See [P13 configuration and memory accounting](docs/p13-sequence-rma.md)
+for requirements and how to distinguish logical RMA traffic from NIC traffic.
 
 **Experimental distributed local CC.** Add `--mpi-local-cc` to run the
 [P12 pipeline](docs/p12-local-cc.md). Each rank contracts its verified
@@ -597,6 +604,7 @@ makeblastdb -in nr_cluster_seq.fasta -dbtype prot -parse_seqids -out nr_cluster_
 | `--mpi-group-size INT` | `0` (auto) | Intra-group size hint for MPI 2D grid collectives (`0` = automatic 1-hop direct RDMA for `P <= 512`, $\lfloor\sqrt{P}\rfloor$ 2D grid for `P > 512`). |
 | `--mpi-shm-size INT` | `0` (auto) | Max intra-node shared-memory (`MPI_Win_allocate_shared`) group size (`0` = automatic hardware SMP node via `MPI_COMM_TYPE_SHARED`). |
 | `--mpi-cache-mib INT` | `4096` | Per-rank remote sequence cache budget in MiB for canonical MPI. Includes file pages and retained prefetch batches. |
+| `--mpi-sequence-rma` | `false` | Publish local sequence shards for passive MPI reads. Enables on-demand bucket prefetch and requires MPI thread level MULTIPLE when remote access is needed. |
 | `--mpi-prefetch` | `false` | Fetch remote records from their MPI owners within the file-backed cache budget. Benchmark against page caching on the target filesystem. |
 | `--mpi-push-sequences` | `false` | Include remote 5-bit sequences in canonical bucket transfers. Requires additional memory for the current partition. |
 | `--mpi-parallel-buckets` | `false` | Parallelize bucket preparation, parent label queries and packed sequence responses. |
