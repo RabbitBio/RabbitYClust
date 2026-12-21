@@ -30,6 +30,7 @@ struct DistPipelineOptions {
     uint64_t sequence_cache_bytes = 4096ULL << 20;  // Remote sequence data and index, per rank
     bool prefetch_sequences = false;          // Trade MPI traffic for fewer shared-file reads
     bool push_sequences = false;              // Carry remote sequences in LSH bucket messages
+    bool local_cc = false;                   // Distributed local contraction and shared-root propagation
     uint64_t cc_delta_bytes = 0;              // Max replicated root-change payload per rank, 0 disables
     bool cache_profile = false;               // Per-stage sequence and communication counters
     bool basin_by_residues = false;          // Keep each basin whole, weight by amino acids

@@ -38,6 +38,7 @@ class BucketShards {
     BucketPlan plan_{};
     const std::vector<IdT>* active_ = nullptr;
     bool subset_ = false;
+    bool aligned_labels_ = false, carried_labels_ = false;
     bool has_parent_active_ = false;
     std::vector<IdT> parent_active_;
     SketchShards<IdT> sketch_;
@@ -129,7 +130,8 @@ class BucketShards {
     void prune(RangeSpan& s, const IdT* labels, uint32_t round) {
         auto* first = entries_.data() + s.offset;
         for (uint32_t k = 0; k < s.length; ++k) {
-            const IdT root = labels ? labels[k] : first[k].sub;
+            const IdT root = carried_labels_ ? first[k].real : (labels ? labels[k] : first[k].sub);
+            if (carried_labels_) first[k].real = first[k].sub;
             first[k].key = root;
             if (!round || root == first[k].sub) continue;
             const auto it = std::lower_bound(first, first+s.length, root,
@@ -199,7 +201,7 @@ class BucketShards {
         }
         if (plan_.active > UINT32_MAX && grid_.allreduce_max_u64(oversized))
             throw CollectiveValidationError("LSH bucket exceeds RangeSpan width");
-        const bool query = round || part;
+        const bool query = !carried_labels_ && (round || part);
         if (query) {
             labels_.resize(used);
             for_blocks([&](size_t, const RunBlock& b) {
@@ -290,16 +292,16 @@ class BucketShards {
         if (plan_.active > UINT32_MAX && grid_.allreduce_max_u64(oversized))
             throw CollectiveValidationError("LSH bucket exceeds RangeSpan width");
         entries_.resize(used);
-        std::vector<IdT> labels(used);
+        std::vector<IdT> labels(carried_labels_ ? 0 : used);
         #pragma omp parallel for schedule(static) num_threads(threads_) if(used >= 16384)
-        for (size_t i = 0; i < used; ++i) labels[i] = entries_[i].sub;
+        for (size_t i = 0; i < labels.size(); ++i) labels[i] = entries_[i].sub;
         timer.next(MetricDetail::Labels);
-        if (round || part) parents_.resolve_labels(labels, part == 0, threads_, source_.parallel_buckets());
+        if (!carried_labels_ && (round || part)) parents_.resolve_labels(labels, part == 0, threads_, source_.parallel_buckets());
         timer.next(MetricDetail::Prune);
         #pragma omp parallel for schedule(dynamic,256) num_threads(threads_) if(spans_.size() >= 4096)
         for (size_t b = 0; b < spans_.size(); ++b) {
             auto& s = spans_[b];
-            prune(s, labels.data()+s.offset, round);
+            prune(s, carried_labels_ ? nullptr : labels.data()+s.offset, round);
         }
         timer.next(MetricDetail::Spans);
         std::vector<IdT>().swap(labels);
@@ -573,6 +575,18 @@ public:
         sketch_.begin(plan_.profile, active, plan_.active, plan_.columns, plan_.band,
                       plan_.radix_bits, plan_.streamed, plan_.row_spill, plan_.blacklist, local_active);
         subset_ = sketch_.subset();
+        // Compare all boundaries on every rank, including empty tail shards.
+        // Cascades and unequal sequence/parent partitions use the usual
+        // collision-only label exchange instead of assuming aligned rows.
+        aligned_labels_ = components_.local_enabled() && !subset_ && !source_.bucket_push();
+        if (aligned_labels_) {
+            const auto& offsets = source_.input_shards().shard_offsets();
+            for (int r = 0; r <= grid_.size(); ++r)
+                aligned_labels_ &= offsets[r] == parents_.begin_id(r);
+        }
+        if (components_.local_enabled() && !grid_.rank() && components_.local_verbose())
+            std::cerr << "[P12] distributed sketch rows=" << plan_.active
+                      << " labels=" << (aligned_labels_ ? "in-bucket" : "collision-query") << '\n';
         if (local_active && subset_) {
             components_.initialize_active(sketch_.active_offsets(), *active,
                                           sketch_.local_lengths(), parent_active_);
@@ -587,7 +601,9 @@ public:
 
     BucketCounts partition(uint32_t round, uint32_t part) try {
         auto meter = grid_.metrics().scope(MetricStage::Partition);
-        sketch_.partition(round, part, entries_);
+        carried_labels_ = aligned_labels_ && (round || part);
+        sketch_.partition(round, part, entries_, carried_labels_,
+                          carried_labels_ ? parents_.local_data() : nullptr);
         meter.add_work(entries_.size());
         return group(round, part);
     } catch (const std::bad_alloc&) {
@@ -810,10 +826,10 @@ public:
         if (direct) std::vector<std::vector<Task>>().swap(tasks);
         // Reuse ordinary buffers across rounds. Let large transient waves go
         // before the CC exchange and the next partition's receive buffers.
-        if (!parallel || items.capacity()*sizeof(BucketItemT<IdT>) +
+        const bool release_wave = !parallel || items.capacity()*sizeof(BucketItemT<IdT>) +
                          ranges.capacity()*sizeof(RangeSpan) +
-                         order.capacity()*sizeof(uint32_t) > (512ULL << 20))
-            data = {};
+                         order.capacity()*sizeof(uint32_t) > (512ULL << 20);
+        if (!components_.local_enabled() && release_wave) data = {};
 
         const auto join = [&](auto& dst, auto&& get) {
             size_t n = 0;
@@ -850,6 +866,13 @@ public:
             join(pending, [&](int t) -> auto& { return tasks[t]; });
             gathered_dp += pending.size();
             gather(pending, out ? &out->tasks : nullptr);
+        }
+        if (components_.local_enabled()) {
+            const double stamp = MPI_Wtime();
+            components_.finish_wave(subset_ ? nullptr : &items,
+                !subset_ && source_.input_shards().all_shards_local_or_shm() ? &provider_ : nullptr);
+            merge_seconds += MPI_Wtime() - stamp;
+            if (release_wave) data = {};
         }
         std::vector<EdgeValidationStats> stats(out ? grid_.size() : 0);
         MPI_Gather(&local, sizeof(local), MPI_BYTE, stats.data(), sizeof(local), MPI_BYTE, 0, grid_.comm());

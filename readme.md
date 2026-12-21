@@ -358,6 +358,14 @@ Use `--keep-descriptions` at both build and clustering time if representative FA
 
 `--mpi-cache-mib` sets the per-rank budget for remote sequence payloads and their indexes in canonical MPI (default 4096 MiB, minimum 1). Local and shared-memory records always take precedence. When the largest possible remote set fits, the coordinator receives its missing shards and workers pull records for each work unit. If any rank would exceed the budget, convert FASTA, gzip and single-node AAStore inputs to a shared `.dist_aastore` first. Without this backing store a job over budget stops before transferring the replica.
 
+**Experimental distributed local CC.** Add `--mpi-local-cc` to run the
+[P12 pipeline](docs/p12-local-cc.md). Each rank contracts its verified
+bucket edges, exchanges best labels on shared old roots and maintains
+subscriptions for remote members. The default path stays available for
+comparison. This CPU option requires at least two MPI ranks, verified
+edges, the canonical CC engine and a round batch of one. Choose only one
+of `--mpi-local-cc` and `--mpi-cc-delta-mib` with a nonzero budget.
+
 **Optional incremental CC.** With `--mpi-cc-delta-mib 64`, each owner records roots that lose their root status during a round. At the round boundary, ranks gather the changed root and parent pairs if the complete list fits in 64 MiB. They follow chains of changes to the surviving roots and update all local members, including members absent from this round's edges. Larger rounds use the original distributed flattening procedure. Shared parent windows keep the existing shared-memory path. The flag requires canonical distributed CC with edge validation and at least two MPI ranks. Use the same setting on all ranks.
 
 The value (0 to 2047 MiB, default 0 to disable) limits the replicated list **per rank**. Each change takes 8 bytes with 32-bit IDs or 16 bytes with 64-bit IDs. Allow additional space for the local journal, an 8-byte index per change, one temporary target per change and MPI buffers. The log line `[MPI] CC flatten` reports the path, changed root count, replicated list size and coordinator time. The list size excludes MPI overhead and traffic on the full path.
@@ -596,6 +604,7 @@ makeblastdb -in nr_cluster_seq.fasta -dbtype prot -parse_seqids -out nr_cluster_
 | `--mpi-bucket-window-batches INT` | `8` | Prepare 1 to 8 compute batches together on a flat grid. Requires `--mpi-bucket-on-demand`. |
 | `--mpi-bucket-overlap` | `false` | Validate the current window during the next on-demand pull. Requires `--mpi-bucket-on-demand`. |
 | `--mpi-bucket-profile` | `false` | Report rank-local window, transfer and overlap statistics. Requires `--mpi-bucket-on-demand`. |
+| `--mpi-local-cc` | off | Contract verified edges per rank and propagate changes across shared roots. |
 | `--mpi-cc-delta-mib` | `0` | Replicate up to this many MiB of root changes per rank at each CC round boundary. Zero disables the feature. |
 | `--mpi-basin-weight {members,residues}` | `members` | Distribute whole basins by member count or total amino acids in canonical distributed CC. |
 | `--mpi-basin-profile` | `false` | Collect per-rank FinalCluster alignment work and CPU and wall times for each pass. |

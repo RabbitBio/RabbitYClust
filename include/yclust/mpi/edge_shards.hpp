@@ -210,7 +210,9 @@ BucketEdgeCommit commit_bucket_edges(const MpiGrid& grid, ComponentShards<IdT>& 
     // floor(local/windows) per window, plus one for its consecutive remainder
     // slots. The sum in any window is at most ceil(total/windows), even when
     // all edges originated on one worker. Consume local items contiguously.
-    const uint64_t windows = 1 + (total - 1) / BasinExecutor::window;
+    // P12 contracts the complete wave before any cross-worker union.
+    // The old hook protocol requires a bounded global endpoint window.
+    const uint64_t windows = cc.local_enabled() ? 1 : 1 + (total - 1) / BasinExecutor::window;
     const uint64_t start = windows > 1 ? grid.exscan_sum_u64(edges.size()) % windows : 0;
     const auto length = [&](IdT id) {
         return provider.length(active ? active->at(id) : id);

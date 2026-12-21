@@ -285,6 +285,7 @@ int main(int argc, char* argv[]) {
     int ez_bucket_window_batches = 8;
     bool ez_bucket_overlap = false;
     bool ez_bucket_profile = false;
+    bool ez_local_cc = false;
     int ez_cc_delta_mib = 0;
     bool ez_cache_profile = false;
     std::string ez_basin_weight = "members";
@@ -366,6 +367,8 @@ int main(int argc, char* argv[]) {
         "Overlap remote sequence pulls with bucket verification on eligible windows. Requires --mpi-bucket-on-demand.");
     sub_easy->add_flag("--mpi-bucket-profile", ez_bucket_profile,
         "Report timing for on-demand bucket transfers and verification. Requires --mpi-bucket-on-demand.");
+    sub_easy->add_flag("--mpi-local-cc", ez_local_cc,
+        "Contract verified edges locally, propagate shared roots and push changed labels to subscribers.");
     sub_easy->add_option("--mpi-cc-delta-mib", ez_cc_delta_mib,
         "Maximum root-change payload replicated per rank at a CC round boundary in MiB "
         "(0 disables, index and temporary buffers extra).")->check(CLI::Range(0, 2047));
@@ -678,6 +681,12 @@ int main(int argc, char* argv[]) {
             return 1;
         }
         const bool delta_requested = ez_cc_delta_mib > 0;
+        if (ez_local_cc && (ez_mpi_sharded_engine || ez_mpi_coordinator || ez_components.ordered ||
+                            ez_no_edge_val || delta_requested || ez_rounds.batch != "1" || ez_use_gpu)) {
+            std::cerr << "--mpi-local-cc requires CPU distributed CC, edge validation, single-round "
+                         "snapshots and no --mpi-cc-delta-mib.\n";
+            return 1;
+        }
         if (delta_requested && (ez_mpi_sharded_engine || ez_mpi_coordinator ||
                                 ez_components.ordered || ez_no_edge_val)) {
             std::cerr << "--mpi-cc-delta-mib requires canonical distributed CC and edge validation.\n";
@@ -728,7 +737,7 @@ int main(int argc, char* argv[]) {
         }
 #ifndef YCLUST_HAS_MPI
         if (ez_mpi_replicate_input || ez_mpi_coordinator || ez_mpi_sharded_engine || ez_force_mpi || ez_sharded_output ||
-            mpi_cache_requested || basin_requested || delta_requested) {
+            mpi_cache_requested || basin_requested || delta_requested || ez_local_cc) {
             std::cerr << "This command requires a build with MPI enabled.\n";
             return 1;
         }
@@ -738,6 +747,10 @@ int main(int argc, char* argv[]) {
 #ifdef YCLUST_HAS_MPI
         if (ez_mpi_replicate_input && !multi_rank) {
             std::cerr << "--mpi-replicate-input requires at least two MPI ranks.\n";
+            return 1;
+        }
+        if (ez_local_cc && !multi_rank) {
+            std::cerr << "--mpi-local-cc requires at least two MPI ranks.\n";
             return 1;
         }
         if (delta_requested && mpi_session.world_size() < 2) {
@@ -798,6 +811,7 @@ int main(int argc, char* argv[]) {
             dopts.bucket_window_batches = ez_bucket_window_batches;
             dopts.bucket_overlap = ez_bucket_overlap;
             dopts.bucket_profile = ez_bucket_profile;
+            dopts.local_cc = ez_local_cc;
             dopts.cc_delta_bytes = static_cast<uint64_t>(ez_cc_delta_mib) << 20;
             dopts.cache_profile = ez_cache_profile;
             dopts.basin_by_residues = ez_basin_weight == "residues";

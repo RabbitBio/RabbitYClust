@@ -445,6 +445,77 @@ void check_bucket_commits(const yclust::mpi::MpiGrid& grid) {
     }
 }
 
+// No shared mapping, even on one host. A whole bucket stays on one
+// worker, but siblings of an old component can appear on different ones.
+template<class Id>
+void check_local_cc(const yclust::mpi::MpiGrid& grid) {
+    using Edge = yclust::OrderedEdge<Id>;
+    yclust::mpi::ParentShards<Id> parents(grid);
+    yclust::mpi::ComponentShards<Id> cc(grid, parents);
+    cc.enable_local(2, false);
+    for (size_t n : {size_t(513), size_t(2), size_t(37)}) {
+        cc.reset();
+        parents.reset(n, false);
+        std::vector<uint32_t> lengths(n, 55);
+        lengths[0] = lengths[n-1] = 300;
+        std::vector<Edge> history;
+        auto verify = [&] {
+            auto labels = reference(lengths, history);
+            const auto start = parents.begin_id(grid.rank());
+            for (size_t i = 0; i < parents.local_size(); ++i)
+                require(parents.local_data()[i] == labels[start+i], "local CC lost a historical member");
+            size_t count = 0;
+            for (size_t i = 0; i < n; ++i) count += labels[i] == i;
+            require(cc.flatten_and_count() == count, "local CC component count");
+        };
+        const auto length = [&](Id x) { return lengths[x]; };
+        auto wave = [&](const std::vector<Edge>& edges, bool snapshot) {
+            const auto old = reference(lengths, history);
+            std::vector<Edge> mine;
+            std::vector<yclust::BucketItemT<Id>> items;
+            for (size_t i = 0; i < edges.size(); ++i) {
+                if (int(i % grid.size()) != grid.rank()) continue;
+                const auto& e = edges[i];
+                mine.push_back(e);
+                for (Id id : {e.u, e.v}) items.push_back({id, old[id], 0, 0});
+            }
+            // Ungapped and DP groups use a single epoch.
+            const auto mid = mine.begin()+mine.size()/2;
+            std::vector<Edge> prefix(mine.begin(), mid), suffix(mid, mine.end());
+            cc.connect_local(prefix, length);
+            cc.connect_local(suffix, length);
+            cc.finish_wave(snapshot ? &items : nullptr, nullptr);
+            history.insert(history.end(), edges.begin(), edges.end());
+            verify();
+        };
+        wave({}, true);
+        std::vector<Edge> pairs, chain;
+        for (Id i = 0; i+1 < n; i+=2) pairs.push_back({i, Id(i+1)});
+        for (Id i = 1; i+1 < n/2; i+=2) chain.push_back({i, Id(i+1)});
+        wave(pairs, true);
+        wave(chain, true);
+        wave({{0, Id(n-1)}}, false);
+        wave({{0, Id(n-1)}}, true);
+        std::mt19937 gen(252);
+        for (int t = 0; t < 5; ++t) {
+            std::vector<Id> ids(n);
+            std::iota(ids.begin(), ids.end(), 0);
+            std::shuffle(ids.begin(), ids.end(), gen);
+            std::vector<Edge> more;
+            for (size_t j = 0; j+1 < n/3; j+=2) more.push_back({ids[j], ids[j+1]});
+            wave(more, t%2 == 0);
+        }
+        // Arbitrarily scattered coordinator windows must also handle an
+        // endpoint repeated on several ranks before any prior merge.
+        cc.reset();
+        parents.reset(n, false);
+        history.clear();
+        for (Id i = 1; i < n; ++i) history.push_back({0, i});
+        cc.connect(grid.rank() ? nullptr : history.data(), history.size(), length);
+        verify();
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -461,6 +532,8 @@ int main(int argc, char** argv) {
         check_incremental<uint32_t>(grid, budget);
         check_incremental<uint64_t>(grid, budget);
     }
+    check_local_cc<uint32_t>(grid);
+    check_local_cc<uint64_t>(grid);
     check_edge_prefix<uint32_t>(grid);
     check_edge_prefix<uint64_t>(grid);
     check_bucket_commits<uint32_t>(grid);

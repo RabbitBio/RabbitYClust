@@ -621,6 +621,9 @@ def check_component_flags(args, root, fasta):
              b"excludes --mpi-push-sequences"),
             (["--mpi-parallel-buckets", "--mpi-coordinator"], b"require canonical distributed CC"),
             (["--mpi-parallel-buckets", "--no-edge-validate"], b"require canonical distributed CC"),
+            (["--mpi-local-cc"], b"requires at least two MPI ranks"),
+            (["--mpi-local-cc", "--mpi-cc-delta-mib", "16"], b"requires CPU distributed CC"),
+            (["--mpi-local-cc", "--ordered-uf"], b"requires CPU distributed CC"),
             (["--mpi-parallel-buckets"], b"require at least two MPI ranks")):
         cmd = [args.mpi, "easy-cluster", "-i", str(fasta), "-o", str(root / "invalid.tsv")] + flags
         result = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -802,6 +805,25 @@ def check_local_dp(args, root):
     print("Owner-local DP across both passes matches the CPU rounds, TSV and FASTA.")
 
 
+def check_shared_roots(args, root, database):
+    """Check tagged full-pass buckets, partition boundaries and cascade refresh."""
+    for i, (threshold, ranks, common, mpi_flags) in enumerate([
+            (0.90, 2, [], ["--mpi-replicate-input", "--mpi-parallel-buckets"]),
+            (0.50, 3, ["--force-64bit", "--radix-bits", "2"], ["--mpi-shm-size", "1"])]):
+        cpu = root / ("local-cc-cpu-" + str(i))
+        mpi = root / ("local-cc-mpi-" + str(i))
+        expected = run(args, cpu, database, threshold, 0, False, common)
+        actual = run(args, mpi, database, threshold, ranks, False,
+                     common + mpi_flags + ["--mpi-local-cc"])
+        if actual != expected:
+            raise RuntimeError("Local CC output differs in {}".format(mpi))
+        check_rounds(cpu, mpi)
+        text = (mpi / "run.log").read_text()
+        route = "labels=in-bucket" if ranks == 2 else "labels=collision-query"
+        if route not in text or "[P12] epoch=" not in text or "shared window" in text:
+            raise RuntimeError("Local CC was not exercised in {}".format(mpi))
+
+
 def check_multi_wave(args, root):
     """Run two rounds with four waves each and observable negative-cache hits."""
     fasta = wave_input(root, 5000000)
@@ -818,6 +840,10 @@ def check_multi_wave(args, root):
     if (len(rounds) != 2 or any(int(re.search(r"buckets=(\d+)", r)[1]) < 32768 for r in rounds)
             or not re.search(r"neg_hit=[1-9]", rounds[1])):
         raise RuntimeError("Multi-wave cache path not exercised in {}".format(root))
+    local = root / "multi-wave-local"
+    if reference != run(args, local, fasta, 0.70, 3, False, flags + ["--mpi-local-cc"]):
+        raise RuntimeError("Multi-wave local CC output mismatch in {}".format(root))
+    check_rounds(cpu, local)
     print("Multi-wave counts, TSV and representative FASTA match the CPU reference.")
 
 
@@ -888,6 +914,7 @@ def main():
         raise SystemExit("Byte mismatches: {}\nRetained {}".format(", ".join(differences), root))
     if not args.fasta:
         check_component_flags(args, root, fasta)
+        check_shared_roots(args, root, root / "input.aastore")
         check_basin_execution(args, root, fasta)
         if 3 in args.ranks:
             check_push_cascade(args, root, fasta)

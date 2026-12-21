@@ -7,6 +7,8 @@
 #include "yclust/mpi/dist_store.hpp"
 #include "yclust/mpi/parent_shards.hpp"
 #include "yclust/mpi/root_delta.hpp"
+#include "yclust/mpi/shared_root_cc.hpp"
+#include <memory>
 
 #include <algorithm>
 #include <cstdint>
@@ -33,6 +35,7 @@ class ComponentShards {
     bool ready_ = false;
     bool preserve_lengths_ = false;
     RootDelta<IdT> delta_;
+    std::unique_ptr<SharedRootCC<IdT>> local_cc_;
     uint64_t lost_in_pass_ = 0, last_changed_ = 0;
     uint64_t incremental_rounds_ = 0, fallback_rounds_ = 0;
     bool last_incremental_ = false;
@@ -177,6 +180,17 @@ public:
         ready_ = true;
     }
 
+    void enable_local(int threads, bool verbose) {
+        local_cc_ = std::make_unique<SharedRootCC<IdT>>(grid_, parents_, threads, verbose);
+    }
+    bool local_enabled() const noexcept { return bool(local_cc_); }
+    bool local_verbose() const noexcept { return local_cc_ && local_cc_->verbose(); }
+    void finish_wave(std::vector<BucketItemT<IdT>>* items, const SeqProvider* resident) {
+        // All processes must use the same priority lookup protocol.
+        if (grid_.allreduce_max_u64(!resident)) resident = nullptr;
+        local_cc_->finish(parents_.parents_, priority_, items, resident, true);
+    }
+
     void enable_incremental(uint64_t bytes, int threads = 1) noexcept { delta_.enable(bytes, threads); }
     bool incremental_enabled() const noexcept { return delta_.enabled(); }
     bool last_incremental() const noexcept { return last_incremental_; }
@@ -190,6 +204,7 @@ public:
     // Only the round boundary consumes the journal. Mid-window shortcuts
     // still call ParentShards directly and keep the same round open.
     uint64_t flatten_and_count() {
+        if (local_cc_) return parents_.total_ - local_cc_->lost();
         if (!delta_.enabled() || parents_.shared()) return parents_.flatten_and_count();
         last_incremental_ = delta_.try_apply(grid_, parents_.first_, parents_.parents_, last_changed_);
         delta_.clear();
@@ -210,6 +225,7 @@ public:
     void reset() {
         ready_ = false;
         delta_.release();
+        if (local_cc_) local_cc_->reset();
         lost_in_pass_ = last_changed_ = 0;
         last_incremental_ = false;
         std::vector<uint32_t>().swap(priority_);
@@ -293,7 +309,11 @@ public:
         static_assert(sizeof(Edge) == 2 * sizeof(IdT));
         MPI_Scatterv(input, counts.data(), starts.data(), parents_.datatype(),
                      edges.data(), counts[rank], parents_.datatype(), 0, grid_.comm());
-        return connect_local(edges, length, full_input);
+        const auto result = connect_local(edges, length, full_input);
+        // The CPU replay path can read roots immediately after a window
+        // (negative-cache keys), so expose this commit before returning.
+        if (local_cc_) local_cc_->finish(parents_.parents_, priority_, nullptr, nullptr, false);
+        return result;
     }
 
     // Consume one window already split across edge workers. Even a worker
@@ -310,7 +330,7 @@ public:
         grid_.allreduce_sum_u64_array(local_stats, total, 2);
         if (total[1])
             throw CollectiveValidationError("Invalid CC endpoint");
-        if (total[0] > BasinExecutor::window)
+        if (!local_cc_ && total[0] > BasinExecutor::window)
             throw CollectiveValidationError("Distributed CC window exceeds the edge budget");
         if (!total[0]) return 0;
         if (!ready_) {
@@ -319,6 +339,10 @@ public:
             ready_ = true;
         }
 
+        if (local_cc_) {
+            local_cc_->append(edges);
+            return mine;
+        }
         auto* local = parents_.shared_ ? parents_.shared_ + parents_.first_ : parents_.parents_.data();
         std::vector<IdT> keys, values, hooked;
         std::vector<Hook> proposals, incoming;

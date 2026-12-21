@@ -110,7 +110,11 @@ public:
         });
     }
 
-    void partition(uint32_t round, uint32_t part, std::vector<Entry>& out) try {
+    // In a full pass real == sub. The extra ordinal in the subset wire
+    // format can therefore carry a flat snapshot in the same exchange.
+    // The receiver restores real in prune(), after sorting whole buckets.
+    void partition(uint32_t round, uint32_t part, std::vector<Entry>& out,
+                   bool carry = false, const IdT* snapshot = nullptr) try {
         auto timer = grid_.metrics().detail(MetricDetail::Index);
         if (!sketcher_ || part >= parts_ || round >= sketcher_->num_hashes() / band_)
             throw CollectiveValidationError("Invalid distributed sketch partition");
@@ -132,7 +136,9 @@ public:
         const uint64_t largest = raw_minima_ && grid_.size() > 1
             ? sample_ranges(lane, part, prefix, bounds)
             : grid_.allreduce_max_u64(prefix.back());
-        if (subset_) exchange<SubsetPacket>(lane, part, prefix, largest, bounds, out);
+        if (carry && (subset_ || push_ || (rows_ && !snapshot)))
+            throw CollectiveValidationError("Invalid sketch label source");
+        if (subset_ || carry) exchange<SubsetPacket>(lane, part, prefix, largest, bounds, out, snapshot);
         else exchange<FullPacket>(lane, part, prefix, largest, bounds, out);
 
         // Neither the grid's relay order nor the radix sort is stable.
@@ -536,7 +542,8 @@ private:
 
     template<class Packet>
     void exchange(size_t lane, uint32_t part, const std::vector<size_t>& prefix,
-                  uint64_t largest, const std::vector<uint64_t>& bounds, std::vector<Entry>& out) {
+                  uint64_t largest, const std::vector<uint64_t>& bounds, std::vector<Entry>& out,
+                  const IdT* snapshot = nullptr) {
         constexpr size_t wave = 1u << 21;
         // A sender bound alone lets a hot bucket concentrate P whole waves
         // on one receiver. Cap each sender's contribution to each destination
@@ -595,7 +602,8 @@ private:
                         x.packed = row.packed;
                         x.sub = row.sub;
                         x.length = lengths_[i];
-                        if constexpr (std::is_same_v<Packet, SubsetPacket>) x.real = active_[i];
+                        if constexpr (std::is_same_v<Packet, SubsetPacket>)
+                            x.real = snapshot ? snapshot[i] : active_[i];
                         if (hist) {
                             const int dst = owner(x);
                             hist[dst] += cost(dst, x);

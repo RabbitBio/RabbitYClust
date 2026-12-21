@@ -80,7 +80,7 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor, 
                 batches_.front<IdT>().release_parent_active();
             }
             components.reset();
-            data_.reset(n);
+            data_.reset(n, !components.local_enabled());
         }
         void reset(uint64_t n) override {
             batches_.graph_command<IdT>(Op::Reset, 0, 0, n);
@@ -495,6 +495,10 @@ public:
           state64_(grid, source.input_shards(), parents64_.shards(), threads_, opts_.verbose, announce<uint64_t>()) {
         parents32_.components.preserve_lengths(config.basin_by_residues);
         parents64_.components.preserve_lengths(config.basin_by_residues);
+        if (config.local_cc) {
+            parents32_.components.enable_local(threads_, opts_.verbose);
+            parents64_.components.enable_local(threads_, opts_.verbose);
+        }
         if (partitioned_ && config.cc_delta_bytes) {
             parents32_.components.enable_incremental(config.cc_delta_bytes, threads_);
             parents64_.components.enable_incremental(config.cc_delta_bytes, threads_);
@@ -683,6 +687,10 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
     if (opts.coordinator && opts.sharded_engine)
         throw std::invalid_argument("Cannot combine the coordinator and sharded engines");
     const bool round_teams = opts.base.lsh_round_batch != 1;
+    if (opts.local_cc && (round_teams || grid.size() < 2 || opts.sharded_engine || opts.coordinator ||
+        opts.cc_delta_bytes || opts.base.use_gpu || !opts.base.enable_edge_validation ||
+        opts.base.component_mode != ComponentMode::ConnectedComponents))
+        throw std::invalid_argument("Local CC requires single-round distributed CPU CC without replicated deltas");
     if (opts.replicate_input && (grid.size() < 2 || opts.sharded_engine || opts.coordinator ||
         !opts.base.enable_edge_validation || opts.base.component_mode != ComponentMode::ConnectedComponents ||
         opts.prefetch_sequences || opts.push_sequences || opts.bucket_on_demand || opts.base.stream_sketch_rows))

@@ -386,7 +386,7 @@ public:
     // mapping outside collective reset, CC and flatten operations.
     IdT* shared_data() noexcept { return shared_; }
 
-    void reset(uint64_t n) {
+    void reset(uint64_t n, bool allow_shared = true) {
         if (n && n - 1 > std::numeric_limits<IdT>::max())
             throw std::length_error("Pass exceeds parent ID width");
         release_window();
@@ -398,7 +398,7 @@ public:
         if (begin(1) > parents_.max_size())
             throw std::length_error("Parent shard exceeds vector capacity");
         std::vector<IdT>().swap(parents_);
-        if (try_shared(static_cast<size_t>(count))) return;
+        if (allow_shared && try_shared(static_cast<size_t>(count))) return;
         parents_.resize(static_cast<size_t>(count));
         std::iota(parents_.begin(), parents_.end(), first_);
     }
