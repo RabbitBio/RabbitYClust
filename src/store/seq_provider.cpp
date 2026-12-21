@@ -22,7 +22,7 @@ namespace {
 
 aastore::StoreOptions make_store_opts(const SeqProviderOptions& opts) {
     aastore::StoreOptions so{};
-    so.preload_bytes = opts.memory_limit_bytes;
+    so.preload_bytes = opts.schedule == ReadSchedule::Native ? opts.memory_limit_bytes : 0;
     so.threads = std::max<size_t>(1, opts.io_threads);
     so.resident_names = opts.preload_names;
     so.resident_descriptions = false;
@@ -71,6 +71,8 @@ void fetch_into_arena_impl(const SeqProvider& self,
     aastore::ReadOptions ro{};
     ro.threads = std::max<size_t>(1, threads);
     ro.input_sorted = input_sorted;
+    if (self.disk_schedule() && input_sorted)
+        ro.max_merged_range_bytes = ro.max_exact_merged_range_bytes;
     self.raw_store().get_into(scratch_id_buf, out_ptrs, count, ro);
 }
 
@@ -79,7 +81,9 @@ void fetch_into_arena_impl(const SeqProvider& self,
 SeqProvider::SeqProvider(const std::filesystem::path& aastore_path,
                          const SeqProviderOptions& opts)
     : store_(std::in_place, aastore_path, make_store_opts(opts)),
-      num_seqs_(store_->size()) {
+      num_seqs_(store_->size()), schedule_(opts.schedule), final_buffer_bytes_(opts.final_buffer_bytes) {
+    if (disk_schedule() && !final_buffer_bytes_)
+        throw std::invalid_argument("Final clustering requires a positive buffer size");
     initialize_lengths(opts.io_threads);
 }
 

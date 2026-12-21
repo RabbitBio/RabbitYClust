@@ -200,6 +200,11 @@ if(YCLUST_BUILD_TESTS)
     add_executable(test_aa_pair_schedule tests/test_aa_pair_schedule.cpp)
     target_link_libraries(test_aa_pair_schedule PRIVATE yclust_core)
     add_test(NAME AAStorePairSchedule COMMAND test_aa_pair_schedule)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME OmpStorageParity
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_omp_storage.py $<TARGET_FILE:yclust>)
+    endif()
 
     add_executable(test_stage2 tests/test_stage2.cpp)
     target_link_libraries(test_stage2 PRIVATE yclust_core)

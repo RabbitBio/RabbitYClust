@@ -17,18 +17,50 @@
 
 namespace yclust::aa_window {
 
-// Opt-in experiment for the CPU single-band uncapped raw-task path. Changing
-// I/O scheduling must not change when the live component table is updated.
-inline bool disk() {
-    const char* mode = std::getenv("YCLUST_AA_MODE");
-    return mode && std::string(mode) != "full";
-}
-
 using Clock = std::chrono::steady_clock;
 inline double elapsed(Clock::time_point a, Clock::time_point b = Clock::now()) {
     return std::chrono::duration<double>(b-a).count();
 }
 inline int readers(int budget) { return std::min(16, std::max(1, budget / 8)); }
+
+// Small active sets replay negative entries and deduplicate tasks in exact
+// wave order. Only move their reads. Later waves see new parents, so keep
+// all members of those spans rather than guessing their future pivots.
+template<class IdT, class MakeBucket>
+void gather_partition(ScanSource& source, const SeqProvider& file, const SimilarityProfile& prof,
+                      size_t n, size_t waves, int threads, unsigned round, unsigned part,
+                      MakeBucket make_bucket) {
+    const auto start = Clock::now();
+    const auto before = aastore::direct_io::snapshot();
+    AnchorEdgeValidatorT<IdT> plan(prof, file);
+    #pragma omp parallel num_threads(threads)
+    {
+        EdgeValidatorWorkspaceT<IdT> ws;
+        std::vector<BucketItemT<IdT>> items;
+        EdgeValidationStats ignored{};
+        #pragma omp for schedule(dynamic,128)
+        for (size_t i = 0; i < n; ++i) {
+            make_bucket(i, items);
+            if (i % waves) {
+                for (const auto& item : items) source.select(item.seq_id);
+            } else if (plan.prepare_candidates(items.data(), items.size(), ws, ignored)) {
+                for (const auto& item : ws.dedup_items) source.select(item.seq_id);
+            }
+        }
+    }
+    source.prepare(threads, true);
+    if (source.unique()) {
+        // The producer may change affinity. Keep the OpenMP master untouched.
+        std::async(std::launch::async, [&] {
+            source.native_ready(readers(threads), [](size_t, uint64_t, uint64_t) {});
+        }).get();
+    }
+    source.expose(source.stripes());
+    const auto after = aastore::direct_io::snapshot();
+    std::fprintf(stderr, "[AA gather] round=%u part=%u waves=%zu unique=%llu residues=%llu bytes=%llu load=%.6f\n",
+        round, part, waves, (unsigned long long)source.unique(), (unsigned long long)source.residues(),
+        (unsigned long long)(after.bytes-before.bytes), elapsed(start));
+}
 
 struct Load {
     explicit Load(const SeqProvider& src) : window(src) {}
@@ -322,7 +354,7 @@ void stream(const SeqProvider& file, const SimilarityProfile& prof, size_t n,
             std::vector<VerifiedEdgeT<IdT>>& aligned, EdgeValidationStats& stats,
             double& align_seconds) {
     using Ids = std::vector<aastore::SequenceId>;
-    const bool async = std::string(std::getenv("YCLUST_AA_MODE")) == "async";
+    const bool async = file.read_schedule() == ReadSchedule::Async;
     const int io = readers(threads);
     const int team = std::max(1, threads-io);
     const size_t batches = std::min<size_t>(n, 3);

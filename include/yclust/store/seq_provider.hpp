@@ -14,10 +14,15 @@
 
 namespace yclust {
 
+// Storage policy belongs to a file-backed input, never to a temporary window.
+enum class ReadSchedule { Native, Disk, Sync, Async, Scan, Ready };
+
 struct SeqProviderOptions {
     uint64_t memory_limit_bytes = 32ULL * 1024 * 1024 * 1024;  // Default 32 GiB preload budget
     size_t io_threads = 1;
     bool preload_names = false;
+    ReadSchedule schedule = ReadSchedule::Native;
+    uint64_t final_buffer_bytes = 16ULL << 30;
 };
 
 // Build a 5-bit RabbitAAStore database from either an uncompressed FASTA file or a gzip-compressed
@@ -102,6 +107,9 @@ public:
 
     // Only file-backed providers expose AAStore metadata such as sequence names.
     const aastore::Store& raw_store() const { return store_.value(); }
+    ReadSchedule read_schedule() const noexcept { return schedule_; }
+    bool disk_schedule() const noexcept { return schedule_ != ReadSchedule::Native; }
+    uint64_t final_buffer_bytes() const noexcept { return final_buffer_bytes_; }
 
 private:
     void initialize_lengths(size_t threads);
@@ -113,6 +121,8 @@ private:
     uint64_t source_residues_ = 0;
     uint64_t source_packed_bytes_ = 0;
     uint64_t num_seqs_ = 0;
+    ReadSchedule schedule_ = ReadSchedule::Native;
+    uint64_t final_buffer_bytes_ = 0;
     std::vector<uint16_t> compact_lengths_;
     std::unordered_map<uint64_t, uint32_t> overflow_lengths_;
 };
