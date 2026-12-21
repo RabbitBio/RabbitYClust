@@ -73,7 +73,9 @@ int main(int argc, char** argv) {
         require(batch.empty());
     };
     for (bool packed : {false, true}) {
-        SequenceRma remote(grid, store, 1ULL << 20, 2, false, packed);
+        // A logical team of 32 selects two owner lanes. The 2,048 admitted
+        // records exercise the parallel copy path even on this tiny fixture.
+        SequenceRma remote(grid, store, 1ULL << 20, packed ? 32 : 2, false, packed);
         if (grid.rank()) exercise(remote);
         remote.report(true);
     }

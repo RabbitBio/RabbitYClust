@@ -43,12 +43,7 @@ void PackedSequenceService::start(MPI_Comm base) {
     // Isolate tags from other MPI phases. The communicator lasts through
     // all independent request streams, including final clustering.
     check(MPI_Comm_dup(base, &comm_));
-    checked_io(base, [&] {
-        // A fresh std::thread may not yet have an OpenMP place number.
-        // Set affinity on the parent during creation so it is inherited.
-        BucketProgressPlace place(rank_threads_ - 1);
-        owner_ = std::thread([this] { serve(); });
-    });
+    checked_io(base, [&] { owner_ = std::thread([this] { serve(); }); });
 }
 
 PackedSequenceService::~PackedSequenceService() {
@@ -122,68 +117,98 @@ void PackedSequenceService::serve() noexcept try {
     std::vector<uint64_t> ids(max_records + 1);
     std::vector<uint32_t> offsets(max_records + 1);
     std::array<Reply, 2> replies;
-    size_t next = 0;
-    while (!stop_.load(std::memory_order_acquire)) {
-        int ready = 0;
-        MPI_Status status;
-        check(MPI_Iprobe(MPI_ANY_SOURCE, request_tag, comm_, &ready, &status));
-        if (!ready) {
-            // Leave the socket available for sketching, CC and idle windows.
-            std::this_thread::sleep_for(std::chrono::microseconds(25));
-            continue;
-        }
-        const int peer = status.MPI_SOURCE;
-        check(MPI_Recv(ids.data(), int(ids.size()), MPI_UINT64_T, peer, request_tag, comm_, &status));
-        const int words_received = elements(status, MPI_UINT64_T);
-        if (words_received < 2 || size_t(words_received) > ids.size() || ids[0] > 1)
-            fail("bad request header");
-        const int n = words_received - 1;
-        auto& reply = replies[next++ % replies.size()];
-        check(MPI_Wait(&reply.pending, MPI_STATUS_IGNORE));
-        const auto begin = Clock::now();
-        const bool payload = ids[0] != 0;
-        uint64_t total = 0;
-        if (!payload) reply.storage.resize(n);
-        for (int i = 0; i < n; ++i) {
-            const uint64_t id = local_of(ids[i+1]);
-            if (id >= lengths_.size()) fail("invalid owner ordinal");
-            const auto len = lengths_[id];
-            if (payload) {
-                if (ids[i+1] != wire_id(id, len)) fail("invalid requested length");
-                total += DistSeqStore::packed_byte_length(len);
-                if (total > INT_MAX || (total > max_payload && n > 1)) fail("invalid payload size");
-                offsets[i+1] = uint32_t(total);
-            } else {
-                reply.storage[i] = len;
+    static_assert(max_records * sizeof(uint32_t) <= max_payload);
+    for (auto& reply : replies) reply.storage.resize(max_payload / sizeof(uint32_t));
+
+    // Enter OpenMP once before binding the service team. Starting a new
+    // parallel region for each packet can rebind the service thread to
+    // place 0, where it competes with the verification team.
+    const auto* data = store_.local_packed_data();
+    const auto* starts = store_.local_byte_offsets();
+    uint8_t* packed = nullptr;
+    int copy_count = 0;
+    const auto copy_row = [&](int i) {
+        const auto id = local_of(ids[i+1]);
+        const size_t bytes = offsets[i+1] - offsets[i];
+        if (bytes) std::memcpy(packed + offsets[i], data + starts[id], bytes);
+    };
+    // All lanes enter the same pair of barriers for a large packet. The
+    // first publishes IDs, offsets and the destination. The implicit end
+    // barrier protects all three until the last copy has completed.
+    const auto copy_packet = [&] {
+        #pragma omp barrier
+        if (!copy_count) return false;
+        #pragma omp for schedule(static)
+        for (int i = 0; i < copy_count; ++i) copy_row(i);
+        return true;
+    };
+
+    const auto handle_requests = [&] {
+        size_t next = 0;
+        while (!stop_.load(std::memory_order_acquire)) {
+            int ready = 0;
+            MPI_Status status;
+            check(MPI_Iprobe(MPI_ANY_SOURCE, request_tag, comm_, &ready, &status));
+            if (!ready) {
+                // Leave the socket available for sketching, CC and idle windows.
+                std::this_thread::sleep_for(std::chrono::microseconds(25));
+                continue;
             }
-        }
-        const void* src = reply.storage.data();
-        if (payload && n == 1 && total) {
-            // Even an exceptional long sequence cannot grow the reply buffers.
-            src = store_.local_packed_data() + store_.local_byte_offsets()[local_of(ids[1])];
-        } else if (payload && total) {
-            const size_t words = (total + 3) / 4;
-            if (reply.storage.size() < words) reply.storage.resize(words);
-            auto* packed = reinterpret_cast<uint8_t*>(reply.storage.data());
-            const auto* data = store_.local_packed_data();
-            const auto* starts = store_.local_byte_offsets();
-            #pragma omp parallel num_threads(pack_threads_) if(n >= 2048 && pack_threads_ > 1)
-            {
-                const int helper = omp_get_thread_num();
-                BucketProgressPlace pin(helper ? rank_threads_ - 1 : 0, helper);
-                #pragma omp for schedule(static)
-                for (int i = 0; i < n; ++i) {
-                    const uint64_t id = local_of(ids[i+1]);
-                    const size_t bytes = offsets[i+1] - offsets[i];
-                    if (bytes) std::memcpy(packed + offsets[i], data + starts[id], bytes);
+            const int peer = status.MPI_SOURCE;
+            check(MPI_Recv(ids.data(), int(ids.size()), MPI_UINT64_T, peer, request_tag, comm_, &status));
+            const int words_received = elements(status, MPI_UINT64_T);
+            if (words_received < 2 || size_t(words_received) > ids.size() || ids[0] > 1)
+                fail("bad request header");
+            const int n = words_received - 1;
+            auto& reply = replies[next++ % replies.size()];
+            check(MPI_Wait(&reply.pending, MPI_STATUS_IGNORE));
+            const auto begin = Clock::now();
+            const bool payload = ids[0] != 0;
+            uint64_t total = 0;
+            for (int i = 0; i < n; ++i) {
+                const uint64_t id = local_of(ids[i+1]);
+                if (id >= lengths_.size()) fail("invalid owner ordinal");
+                const auto len = lengths_[id];
+                if (payload) {
+                    if (ids[i+1] != wire_id(id, len)) fail("invalid requested length");
+                    total += DistSeqStore::packed_byte_length(len);
+                    if (total > INT_MAX || (total > max_payload && n > 1)) fail("invalid payload size");
+                    offsets[i+1] = uint32_t(total);
+                } else {
+                    reply.storage[i] = len;
                 }
             }
-            src = packed;
+            const void* src = reply.storage.data();
+            if (payload && n == 1 && total) {
+                // Even an exceptional long sequence cannot grow the reply buffers.
+                src = store_.local_packed_data() + store_.local_byte_offsets()[local_of(ids[1])];
+            } else if (payload && total) {
+                packed = reinterpret_cast<uint8_t*>(reply.storage.data());
+                if (n >= 2048 && pack_threads_ > 1) {
+                    copy_count = n;
+                    copy_packet();
+                } else {
+                    for (int i = 0; i < n; ++i) copy_row(i);
+                }
+                src = packed;
+            }
+            pack_ns_.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                Clock::now() - begin).count(), std::memory_order_relaxed);
+            check(MPI_Isend(src, payload ? int(total) : n, payload ? MPI_BYTE : MPI_UINT32_T,
+                            peer, reply_tag, comm_, &reply.pending));
         }
-        pack_ns_.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
-            Clock::now() - begin).count(), std::memory_order_relaxed);
-        check(MPI_Isend(src, payload ? int(total) : n, payload ? MPI_BYTE : MPI_UINT32_T,
-                        peer, reply_tag, comm_, &reply.pending));
+    };
+    #pragma omp parallel num_threads(pack_threads_)
+    {
+        const int lane = omp_get_thread_num();
+        BucketProgressPlace pin(rank_threads_ - 1, lane);
+        if (lane == 0) {
+            handle_requests();
+            copy_count = 0;
+            copy_packet();  // Release helpers waiting for another packet.
+        } else {
+            while (copy_packet()) {}
+        }
     }
     for (auto& reply : replies) check(MPI_Wait(&reply.pending, MPI_STATUS_IGNORE));
 } catch (...) {
