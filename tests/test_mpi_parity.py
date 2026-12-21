@@ -263,6 +263,19 @@ def check_large_basins(args, root, fast):
     rounds = check_lsh(root / "large-cpu", path, require_buckets=False)
     if not fast and "max={},".format(count) not in rounds[0]:
         raise RuntimeError("Missing cross-shard super-bucket in {}".format(path))
+    if not fast:
+        # A single basin exceeds the planning window. Its remote suffix must
+        # stay accessible after the next batch replaces the previous rows.
+        rma = root / "large-rma"
+        opts = flags + ["--mpi-shm-size", "1", "--mpi-sequence-rma", "--mpi-cache-mib", "1",
+                        "--mpi-local-cc", "--mpi-basin-profile"]
+        if run(args, rma, fasta, 0.90, 2, False, opts) != cpu:
+            raise RuntimeError("Oversized RMA basin changed output in {}".format(rma))
+        check_rounds(root / "large-cpu", rma)
+        check_basin_profile(rma, "members")
+        stats = (rma / "run.log").read_text()
+        if not re.search(r"miss_length=[1-9]", stats) or "Giant basins: count=4 " not in stats:
+            raise RuntimeError("Missing oversized basin fallback in {}".format(rma))
 
 
 def check_basin_profile(path, weight, ranks=2, scalar_first=False, parallel_scan=False):
@@ -491,6 +504,13 @@ def check_cache_profile(path, mode):
     decoded = {r["stage"] for r in cache if int(r["decode_calls"])}
     if not {"Filter", "BasinCompute"} <= decoded or not total("length_calls"):
         raise RuntimeError("Missing instrumented sequence accesses in {}".format(log))
+    if mode == "rma":
+        data = re.search(r"\[P13\] RMA records=(\d+) packed_bytes=(\d+).* peak_cache_bytes=(\d+)", text)
+        if (not data or not total("fetched") or total("file_decodes") or pages
+                or not 0 < int(data[3]) <= (1 << 20)
+                or (total("fetched"), total("fetched_bytes")) != (int(data[1]), int(data[2]))):
+            raise RuntimeError("RMA budget or transfer accounting mismatch in {}".format(log))
+        return
     if mode == "shared":
         # A small /dev/shm or a multi-host launcher can select the resident backend.
         if "(shared input)" in text:
@@ -544,10 +564,10 @@ def check_cache_modes(args, root):
     flags = ["--fast", "--no-cascade", "--no-edge-inherit", "-m", "2"]
     cpu = root / "cache-cpu"
     reference = run(args, cpu, fasta, 0.90, 0, False, flags)
-    for mode in ("shared", "file", "prefetch", "push", "demand", "relay", "overlap"):
+    for mode in ("shared", "file", "prefetch", "push", "demand", "relay", "overlap", "rma", "rma-overlap"):
         path = root / ("cache-" + mode)
         extra = list(flags)
-        if mode not in ("relay", "overlap"):
+        if mode not in ("relay", "overlap", "rma-overlap"):
             extra.append("--mpi-cache-profile")
         if mode != "shared":
             extra += ["--mpi-shm-size", "1", "--mpi-cache-mib", "1"]
@@ -555,6 +575,10 @@ def check_cache_modes(args, root):
             extra.append("--mpi-prefetch")
         if mode == "push":
             extra.append("--mpi-push-sequences")
+        if mode in ("rma", "rma-overlap"):
+            extra += ["--mpi-sequence-rma", "--mpi-local-cc", "--mpi-bucket-profile"]
+            if mode == "rma-overlap":
+                extra += ["--mpi-bucket-overlap", "--mpi-parallel-buckets"]
         demand = mode in ("demand", "relay", "overlap")
         if demand or mode == "shared":
             extra += ["--mpi-parallel-buckets", "--mpi-prefetch", "--mpi-bucket-on-demand",
@@ -568,6 +592,8 @@ def check_cache_modes(args, root):
         check_lsh(cpu, path)
         if demand or mode == "shared":
             check_bucket_profile(path, 2, enabled=mode == "overlap" and args.threads >= 2)
+        if mode in ("rma", "rma-overlap"):
+            check_bucket_profile(path, 2, enabled=mode == "rma-overlap" and args.threads >= 2)
         if demand:
             counters = re.search(r"Bucket pull: records=(\d+), packed bytes=(\d+), waves=(\d+), fallback_batches=(\d+)",
                                  (path / "run.log").read_text())
@@ -855,6 +881,12 @@ def check_shared_roots(args, root, database):
         if any(marker in text for marker in ("rank 0 replica", "[MPI] Sequence cache: file",
                                              "[MPI] Input replica:", "[MPI] Replica ready:")):
             raise RuntimeError("Unexpected file cache or input replica in {}".format(rma))
+        if i == 0 and 4 in args.ranks:
+            mixed = root / "local-cc-rma-shared"
+            flags = ["--mpi-local-cc", "--mpi-sequence-rma", "--mpi-shm-size", "2"]
+            if run(args, mixed, database, threshold, 4, False, flags) != expected:
+                raise RuntimeError("Mixed shared/RMA output differs from CPU in {}".format(mixed))
+            check_rounds(cpu, mixed)
 
 
 def check_multi_wave(args, root):

@@ -65,8 +65,12 @@ def read_profile(path):
             require(sum(r[name] for r in rows) == expected, stage+" "+name+" total differs")
         require(sum(r["route_sent_bytes"] - r["route_recv_bytes"] for r in rows) == 0,
                 stage+" route totals differ")
+    # Both transports count retained batches. Individual RMA misses are
+    # sequence accesses and do not contribute to the prefetch totals.
+    prefetch = (r"\[P13\] RMA records=(\d+) packed_bytes=(\d+)" if "[P13] sequence RMA " in text
+                else r"Sequence prefetch: records=(\d+), packed bytes=(\d+)")
     for pattern, fields in [(r"total fills=(\d+), total bytes read=(\d+)", ("page_fills", "page_bytes")),
-                            (r"Sequence prefetch: records=(\d+), packed bytes=(\d+)", ("fetched", "fetched_bytes"))]:
+                            (prefetch, ("fetched", "fetched_bytes"))]:
         match = re.search(pattern, text)
         expected = tuple(map(int, match.groups())) if match else (0, 0)
         require(tuple(sum(r[k] for r in cache.values()) for k in fields) == expected,

@@ -6,6 +6,7 @@
 #include <array>
 #include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <limits>
 
@@ -217,6 +218,13 @@ uint32_t SequenceRma::decode(GlobalSeqId gid, char* dst) const {
     uint64_t offset = 0;
     get_bytes(sizes_, owner, index * sizeof(uint32_t), &len, sizeof(len));
     get_bytes(offsets_, owner, index * sizeof(uint64_t), &offset, sizeof(offset));
+    if (offset > packed_sizes_[owner] ||
+        DistSeqStore::packed_byte_length(len) > packed_sizes_[owner] - offset) {
+        std::fprintf(stderr, "[P13] rank %d invalid sequence payload on owner %d\n",
+                     grid_.rank(), int(owner));
+        MPI_Abort(grid_.comm(), 1);
+        std::abort();
+    }
     std::array<uint8_t, 40960> scratch;
     constexpr size_t residues = 65536; // An integral number of 5-byte blocks.
     for (size_t i = 0; i < len; i += residues) {
@@ -243,6 +251,7 @@ void SequenceRma::report(bool verbose) const {
                   << " batch_gets=" << sums[4] << " metadata_bytes=" << sums[5]
                   << " skipped=" << sums[6] << " miss_length=" << sums[7]
                   << " miss_decode=" << sums[8] << " miss_bytes=" << sums[9]
+                  << " miss_metadata_bytes=" << (sums[7] * 4 + sums[8] * 12)
                   << " peak_cache_bytes=" << peak << '\n';
 }
 

@@ -20,6 +20,7 @@
 #include <iostream>
 #include <memory>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -65,6 +66,50 @@ class OrdinalSource final : public SequenceSource {
             bytes += b.gids.capacity() * sizeof(GlobalSeqId) + b.residue_lengths.capacity() * sizeof(uint32_t)
                    + (b.byte_offsets.capacity() - 1) * sizeof(uint64_t) + b.packed_bytes.capacity();
         return bytes;
+    }
+
+    // Passive epochs have no matching receive or collective error check.
+    // A local error must not unwind into a collective window destructor
+    // while peers are still in their independent verification loops.
+    template<class T>
+    void prepare_rma(const T* rows, size_t n, Batches* next = nullptr,
+                     const std::function<bool()>& start_work = {}) const try {
+        constexpr bool bucket = !std::is_integral_v<T>;
+        if (n && !rows) throw std::invalid_argument("Missing sequence requests");
+        const auto live = next ? retained_bytes(batches_) : 0;
+        const bool concurrent = start_work && start_work();
+        auto& dest = next ? *next : batches_;
+        std::vector<SequenceRma::Request> remote;
+        const auto count = std::min(n, prefetch_rows());
+        remote.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            uint64_t id;
+            uint32_t len = 0;
+            if constexpr (bucket) {
+                id = rows[i].seq_id;
+                if (rows[i].compact_len != kLengthOverflowSentinel) len = rows[i].compact_len;
+            } else {
+                id = rows[i];
+            }
+            if (id >= size()) throw std::out_of_range("Invalid sequence ordinal");
+            const auto gid = global_id(id);
+            if (missing_[shard_of(gid)]) remote.push_back({gid, len});
+        }
+        const auto submitted = remote.size();
+        rma_->fetch(remote, dest, live, concurrent ? 1 : pull_threads_, bucket);
+        if (profile_) {
+            uint64_t records = 0, bytes = 0;
+            for (const auto& batch : dest) {
+                records += batch.size();
+                bytes += batch.packed_bytes.size();
+            }
+            profile_->requests(submitted, remote.size(), remote.size() - records);
+            profile_->fetched(records, bytes);
+        }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[P13] rank %d sequence prefetch failed: %s\n", grid_.rank(), e.what());
+        MPI_Abort(grid_.comm(), 1);
+        std::abort();
     }
 
     // Charge actual allocation capacities, even on a library that rounds up.
@@ -490,7 +535,7 @@ public:
     bool rma_enabled() const noexcept { return rma_ != nullptr; }
 
     // A planning estimate only. Exact lengths govern admission, and a
-    // single job larger than the budget can still use the file fallback.
+    // single job larger than the budget can still read individual records.
     // Use the same global mean on all ranks, including empty shards.
     size_t prefetch_rows() const noexcept {
         if (!prefetch_budget_) return 0;
@@ -542,23 +587,12 @@ public:
         }
     }
 
-    // Collective, including ranks with no work. Call only after all readers of
-    // the previous batch have joined. Worker SeqProviders must use lazy lengths.
+    // Only RMA may skip empty ranks. Join all readers of the previous batch
+    // before replacing it. Worker SeqProviders must use lazy lengths.
     template<class IdT>
     void prepare(const IdT* ids, size_t n) const {
         if (!needs_pull()) return;
-        if (rma_) {
-            std::vector<SequenceRma::Request> remote;
-            const auto count = std::min(n, prefetch_rows());
-            remote.reserve(count);
-            for (size_t i = 0; i < count; ++i) {
-                if (ids[i] >= size()) throw std::out_of_range("Invalid RMA ordinal");
-                const auto gid = global_id(ids[i]);
-                if (missing_[shard_of(gid)]) remote.push_back({gid, 0});
-            }
-            rma_->fetch(remote, batches_, 0, pull_threads_, false);
-            return;
-        }
+        if (rma_) return prepare_rma(ids, n);
         batches_.clear();
         std::vector<GlobalSeqId> requests;
         bool invalid = n && !ids;
@@ -605,28 +639,13 @@ public:
 
     void prepare(std::nullptr_t, size_t n) const { prepare<uint64_t>(nullptr, n); }
 
-    // Collective, including workers with no surviving spans. Compact lengths
-    // are exact except for 0 or the overflow sentinel. If any rank needs the
-    // full length protocol, every rank falls back for this batch only.
+    // RMA can resolve overflow lengths without synchronizing. The request /
+    // reply protocol must agree on any fallback across all workers.
     template<class Item>
     bool prepare_bucket(const Item* items, size_t n, Batches* next = nullptr,
                         const std::function<bool()>& start_work = {}) const {
         if (rma_) {
-            const auto live = next ? retained_bytes(batches_) : 0;
-            const bool concurrent = start_work && start_work();
-            // The worker only reads the current batch. Sorting and one-sided
-            // reads for the next one can proceed without a global wave gate.
-            std::vector<SequenceRma::Request> remote;
-            const auto count = std::min(n, prefetch_rows());
-            remote.reserve(count);
-            for (size_t i = 0; i < count; ++i) {
-                if (items[i].seq_id >= size()) throw std::out_of_range("Invalid RMA bucket ordinal");
-                const auto gid = global_id(items[i].seq_id);
-                const auto len = items[i].compact_len;
-                if (missing_[shard_of(gid)])
-                    remote.push_back({gid, len == kLengthOverflowSentinel ? 0u : uint32_t(len)});
-            }
-            rma_->fetch(remote, next ? *next : batches_, live, concurrent ? 1 : pull_threads_, true);
+            prepare_rma(items, n, next, start_work);
             return true;
         }
         const auto previous_records = prefetched_, previous_bytes = prefetched_bytes_;
