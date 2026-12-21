@@ -1,0 +1,44 @@
+job=5037575 hosts=ia[0104,0306,0513-0514,0807-0809,0814] cpus=48(x8)
+2026-12-22T06:56:26+0800
+mpi/yclust: OK
+omp/yclust: OK
+Node ready ia0306 2026-12-22T06:57:33+0800
+Node ready ia0513 2026-12-22T06:57:33+0800
+Node ready ia0104 2026-12-22T06:57:33+0800
+Node ready ia0809 2026-12-22T06:57:33+0800
+Node ready ia0808 2026-12-22T06:57:33+0800
+Node ready ia0807 2026-12-22T06:57:33+0800
+Node ready ia0814 2026-12-22T06:57:33+0800
+Node ready ia0514 2026-12-22T06:57:33+0800
+START mpi8 2026-12-22T06:57:34+0800
+[MPI easy-cluster] Ingested 100000000 sequences (35989776510 aa) across 16 MPI ranks on 8 SMP node(s) (1x16 grid) in 3.508 s
+[P13] sequence RMA max_local_packed=1409572520 max_length_index=25000000 cache_bytes_per_rank=1073741824 thread_multiple=1 transport=packed service_threads=1
+[MPI] LSH alignments on workers: 399931951 of 426322229
+[MPI] FinalCluster basins on workers: 9270373 of 9888241
+[P13] RMA records=335575154 packed_bytes=81827509892 bucket_records=288357378 bucket_bytes=70241758162 batch_gets=0 metadata_bytes=188871104 skipped=0 miss_length=10752 miss_decode=3584 miss_bytes=805604 miss_metadata_bytes=86016 peak_cache_bytes=814986709 packed_requests=44644 length_requests=1872 request_bytes=3062700592 owner_pack_ns=56223910744
+[MPI bucket profile] rank=0 enabled=1 windows=11 overlapped=1 launched=1 fetch_s=3.613305 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=20.261389 overlap_s=0.431123 exposed_s=3.182182 first_s=3.182133 tail_s=16.052398 max_fetch_s=0.445831 overlap_fraction=0.119316 gate_s=0.000000 worker_dp_tasks=2803024 drained=0
+[MPI bucket profile] rank=1 enabled=1 windows=11 overlapped=1 launched=1 fetch_s=3.722515 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=20.069533 overlap_s=0.400218 exposed_s=3.322298 first_s=3.322209 tail_s=16.036163 max_fetch_s=0.651743 overlap_fraction=0.107513 gate_s=0.000000 worker_dp_tasks=2791162 drained=0
+[MPI bucket profile] rank=2 enabled=1 windows=11 overlapped=1 launched=1 fetch_s=8.352911 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=21.869925 overlap_s=0.345274 exposed_s=8.007637 first_s=8.007544 tail_s=17.302189 max_fetch_s=1.537981 overlap_fraction=0.041336 gate_s=0.000000 worker_dp_tasks=2741705 drained=0
+[MPI bucket profile] rank=3 enabled=1 windows=11 overlapped=1 launched=1 fetch_s=8.341717 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=22.002354 overlap_s=0.461003 exposed_s=7.880714 first_s=7.880668 tail_s=17.560550 max_fetch_s=1.479848 overlap_fraction=0.055265 gate_s=0.000000 worker_dp_tasks=2834800 drained=0
+[MPI bucket profile] rank=4 enabled=1 windows=11 overlapped=1 launched=1 fetch_s=9.003585 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=22.649773 overlap_s=0.364366 exposed_s=8.639219 first_s=8.639177 tail_s=17.727751 max_fetch_s=1.873461 overlap_fraction=0.040469 gate_s=0.000000 worker_dp_tasks=2862203 drained=0
+[MPI bucket profile] rank=5 enabled=1 windows=11 overlapped=1 launched=1 fetch_s=8.286265 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=19.366259 overlap_s=0.418191 exposed_s=7.868074 first_s=7.867969 tail_s=15.855972 max_fetch_s=1.427477 overlap_fraction=0.050468 gate_s=0.000000 worker_dp_tasks=2844632 drained=0
+[MPI bucket profile] rank=6 enabled=1 windows=11 overlapped=1 launched=1 fetch_s=9.881288 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=21.247097 overlap_s=0.479727 exposed_s=9.401561 first_s=9.401508 tail_s=16.797343 max_fetch_s=2.124064 overlap_fraction=0.048549 gate_s=0.000000 worker_dp_tasks=2867712 drained=0
+[MPI bucket profile] rank=7 enabled=1 windows=11 overlapped=1 launched=1 fetch_s=8.841732 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=20.760402 overlap_s=0.515582 exposed_s=8.326151 first_s=8.326053 tail_s=16.422425 max_fetch_s=2.098645 overlap_fraction=0.058312 gate_s=0.000000 worker_dp_tasks=2840635 drained=0
+[MPI bucket profile] rank=8 enabled=1 windows=11 overlapped=1 launched=1 fetch_s=9.173687 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=21.108790 overlap_s=0.349676 exposed_s=8.824011 first_s=8.823966 tail_s=16.106458 max_fetch_s=1.595529 overlap_fraction=0.038117 gate_s=0.000000 worker_dp_tasks=2942778 drained=0
+[MPI bucket profile] rank=9 enabled=1 windows=11 overlapped=1 launched=1 fetch_s=8.073917 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=21.295004 overlap_s=0.407627 exposed_s=7.666290 first_s=7.666196 tail_s=16.420498 max_fetch_s=1.407321 overlap_fraction=0.050487 gate_s=0.000000 worker_dp_tasks=2957045 drained=0
+[MPI bucket profile] rank=10 enabled=1 windows=11 overlapped=1 launched=1 fetch_s=9.469637 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=20.989753 overlap_s=0.319516 exposed_s=9.150122 first_s=9.150078 tail_s=16.430345 max_fetch_s=2.079593 overlap_fraction=0.033741 gate_s=0.000000 worker_dp_tasks=2836070 drained=0
+[MPI bucket profile] rank=11 enabled=1 windows=11 overlapped=1 launched=1 fetch_s=9.984661 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=21.992322 overlap_s=0.368739 exposed_s=9.615922 first_s=9.615818 tail_s=17.149603 max_fetch_s=1.564909 overlap_fraction=0.036931 gate_s=0.000000 worker_dp_tasks=2842437 drained=0
+[MPI bucket profile] rank=12 enabled=1 windows=11 overlapped=1 launched=1 fetch_s=9.139065 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=19.526095 overlap_s=0.316553 exposed_s=8.822511 first_s=8.822468 tail_s=15.760696 max_fetch_s=2.065652 overlap_fraction=0.034637 gate_s=0.000000 worker_dp_tasks=2809836 drained=0
+[MPI bucket profile] rank=13 enabled=1 windows=11 overlapped=1 launched=1 fetch_s=9.309076 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=20.427878 overlap_s=0.325517 exposed_s=8.983560 first_s=8.983451 tail_s=16.635279 max_fetch_s=1.277332 overlap_fraction=0.034968 gate_s=0.000000 worker_dp_tasks=2911504 drained=0
+[MPI bucket profile] rank=14 enabled=1 windows=11 overlapped=1 launched=1 fetch_s=12.544198 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=21.407906 overlap_s=0.348049 exposed_s=12.196149 first_s=12.196102 tail_s=17.044393 max_fetch_s=2.190155 overlap_fraction=0.027746 gate_s=0.000000 worker_dp_tasks=2838981 drained=0
+[MPI bucket profile] rank=15 enabled=1 windows=11 overlapped=1 launched=1 fetch_s=12.010938 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=22.649895 overlap_s=0.424538 exposed_s=11.586400 first_s=11.586310 tail_s=17.269028 max_fetch_s=2.145383 overlap_fraction=0.035346 gate_s=0.000000 worker_dp_tasks=2869823 drained=0
+============= RabbitYClust v2 MPI Summary (16 ranks x 24 threads) =============
+Total Clusters       : 56924601 (singletons: 46565538, max_size: 65529)
+LSH Grouping Time    : 46.618 s [Sort/Route=7.938s, Pull/Filter=21.828s, BandedSW=16.848s]
+Final Cluster Time   : 70.170 s [BasinGreedy=70.170s, BoundaryCheck=0.000s]
+POSIX Write Time     : 13.736 s
+Total Wall Time      : 134.459 s
+Alignment Telemetry  : Rounds=10 (early_stop) | LSH_diag_ok=40949328, LSH_diag_rej=170317297, LSH_SW=426322229, Greedy_SW=104629250
+FINISHED mpi8 2026-12-22T06:59:50+0800
+Round counters and file sizes agree for mpi8. Full comparison pending.
+2026-12-22T06:59:50+0800

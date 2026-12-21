@@ -1,0 +1,26 @@
+OMP and MPI counters agree: 100000000 sequences, 10 rounds, 55926661 CC, 56924601 clusters
+Remote buckets: mpi1 N/A
+MPI 1 -> 2 nodes
+total_s       596.918 ->  346.579 s  1.722x  86.1%
+lsh_s         224.202 ->  128.109 s  1.750x  87.5%
+final_s       322.231 ->  186.912 s  1.724x  86.2%
+write_s        24.416 ->   17.952 s  1.360x  68.0%
+compute_s     546.433 ->  315.021 s  1.735x  86.7%
+ingest_s       24.586 ->   12.660 s  1.942x  97.1%
+Remote buckets: mpi2 619.46 MB/s per rank, 77.02% of fetch time overlapped
+MPI 1 -> 4 nodes
+total_s       596.918 ->  201.361 s  2.964x  74.1%  (vs 2 nodes: 1.721x  86.1%)
+lsh_s         224.202 ->   74.341 s  3.016x  75.4%  (vs 2 nodes: 1.723x  86.2%)
+final_s       322.231 ->  104.797 s  3.075x  76.9%  (vs 2 nodes: 1.784x  89.2%)
+write_s        24.416 ->   15.217 s  1.605x  40.1%  (vs 2 nodes: 1.180x  59.0%)
+compute_s     546.433 ->  179.138 s  3.050x  76.3%  (vs 2 nodes: 1.759x  87.9%)
+ingest_s       24.586 ->    6.434 s  3.821x  95.5%  (vs 2 nodes: 1.968x  98.4%)
+Remote buckets: mpi4 518.84 MB/s per rank, 45.18% of fetch time overlapped
+MPI 1 -> 8 nodes
+total_s       596.918 ->  134.459 s  4.439x  55.5%  (vs 4 nodes: 1.498x  74.9%)
+lsh_s         224.202 ->   46.618 s  4.809x  60.1%  (vs 4 nodes: 1.595x  79.7%)
+final_s       322.231 ->   70.170 s  4.592x  57.4%  (vs 4 nodes: 1.493x  74.7%)
+write_s        24.416 ->   13.736 s  1.778x  22.2%  (vs 4 nodes: 1.108x  55.4%)
+compute_s     546.433 ->  116.788 s  4.679x  58.5%  (vs 4 nodes: 1.534x  76.7%)
+ingest_s       24.586 ->    3.508 s  7.009x  87.6%  (vs 4 nodes: 1.834x  91.7%)
+Remote buckets: mpi8 502.63 MB/s per rank, 4.49% of fetch time overlapped

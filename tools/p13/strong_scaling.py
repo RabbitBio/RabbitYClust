@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Summarize a single NC-E 100M run each in CASE/{omp,mpi1,mpi2}.
+"""Summarize NC-E 100M runs in CASE/omp and CASE/mpiN for each requested N.
 
 Compute time is LSH + Final Cluster. Sketch is already inside LSH. Stage
 maxima are independent diagnostics, not additive. Check output files separately.
+In scaling.csv the unsuffixed speedup and efficiency_pct always compare 1 to 2
+nodes. Additional comparisons use suffixes such as _1_to_8 and _4_to_8.
 """
 
 import argparse
@@ -27,7 +29,7 @@ def records(text, marker):
 
 def bucket_metrics(text, summary):
     name = summary["run"]
-    remote = name == "mpi2"
+    remote = summary["nodes"] > 1
     payloads = records(text, "[P13] RMA")
     require(len(payloads) <= 1, name + ": expected one pass")
     if payloads:
@@ -48,6 +50,8 @@ def bucket_metrics(text, summary):
     require(summary.get("packed_requests", 0) > 0 and summary.get("bucket_bytes", 0) > 0,
             name + ": missing packed transport counters")
     require(all(p["enabled"] == "1" for p in profiles), name + ": overlap disabled")
+    summary["windows_per_rank"] = sum(int(p["windows"]) for p in profiles) / len(profiles)
+    summary["overlapped_windows_per_rank"] = sum(int(p["overlapped"]) for p in profiles) / len(profiles)
     for field in ("fetch_s", "compute_s", "overlap_s", "exposed_s", "first_s", "tail_s"):
         if all(field in p for p in profiles):
             seconds = sum(float(p[field]) for p in profiles)
@@ -59,7 +63,37 @@ def bucket_metrics(text, summary):
     # compressed bucket payload. The final stage uses a different fetch path.
     summary["payload_MB_s_per_rank"] = round(summary["bucket_bytes"] / fetch / 1e6, 3)
     summary["overlap_pct"] = round(100 * summary["sum_overlap_s"] / fetch, 3)
+    if "sum_first_s" in summary and summary["sum_exposed_s"] > 0:
+        summary["first_exposed_pct"] = round(
+            100 * summary["sum_first_s"] / summary["sum_exposed_s"], 3)
+        # The initial fetch in each round cannot overlap its own validation.
+        later = fetch - summary["sum_first_s"]
+        summary["mean_later_exposed_s"] = round(
+            (summary["sum_exposed_s"] - summary["sum_first_s"]) / len(profiles), 6)
+        if later > 1e-6 * len(profiles):
+            summary["later_overlap_pct"] = round(100 * summary["sum_overlap_s"] / later, 3)
     return profiles
+
+
+def cc_metrics(text, summary, rounds):
+    epochs = [e for e in records(text, "[P12]") if "epoch" in e]
+    if not epochs:
+        return
+    require(sorted(int(e["epoch"]) for e in epochs) == list(range(1, len(rounds) + 1)),
+            summary["run"] + ": incomplete or duplicate CC epochs")
+    for epoch in epochs:
+        r = rounds[int(epoch["epoch"]) - 1]
+        r.update({"cc_" + k: v for k, v in epoch.items()})
+    # These three disjoint intervals are measured on rank 0 only.
+    parts = ("cc_rank0_local_s", "cc_rank0_global_s", "cc_rank0_publish_s")
+    for key in parts:
+        if all(key in r for r in rounds):
+            summary[key] = round(sum(float(r[key]) for r in rounds), 6)
+    if all(key in summary for key in parts):
+        summary["cc_rank0_total_s"] = round(sum(summary[key] for key in parts), 6)
+    for key in ("cc_remote_bytes", "cc_T"):
+        if all(key in r for r in rounds):
+            summary[key] = sum(int(r[key]) for r in rounds)
 
 
 def read(directory):
@@ -119,7 +153,7 @@ def read(directory):
     nranks, threads = match(r"MPI Summary \((\d+) ranks x (\d+) threads\)")
     row.update(aa=int(aa), ranks=int(ranks), nodes=int(nodes), threads=int(threads),
                ingest_s=float(seconds))
-    require(int(seqs) == row["sequences"] and ranks == nranks and int(nodes) == int(name[-1])
+    require(int(seqs) == row["sequences"] and ranks == nranks and name == "mpi" + nodes
             and int(ranks) == 2 * int(nodes) and int(threads) == 24,
             name + ": inconsistent ingestion or rank layout")
     profiles = bucket_metrics(text, row)
@@ -137,10 +171,7 @@ def read(directory):
             stages.append(dict(run=name, kind=label, name=item, **metric))
             if "max_s" in metric:
                 row[label + "_" + item + "_max_s"] = float(metric["max_s"])
-    for epoch in records(text, "[P12]"):
-        if "epoch" in epoch:
-            r = rounds[int(epoch["epoch"]) - 1]
-            r.update({"cc_" + k: v for k, v in epoch.items()})
+    cc_metrics(text, row, rounds)
     return row, rounds, profiles, stages
 
 
@@ -152,29 +183,49 @@ def write(path, rows):
         writer.writerows(rows)
 
 
+def suffix_for(m, n):
+    return "" if (m, n) == (1, 2) else "_{}_to_{}".format(m, n)
+
+
+def scaling_rows(mpi):
+    for key in dict.fromkeys(k for row in mpi for k in row):
+        if not key.endswith("_s") or key.startswith(("mean_", "sum_", "launcher_user", "launcher_system")):
+            continue
+        result = dict(metric=key, mpi1_s=mpi[0].get(key))
+        for previous, current in zip(mpi, mpi[1:]):
+            n = current["nodes"]
+            b = current.get(key)
+            result[current["run"] + "_s"] = b
+            for m in dict.fromkeys((1, previous["nodes"])):
+                a = result["mpi{}_s".format(m)]
+                suffix = suffix_for(m, n)
+                # Missing or zero timers (e.g. single-node fetch) have no ratio.
+                result["speedup" + suffix] = round(a / b, 5) if a and b else None
+                result["efficiency_pct" + suffix] = round(100 * m * a / (n * b), 3) if a and b else None
+        yield result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case", type=Path)
-    case = parser.parse_args().case
-    summaries, rounds, profiles, stages = zip(*(read(case / name) for name in ("omp", "mpi1", "mpi2")))
-    omp, one, two = summaries
-    require(one["aa"] == two["aa"], "MPI residue counts differ")
+    parser.add_argument("--nodes", type=int, nargs="+", default=[1, 2], metavar="N",
+                        help="increasing MPI node counts starting at 1, e.g. 1 2 4 8 (default: 1 2)")
+    args = parser.parse_args()
+    case, nodes = args.case, args.nodes
+    if len(nodes) < 2 or nodes[0] != 1 or nodes != sorted(set(nodes)):
+        parser.error("--nodes must start at 1 and include at least one larger count in increasing order")
+    names = ["omp"] + ["mpi{}".format(n) for n in nodes]
+    summaries, rounds, profiles, stages = zip(*(read(case / name) for name in names))
+    omp, mpi = summaries[0], summaries[1:]
+    require(len({s["aa"] for s in mpi}) == 1, "MPI residue counts differ")
     for key in ("sequences", "clusters", "components", "rounds", "LSH_SW", "LSH_diag_rej", "Greedy_SW"):
-        require(omp[key] == one[key] == two[key], "different " + key)
+        require(len({s[key] for s in summaries}) == 1, "different " + key)
     for i, group in enumerate(zip(*rounds)):
         for key in ("buckets", "max", "gt128", "same_root_skip", "meta_prune", "diag_ok",
                     "neg_hit", "dp", "merged", "components"):
             require(len({r[key] for r in group}) == 1, "round {}: different {}".format(i, key))
 
-    scaling = []
-    for key in dict.fromkeys(list(one) + list(two)):
-        if not key.endswith("_s") or key.startswith(("mean_", "sum_", "launcher_user", "launcher_system")):
-            continue
-        a, b = one.get(key), two.get(key)
-        result = dict(metric=key, mpi1_s=a, mpi2_s=b)
-        if a and b:
-            result.update(speedup=round(a / b, 5), efficiency_pct=round(50 * a / b, 3))
-        scaling.append(result)
+    scaling = list(scaling_rows(mpi))
     write(case / "summary.csv", summaries)
     write(case / "scaling.csv", scaling)
     for name, groups in (("rounds", rounds), ("profiles", profiles), ("stages", stages)):
@@ -182,12 +233,27 @@ def main():
 
     print("OMP and MPI counters agree: {sequences} sequences, {rounds} rounds, "
           "{components} CC, {clusters} clusters".format(**omp))
-    for r in scaling:
-        if r["metric"] in ("total_s", "compute_s", "lsh_s", "final_s", "write_s", "ingest_s") and "speedup" in r:
-            print("{metric:12s} {mpi1_s:8.3f} -> {mpi2_s:8.3f} s  {speedup:.3f}x  "
-                  "{efficiency_pct:.1f}%".format(**r))
-    print("Remote buckets: mpi1 N/A, mpi2 {payload_MB_s_per_rank:.2f} MB/s per rank, "
-          "{overlap_pct:.2f}% of fetch time overlapped".format(**two))
+    print("Remote buckets: mpi1 N/A")
+    for previous, current in zip(mpi, mpi[1:]):
+        n = current["nodes"]
+        suffix = suffix_for(1, n)
+        print("MPI 1 -> {} nodes".format(n))
+        for r in scaling:
+            if r["metric"] not in ("total_s", "compute_s", "lsh_s", "final_s", "write_s", "ingest_s"):
+                continue
+            speedup = r["speedup" + suffix]
+            if speedup is None:
+                continue
+            line = "{:12s} {:8.3f} -> {:8.3f} s  {:.3f}x  {:.1f}%".format(
+                r["metric"], r["mpi1_s"], r[current["run"] + "_s"], speedup, r["efficiency_pct" + suffix])
+            if previous["nodes"] != 1:
+                step = suffix_for(previous["nodes"], n)
+                if r["speedup" + step] is not None:
+                    line += "  (vs {} nodes: {:.3f}x  {:.1f}%)".format(
+                        previous["nodes"], r["speedup" + step], r["efficiency_pct" + step])
+            print(line)
+        print("Remote buckets: {run} {payload_MB_s_per_rank:.2f} MB/s per rank, "
+              "{overlap_pct:.2f}% of fetch time overlapped".format(**current))
 
 
 if __name__ == "__main__":

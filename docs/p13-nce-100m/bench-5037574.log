@@ -1,0 +1,32 @@
+job=5037574 hosts=ia[0104,0306,0513-0514] cpus=48(x4)
+2026-12-22T06:51:53+0800
+mpi/yclust: OK
+omp/yclust: OK
+Node ready ia0104 2026-12-22T06:53:00+0800
+Node ready ia0513 2026-12-22T06:53:00+0800
+Node ready ia0306 2026-12-22T06:53:00+0800
+Node ready ia0514 2026-12-22T06:53:01+0800
+START mpi4 2026-12-22T06:53:01+0800
+[MPI easy-cluster] Ingested 100000000 sequences (35989776510 aa) across 8 MPI ranks on 4 SMP node(s) (1x8 grid) in 6.434 s
+[P13] sequence RMA max_local_packed=2817842892 max_length_index=50000000 cache_bytes_per_rank=1073741824 thread_multiple=1 transport=packed service_threads=1
+[MPI] LSH alignments on workers: 373176513 of 426322229
+[MPI] FinalCluster basins on workers: 8652256 of 9888241
+[P13] RMA records=287624740 packed_bytes=70136741927 bucket_records=247156465 bucket_bytes=60206497465 batch_gets=0 metadata_bytes=161873100 skipped=0 miss_length=9216 miss_decode=3072 miss_bytes=690752 miss_metadata_bytes=73728 peak_cache_bytes=857437122 packed_requests=37439 length_requests=1406 request_bytes=2625043632 owner_pack_ns=44315296925
+[MPI bucket profile] rank=0 enabled=1 windows=22 overlapped=12 launched=12 fetch_s=13.582787 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=40.574933 overlap_s=8.333221 exposed_s=5.249567 first_s=5.249212 tail_s=12.667685 max_fetch_s=1.047477 overlap_fraction=0.613513 gate_s=0.000000 worker_dp_tasks=32274939 drained=0
+[MPI bucket profile] rank=1 enabled=1 windows=22 overlapped=12 launched=12 fetch_s=13.094069 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=44.718262 overlap_s=7.933907 exposed_s=5.160162 first_s=5.159889 tail_s=14.015028 max_fetch_s=0.995584 overlap_fraction=0.605916 gate_s=0.000000 worker_dp_tasks=32313980 drained=0
+[MPI bucket profile] rank=2 enabled=1 windows=22 overlapped=12 launched=12 fetch_s=14.891476 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=43.088187 overlap_s=6.734692 exposed_s=8.156784 first_s=8.156541 tail_s=13.221172 max_fetch_s=1.125051 overlap_fraction=0.452251 gate_s=0.000000 worker_dp_tasks=32704197 drained=0
+[MPI bucket profile] rank=3 enabled=1 windows=22 overlapped=12 launched=12 fetch_s=13.903696 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=42.973065 overlap_s=6.269692 exposed_s=7.634004 first_s=7.633600 tail_s=13.707011 max_fetch_s=0.923061 overlap_fraction=0.450937 gate_s=0.000000 worker_dp_tasks=32885659 drained=0
+[MPI bucket profile] rank=4 enabled=1 windows=22 overlapped=12 launched=12 fetch_s=14.829064 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=43.066154 overlap_s=5.878046 exposed_s=8.951018 first_s=8.950754 tail_s=13.156437 max_fetch_s=1.339893 overlap_fraction=0.396387 gate_s=0.000000 worker_dp_tasks=32951297 drained=0
+[MPI bucket profile] rank=5 enabled=1 windows=22 overlapped=12 launched=12 fetch_s=14.252061 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=44.008903 overlap_s=5.843359 exposed_s=8.408702 first_s=8.408325 tail_s=14.556215 max_fetch_s=1.006531 overlap_fraction=0.410001 gate_s=0.000000 worker_dp_tasks=32454018 drained=0
+[MPI bucket profile] rank=6 enabled=1 windows=22 overlapped=12 launched=12 fetch_s=15.367766 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=40.489824 overlap_s=5.637274 exposed_s=9.730492 first_s=9.730181 tail_s=13.670939 max_fetch_s=1.455092 overlap_fraction=0.366825 gate_s=0.000000 worker_dp_tasks=32613684 drained=0
+[MPI bucket profile] rank=7 enabled=1 windows=22 overlapped=12 launched=12 fetch_s=16.120397 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=44.467939 overlap_s=5.793651 exposed_s=10.326746 first_s=10.326430 tail_s=13.737459 max_fetch_s=1.563963 overlap_fraction=0.359399 gate_s=0.000000 worker_dp_tasks=32945357 drained=0
+============= RabbitYClust v2 MPI Summary (8 ranks x 24 threads) =============
+Total Clusters       : 56924601 (singletons: 46565538, max_size: 65529)
+LSH Grouping Time    : 74.341 s [Sort/Route=14.179s, Pull/Filter=26.165s, BandedSW=33.991s]
+Final Cluster Time   : 104.797 s [BasinGreedy=104.797s, BoundaryCheck=0.000s]
+POSIX Write Time     : 15.217 s
+Total Wall Time      : 201.361 s
+Alignment Telemetry  : Rounds=10 (early_stop) | LSH_diag_ok=40949328, LSH_diag_rej=170317297, LSH_SW=426322229, Greedy_SW=104629250
+FINISHED mpi4 2026-12-22T06:56:25+0800
+Round counters and file sizes agree for mpi4. Full comparison pending.
+2026-12-22T06:56:25+0800

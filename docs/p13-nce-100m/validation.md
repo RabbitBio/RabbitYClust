@@ -1,5 +1,7 @@
 # NC-E 上 100M 序列的双节点强扩展
 
+后续已在同一集群完成 [1、2、4、8 节点强扩展](strong-scaling.md)。本页保留最初两组测量的解释。
+
 **程序总时间从 596.918 秒降到 346.579 秒，加速 1.722 倍，并行效率 86.12%。** 两次 MPI 运行与本次独立编译的纯 OpenMP 运行在 10 轮统计、完整 TSV 及代表 FASTA 上全部一致。双节点只存储各自的序列分片。每进程在 LSH 桶验证期间的有效取数带宽为 619.46 MB/s，取数时间中有 77.02% 与验证计算重叠。
 
 ## 强扩展结果
@@ -79,4 +81,4 @@
 - [作业状态](accounting.txt)显示编译 5037518、单节点及 OpenMP 5037520、双节点 5037521 均正常完成。[作业脚本](strong.sbatch)在各次运行后验证输出。归档命令行中的临时实验目录已用 `$PWD` 表示。脚本校验清单对应仓库中的文本，编译脚本末尾去掉了一个空行。
 - [OpenMP 日志](runs/omp/run.log) · [单节点日志](runs/mpi1/run.log) · [双节点日志](runs/mpi2/run.log) · [汇总](runs/summary.csv) · [扩展性](runs/scaling.csv) · [进程取数记录](runs/profiles.csv) · [阶段明细](runs/stages.csv)
 
-在仓库根目录运行 `python3 tools/p13/strong_scaling.py docs/p13-nce-100m/runs` 可从归档日志和计时重建五份 CSV。原始大文件仅用于集群端逐字节核验，未纳入 Git。
+在仓库根目录运行 `python3 tools/p13/strong_scaling.py docs/p13-nce-100m/runs --nodes 1 2 4 8` 可从归档日志和计时重建包含后续两组的五份 CSV。原始大文件仅用于集群端逐字节核验，未纳入 Git。
