@@ -104,3 +104,6 @@ python3 tools/p12/verify.py omp mpi --csv rounds.csv
 The component tests cover either ID width, empty shards, shared-root
 chains, repeated edges, changing subscriptions and pass resets. The MPI
 parity tests exercise both bucket label paths and multi-wave CPU replay.
+
+See the [A5000 validation record](p12-a5000/validation.md) for the 100M
+output digests, stage timings and per-round measurements.
