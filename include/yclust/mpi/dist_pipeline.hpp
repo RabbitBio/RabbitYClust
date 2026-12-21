@@ -28,6 +28,7 @@ struct DistPipelineOptions {
     bool sharded_engine = false;            // Independent distributed heuristic, not CPU-equivalent
     bool replicate_input = false;           // Share one packed input image per node
     bool sequence_rma = false;              // Expose only each input owner's packed shard
+    bool sequence_packed = false;           // Use owner-packed replies for batches, keeping RMA for misses
     uint64_t sequence_cache_bytes = 4096ULL << 20;  // Remote sequence data and index, per rank
     bool prefetch_sequences = false;          // Trade MPI traffic for fewer shared-file reads
     bool push_sequences = false;              // Carry remote sequences in LSH bucket messages

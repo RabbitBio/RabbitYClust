@@ -6,7 +6,8 @@
 #include <unistd.h>
 
 // The first owner has sparse short records and an overflow length.
-// At least one other rank is empty. Only non-owners issue RMA operations.
+// Only non-owners issue requests. Rank 0 must keep serving both clients
+// while waiting for them to enter the final report collective.
 int main(int argc, char** argv) {
     using namespace yclust;
     using namespace yclust::mpi;
@@ -21,7 +22,7 @@ int main(int argc, char** argv) {
     MPI_Bcast(&id, 1, MPI_INT, 0, grid.comm());
     auto path = std::filesystem::temp_directory_path() / ("yclust-seq-rma-" + std::to_string(id) + ".fa");
     const auto record = [](size_t i) {
-        std::string seq(i == 4096 ? 1800013 : 8 + i%29, 'A');
+        std::string seq(i == 4096 ? 3400013 : 8 + i%29, 'A');
         for (size_t k = 0; k < seq.size(); ++k) seq[k] = "ACDEFGHIKLMNPQRSTVWY"[(i + k)%20];
         return seq;
     };
@@ -35,8 +36,7 @@ int main(int argc, char** argv) {
     store.open_or_ingest(grid, path);
     require(store.global_num_sequences() == 4097);
     require(store.local_num_sequences() == (grid.rank() ? 0 : 4097));
-    SequenceRma remote(grid, store, 1ULL << 20, 2, false);
-    if (grid.rank()) {
+    const auto exercise = [&](SequenceRma& remote) {
         std::vector<SequenceRma::Request> requests;
         for (int i = 4096; i >= 0; i -= 2) requests.push_back({make_global_id(0, i), 0});
         requests.push_back(requests.back());
@@ -50,6 +50,18 @@ int main(int argc, char** argv) {
             require(local_of(b.gids[i]) == 2*i && decoded == record(2*i));
         }
         const auto long_id = make_global_id(0, 4096);
+        // Issue known-length batches only on one requester. The other
+        // requester proceeds to out-of-window reads independently.
+        if (grid.rank() == 1) {
+            for (int i = 1; i < 8; ++i) {
+                requests = {{make_global_id(0, i), uint32_t(8 + i)}};
+                remote.fetch(requests, batch, 0, 1, false);
+                require(batch.size() == 1 && batch.front().size() == 1);
+                std::string decoded(8 + i, ' ');
+                DistSeqStore::unpack_5bit_sequence(batch.front().packed_ptr(0), decoded.size(), decoded.data());
+                require(decoded == record(i));
+            }
+        }
         const auto expected = record(4096);
         #pragma omp parallel num_threads(2)
         {
@@ -59,7 +71,26 @@ int main(int argc, char** argv) {
         requests.clear();
         remote.fetch(requests, batch, 0, 1, false);
         require(batch.empty());
+    };
+    for (bool packed : {false, true}) {
+        SequenceRma remote(grid, store, 1ULL << 20, 2, false, packed);
+        if (grid.rank()) exercise(remote);
+        remote.report(true);
     }
-    remote.report(true);
+    // The same row fits the cache now, but exceeds the 2 MiB packet cap.
+    // The owner must reply directly from its immutable local sequence.
+    {
+        SequenceRma remote(grid, store, 4ULL << 20, 2, false, true);
+        if (grid.rank() == 1) {
+            std::vector<SequenceRma::Request> req{{make_global_id(0, 4096), 0}};
+            SequenceRma::Batches batch;
+            remote.fetch(req, batch, 0, 2, false);
+            require(batch.size() == 1 && batch[0].size() == 1);
+            std::string decoded(batch[0].residue_lengths[0], ' ');
+            DistSeqStore::unpack_5bit_sequence(batch[0].packed_ptr(0), decoded.size(), decoded.data());
+            require(decoded == record(4096));
+        }
+        // Other ranks enter the destructor while rank 1 is still fetching.
+    }
     if (!grid.rank()) std::filesystem::remove(path);
 }

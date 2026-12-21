@@ -5,9 +5,12 @@
 #include "yclust/mpi/dist_store.hpp"
 
 #include <atomic>
+#include <memory>
 #include <mutex>
 
 namespace yclust::mpi {
+
+class PackedSequenceService;
 
 // The offset and payload windows borrow the immutable *local* shard.
 // Full lengths are kept on the owner so overflow records need no global index.
@@ -18,7 +21,8 @@ public:
         uint32_t length;  // Zero means read the exact length from the owner.
     };
     using Batches = std::vector<PulledPackedSeqBatch>;
-    SequenceRma(const MpiGrid&, const DistSeqStore&, uint64_t budget, int threads, bool verbose);
+    SequenceRma(const MpiGrid&, const DistSeqStore&, uint64_t budget, int threads, bool verbose,
+                bool packed = false);
     ~SequenceRma();
     SequenceRma(const SequenceRma&) = delete;
     SequenceRma& operator=(const SequenceRma&) = delete;
@@ -29,6 +33,7 @@ public:
     uint32_t length(GlobalSeqId gid) const;
     uint32_t decode(GlobalSeqId gid, char* dst) const;
     void report(bool verbose) const;
+    int service_threads() const noexcept;
 
 private:
     const MpiGrid& grid_;
@@ -36,6 +41,7 @@ private:
     std::vector<uint32_t> lengths_;
     std::vector<uint64_t> packed_sizes_;
     MPI_Win offsets_ = MPI_WIN_NULL, sizes_ = MPI_WIN_NULL, data_ = MPI_WIN_NULL;
+    std::unique_ptr<PackedSequenceService> service_;
     uint64_t records_ = 0, bytes_ = 0, peak_ = 0, bucket_records_ = 0, bucket_bytes_ = 0;
     uint64_t blocks_ = 0, metadata_ = 0, skipped_ = 0;
     mutable std::atomic<uint64_t> miss_lengths_{0}, miss_decodes_{0}, miss_bytes_{0};

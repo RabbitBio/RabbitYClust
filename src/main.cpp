@@ -122,9 +122,9 @@ struct LshRoundFlags {
 int main(int argc, char* argv[]) {
 #ifdef YCLUST_HAS_MPI
     const bool request_rma = std::any_of(argv + 1, argv + argc, [](const char* arg) {
-        constexpr std::string_view option = "--mpi-sequence-rma";
         const std::string_view value(arg);
-        return value == option || value.find("--mpi-sequence-rma=") == 0;
+        const auto option = value.substr(0, value.find('='));
+        return option == "--mpi-sequence-rma" || option == "--mpi-sequence-packed";
     });
     yclust::mpi::MpiSession mpi_session(&argc, &argv, request_rma ? MPI_THREAD_MULTIPLE : MPI_THREAD_FUNNELED);
 #endif
@@ -284,6 +284,7 @@ int main(int argc, char* argv[]) {
     int ez_mpi_shm_size = 0;
     bool ez_mpi_replicate_input = false;
     bool ez_mpi_sequence_rma = false;
+    bool ez_mpi_sequence_packed = false;
     int ez_mpi_cache_mib = 4096;
     bool ez_mpi_prefetch = false;
     bool ez_mpi_push = false;
@@ -359,9 +360,12 @@ int main(int argc, char* argv[]) {
     sub_easy->add_flag("--mpi-sequence-rma", ez_mpi_sequence_rma,
         "Keep packed input sharded and prefetch remote sequences via passive MPI RMA. "
         "Enables on-demand buckets and requires MPI_THREAD_MULTIPLE for cache misses.");
+    sub_easy->add_flag("--mpi-sequence-packed", ez_mpi_sequence_packed,
+        "Request batches of sequence IDs from shard owners and receive contiguous 5-bit replies. "
+        "Enables on-demand buckets and requires MPI_THREAD_MULTIPLE. Excludes --mpi-sequence-rma.");
     auto* cache_option = sub_easy->add_option("--mpi-cache-mib", ez_mpi_cache_mib,
         "Remote sequence cache per canonical MPI rank in MiB (default 4096, minimum 1). "
-        "Use --mpi-sequence-rma or a shared .dist_aastore for larger inputs.")->check(CLI::PositiveNumber);
+        "Use --mpi-sequence-rma, --mpi-sequence-packed or a shared .dist_aastore for larger inputs.")->check(CLI::PositiveNumber);
     sub_easy->add_flag("--mpi-prefetch", ez_mpi_prefetch,
         "Use part of the file-backed cache to prefetch remote sequences from MPI owners.");
     sub_easy->add_flag("--mpi-push-sequences", ez_mpi_push,
@@ -657,9 +661,15 @@ int main(int argc, char* argv[]) {
         popts.blacklist_path = ez_blacklist;
         popts.output_format = ez_mmseqs_fmt ? yclust::OutputFormat::MmseqsRepMember
                                             : yclust::OutputFormat::YClustMemberRep;
-        if (ez_mpi_sequence_rma) {
+        if (ez_mpi_sequence_rma && ez_mpi_sequence_packed) {
+            std::cerr << "--mpi-sequence-packed excludes --mpi-sequence-rma.\n";
+            return 1;
+        }
+        const bool sharded_sequences = ez_mpi_sequence_rma || ez_mpi_sequence_packed;
+        if (sharded_sequences) {
             if (ez_mpi_replicate_input || ez_mpi_push) {
-                std::cerr << "--mpi-sequence-rma excludes --mpi-replicate-input and --mpi-push-sequences.\n";
+                std::cerr << (ez_mpi_sequence_packed ? "--mpi-sequence-packed" : "--mpi-sequence-rma")
+                          << " excludes --mpi-replicate-input and --mpi-push-sequences.\n";
                 return 1;
             }
             ez_bucket_on_demand = true;
@@ -821,7 +831,8 @@ int main(int argc, char* argv[]) {
             dopts.sharded_engine = ez_mpi_sharded_engine;
             dopts.coordinator = ez_mpi_coordinator;
             dopts.replicate_input = ez_mpi_replicate_input;
-            dopts.sequence_rma = ez_mpi_sequence_rma;
+            dopts.sequence_rma = sharded_sequences;
+            dopts.sequence_packed = ez_mpi_sequence_packed;
             dopts.sequence_cache_bytes = static_cast<uint64_t>(ez_mpi_cache_mib) << 20;
             dopts.prefetch_sequences = ez_mpi_prefetch;
             dopts.push_sequences = ez_mpi_push;

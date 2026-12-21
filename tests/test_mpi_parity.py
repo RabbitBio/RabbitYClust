@@ -504,7 +504,7 @@ def check_cache_profile(path, mode):
     decoded = {r["stage"] for r in cache if int(r["decode_calls"])}
     if not {"Filter", "BasinCompute"} <= decoded or not total("length_calls"):
         raise RuntimeError("Missing instrumented sequence accesses in {}".format(log))
-    if mode == "rma":
+    if mode in ("rma", "packed"):
         data = re.search(r"\[P13\] RMA records=(\d+) packed_bytes=(\d+).* peak_cache_bytes=(\d+)", text)
         if (not data or not total("fetched") or total("file_decodes") or pages
                 or not 0 < int(data[3]) <= (1 << 20)
@@ -564,10 +564,12 @@ def check_cache_modes(args, root):
     flags = ["--fast", "--no-cascade", "--no-edge-inherit", "-m", "2"]
     cpu = root / "cache-cpu"
     reference = run(args, cpu, fasta, 0.90, 0, False, flags)
-    for mode in ("shared", "file", "prefetch", "push", "demand", "relay", "overlap", "rma", "rma-overlap"):
+    for mode in ("shared", "file", "prefetch", "push", "demand", "relay", "overlap",
+                 "rma", "rma-overlap", "packed", "packed-overlap"):
         path = root / ("cache-" + mode)
         extra = list(flags)
-        if mode not in ("relay", "overlap", "rma-overlap"):
+        transport = mode.split("-", 1)[0]
+        if mode != "relay" and not mode.endswith("overlap"):
             extra.append("--mpi-cache-profile")
         if mode != "shared":
             extra += ["--mpi-shm-size", "1", "--mpi-cache-mib", "1"]
@@ -575,9 +577,9 @@ def check_cache_modes(args, root):
             extra.append("--mpi-prefetch")
         if mode == "push":
             extra.append("--mpi-push-sequences")
-        if mode in ("rma", "rma-overlap"):
-            extra += ["--mpi-sequence-rma", "--mpi-local-cc", "--mpi-bucket-profile"]
-            if mode == "rma-overlap":
+        if transport in ("rma", "packed"):
+            extra += ["--mpi-sequence-" + transport, "--mpi-local-cc", "--mpi-bucket-profile"]
+            if mode.endswith("-overlap"):
                 extra += ["--mpi-bucket-overlap", "--mpi-parallel-buckets"]
         demand = mode in ("demand", "relay", "overlap")
         if demand or mode == "shared":
@@ -592,8 +594,14 @@ def check_cache_modes(args, root):
         check_lsh(cpu, path)
         if demand or mode == "shared":
             check_bucket_profile(path, 2, enabled=mode == "overlap" and args.threads >= 2)
-        if mode in ("rma", "rma-overlap"):
-            check_bucket_profile(path, 2, enabled=mode == "rma-overlap" and args.threads >= 2)
+        if transport in ("rma", "packed"):
+            check_bucket_profile(path, 2, enabled=mode.endswith("-overlap") and args.threads >= 2)
+        if transport == "packed":
+            log = (path / "run.log").read_text()
+            requests = re.search(r"\bpacked_requests=(\d+)", log)
+            records = re.search(r"\[P13\] RMA records=(\d+)", log)
+            if not requests or not records or not 0 < int(requests[1]) < int(records[1]):
+                raise RuntimeError("Expected multi-record replies in {}".format(path))
         if demand:
             counters = re.search(r"Bucket pull: records=(\d+), packed bytes=(\d+), waves=(\d+), fallback_batches=(\d+)",
                                  (path / "run.log").read_text())
@@ -660,6 +668,10 @@ def check_component_flags(args, root, fasta):
             (["--mpi-bucket-on-demand", "--mpi-prefetch", "--mpi-bucket-overlap", "--mpi-push-sequences"],
              b"excludes --mpi-push-sequences"),
             (["--mpi-sequence-rma", "--mpi-replicate-input"], b"excludes --mpi-replicate-input"),
+            (["--mpi-sequence-packed", "--mpi-replicate-input"], b"excludes --mpi-replicate-input"),
+            (["--mpi-sequence-packed", "--mpi-push-sequences"], b"and --mpi-push-sequences"),
+            (["--mpi-sequence-packed", "--mpi-sequence-rma"], b"excludes --mpi-sequence-rma"),
+            (["--mpi-sequence-packed"], b"require at least two MPI ranks"),
             (["--mpi-parallel-buckets", "--mpi-coordinator"], b"require canonical distributed CC"),
             (["--mpi-parallel-buckets", "--no-edge-validate"], b"require canonical distributed CC"),
             (["--mpi-local-cc"], b"requires at least two MPI ranks"),
@@ -865,28 +877,32 @@ def check_shared_roots(args, root, database):
         if route not in text or "[P12] epoch=" not in text or "shared window" in text:
             raise RuntimeError("Local CC was not exercised in {}".format(mpi))
 
-        # Separate the ranks into logical nodes. RMA must enable on-demand
-        # fetches and prefetching without either flag being passed explicitly.
-        rma = root / ("local-cc-rma-" + str(i))
-        flags = common + ["--mpi-local-cc", "--mpi-sequence-rma", "--mpi-shm-size", "1"]
-        flags += ["--mpi-bucket-overlap"] if ranks == 2 else ["--mpi-cache-mib", "1"]
-        if run(args, rma, database, threshold, ranks, False, flags, timing_parts=parts) != expected:
-            raise RuntimeError("Sequence RMA output differs from CPU in {}".format(rma))
-        check_rounds(cpu, rma)
-        text = (rma / "run.log").read_text()
-        records = re.findall(r"\[P13\] RMA records=(\d+)", text)
-        required = ("(partitioned input)", "on_demand=1", "[P12] epoch=", "[P13] sequence RMA")
-        if not all(marker in text for marker in required) or len(records) != 1 or not int(records[0]):
-            raise RuntimeError("Missing remote RMA transfers with Local CC in {}".format(rma))
-        if any(marker in text for marker in ("rank 0 replica", "[MPI] Sequence cache: file",
-                                             "[MPI] Input replica:", "[MPI] Replica ready:")):
-            raise RuntimeError("Unexpected file cache or input replica in {}".format(rma))
-        if i == 0 and 4 in args.ranks:
-            mixed = root / "local-cc-rma-shared"
-            flags = ["--mpi-local-cc", "--mpi-sequence-rma", "--mpi-shm-size", "2"]
-            if run(args, mixed, database, threshold, 4, False, flags) != expected:
-                raise RuntimeError("Mixed shared/RMA output differs from CPU in {}".format(mixed))
-            check_rounds(cpu, mixed)
+        # Both transports must enable on-demand fetches and prefetching
+        # without either flag being passed explicitly.
+        for transport in ("rma", "packed"):
+            option = "--mpi-sequence-" + transport
+            path = root / ("local-cc-{}-{}".format(transport, i))
+            flags = common + ["--mpi-local-cc", option, "--mpi-shm-size", "1"]
+            flags += ["--mpi-bucket-overlap"] if ranks == 2 else ["--mpi-cache-mib", "1"]
+            if run(args, path, database, threshold, ranks, False, flags, timing_parts=parts) != expected:
+                raise RuntimeError("Remote sequence output differs from CPU in {}".format(path))
+            check_rounds(cpu, path)
+            text = (path / "run.log").read_text()
+            records = re.findall(r"\[P13\] RMA records=(\d+)", text)
+            required = ("(partitioned input)", "on_demand=1", "[P12] epoch=", "[P13] sequence RMA")
+            if not all(marker in text for marker in required) or len(records) != 1 or not int(records[0]):
+                raise RuntimeError("Missing remote transfers with Local CC in {}".format(path))
+            if bool(re.search(r"\bpacked_requests=[1-9]", text)) != (transport == "packed"):
+                raise RuntimeError("Unexpected sequence transport in {}".format(path))
+            if any(marker in text for marker in ("rank 0 replica", "[MPI] Sequence cache: file",
+                                                 "[MPI] Input replica:", "[MPI] Replica ready:")):
+                raise RuntimeError("Unexpected file cache or input replica in {}".format(path))
+            if i == 0 and 4 in args.ranks:
+                mixed = root / ("local-cc-{}-shared".format(transport))
+                flags = ["--mpi-local-cc", option, "--mpi-shm-size", "2"]
+                if run(args, mixed, database, threshold, 4, False, flags) != expected:
+                    raise RuntimeError("Mixed shared/remote output differs from CPU in {}".format(mixed))
+                check_rounds(cpu, mixed)
 
 
 def check_multi_wave(args, root):

@@ -99,6 +99,7 @@ if(YCLUST_ENABLE_MPI)
         src/mpi/cache_profile.cpp
         src/mpi/sequence_cache.cpp
         src/mpi/sequence_rma.cpp
+        src/mpi/packed_sequence_service.cpp
         src/mpi/sharded_uf.cpp
         src/mpi/dist_pipeline.cpp
         src/mpi/canonical_pipeline.cpp

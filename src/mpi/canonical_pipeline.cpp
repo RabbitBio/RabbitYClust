@@ -687,6 +687,8 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
     if (opts.coordinator && opts.sharded_engine)
         throw std::invalid_argument("Cannot combine the coordinator and sharded engines");
     const bool round_teams = opts.base.lsh_round_batch != 1;
+    if (opts.sequence_packed && !opts.sequence_rma)
+        throw std::invalid_argument("Packed replies require sharded sequence access");
     if (opts.sequence_rma && (opts.replicate_input || opts.push_sequences ||
         !opts.bucket_on_demand || !opts.prefetch_sequences || round_teams))
         throw std::invalid_argument("Sequence RMA requires sharded input with on-demand buckets");
@@ -752,7 +754,7 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
     const OrdinalSource source(grid, store, opts.sequence_cache_bytes, opts.base.verbose,
                                opts.prefetch_sequences, opts.push_sequences, opts.base.threads,
                                opts.parallel_buckets, opts.bucket_on_demand, opts.bucket_window_batches,
-                               opts.bucket_overlap, opts.bucket_profile, opts.sequence_rma);
+                               opts.bucket_overlap, opts.bucket_profile, opts.sequence_rma, opts.sequence_packed);
     if (!grid.rank() && opts.base.verbose && (opts.parallel_buckets || opts.bucket_on_demand))
         std::cerr << "[MPI] Bucket options: parallel=" << source.parallel_buckets()
                   << " on_demand=" << source.bucket_on_demand()

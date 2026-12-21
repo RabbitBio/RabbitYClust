@@ -6,6 +6,11 @@ coordinator uses the same read path as every worker, even when a full
 copy would fit in its cache. The feature is opt-in. The default MPI
 storage policy and OpenMP command are unchanged.
 
+The alternative `--mpi-sequence-packed` uses the same sharded storage,
+cache admission and deterministic verification order. Owners send contiguous
+replies to batches of IDs over a dedicated MPI communicator. Select exactly
+one transport when using these options.
+
 ## Running
 
 Use a CPU MPI build, at least two ranks, verified edges, canonical
@@ -36,6 +41,10 @@ Remote access requires `MPI_THREAD_MULTIPLE` because an OpenMP worker can
 read an uncached sequence while another thread prefetches the next batch.
 `--mpi-cache-profile` collects detailed stage counts and disables overlap.
 Use `--mpi-bucket-profile` to measure overlap.
+
+For packed replies, replace `--mpi-sequence-rma` in the example above
+with `--mpi-sequence-packed`. Keep all other flags unchanged. Both modes
+require `MPI_THREAD_MULTIPLE` and keep passive windows for exceptional misses.
 
 ## Data flow
 
@@ -69,6 +78,43 @@ Use `--mpi-bucket-profile` to measure overlap.
    the exact sequence on demand. Oversized reads decode in blocks of
    65,536 residues.
 
+## Packed replies
+
+The packed path replaces the bulk reads in steps 3 and 4. For rows with
+unknown lengths the requester first asks for a vector of exact lengths.
+After the usual admission checks, it posts receives into the final 5-bit
+cache and sends a sorted list of owner-local IDs. Each 64-bit word includes
+a length check in the high 16 bits. The first word identifies the operation.
+Offsets stay on the owner. Verification sees the same IDs and byte boundaries
+in both modes.
+
+* One rank can have eight requests in flight across all peers. Each list
+  has at most 32,768 records and each regular data reply at most 2 MiB.
+  An admitted sequence larger than this cap is sent alone directly from
+  immutable storage. The cache budget still applies to it.
+* The owner serves requests on a separate thread. It checks the lengths,
+  computes reply offsets, and copies compressed records into alternating
+  send buffers. Packets of at least 2,048 records can use OpenMP helpers.
+  The owner team, including the service thread, has one thread per 16
+  configured threads, rounded down and clamped to the range 1–4.
+* The request and reply tags are separate. One sender per direction and
+  MPI ordering within a peer pair preserve the association between posted
+  receives and replies. Buffers are reused only after completion. A rank
+  finishing its own windows keeps serving other ranks through the final
+  shutdown barrier. There is no collective per transfer window. The CC
+  synchronization points remain unchanged.
+* During overlapped verification, the compute team leaves room for the
+  requester and the owner team when possible. Small teams retain at least
+  one compute thread. Final clustering continues to prepare one group of
+  complete basins at a time. Threading and message arrival order do not
+  change negative-cache updates, root priorities or representative choices.
+
+The retained cache limit excludes the fixed number of in-flight ID arrays,
+owner scratch, MPI buffers, the immutable sequence shard and its indices.
+Service memory does not grow with the number of peers. Requests are submitted
+in sorted shard order. Large runs should check for contention at popular
+owners and waits on the oldest in-flight request before increasing depth.
+
 ## Memory and accounting
 
 For a shard with `n` sequences and `b` compressed bytes, the main sequence
@@ -98,13 +144,17 @@ substantial decoded memory during refinement.
 | `records`, `packed_bytes` | Summed batch fetches across ranks and stages, including repeated reads |
 | `bucket_records`, `bucket_bytes` | Subset fetched during bucket validation |
 | `metadata_bytes`, `batch_gets` | Batch offset and length bytes, and MPI Get calls for all batch data |
+| `packed_requests`, `length_requests` | All packed request messages and the subset asking for lengths |
+| `request_bytes` | Packed request lists including their operation words |
+| `owner_pack_ns` | Owner preparation time summed over all ranks, lengths and payloads, in both LSH and final clustering |
 | `skipped` | Deduplicated requests rejected at admission, excluding rows beyond the planning limit |
 | `miss_length`, `miss_decode` | Individual length and decode accesses outside retained windows |
 | `miss_bytes`, `miss_metadata_bytes` | Additional compressed bytes and metadata for individual reads |
 | `fetch_s`, `overlap_s`, `exposed_s` | Rank-local bucket preparation, its intersection with computation, and the remaining preparation time |
 
 Sum `packed_bytes`, `metadata_bytes`, `miss_bytes` and `miss_metadata_bytes`
-to obtain logical sequence bytes. Individual reads use
+to obtain logical response bytes. In packed mode add `request_bytes` for
+the outgoing ID lists. Individual reads use
 `4*miss_length + 12*miss_decode` metadata bytes.
 CC routes, sketch exchange, protocol overhead
 and NIC counters have separate accounting. Use device counters and MPI

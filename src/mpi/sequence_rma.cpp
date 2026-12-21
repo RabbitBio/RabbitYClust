@@ -1,5 +1,6 @@
 #include "yclust/mpi/sequence_rma.hpp"
 #include "yclust/mpi/checked_io.hpp"
+#include "packed_sequence_service.hpp"
 #include "ips2ra.hpp"
 
 #include <algorithm>
@@ -80,11 +81,11 @@ void gather(MPI_Win window, const SequenceRma::Request* requests, size_t n,
 } // namespace
 
 SequenceRma::SequenceRma(const MpiGrid& grid, const DistSeqStore& store, uint64_t budget,
-                         int threads, bool verbose) : grid_(grid), budget_(budget) {
+                         int threads, bool verbose, bool packed) : grid_(grid), budget_(budget) {
     int provided = MPI_THREAD_SINGLE;
     MPI_Query_thread(&provided);
     if (grid.allreduce_max_u64(provided < MPI_THREAD_MULTIPLE))
-        throw CollectiveValidationError("--mpi-sequence-rma needs MPI_THREAD_MULTIPLE for out-of-window reads");
+        throw CollectiveValidationError("Sharded sequence access needs MPI_THREAD_MULTIPLE");
     const auto n = store.local_num_sequences(), bytes = store.local_packed_bytes();
     const auto limit = uint64_t(std::numeric_limits<MPI_Aint>::max());
     if (grid.allreduce_max_u64(!budget || n > limit / 8 || bytes > limit))
@@ -94,7 +95,9 @@ SequenceRma::SequenceRma(const MpiGrid& grid, const DistSeqStore& store, uint64_
         lengths_.resize(n);
         #pragma omp parallel for num_threads(threads) schedule(static) if(n >= 65536)
         for (size_t i = 0; i < n; ++i) lengths_[i] = store.length(i);
+        if (packed) service_ = std::make_unique<PackedSequenceService>(store, lengths_, threads);
     });
+    if (service_) service_->start(grid.comm());
     check(MPI_Allgather(&bytes, 1, MPI_UINT64_T, packed_sizes_.data(), 1, MPI_UINT64_T, grid.comm()));
     const auto expose = [&](const void* p, uint64_t count, MPI_Win& window) {
         check(MPI_Win_create(const_cast<void*>(p), MPI_Aint(count), 1, MPI_INFO_NULL, grid.comm(), &window));
@@ -107,10 +110,17 @@ SequenceRma::SequenceRma(const MpiGrid& grid, const DistSeqStore& store, uint64_
     const auto index = grid.allreduce_max_u64(n * sizeof(uint32_t));
     if (verbose && !grid.rank())
         std::cerr << "[P13] sequence RMA max_local_packed=" << largest << " max_length_index=" << index
-                  << " cache_bytes_per_rank=" << budget << " thread_multiple=1\n";
+                  << " cache_bytes_per_rank=" << budget << " thread_multiple=1"
+                  << " transport=" << (packed ? "packed" : "get")
+                  << " service_threads=" << service_threads() << '\n';
+}
+
+int SequenceRma::service_threads() const noexcept {
+    return service_ ? service_->threads() : 0;
 }
 
 SequenceRma::~SequenceRma() {
+    service_.reset();
     for (auto* window : {&data_, &sizes_, &offsets_}) {
         check(MPI_Win_unlock_all(*window));
         check(MPI_Win_free(window));
@@ -142,6 +152,12 @@ void SequenceRma::fetch(std::vector<Request>& requests, Batches& out, uint64_t l
     uint64_t used = live + out.capacity() * sizeof(PulledPackedSeqBatch);
     std::vector<uint64_t> offsets;
     std::vector<uint32_t> lengths;
+    // The reply targets (including the length scratch) must outlive posted
+    // receives even when allocating a later packet or batch fails.
+    struct Drain {
+        PackedSequenceService* service;
+        ~Drain() { if (service) service->finish(); }
+    } drain{service_.get()};
     for (size_t first = 0; first < requests.size(); first += chunk) {
         auto* r = requests.data() + first;
         const size_t n = std::min(chunk, requests.size() - first);
@@ -151,9 +167,13 @@ void SequenceRma::fetch(std::vector<Request>& requests, Batches& out, uint64_t l
         }
         if (std::any_of(r, r+n, [](const auto& row) { return !row.length; })) {
             lengths.resize(n);
-            gather(sizes_, r, n, lengths.data(), [&](size_t i) {
-                return std::pair{local_of(r[i].gid) * sizeof(uint32_t), sizeof(uint32_t)};
-            }, blocks_);
+            if (service_) {
+                service_->lengths(r, n, lengths.data());
+            } else {
+                gather(sizes_, r, n, lengths.data(), [&](size_t i) {
+                    return std::pair{local_of(r[i].gid) * sizeof(uint32_t), sizeof(uint32_t)};
+                }, blocks_);
+            }
             metadata_ += n * sizeof(uint32_t);
             for (size_t i = 0; i < n; ++i) r[i].length = lengths[i];
         }
@@ -168,11 +188,13 @@ void SequenceRma::fetch(std::vector<Request>& requests, Batches& out, uint64_t l
         }
         skipped_ += n - count;
         if (!count) continue;
-        offsets.resize(count);
-        gather(offsets_, r, count, offsets.data(), [&](size_t i) {
-            return std::pair{local_of(r[i].gid) * sizeof(uint64_t), sizeof(uint64_t)};
-        }, blocks_);
-        metadata_ += count * sizeof(uint64_t);
+        if (!service_) {
+            offsets.resize(count);
+            gather(offsets_, r, count, offsets.data(), [&](size_t i) {
+                return std::pair{local_of(r[i].gid) * sizeof(uint64_t), sizeof(uint64_t)};
+            }, blocks_);
+            metadata_ += count * sizeof(uint64_t);
+        }
         auto& batch = out.emplace_back();
         batch.gids.resize(count);
         batch.residue_lengths.resize(count);
@@ -180,16 +202,22 @@ void SequenceRma::fetch(std::vector<Request>& requests, Batches& out, uint64_t l
         batch.packed_bytes.resize(packed);
         for (size_t i = 0; i < count; ++i) {
             const auto size = DistSeqStore::packed_byte_length(r[i].length);
-            const auto available = packed_sizes_[shard_of(r[i].gid)];
-            if (offsets[i] > available || size > available - offsets[i])
-                throw std::runtime_error("Remote sequence exceeds owner window");
+            if (!service_) {
+                const auto available = packed_sizes_[shard_of(r[i].gid)];
+                if (offsets[i] > available || size > available - offsets[i])
+                    throw std::runtime_error("Remote sequence exceeds owner window");
+            }
             batch.gids[i] = r[i].gid;
             batch.residue_lengths[i] = r[i].length;
             batch.byte_offsets[i+1] = batch.byte_offsets[i] + size;
         }
-        gather(data_, r, count, batch.packed_bytes.data(), [&](size_t i) {
-            return std::pair{offsets[i], batch.packed_size(i)};
-        }, blocks_);
+        if (service_) {
+            service_->submit(r, batch, batch.packed_bytes.data());
+        } else {
+            gather(data_, r, count, batch.packed_bytes.data(), [&](size_t i) {
+                return std::pair{offsets[i], batch.packed_size(i)};
+            }, blocks_);
+        }
         used += batch.gids.capacity() * sizeof(GlobalSeqId) + batch.residue_lengths.capacity() * sizeof(uint32_t)
               + batch.byte_offsets.capacity() * sizeof(uint64_t) + batch.packed_bytes.capacity();
         if (used > budget_) throw std::runtime_error("RMA batch exceeded sequence cache budget");
@@ -241,18 +269,25 @@ uint32_t SequenceRma::decode(GlobalSeqId gid, char* dst) const {
 
 void SequenceRma::report(bool verbose) const {
     const uint64_t local[] = {records_, bytes_, bucket_records_, bucket_bytes_, blocks_, metadata_,
-                              skipped_, miss_lengths_, miss_decodes_, miss_bytes_};
+                              skipped_, miss_lengths_, miss_decodes_, miss_bytes_,
+                              service_ ? service_->requests() : 0, service_ ? service_->length_requests() : 0,
+                              service_ ? service_->request_bytes() : 0, service_ ? service_->pack_ns() : 0};
     uint64_t sums[std::size(local)]{};
     grid_.allreduce_sum_u64_array(local, sums, std::size(local));
     const auto peak = grid_.allreduce_max_u64(peak_);
-    if (!grid_.rank() && verbose)
+    if (!grid_.rank() && verbose) {
         std::cerr << "[P13] RMA records=" << sums[0] << " packed_bytes=" << sums[1]
                   << " bucket_records=" << sums[2] << " bucket_bytes=" << sums[3]
                   << " batch_gets=" << sums[4] << " metadata_bytes=" << sums[5]
                   << " skipped=" << sums[6] << " miss_length=" << sums[7]
                   << " miss_decode=" << sums[8] << " miss_bytes=" << sums[9]
                   << " miss_metadata_bytes=" << (sums[7] * 4 + sums[8] * 12)
-                  << " peak_cache_bytes=" << peak << '\n';
+                  << " peak_cache_bytes=" << peak;
+        if (service_)
+            std::cerr << " packed_requests=" << sums[10] << " length_requests=" << sums[11]
+                      << " request_bytes=" << sums[12] << " owner_pack_ns=" << sums[13];
+        std::cerr << '\n';
+    }
 }
 
 } // namespace yclust::mpi
