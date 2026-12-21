@@ -108,6 +108,9 @@ outside the primary key sort.
 python3 tools/p12/compare_stages.py omp36.log mpi72.log --cores 36 72 > scaling.csv
 ```
 
+See the [p3 timing comparison](p12-p3/minhash.md) for the NR 100M run
+with 36 OpenMP threads and two MPI ranks of 36 threads each.
+
 ### Component propagation
 
 `[P12]` logs report one row per nonempty commit epoch. E counts effective
