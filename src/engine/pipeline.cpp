@@ -3,6 +3,7 @@
 #include "yclust/engine/bucket_executor.hpp"
 #include "yclust/engine/cascade_store.hpp"
 #include "yclust/engine/bucket_slices.hpp"
+#include "yclust/engine/minhash_sort.hpp"
 #include "yclust/engine/sketch_round.hpp"
 #include "yclust/engine/round_executor.hpp"
 #include "yclust/engine/lsh_team.hpp"
@@ -2533,6 +2534,10 @@ void execute_single_pass(const SeqProvider& provider,
         return SketchRoundKey(prof, sub_n, avail_cols, r_band, r,
                               sketch_src.is_block_streamed(), opts.enable_length_pos_keying);
     };
+    // Only consecutive rounds have a single coordinator timeline. Concurrent
+    // lanes overlap and must never share a timer or add their wall times.
+    LshRoundTiming stages;
+    auto* timing = !batched && !teams && std::getenv("YCLUST_LSH_TIMING") ? &stages : nullptr;
     auto run_round = [&](uint32_t round, RoundLane& lane, int nthreads,
                          std::vector<VerEdgeId>& lsh_verified_edges, size_t max_verified_edges) {
         auto& col_buf1 = lane.col_buf1;
@@ -2564,6 +2569,7 @@ void execute_single_pass(const SeqProvider& provider,
         uint32_t round_max_bucket = 0;
 
         for (uint32_t part = 0; part < num_partitions; ++part) {
+            if (timing && part) timing->enter(LshRoundTiming::Prepare);
             // In CC mode only component labels are observable. At the start
             // of each round the previous forest has already been flattened.
             const bool need_roots = cc && part != 0;
@@ -2573,7 +2579,7 @@ void execute_single_pass(const SeqProvider& provider,
             };
             size_t num_spans = 0;
             if (buckets) {
-                const auto counts = buckets->partition(round, part);
+                const auto counts = buckets->partition(round, part, timing);
                 round_bucket_count += counts.collisions;
                 round_large_buckets += counts.large;
                 round_max_bucket = std::max(round_max_bucket, counts.largest);
@@ -2588,11 +2594,8 @@ void execute_single_pass(const SeqProvider& provider,
                     lsh_bar.add(1);
                     continue;
                 }
-                ips2ra::parallel::sort(
-                    sort_entries.begin(),
-                    sort_entries.end(),
-                    [](const RoundSortEntry& e) noexcept { return e.hash_key; },
-                    nthreads);
+                sort_minhash_keys(sort_entries,
+                    [](const RoundSortEntry& e) noexcept { return e.hash_key; }, nthreads, timing);
                 collect_runs_ge2(
                     sort_entries,
                     [](const RoundSortEntry& e) noexcept { return e.hash_key; },
@@ -2752,11 +2755,8 @@ void execute_single_pass(const SeqProvider& provider,
                         continue;
                     }
                 }
-                ips2ra::parallel::sort(
-                    sort_entries.begin(),
-                    sort_entries.end(),
-                    [](const RoundSortEntry& e) noexcept { return e.hash_key; },
-                    nthreads);
+                sort_minhash_keys(sort_entries,
+                    [](const RoundSortEntry& e) noexcept { return e.hash_key; }, nthreads, timing);
 
                 collect_runs_ge2(
                     sort_entries,
@@ -2816,6 +2816,7 @@ void execute_single_pass(const SeqProvider& provider,
                 }
                 num_spans = collision_buckets.size();
             }
+            if (timing) timing->enter(LshRoundTiming::Validate);
 
             // Helper to deduplicate intra-wave `(min_u, max_u, cdiag >> 3)` tasks before DP execution (64-bit clean!)
             auto dedup_align_tasks = [&](std::vector<AlignTaskId>& tasks, int sort_threads) {
@@ -3632,6 +3633,10 @@ void execute_single_pass(const SeqProvider& provider,
             lsh_bar.add(1);
         }
 
+        // Even a last partition with no collisions is followed by the
+        // round commit, flattening and component count.
+        if (timing && timing->phase != LshRoundTiming::Validate)
+            timing->enter(LshRoundTiming::Validate);
         if (row_spill_engine) {
             // Close unlinked spill FD for `round & 7` immediately so disk blocks are freed round-by-round!
             row_spill_engine->release_lane(round & 7u);
@@ -3651,6 +3656,10 @@ void execute_single_pass(const SeqProvider& provider,
     if (profile_cells) align::DpMetrics::start();
     for (uint32_t first = 0; first < target_rounds; ) {
         const auto t_r0 = std::chrono::steady_clock::now();
+        if (timing) {
+            stages = {};
+            stages.since = t_r0;
+        }
         const uint32_t width = std::min(batch_size, target_rounds - first);
         const uint32_t round = first + width - 1;
         EdgeValidationStats round_vst{};
@@ -3773,9 +3782,17 @@ void execute_single_pass(const SeqProvider& provider,
         const uint64_t newly_merged = (prev_components >= cur_components)
                                           ? (prev_components - cur_components)
                                           : 0;
-        const double r_ms = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - t_r0).count();
+        const auto round_end = std::chrono::steady_clock::now();
+        const double r_ms = std::chrono::duration<double, std::milli>(round_end - t_r0).count();
         const double r_sec = r_ms * 1e-3;
+        if (timing) {
+            stages.enter(LshRoundTiming::Prepare, round_end);
+            const auto& s = stages.seconds;
+            std::fprintf(stderr, "[LSH timing] round=%u parts=%u prepare_s=%.9f sort_s=%.9f "
+                         "buckets_s=%.9f validate_cc_s=%.9f total_s=%.9f\n",
+                         round, num_partitions, s[LshRoundTiming::Prepare], s[LshRoundTiming::Sort],
+                         s[LshRoundTiming::Buckets], s[LshRoundTiming::Validate], r_sec);
+        }
 
         stats_accum.edge_filter_seconds += round_filter_s;
         stats_accum.edge_align_seconds += round_align_s;

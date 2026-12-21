@@ -73,6 +73,43 @@ materializes a full global graph or a full changed-root list.
 
 ## Measurements
 
+### MinHash sort and downstream work
+
+Set `YCLUST_LSH_TIMING=1` on both commands to log four disjoint intervals
+per sequential LSH round. The coordinator uses its own steady clock and
+does not introduce MPI barriers. Overlapping round batches and round teams
+skip this diagnostic. Each radix partition reuses the in-memory entries
+handed off by `sort_minhash_keys`. Later rounds still use the preceding
+round's component labels. No bucket files are written.
+
+| Field | Work charged to the interval |
+|---|---|
+| `prepare_s` | Column loading, streamed sketch generation, key creation, any pre-sort pruning and MPI redistribution |
+| `sort_s` | Primary MinHash key sort only |
+| `buckets_s` | Equal-key runs, ordering ties by sequence ID, any post-sort pruning and preparing validation spans |
+| `validate_cc_s` | Candidate filtering, alignments, CC updates and the final flatten and count of the round |
+
+The four intervals sum to the round wall time. They exclude setup and
+release outside the round loop, including any non-streamed sketch build.
+Sum `buckets_s` and `validate_cc_s` for work after the primary sort. Use
+`validate_cc_s` alone to compare the same logical input on both paths.
+The ordinary in-memory OpenMP path prunes same-bucket children before
+sorting, while the distributed path prunes after receiving and sorting
+complete buckets. A slower peer can cause waiting in a subsequent
+coordinator interval. The measurements describe the running pipeline,
+not a replay on precomputed buckets.
+
+Compare two single-pass logs with the same round counters. The rows
+ending in `plus_final` add final refinement once. The summary's existing
+`Sort/Scan` and `Sort/Route` counters are residuals and include work
+outside the primary key sort.
+
+```bash
+python3 tools/p12/compare_stages.py omp36.log mpi72.log --cores 36 72 > scaling.csv
+```
+
+### Component propagation
+
 `[P12]` logs report one row per nonempty commit epoch. E counts effective
 verified edges, I counts rank-root incidences, U counts distinct active
 roots, S counts shared roots, H counts their incidences, and J counts

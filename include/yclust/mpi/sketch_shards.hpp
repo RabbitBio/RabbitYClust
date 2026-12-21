@@ -3,11 +3,11 @@
 #ifdef YCLUST_HAS_MPI
 
 #include "yclust/engine/pipeline.hpp"
+#include "yclust/engine/minhash_sort.hpp"
 #include "yclust/engine/sketch_round.hpp"
 #include "yclust/mpi/checked_io.hpp"
 #include "yclust/mpi/ordinal_source.hpp"
 #include "yclust/sketch/khf_sketcher.hpp"
-#include "ips2ra.hpp"
 
 #include <algorithm>
 #include <array>
@@ -114,7 +114,8 @@ public:
     // format can therefore carry a flat snapshot in the same exchange.
     // The receiver restores real in prune(), after sorting whole buckets.
     void partition(uint32_t round, uint32_t part, std::vector<Entry>& out,
-                   bool carry = false, const IdT* snapshot = nullptr) try {
+                   bool carry = false, const IdT* snapshot = nullptr,
+                   LshRoundTiming* timing = nullptr) try {
         auto timer = grid_.metrics().detail(MetricDetail::Index);
         if (!sketcher_ || part >= parts_ || round >= sketcher_->num_hashes() / band_)
             throw CollectiveValidationError("Invalid distributed sketch partition");
@@ -143,9 +144,8 @@ public:
 
         // Neither the grid's relay order nor the radix sort is stable.
         timer.next(MetricDetail::Sort);
+        sort_minhash_keys(out, [](const Entry& r) { return r.key; }, threads_, timing);
         if (out.size() < 2) return;
-        ips2ra::parallel::sort(out.begin(), out.end(),
-                               [](const Entry& r) { return r.key; }, threads_);
         // Determine disjoint ranges before any thread reorders equal-key records.
         const auto cut = [&](int t) -> size_t {
             const size_t i = out.size() * t / omp_get_num_threads();

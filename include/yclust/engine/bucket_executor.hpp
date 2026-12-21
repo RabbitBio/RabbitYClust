@@ -4,6 +4,8 @@
 
 namespace yclust {
 
+struct LshRoundTiming;
+
 // Decisions made once per pass using the full active count, never the size of
 // a physical shard. The projection and partition boundaries are CPU semantics.
 struct BucketPlan {
@@ -46,7 +48,7 @@ struct BucketExecutor {
     virtual ~BucketExecutor() = default;
     virtual double begin(const BucketPlan&, const std::vector<uint32_t>*) = 0;
     virtual double begin(const BucketPlan&, const std::vector<uint64_t>*) = 0;
-    virtual BucketCounts partition(uint32_t round, uint32_t part) = 0;
+    virtual BucketCounts partition(uint32_t round, uint32_t part, LshRoundTiming* timing) = 0;
     virtual void filter(unsigned wave, unsigned waves, NegativePairCache*, RootPairNegCache*,
                         FilteredWave<uint32_t>) = 0;
     virtual void filter(unsigned wave, unsigned waves, NegativePairCache*, RootPairNegCache*,

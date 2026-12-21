@@ -599,11 +599,11 @@ public:
         return initial_time_;
     }
 
-    BucketCounts partition(uint32_t round, uint32_t part) try {
+    BucketCounts partition(uint32_t round, uint32_t part, LshRoundTiming* timing = nullptr) try {
         auto meter = grid_.metrics().scope(MetricStage::Partition);
         carried_labels_ = aligned_labels_ && (round || part);
         sketch_.partition(round, part, entries_, carried_labels_,
-                          carried_labels_ ? parents_.local_data() : nullptr);
+                          carried_labels_ ? parents_.local_data() : nullptr, timing);
         meter.add_work(entries_.size());
         return group(round, part);
     } catch (const std::bad_alloc&) {

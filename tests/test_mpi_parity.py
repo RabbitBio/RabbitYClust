@@ -54,7 +54,8 @@ def sha256(path):
     return h.hexdigest()
 
 
-def run(args, path, fasta, threshold, ranks, forced, extra=(), mode=0, coverage_mode=0, coverage="0.80"):
+def run(args, path, fasta, threshold, ranks, forced, extra=(), mode=0, coverage_mode=0, coverage="0.80",
+        timing_parts=None):
     path.mkdir()
     cmd = [args.cpu]
     if ranks:
@@ -68,13 +69,26 @@ def run(args, path, fasta, threshold, ranks, forced, extra=(), mode=0, coverage_
         cmd.append("--force-mpi")
     cmd.extend(extra)
     log = path / "run.log"
+    env = dict(os.environ, OMP_NUM_THREADS=str(args.threads), CUDA_VISIBLE_DEVICES="")
+    if timing_parts:
+        env["YCLUST_LSH_TIMING"] = "1"
     with log.open("w") as out:
         out.write(" ".join(shlex.quote(x) for x in cmd) + "\n")
         out.flush()
-        subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT, check=True,
-                       env=dict(os.environ, OMP_NUM_THREADS=str(args.threads),
-                                CUDA_VISIBLE_DEVICES=""))
+        subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT, check=True, env=env)
     text = log.read_text(errors="replace")
+    if timing_parts:
+        records = re.findall(r"\[LSH timing\] (.+)", text)
+        rounds = re.findall(r"\[Round\s+(\d+)\].+? \(([\d.]+) ms\)", text)
+        if not records or len(records) != len(rounds):
+            raise RuntimeError("Missing or duplicate round timings in {}".format(log))
+        for line, (index, ms) in zip(records, rounds):
+            row = dict(re.findall(r"(\w+)=([\d.]+)", line))
+            phases = [float(row[key]) for key in ("prepare_s", "sort_s", "buckets_s", "validate_cc_s")]
+            if (row["round"] != index or int(row["parts"]) != timing_parts or min(phases) < 0
+                    or abs(sum(phases) - float(row["total_s"])) > 5e-9
+                    or abs(sum(phases) * 1000 - float(ms)) > 0.051):
+                raise RuntimeError("Inconsistent LSH timing in {}: {}".format(log, line))
     if "--mpi-basin-profile" not in extra and "[MPI basin]" in text:
         raise RuntimeError("Unexpected opt-in basin profile in {}".format(log))
     if "--mpi-cache-profile" not in extra and ("[MPI cache]" in text or "[MPI traffic]" in text):
@@ -812,9 +826,10 @@ def check_shared_roots(args, root, database):
             (0.50, 3, ["--force-64bit", "--radix-bits", "2"], ["--mpi-shm-size", "1"])]):
         cpu = root / ("local-cc-cpu-" + str(i))
         mpi = root / ("local-cc-mpi-" + str(i))
-        expected = run(args, cpu, database, threshold, 0, False, common)
+        parts = 1 if i == 0 else 4
+        expected = run(args, cpu, database, threshold, 0, False, common, timing_parts=parts)
         actual = run(args, mpi, database, threshold, ranks, False,
-                     common + mpi_flags + ["--mpi-local-cc"])
+                     common + mpi_flags + ["--mpi-local-cc"], timing_parts=parts)
         if actual != expected:
             raise RuntimeError("Local CC output differs in {}".format(mpi))
         check_rounds(cpu, mpi)

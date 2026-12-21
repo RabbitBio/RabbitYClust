@@ -528,13 +528,13 @@ public:
         state64_.parent_active(front64_.parent_active());
         return seconds;
     }
-    BucketCounts partition(uint32_t round, uint32_t part) override {
+    BucketCounts partition(uint32_t round, uint32_t part, LshRoundTiming* timing) override {
         if (wide_buckets_) {
             graph_command<uint64_t>(Op::Partition, part, 0, round);
-            return front64_.partition(round, part);
+            return front64_.partition(round, part, timing);
         }
         graph_command<uint32_t>(Op::Partition, part, 0, round);
-        return front32_.partition(round, part);
+        return front32_.partition(round, part, timing);
     }
     void filter(unsigned wave, unsigned waves, NegativePairCache* neg, RootPairNegCache* roots,
                 FilteredWave<uint32_t> out) override {
