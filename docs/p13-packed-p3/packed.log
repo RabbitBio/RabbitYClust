@@ -1,0 +1,92 @@
+rank=0 cpu=0-35
+rank=1 cpu=36-71
+[MPI easy-cluster] Ingested 100000000 sequences (35989776510 aa) across 2 MPI ranks on 2 SMP node(s) (1x2 grid) in 7.865 s
+[MPI] CPU decision order, sharded parents, edges and whole basins (partitioned input)
+[P13] sequence RMA max_local_packed=11270194235 max_length_index=200000000 cache_bytes_per_rank=1073741824 thread_multiple=1 transport=packed service_threads=2
+[MPI] Bucket options: parallel=1 on_demand=1 window_batches=8
+[AdaptiveProfile] Measured H2=4.035 bits/aa -> selected k/w=10 (alpha=20)
+[MPI] Parent shard on rank 0: 50000000 of 100000000 (4 bytes/ID) message exchange
+[P12] distributed sketch rows=100000000 labels=in-bucket
+[P12] epoch=1 E=38000342 U=43370631 I=43370631 S=0 H=0 J=0 B=0 T=0 merged=33621459 notify=0 subscribe=6339369 remote_bytes=879056368 rank0_local_s=1.466902 rank0_global_s=0.541595 rank0_publish_s=0.407388
+[LSH timing] round=0 parts=1 prepare_s=8.607472187 sort_s=0.102105745 buckets_s=0.123465882 validate_cc_s=25.014016984 total_s=33.847060798
+  [Round  0] buckets=10282592 (max=22124, >128=24811), same_root_skip=0, meta_prune=186254, diag_ok=31661191, neg_hit=0, dp=73331610, merged=33621459 -> components=66378541 (33847.1 ms)
+[P12] epoch=2 E=7295464 U=10012211 I=10457302 S=445091 H=890182 J=498472 B=391710 T=9 merged=6385162 notify=1527294 subscribe=1481940 remote_bytes=313222056 rank0_local_s=0.354753 rank0_global_s=0.477265 rank0_publish_s=0.259383
+[LSH timing] round=1 parts=1 prepare_s=1.115964595 sort_s=0.101837705 buckets_s=0.064803142 validate_cc_s=9.964955914 total_s=11.247561356
+  [Round  1] buckets=7305934 (max=24934, >128=8773), same_root_skip=656313, meta_prune=249333, diag_ok=5968044, neg_hit=0, dp=51642296, merged=6385162 -> components=59993379 (11247.6 ms)
+[P12] epoch=3 E=1877238 U=3257368 I=3334307 S=76939 H=153878 J=114644 B=39234 T=4 merged=1797354 notify=382177 subscribe=513342 remote_bytes=96945572 rank0_local_s=0.099665 rank0_global_s=0.141609 rank0_publish_s=0.162483
+[LSH timing] round=2 parts=1 prepare_s=1.135932135 sort_s=0.101702267 buckets_s=0.061199609 validate_cc_s=6.669102372 total_s=7.967936383
+  [Round  2] buckets=6361932 (max=37082, >128=11503), same_root_skip=1426444, meta_prune=251645, diag_ok=1518052, neg_hit=0, dp=41773801, merged=1797354 -> components=58196025 (7967.9 ms)
+[P12] epoch=4 E=939088 U=1718492 I=1748085 S=29593 H=59186 J=45202 B=13984 T=4 merged=912588 notify=199764 subscribe=278877 remote_bytes=50736488 rank0_local_s=0.061345 rank0_global_s=0.102594 rank0_publish_s=0.143585
+[LSH timing] round=3 parts=1 prepare_s=1.162139681 sort_s=0.101377713 buckets_s=0.061536781 validate_cc_s=5.878196554 total_s=7.203250729
+  [Round  3] buckets=6180511 (max=34715, >128=11549), same_root_skip=1661630, meta_prune=257297, diag_ok=748108, neg_hit=0, dp=39243427, merged=912588 -> components=57283437 (7203.3 ms)
+[P12] epoch=5 E=489806 U=922354 I=933021 S=10667 H=21334 J=16898 B=4436 T=2 merged=479848 notify=101293 subscribe=149164 remote_bytes=26912684 rank0_local_s=0.041975 rank0_global_s=0.082890 rank0_publish_s=0.129567
+[LSH timing] round=4 parts=1 prepare_s=1.546521438 sort_s=0.101526838 buckets_s=0.060586123 validate_cc_s=5.937994371 total_s=7.646628770
+  [Round  4] buckets=6089429 (max=47153, >128=11695), same_root_skip=1750275, meta_prune=297119, diag_ok=382183, neg_hit=0, dp=37959986, merged=479848 -> components=56803589 (7646.6 ms)
+[P12] epoch=6 E=334021 U=633536 I=640495 S=6959 H=13918 J=11099 B=2819 T=2 merged=327540 notify=74056 subscribe=101910 remote_bytes=18500928 rank0_local_s=0.034406 rank0_global_s=0.077785 rank0_publish_s=0.128506
+[LSH timing] round=5 parts=1 prepare_s=1.364354548 sort_s=0.102465210 buckets_s=0.061179500 validate_cc_s=5.360434320 total_s=6.888433578
+  [Round  5] buckets=6062211 (max=24645, >128=11769), same_root_skip=1811986, meta_prune=298004, diag_ok=257773, neg_hit=0, dp=37434080, merged=327540 -> components=56476049 (6888.4 ms)
+[P12] epoch=7 E=202705 U=387526 I=390988 S=3462 H=6924 J=5625 B=1299 T=3 merged=199104 notify=45863 subscribe=58558 remote_bytes=11241884 rank0_local_s=0.029878 rank0_global_s=0.072319 rank0_publish_s=0.118348
+[LSH timing] round=6 parts=1 prepare_s=1.136040374 sort_s=0.101229184 buckets_s=0.060183855 validate_cc_s=5.333183927 total_s=6.630637340
+  [Round  6] buckets=6006614 (max=44573, >128=11922), same_root_skip=1912156, meta_prune=253191, diag_ok=152027, neg_hit=0, dp=36788251, merged=199104 -> components=56276945 (6630.6 ms)
+[P12] epoch=8 E=156959 U=300043 I=302929 S=2886 H=5772 J=4658 B=1114 T=2 merged=154040 notify=38619 subscribe=44344 remote_bytes=8727044 rank0_local_s=0.028406 rank0_global_s=0.072387 rank0_publish_s=0.116956
+[LSH timing] round=7 parts=1 prepare_s=1.128859262 sort_s=0.101944147 buckets_s=0.060924471 validate_cc_s=5.523184464 total_s=6.814912344
+  [Round  7] buckets=6009280 (max=42684, >128=11823), same_root_skip=1941000, meta_prune=253076, diag_ok=116957, neg_hit=0, dp=36177219, merged=154040 -> components=56122905 (6814.9 ms)
+[P12] epoch=9 E=111064 U=213153 I=214834 S=1681 H=3362 J=2832 B=530 T=2 merged=109151 notify=28050 subscribe=30187 remote_bytes=6206800 rank0_local_s=0.026600 rank0_global_s=0.070322 rank0_publish_s=0.112769
+[LSH timing] round=8 parts=1 prepare_s=6.917995606 sort_s=0.102301772 buckets_s=0.061107538 validate_cc_s=5.106984071 total_s=12.188388987
+  [Round  8] buckets=6019716 (max=40044, >128=11987), same_root_skip=1918587, meta_prune=292462, diag_ok=81110, neg_hit=0, dp=36319239, merged=109151 -> components=56013754 (12188.4 ms)
+[P12] epoch=10 E=88500 U=170419 I=171676 S=1257 H=2514 J=2162 B=352 T=2 merged=87093 notify=23051 subscribe=23203 remote_bytes=4939404 rank0_local_s=0.025336 rank0_global_s=0.069656 rank0_publish_s=0.111111
+[LSH timing] round=9 parts=1 prepare_s=1.092232201 sort_s=0.101662043 buckets_s=0.065377427 validate_cc_s=5.227333578 total_s=6.486605249
+  [Round  9] buckets=5996776 (max=112993, >128=11802), same_root_skip=1985996, meta_prune=249280, diag_ok=63883, neg_hit=0, dp=35652320, merged=87093 -> components=55926661 (6486.6 ms)
+  [EarlyStop] Convergence reached at round 9 after 2 consecutive low-yield rounds (merge_ratio=1.56e-03, dp_yield=0.24%)
+  [UF] min_root_ratio=0.000000, rejected_by_length=0, mode=cc
+  [FinalCluster] Refining 9888241 non-singleton homology basins (seqs=53961580, max_basin=251261, >1k=1105, >10k=29, top5=[251261,118726,65518,53782,32014])...
+[MPI] Basin members on rank 0: 26980791 (max per rank 26980791)
+[MPI] Basin descriptors on rank 0: 6784293 (max per rank 6784293)
+[MPI] Giant basins: count=12 members=672774 dp=4075683 max_count=7 max_members=336456 max_dp=2283979 max_s=12.30
+  [FinalCluster] Completed pass in 160.568 s (banded_dp=104629250, fast_stars=8168244, max_single_basin=3722.8 ms)
+[MPI] Assignment shard on rank 0: 50000000 of 100000000 (4 bytes/ID)
+[MPI] Parent operations: merge=9.1 s flatten=0.0 s exchanged IDs (read/range/write)=0/0/0
+[MPI] Bucket DP: local_waves=10 local_tasks=426322229 local_passed=8546826 replay_tasks=0
+[MPI] LSH alignments on workers: 213461017 of 426322229
+[MPI] CC edges on workers: 24807310 of 49495187
+[MPI] FinalCluster basins on workers: 4944121 of 9888241
+[MPI] Inherited edges on workers: 24752034 of 49495187
+[MPI] Sketch rows on workers: 50000000 of 100000000
+[MPI] LSH buckets on workers: 33160101 of 66316129
+[P13] RMA records=191749853 packed_bytes=46756057803 bucket_records=164765260 bucket_bytes=40135136645 batch_gets=0 metadata_bytes=107938372 skipped=0 miss_length=6144 miss_decode=2048 miss_bytes=463006 miss_metadata_bytes=49152 peak_cache_bytes=572805973 packed_requests=24376 length_requests=838 request_bytes=1750070576 owner_pack_ns=18720093784
+[MPI bucket profile] rank=0 enabled=1 windows=85 overlapped=75 launched=75 fetch_s=12.737350 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=69.458707 overlap_s=11.676054 exposed_s=1.061297 first_s=1.058813 tail_s=3.325830 max_fetch_s=0.226194 overlap_fraction=0.916678 gate_s=0.000000 worker_dp_tasks=202849558 drained=0
+[MPI bucket profile] rank=1 enabled=1 windows=85 overlapped=75 launched=75 fetch_s=12.669178 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=69.729439 overlap_s=11.597102 exposed_s=1.072076 first_s=1.070297 tail_s=3.963901 max_fetch_s=0.204625 overlap_fraction=0.915379 gate_s=0.000000 worker_dp_tasks=203355978 drained=0
+[MPI metrics] peak_rss_kib_by_rank=20642536,21194828
+[MPI metrics] bytes count instrumented inter-rank payloads including relay hops. MPI seconds include transfer and blocking in timed calls. Stage times exclude nested stages.
+[MPI buckets] step=Index max_s=14.405941 median_s=14.405938 min_s=14.405936
+[MPI buckets] step=Exchange max_s=10.801496 median_s=10.791109 min_s=10.780721
+[MPI buckets] step=Sort max_s=1.213682 median_s=1.209827 min_s=1.205973
+[MPI buckets] step=Runs max_s=0.107414 median_s=0.106878 min_s=0.106341
+[MPI buckets] step=Labels max_s=0.000004 median_s=0.000004 min_s=0.000004
+[MPI buckets] step=Prune max_s=0.174573 median_s=0.173278 min_s=0.171983
+[MPI buckets] step=Spans max_s=0.223854 median_s=0.214626 min_s=0.205398
+[MPI buckets] step=Collect max_s=0.263517 median_s=0.236829 min_s=0.210141
+[MPI buckets] step=Fetch max_s=12.737255 median_s=12.703172 min_s=12.669089
+[MPI metrics] stage=Sketch work=100000000 max_work=50000000 max_batch_work=50000000 work_max_mean=1.000000 max_s=0.032400 median_s=0.032398 max_mpi_s=0.000002 sent_bytes=0 recv_bytes=0 max_sent_bytes=0 max_recv_bytes=0 rank0_work=50000000 rank0_sent_bytes=0 rank0_recv_bytes=0
+[MPI metrics] stage=Partition work=999749800 max_work=500019123 max_batch_work=50098331 work_max_mean=1.000289 max_s=26.905964 median_s=26.901703 max_mpi_s=3.767185 sent_bytes=11596872952 recv_bytes=11596872952 max_sent_bytes=5800502736 max_recv_bytes=5800502736 rank0_work=500019123 rank0_sent_bytes=5796370216 rank0_recv_bytes=5800502736
+[MPI metrics] stage=Filter work=66316129 max_work=33160101 max_batch_work=5142672 work_max_mean=1.000061 max_s=22.560920 median_s=22.380442 max_mpi_s=1.531813 sent_bytes=1416489228 recv_bytes=1416489228 max_sent_bytes=723432208 max_recv_bytes=723432208 rank0_work=33156028 rank0_sent_bytes=693057020 rank0_recv_bytes=723432208
+[MPI metrics] stage=LocalDP work=426322229 max_work=213461017 max_batch_work=953078 work_max_mean=1.001407 max_s=54.364253 median_s=54.300292 max_mpi_s=0.000000 sent_bytes=0 recv_bytes=0 max_sent_bytes=0 max_recv_bytes=0 rank0_work=212861212 rank0_sent_bytes=0 rank0_recv_bytes=0
+[MPI metrics] stage=Commit work=49495187 max_work=24807310 max_batch_work=15897168 work_max_mean=1.002413 max_s=3.451003 median_s=3.308886 max_mpi_s=2.506059 sent_bytes=297051252 recv_bytes=297051252 max_sent_bytes=148824720 max_recv_bytes=148824720 rank0_work=24687877 rank0_sent_bytes=148226532 rank0_recv_bytes=148824720
+[MPI metrics] stage=Basin work=53961580 max_work=26980791 max_batch_work=26980791 work_max_mean=1.000000 max_s=11.945898 median_s=11.807067 max_mpi_s=1.111406 sent_bytes=1438061168 recv_bytes=1438061168 max_sent_bytes=762500064 max_recv_bytes=762500064 rank0_work=26980791 rank0_sent_bytes=762500064 rank0_recv_bytes=675561104
+[MPI metrics] stage=BasinSchedule work=9888241 max_work=6784293 max_batch_work=6784293 work_max_mean=1.372194 max_s=0.673958 median_s=0.660471 max_mpi_s=0.383155 sent_bytes=0 recv_bytes=0 max_sent_bytes=0 max_recv_bytes=0 rank0_work=6784293 rank0_sent_bytes=0 rank0_recv_bytes=0
+[MPI metrics] stage=BasinPrepare work=53961580 max_work=26980791 max_batch_work=2191309 work_max_mean=1.000000 max_s=7.473911 median_s=7.175731 max_mpi_s=0.000000 sent_bytes=0 recv_bytes=0 max_sent_bytes=0 max_recv_bytes=0 rank0_work=26980791 rank0_sent_bytes=0 rank0_recv_bytes=0
+[MPI metrics] stage=BasinCompute work=104629250 max_work=52492639 max_batch_work=11610419 work_max_mean=1.003403 max_s=141.342183 median_s=140.905251 max_mpi_s=0.000000 sent_bytes=0 recv_bytes=0 max_sent_bytes=0 max_recv_bytes=0 rank0_work=52492639 rank0_sent_bytes=0 rank0_recv_bytes=0
+[MPI metrics] stage=CommandWait work=0 max_work=0 max_batch_work=0 work_max_mean=0.000000 max_s=0.153830 median_s=0.076915 max_mpi_s=0.153823 sent_bytes=0 recv_bytes=0 max_sent_bytes=0 max_recv_bytes=0 rank0_work=0 rank0_sent_bytes=0 rank0_recv_bytes=0
+[MPI metrics] stage=Other work=0 max_work=0 max_batch_work=0 work_max_mean=0.000000 max_s=1.022293 median_s=0.988953 max_mpi_s=0.256126 sent_bytes=226523056 recv_bytes=226523056 max_sent_bytes=166341040 max_recv_bytes=166341040 rank0_work=0 rank0_sent_bytes=60182016 rank0_recv_bytes=166341040
+============= RabbitYClust v2 MPI Summary (2 ranks x 36 threads) =============
+Total Sequences      : 100000000 (64-bit GlobalSeqId)
+Total Clusters       : 56924601 (singletons: 46565538, max_size: 65529)
+SIMD Sketch Time     : 11.822 s
+LSH Grouping Time    : 106.984 s [Sort/Route=26.906s, Pull/Filter=25.397s, BandedSW=54.618s]
+Final Cluster Time   : 160.568 s [BasinGreedy=160.568s, BoundaryCheck=0.000s]
+POSIX Write Time     : 17.486 s
+Total Wall Time      : 293.895 s
+Alignment Telemetry  : Rounds=10 (early_stop) | LSH_diag_ok=40949328, LSH_diag_rej=170317297, LSH_SW=426322229, Greedy_SW=104629250
+--- Final-Stage Basin Long-Tail ---
+Non-Singleton Basins : 9888241 (53961580 seqs) | P50=2, P90=7, P99=50, Max=251261 | >1k=1105, >10k=29, >100k=2 | Top5=[251261,118726,65518,53782,32014] (max_basin_time=3.72s)
+======================================================================

@@ -1,0 +1,4 @@
+run,rounds,total_s,lsh_s,final_s,bucket_records,bucket_bytes,skipped,records,packed_bytes,miss_length,miss_decode,peak_cache_bytes,batch_gets,metadata_bytes,packed_requests,length_requests,request_bytes,BasinPrepare_max_s,BasinCompute_max_s,mean_fetch_s,mean_compute_s,mean_overlap_s,mean_exposed_s,mean_first_s,payload_MB_s_per_rank,overlap_pct
+omp36,10,517.234,159.818,317.804,,,,,,,,,,,,,,,,,,,,,,
+rma,10,446.807,228.681,189.742,164765260,40135136645,0,191749853,46756057803,6144,2048,572805973,789685,1641937196,0,0,0,35.726835,141.988899,188.326148,67.935699,63.331481,124.994668,23.668955,106.558,33.629
+packed,10,293.895,106.984,160.568,164765260,40135136645,0,191749853,46756057803,6144,2048,572805973,0,107938372,24376,838,1750070576,7.473911,141.342183,12.703264,69.594073,11.636578,1.066686,1.064555,1579.717,91.603

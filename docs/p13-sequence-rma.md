@@ -164,6 +164,9 @@ transport diagnostics on two physical hosts to establish hardware RDMA.
 
 See [the p3 NR 100M comparison](p13-p3/validation.md) for measured
 memory, data volume, verification overlap and output parity.
+The [packed reply comparison](p13-packed-p3/validation.md) reports both
+transports in the same executable, with complete output checks against
+standalone OpenMP.
 
 Run CTest in both builds. The MPI suite includes sparse requests, duplicate
 IDs, empty owners, overflow lengths, concurrent misses, a budget smaller

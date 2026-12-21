@@ -1,0 +1,24 @@
+p3, 100M, executable SHA-256
+omp36 2f4db7c2da85d55ad813afe707cd4141eea8f5bcf1328e33363f5d436c6c5895  ref-omp
+rma c9d1cc3270fa2178f6176d328ee36648547b3405fec1e6d37cf429d672197270  mpi/yclust
+packed c9d1cc3270fa2178f6176d328ee36648547b3405fec1e6d37cf429d672197270  mpi/yclust
+pilot/packed 6ff3412eb54947a6c33e3165e144d9f5a5cc36fa7bc50a81e56b9ef84cd5f49f  mpi/yclust
+Final MPI and OMP CTest
+mpi.test:100% tests passed, 0 tests failed out of 21
+omp.test:100% tests passed, 0 tests failed out of 7
+Separate OMP parity passed including .90 and .50 and mixed 4-rank layout
+mpirun (Open MPI) 4.1.1
+Selected owner thread affinity samples, distinct CPU masks and counts
+Threads active for at least 3 ticks over a two second sample. Rank 0 uses CPU 0-35, rank 1 uses CPU 36-71.
+Original owner and packing helper threads
+     34 2332333/36
+     32 2332334/0
+     28 2332542/37
+      4 2332542/69
+     27 2332543/1
+      3 2332543/33
+Reused OpenMP owner team
+     34 2461221/34
+     34 2461222/70
+     30 2461225/69
+     31 2461226/33
