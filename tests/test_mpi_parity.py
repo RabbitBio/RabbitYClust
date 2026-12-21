@@ -633,6 +633,7 @@ def check_component_flags(args, root, fasta):
             (["--mpi-bucket-on-demand"], b"requires --mpi-prefetch"),
             (["--mpi-bucket-on-demand", "--mpi-prefetch", "--mpi-bucket-overlap", "--mpi-push-sequences"],
              b"excludes --mpi-push-sequences"),
+            (["--mpi-sequence-rma", "--mpi-replicate-input"], b"excludes --mpi-replicate-input"),
             (["--mpi-parallel-buckets", "--mpi-coordinator"], b"require canonical distributed CC"),
             (["--mpi-parallel-buckets", "--no-edge-validate"], b"require canonical distributed CC"),
             (["--mpi-local-cc"], b"requires at least two MPI ranks"),
@@ -837,6 +838,23 @@ def check_shared_roots(args, root, database):
         route = "labels=in-bucket" if ranks == 2 else "labels=collision-query"
         if route not in text or "[P12] epoch=" not in text or "shared window" in text:
             raise RuntimeError("Local CC was not exercised in {}".format(mpi))
+
+        # Separate the ranks into logical nodes. RMA must enable on-demand
+        # fetches and prefetching without either flag being passed explicitly.
+        rma = root / ("local-cc-rma-" + str(i))
+        flags = common + ["--mpi-local-cc", "--mpi-sequence-rma", "--mpi-shm-size", "1"]
+        flags += ["--mpi-bucket-overlap"] if ranks == 2 else ["--mpi-cache-mib", "1"]
+        if run(args, rma, database, threshold, ranks, False, flags, timing_parts=parts) != expected:
+            raise RuntimeError("Sequence RMA output differs from CPU in {}".format(rma))
+        check_rounds(cpu, rma)
+        text = (rma / "run.log").read_text()
+        records = re.findall(r"\[P13\] RMA records=(\d+)", text)
+        required = ("(partitioned input)", "on_demand=1", "[P12] epoch=", "[P13] sequence RMA")
+        if not all(marker in text for marker in required) or len(records) != 1 or not int(records[0]):
+            raise RuntimeError("Missing remote RMA transfers with Local CC in {}".format(rma))
+        if any(marker in text for marker in ("rank 0 replica", "[MPI] Sequence cache: file",
+                                             "[MPI] Input replica:", "[MPI] Replica ready:")):
+            raise RuntimeError("Unexpected file cache or input replica in {}".format(rma))
 
 
 def check_multi_wave(args, root):

@@ -98,6 +98,7 @@ if(YCLUST_ENABLE_MPI)
         src/mpi/dist_store.cpp
         src/mpi/cache_profile.cpp
         src/mpi/sequence_cache.cpp
+        src/mpi/sequence_rma.cpp
         src/mpi/sharded_uf.cpp
         src/mpi/dist_pipeline.cpp
         src/mpi/canonical_pipeline.cpp
@@ -217,6 +218,11 @@ if(YCLUST_BUILD_TESTS)
         add_executable(test_sequence_cache tests/test_sequence_cache.cpp)
         target_link_libraries(test_sequence_cache PRIVATE yclust_core)
         add_test(NAME SequenceCacheLargeOffsets COMMAND test_sequence_cache)
+        add_executable(test_sequence_rma tests/test_sequence_rma.cpp)
+        target_link_libraries(test_sequence_rma PRIVATE yclust_core)
+        add_test(NAME SequenceRmaWindows
+            COMMAND ${MPIEXEC_EXECUTABLE} --oversubscribe --bind-to none -np 3 $<TARGET_FILE:test_sequence_rma>)
+        set_tests_properties(SequenceRmaWindows PROPERTIES TIMEOUT 90)
         add_executable(test_ordered_unions tests/test_ordered_unions.cpp)
         target_link_libraries(test_ordered_unions PRIVATE yclust_core)
         add_test(NAME OrderedUnionParity

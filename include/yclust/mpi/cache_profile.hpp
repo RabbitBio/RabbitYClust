@@ -8,7 +8,7 @@
 
 namespace yclust::mpi {
 
-enum class SequencePath { Local, Shared, Replica, Batch, File };
+enum class SequencePath { Local, Shared, Replica, Batch, File, RmaMiss };
 
 // Optional, fixed-size observation of the canonical sequence source. No MPI
 // inside the readers. Only report() communicates, after the readers join.

@@ -120,11 +120,11 @@ void MpiGrid::sendrecv_bytes(MPI_Comm comm,
     }
 }
 
-MpiSession::MpiSession(int* argc, char*** argv) {
+MpiSession::MpiSession(int* argc, char*** argv, int required) {
     int initialized = 0;
     MPI_Initialized(&initialized);
     if (!initialized) {
-        MPI_Init_thread(argc, argv, MPI_THREAD_FUNNELED, &provided_);
+        MPI_Init_thread(argc, argv, required, &provided_);
         owns_init_ = true;
     } else {
         MPI_Query_thread(&provided_);

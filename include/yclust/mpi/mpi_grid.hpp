@@ -28,10 +28,10 @@ struct CollectiveValidationError : std::logic_error {
     using std::logic_error::logic_error;
 };
 
-// RAII MPI lifecycle helper: initializes MPI_THREAD_FUNNELED only if MPI is not yet initialized.
+// RMA cache misses may originate from an OpenMP reader. Other jobs keep FUNNELED.
 class MpiSession {
 public:
-    MpiSession(int* argc, char*** argv);
+    MpiSession(int* argc, char*** argv, int required = MPI_THREAD_FUNNELED);
     ~MpiSession();
 
     MpiSession(const MpiSession&) = delete;

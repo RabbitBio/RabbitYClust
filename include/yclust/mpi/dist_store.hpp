@@ -150,6 +150,11 @@ public:
 
     bool all_shards_local_or_shm() const noexcept { return all_shards_local_or_shm_; }
 
+    // Immutable after ingest. These also point at the published storage
+    // when the original vectors have moved into a shared-memory window.
+    const uint64_t* local_byte_offsets() const noexcept { return offsets_ptr_; }
+    const uint8_t* local_packed_data() const noexcept { return packed_ptr_; }
+
     // Length-only lookups must not touch either the offsets or packed data.
     bool try_local_or_shm_length(GlobalSeqId gid, uint32_t& length) const noexcept;
 

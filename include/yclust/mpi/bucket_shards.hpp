@@ -736,8 +736,9 @@ public:
         bool initial = true;
         for (;;) {
             const Window next = window(current.end);
-            // An exhausted rank still serves pulls for the other owners.
-            if (rows) {
+            // Only collective request/reply transports require empty windows
+            // on exhausted ranks. Passive RMA targets remain available.
+            if (rows && !source_.rma_enabled()) {
                 const double start = profile ? MPI_Wtime() : 0.;
                 const auto active = grid_.allreduce_max_u64(next.count != 0);
                 if (profile) profile->gate += MPI_Wtime() - start;

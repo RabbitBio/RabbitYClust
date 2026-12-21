@@ -8,6 +8,7 @@
 #include "yclust/mpi/cache_profile.hpp"
 #include "yclust/mpi/dist_store.hpp"
 #include "yclust/mpi/sequence_cache.hpp"
+#include "yclust/mpi/sequence_rma.hpp"
 #include "yclust/store/seq_provider.hpp"
 #include "ips2ra.hpp"
 
@@ -26,7 +27,8 @@ namespace yclust::mpi {
 
 // The CPU coordinator reads arbitrary input ordinals. Workers only need the
 // ordinals in the current alignment batch or set of complete basins. All MPI
-// calls stay on the caller, even while another team validates a window.
+// collectives stay on the caller. Only opt-in RMA misses can read a
+// passive window on an OpenMP thread.
 class OrdinalSource final : public SequenceSource {
     struct Replica {
         std::vector<uint32_t> lengths;
@@ -44,6 +46,7 @@ class OrdinalSource final : public SequenceSource {
     std::unique_ptr<BucketWorker> worker_;
     std::unique_ptr<CacheProfile> profile_;
     std::unique_ptr<SequenceCache> cache_;
+    std::unique_ptr<SequenceRma> rma_;
     bool push_requested_;
     std::unique_ptr<BucketPush> push_;
     const bool parallel_buckets_, demand_requested_;
@@ -342,7 +345,7 @@ class OrdinalSource final : public SequenceSource {
             return shard_of(gid) == store_.my_shard_id() ? SequencePath::Local : SequencePath::Shared;
         if (push_ && push_->find(id, data, len)) return SequencePath::Batch;
         if (cache_ && !prefetch_budget_) return SequencePath::File;
-        if (!cache_ && grid_.rank() == 0) {
+        if (!cache_ && !rma_ && grid_.rank() == 0) {
             const auto& copy = replicas_.at(shard_of(gid));
             const size_t i = local_of(gid);
             if constexpr (Decode) data = copy.packed.data() + copy.offsets.at(i);
@@ -361,6 +364,7 @@ class OrdinalSource final : public SequenceSource {
             }
         }
         if (cache_) return SequencePath::File;
+        if (rma_) return SequencePath::RmaMiss;
         throw std::logic_error("Worker accessed a remote sequence outside the prepared batch");
     }
 
@@ -368,7 +372,8 @@ public:
     OrdinalSource(const MpiGrid& grid, const DistSeqStore& store, uint64_t budget, bool verbose,
                   bool prefetch_sequences = false, bool push_sequences = false,
                   int threads = 1, bool parallel_buckets = false, bool bucket_on_demand = false,
-                  int window_batches = 8, bool bucket_overlap = false, bool bucket_profile = false)
+                  int window_batches = 8, bool bucket_overlap = false, bool bucket_profile = false,
+                  bool sequence_rma = false)
         : grid_(grid), store_(store), offsets_(store.shard_offsets()),
           push_requested_(push_sequences),
           parallel_buckets_(parallel_buckets), demand_requested_(bucket_on_demand),
@@ -381,7 +386,11 @@ public:
         if (grid.metrics().profiling()) checked_io(grid.comm(), [&] {
             profile_ = std::make_unique<CacheProfile>(grid.metrics());
         });
-        if (!needs_pull()) return;
+        if (!needs_pull()) {
+            if (sequence_rma && !grid.rank() && verbose)
+                std::cerr << "[P13] All shards reachable via shared memory, sequence RMA bypassed\n";
+            return;
+        }
         const uint64_t local_bytes = store.local_packed_bytes();
         std::vector<uint64_t> packed(grid.size());
         MPI_Allgather(&local_bytes, 1, MPI_UINT64_T, packed.data(), 1, MPI_UINT64_T, grid.comm());
@@ -398,6 +407,15 @@ public:
                 bytes += packed[r];
                 if (!grid.rank()) bytes += 24;  // Final offset and replica padding
             }
+        }
+        // Every owner publishes only its own slice. In particular, never
+        // supply rank zero even when the small input fits the cache budget.
+        if (sequence_rma) {
+            prefetch_budget_ = budget;
+            rma_ = std::make_unique<SequenceRma>(grid, store, budget, threads, verbose);
+            if (bucket_overlap && !grid.allreduce_max_u64(threads < 2 || grid.metrics().profiling()))
+                checked_io(grid.comm(), [&] { worker_ = std::make_unique<BucketWorker>(); });
+            return;
         }
         // The receiver knows which shared windows it actually mapped.
         if (push_requested_) {
@@ -452,7 +470,7 @@ public:
     BucketPush* bucket_push() const noexcept { return push_.get(); }
     bool parallel_buckets() const noexcept { return parallel_buckets_; }
     bool bucket_on_demand() const noexcept {
-        return demand_requested_ && !push_requested_ && cache_ && prefetch_budget_;
+        return demand_requested_ && !push_requested_ && (cache_ || rma_) && prefetch_budget_;
     }
     BucketProfile* bucket_profile() const { return bucket_profile_.get(); }
     BucketWorker* bucket_worker() const { return worker_.get(); }
@@ -468,7 +486,8 @@ public:
     bool needs_pull() const noexcept {
         return !store_.all_shards_local_or_shm() && (!cache_ || prefetch_budget_);
     }
-    bool wants_ids() const noexcept { return needs_pull() && (cache_ || grid_.rank() != 0); }
+    bool wants_ids() const noexcept { return needs_pull() && (cache_ || rma_ || grid_.rank() != 0); }
+    bool rma_enabled() const noexcept { return rma_ != nullptr; }
 
     // A planning estimate only. Exact lengths govern admission, and a
     // single job larger than the budget can still use the file fallback.
@@ -477,6 +496,8 @@ public:
         if (!prefetch_budget_) return 0;
         const uint64_t mean = store_.global_residues() / std::max<uint64_t>(1, size());
         const uint64_t row = index_bytes + (mean * 5 + 7) / 8;
+        if (rma_) return std::clamp<uint64_t>(prefetch_budget_ / (2 * std::max<uint64_t>(row, 64)),
+                                              2, bucket_window_limit);
         return std::max<uint64_t>(2, prefetch_budget_ / row);
     }
 
@@ -485,6 +506,7 @@ public:
     }
 
     void report_cache(bool verbose) const {
+        if (rma_) rma_->report(verbose);
         if (bucket_profile_) bucket_profile_->report(grid_, verbose, worker_ != nullptr);
         if (push_requested_) {
             const auto n = grid_.allreduce_sum_u64(push_ ? push_->records : 0);
@@ -525,6 +547,18 @@ public:
     template<class IdT>
     void prepare(const IdT* ids, size_t n) const {
         if (!needs_pull()) return;
+        if (rma_) {
+            std::vector<SequenceRma::Request> remote;
+            const auto count = std::min(n, prefetch_rows());
+            remote.reserve(count);
+            for (size_t i = 0; i < count; ++i) {
+                if (ids[i] >= size()) throw std::out_of_range("Invalid RMA ordinal");
+                const auto gid = global_id(ids[i]);
+                if (missing_[shard_of(gid)]) remote.push_back({gid, 0});
+            }
+            rma_->fetch(remote, batches_, 0, pull_threads_, false);
+            return;
+        }
         batches_.clear();
         std::vector<GlobalSeqId> requests;
         bool invalid = n && !ids;
@@ -577,6 +611,24 @@ public:
     template<class Item>
     bool prepare_bucket(const Item* items, size_t n, Batches* next = nullptr,
                         const std::function<bool()>& start_work = {}) const {
+        if (rma_) {
+            const auto live = next ? retained_bytes(batches_) : 0;
+            const bool concurrent = start_work && start_work();
+            // The worker only reads the current batch. Sorting and one-sided
+            // reads for the next one can proceed without a global wave gate.
+            std::vector<SequenceRma::Request> remote;
+            const auto count = std::min(n, prefetch_rows());
+            remote.reserve(count);
+            for (size_t i = 0; i < count; ++i) {
+                if (items[i].seq_id >= size()) throw std::out_of_range("Invalid RMA bucket ordinal");
+                const auto gid = global_id(items[i].seq_id);
+                const auto len = items[i].compact_len;
+                if (missing_[shard_of(gid)])
+                    remote.push_back({gid, len == kLengthOverflowSentinel ? 0u : uint32_t(len)});
+            }
+            rma_->fetch(remote, next ? *next : batches_, live, concurrent ? 1 : pull_threads_, true);
+            return true;
+        }
         const auto previous_records = prefetched_, previous_bytes = prefetched_bytes_;
         int status = n && !items ? 2 : n > bucket_window_limit ? 1 : 0;
         std::vector<BucketRequest> requests;
@@ -625,7 +677,9 @@ public:
         const uint8_t* data = nullptr;
         uint32_t len;
         const auto path = lookup<false>(id, data, len);
-        if (path == SequencePath::File) {
+        if (path == SequencePath::RmaMiss) {
+            len = rma_->length(global_id(id));
+        } else if (path == SequencePath::File) {
             try {
                 len = cache_->length(id);
             } catch (const std::exception& e) {
@@ -639,7 +693,9 @@ public:
         const uint8_t* data = nullptr;
         uint32_t len;
         const auto path = lookup<true>(id, data, len);
-        if (path != SequencePath::File) {
+        if (path == SequencePath::RmaMiss) {
+            len = rma_->decode(global_id(id), dst);
+        } else if (path != SequencePath::File) {
             if (len) DistSeqStore::unpack_5bit_sequence(data, len, dst);
         } else {
             try {

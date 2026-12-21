@@ -7,6 +7,7 @@
 #include "yclust/mpi/cascade_shards.hpp"
 #include "ips2ra.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <ctime>
 #include <iomanip>
@@ -300,7 +301,8 @@ public:
             else meta = build_subtree_shards<IdT>(grid_, provider, root ? &root->representatives : nullptr,
                                                   sorted, threads);
         }
-        if (source.needs_pull()) {
+        const bool windowed = source.rma_enabled();
+        if (!windowed && source.needs_pull()) {
             auto prepare = grid_.metrics().scope(MetricStage::BasinPrepare);
             prepare.add_work(source.wants_ids() ? sorted.size() : 0);
             source.prepare(sorted.data(), sorted.size());
@@ -308,34 +310,101 @@ public:
         const auto cache = sync_cache(root ? root->negatives : nullptr, settings.bits);
         std::vector<IdT> reps = sorted;
         RankProfile counters;
-        const BasinView<IdT> view{spans, members, &sorted, nullptr,
-                                  settings.weighted ? meta.data() : nullptr, sorted.data(), sorted.size(),
-                                  root ? root->negatives : cache.get(), reps, true,
-                                  profile_ ? &counters.tiers : nullptr, scalar_first_, parallel_scan_};
         BasinStats work;
-        using Clock = std::chrono::steady_clock;
-        const auto before = profile_ ? Clock::now() : Clock::time_point{};
-        const auto cpu = profile_ ? cpu_time() : 0.;
-        {
-            auto compute = grid_.metrics().scope(MetricStage::BasinCompute);
-            work = refine_basin_tiers(provider, settings.profile, local, view, edges, offsets,
-                                      nullptr, "", sorted.size());
-            compute.add_work(work.dp);
+        // Each call sees the same edge storage, so count inherited edges once.
+        work.inherited_edges = edges.size();
+        const auto refine_batch = [&](const std::vector<RangeSpan>& jobs,
+                                      const std::vector<uint64_t>& edge_offsets, size_t count) {
+            const BasinView<IdT> view{jobs, members, &sorted, nullptr,
+                                      settings.weighted ? meta.data() : nullptr, sorted.data(), sorted.size(),
+                                      root ? root->negatives : cache.get(), reps, true,
+                                      profile_ ? &counters.tiers : nullptr, scalar_first_, parallel_scan_};
+            // TierTimer overwrites the three tier totals. Wave and scan
+            // counters already accumulate directly in the shared profile.
+            const auto giant = counters.tiers.giant;
+            const auto medium = counters.tiers.medium;
+            const auto micro = counters.tiers.micro;
+            using Clock = std::chrono::steady_clock;
+            const auto before = profile_ ? Clock::now() : Clock::time_point{};
+            const auto cpu = profile_ ? cpu_time() : 0.;
+            BasinStats part;
+            {
+                auto compute = grid_.metrics().scope(MetricStage::BasinCompute);
+                part = refine_basin_tiers(provider, settings.profile, local, view, edges, edge_offsets,
+                                          nullptr, "", count);
+                compute.add_work(part.dp);
+            }
+            work.dp += part.dp;
+            work.fast_stars += part.fast_stars;
+            work.max_ms = std::max(work.max_ms, part.max_ms);
+            work.giant_count += part.giant_count;
+            work.giant_members += part.giant_members;
+            work.giant_dp += part.giant_dp;
+            work.giant_seconds += part.giant_seconds;
+            if (!profile_) return;
+            counters.cpu += cpu_time() - cpu;
+            counters.wall += std::chrono::duration<double>(Clock::now() - before).count();
+            const auto add = [](BasinTierProfile& dst, const BasinTierProfile& prev) {
+                dst.kernels += prev.kernels;
+                dst.calls += prev.calls;
+                dst.seconds += prev.seconds;
+            };
+            add(counters.tiers.giant, giant);
+            add(counters.tiers.medium, medium);
+            add(counters.tiers.micro, micro);
+
+            // Scan after compute and before the next prepare evicts these rows.
+            auto scan = grid_.metrics().scope(MetricStage::ProfileScan);
+            uint64_t residues = 0;
+            #pragma omp parallel for reduction(+:residues) num_threads(threads) schedule(static) if(count >= 65536)
+            for (size_t b = 0; b < jobs.size(); ++b) {
+                const auto& sp = jobs[b];
+                for (size_t j = 0; j < sp.length; ++j)
+                    residues += provider.length(sorted[members[sp.offset + j].seq_id]);
+            }
+            counters.residues += residues;
+        };
+        if (!windowed) {
+            refine_batch(spans, offsets, sorted.size());
+        } else {
+            // RMA preparation is rank-local. Slice only descriptors, keeping
+            // absolute member and edge offsets and the rank-wide ordinal map.
+            const size_t limit = std::max<size_t>(1, source.prefetch_rows());
+            std::vector<RangeSpan> jobs;
+            std::vector<uint64_t> edge_offsets;
+            std::vector<IdT> requests;
+            for (size_t first = 0; first < spans.size();) {
+                size_t end = first;
+                size_t count = 0;
+                do {
+                    count += spans[end++].length;
+                } while (end < spans.size() && count < limit && spans[end].length <= limit - count);
+                {
+                    auto prepare = grid_.metrics().scope(MetricStage::BasinPrepare);
+                    jobs.assign(spans.begin() + first, spans.begin() + end);
+                    edge_offsets.assign(offsets.begin() + first, offsets.begin() + end + 1);
+                    // Residue-weighted placement can reorder spans. A single
+                    // oversized basin stays intact and uses on-demand misses.
+                    requests.clear();
+                    requests.reserve(std::min(limit, count));
+                    for (const auto& sp : jobs) {
+                        const size_t n = std::min<size_t>(sp.length, limit - requests.size());
+                        for (size_t j = 0; j < n; ++j)
+                            requests.push_back(sorted[members[sp.offset + j].seq_id]);
+                    }
+                    prepare.add_work(requests.size());
+                    source.prepare(requests.data(), requests.size());
+                }
+                refine_batch(jobs, edge_offsets, count);
+                first = end;
+            }
+            if (!spans.empty()) source.prepare(nullptr, 0);
         }
         if (profile_) {
-            counters.cpu = cpu_time() - cpu;
-            counters.wall = std::chrono::duration<double>(Clock::now() - before).count();
             counters.basins = spans.size();
             counters.members = sorted.size();
             counters.dp = work.dp;
             counters.stars = work.fast_stars;
-            // Fetch only after refinement so the scan cannot warm its cache.
-            // Keep these diagnostic reads separate from the clustering work.
-            auto scan = grid_.metrics().scope(MetricStage::ProfileScan);
-            uint64_t residues = 0;
-            #pragma omp parallel for reduction(+:residues) num_threads(threads) schedule(static) if(sorted.size() >= 65536)
-            for (size_t i = 0; i < sorted.size(); ++i) residues += provider.length(sorted[i]);
-            counters.residues = residues;
             report_profile(counters, threads);
         }
 
