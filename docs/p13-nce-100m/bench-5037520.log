@@ -1,0 +1,33 @@
+job=5037520 hosts=ia0114 cpus=48
+2026-12-22T04:10:13+0800
+mpi/yclust: OK
+omp/yclust: OK
+Node ready ia0114 2026-12-22T04:11:21+0800
+START mpi1 2026-12-22T04:11:21+0800
+[MPI easy-cluster] Ingested 100000000 sequences (35989776510 aa) across 2 MPI ranks on 1 SMP node(s) (1x2 grid) in 24.586 s
+[P13] All shards reachable via shared memory, sequence RMA bypassed
+[MPI] LSH alignments on workers: 213461017 of 426322229
+[MPI] FinalCluster basins on workers: 4944121 of 9888241
+[MPI bucket profile] rank=0 enabled=0 windows=0 overlapped=0 launched=0 fetch_s=0.000000 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=0.000000 overlap_s=0.000000 exposed_s=0.000000 first_s=0.000000 tail_s=0.000000 max_fetch_s=0.000000 overlap_fraction=0.000000 gate_s=0.000000 worker_dp_tasks=0 drained=0
+[MPI bucket profile] rank=1 enabled=0 windows=0 overlapped=0 launched=0 fetch_s=0.000000 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=0.000000 overlap_s=0.000000 exposed_s=0.000000 first_s=0.000000 tail_s=0.000000 max_fetch_s=0.000000 overlap_fraction=0.000000 gate_s=0.000000 worker_dp_tasks=0 drained=0
+============= RabbitYClust v2 MPI Summary (2 ranks x 24 threads) =============
+Total Clusters       : 56924601 (singletons: 46565538, max_size: 65529)
+LSH Grouping Time    : 224.202 s [Sort/Route=51.871s, Pull/Filter=38.821s, BandedSW=133.486s]
+Final Cluster Time   : 322.231 s [BasinGreedy=322.231s, BoundaryCheck=0.000s]
+POSIX Write Time     : 24.416 s
+Total Wall Time      : 596.918 s
+Alignment Telemetry  : Rounds=10 (early_stop) | LSH_diag_ok=40949328, LSH_diag_rej=170317297, LSH_SW=426322229, Greedy_SW=104629250
+FINISHED mpi1 2026-12-22T04:21:23+0800
+START omp 2026-12-22T04:21:23+0800
+Total Clusters       : 56924601 (singletons: 46565538, max_size: 65529)
+LSH Grouping Time    : 202.099 s (30.2%) [Sort/Scan=41.28s, FalseEdgeFilter=26.70s, BandedSW=133.81s]
+Final Cluster Time   : 377.188 s (56.4%) [IntraBasinGreedy=377.19s, BoundaryFalseEdgeCheck=0.00s]
+Output Write Time    : 57.511 s (8.6%)
+Total Wall Time      : 668.566 s
+FINISHED omp 2026-12-22T04:32:32+0800
+Verification started 2026-12-22T04:32:32+0800
+out.tsv  bytes=2690509789  sha256=48981f0c4847998cd2e165a996495a9e054850e7ecf10f39556e98f6938e543c  identical
+reps.fa  bytes=19706036390  sha256=0046709a665923835f3ce404c47cb5357e077abfd82c81a54bf9b2fe9347edad  identical
+All 10 rounds match. Final CC count 55926661.
+E=49495187 B=455478 T=30 remote_bytes=431470412
+2026-12-22T04:33:43+0800

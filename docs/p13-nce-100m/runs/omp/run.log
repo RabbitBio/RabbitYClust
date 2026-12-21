@@ -1,0 +1,61 @@
+
+OPENMP DISPLAY ENVIRONMENT BEGIN
+  _OPENMP = '201511'
+  OMP_DYNAMIC = 'FALSE'
+  OMP_NESTED = 'FALSE'
+  OMP_NUM_THREADS = '48'
+  OMP_SCHEDULE = 'DYNAMIC'
+  OMP_PROC_BIND = 'CLOSE'
+  OMP_PLACES = '{0},{1},{2},{3},{4},{5},{6},{7},{8},{9},{10},{11},{12},{13},{14},{15},{16},{17},{18},{19},{20},{21},{22},{23},{24},{25},{26},{27},{28},{29},{30},{31},{32},{33},{34},{35},{36},{37},{38},{39},{40},{41},{42},{43},{44},{45},{46},{47}'
+  OMP_STACKSIZE = '0'
+  OMP_WAIT_POLICY = 'PASSIVE'
+  OMP_THREAD_LIMIT = '4294967295'
+  OMP_MAX_ACTIVE_LEVELS = '1'
+  OMP_NUM_TEAMS = '0'
+  OMP_TEAMS_THREAD_LIMIT = '0'
+  OMP_CANCELLATION = 'FALSE'
+  OMP_DEFAULT_DEVICE = '0'
+  OMP_MAX_TASK_PRIORITY = '0'
+  OMP_DISPLAY_AFFINITY = 'FALSE'
+  OMP_AFFINITY_FORMAT = 'level %L thread %i affinity %A'
+  OMP_ALLOCATOR = 'omp_default_mem_alloc'
+  OMP_TARGET_OFFLOAD = 'DEFAULT'
+OPENMP DISPLAY ENVIRONMENT END
+[AdaptiveProfile] Measured H2=4.035 bits/aa -> selected k/w=10 (alpha=20)
+[LSH timing] round=0 parts=1 prepare_s=15.717971434 sort_s=0.182487585 buckets_s=0.968939560 validate_cc_s=51.890831987 total_s=68.760230566
+  [Round  0] buckets=10282592 (max=22124, >128=24811), same_root_skip=0, meta_prune=186254, diag_ok=31661191, neg_hit=0, dp=73331610, merged=33621459 -> components=66378541 (68760.2 ms)
+[LSH timing] round=1 parts=1 prepare_s=0.566802568 sort_s=0.143436549 buckets_s=0.521022242 validate_cc_s=19.864927548 total_s=21.096188907
+  [Round  1] buckets=7305934 (max=24934, >128=8773), same_root_skip=656313, meta_prune=249333, diag_ok=5968044, neg_hit=0, dp=51642296, merged=6385162 -> components=59993379 (21096.2 ms)
+[LSH timing] round=2 parts=1 prepare_s=0.595236692 sort_s=0.145427545 buckets_s=0.483892079 validate_cc_s=13.283730892 total_s=14.508287208
+  [Round  2] buckets=6361932 (max=37082, >128=11503), same_root_skip=1426444, meta_prune=251645, diag_ok=1518052, neg_hit=0, dp=41773801, merged=1797354 -> components=58196025 (14508.3 ms)
+[LSH timing] round=3 parts=1 prepare_s=0.609109189 sort_s=0.145071878 buckets_s=0.464956096 validate_cc_s=11.682698143 total_s=12.901835306
+  [Round  3] buckets=6180511 (max=34715, >128=11549), same_root_skip=1661630, meta_prune=257297, diag_ok=748108, neg_hit=0, dp=39243427, merged=912588 -> components=57283437 (12901.8 ms)
+[LSH timing] round=4 parts=1 prepare_s=0.617161566 sort_s=0.143580564 buckets_s=0.470035924 validate_cc_s=11.236309430 total_s=12.467087484
+  [Round  4] buckets=6089429 (max=47153, >128=11695), same_root_skip=1750275, meta_prune=297119, diag_ok=382183, neg_hit=0, dp=37959986, merged=479848 -> components=56803589 (12467.1 ms)
+[LSH timing] round=5 parts=1 prepare_s=0.618806468 sort_s=0.145794654 buckets_s=0.464341683 validate_cc_s=10.906464061 total_s=12.135406866
+  [Round  5] buckets=6062211 (max=24645, >128=11769), same_root_skip=1811986, meta_prune=298004, diag_ok=257773, neg_hit=0, dp=37434080, merged=327540 -> components=56476049 (12135.4 ms)
+[LSH timing] round=6 parts=1 prepare_s=0.635598238 sort_s=0.162434895 buckets_s=0.487137520 validate_cc_s=10.547676934 total_s=11.832847587
+  [Round  6] buckets=6006614 (max=44573, >128=11922), same_root_skip=1912156, meta_prune=253191, diag_ok=152027, neg_hit=0, dp=36788251, merged=199104 -> components=56276945 (11832.8 ms)
+[LSH timing] round=7 parts=1 prepare_s=0.622480747 sort_s=0.144216551 buckets_s=0.531987443 validate_cc_s=10.749783616 total_s=12.048468357
+  [Round  7] buckets=6009280 (max=42684, >128=11823), same_root_skip=1941000, meta_prune=253076, diag_ok=116957, neg_hit=0, dp=36177219, merged=154040 -> components=56122905 (12048.5 ms)
+[LSH timing] round=8 parts=1 prepare_s=13.310606669 sort_s=0.142721441 buckets_s=0.521255924 validate_cc_s=10.238837799 total_s=24.213421833
+  [Round  8] buckets=6019716 (max=40044, >128=11987), same_root_skip=1918587, meta_prune=292462, diag_ok=81110, neg_hit=0, dp=36319239, merged=109151 -> components=56013754 (24213.4 ms)
+[LSH timing] round=9 parts=1 prepare_s=0.622319631 sort_s=0.145432287 buckets_s=0.501721065 validate_cc_s=10.557771046 total_s=11.827244029
+  [Round  9] buckets=5996776 (max=112993, >128=11802), same_root_skip=1985996, meta_prune=249280, diag_ok=63883, neg_hit=0, dp=35652320, merged=87093 -> components=55926661 (11827.2 ms)
+  [EarlyStop] Convergence reached at round 9 after 2 consecutive low-yield rounds (merge_ratio=1.56e-03, dp_yield=0.24%)
+  [UF] min_root_ratio=0.000000, rejected_by_length=0, mode=cc
+  [FinalCluster] Refining 9888241 non-singleton homology basins (seqs=53961580, max_basin=251261, >1k=1105, >10k=29, top5=[251261,118726,65518,53782,32014])...
+  [FinalCluster] Completed pass in 377.188 s (banded_dp=104629250, fast_stars=8168244, max_single_basin=14964.9 ms)
+================ RabbitYClust v2 Summary ================
+Total Sequences      : 100000000 (32-bit LocalSeqId)
+Total Clusters       : 56924601 (singletons: 46565538, max_size: 65529)
+SIMD Sketch Time     : 27.593 s (4.1%)
+LSH Grouping Time    : 202.099 s (30.2%) [Sort/Scan=41.28s, FalseEdgeFilter=26.70s, BandedSW=133.81s]
+Final Cluster Time   : 377.188 s (56.4%) [IntraBasinGreedy=377.19s, BoundaryFalseEdgeCheck=0.00s]
+Output Write Time    : 57.511 s (8.6%)
+Total Wall Time      : 668.566 s
+--- False-Edge & Alignment Overhead ---
+Edge/Boundary Check  : 160.51 s (24.0% of wall) | LSH_diag_rej=170317297, LSH_SW=426322229 (rej=417775403), Greedy_SW=104629250, Boundary_checked=0 (drifted=0)
+--- Final-Stage Basin Long-Tail ---
+Non-Singleton Basins : 9888241 (53961580 seqs) | P50=2, P90=7, P99=50, Max=251261 | >1k=1105, >10k=29, >100k=2 | Top5=[251261,118726,65518,53782,32014] (max_basin_time=14.96s)
+=========================================================

@@ -1,0 +1,1 @@
+rank=0 host=ia0114 local=0 threads=48 cpus=0-47

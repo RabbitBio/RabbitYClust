@@ -1,0 +1,4 @@
+JobID|JobName|State|ExitCode|Elapsed|NodeList|NNodes|AllocCPUS
+5037518|ycp13-build|COMPLETED|0:0|00:03:46|ia0114|1|48
+5037520|ycp13-one|COMPLETED|0:0|00:23:31|ia0114|1|48
+5037521|ycp13-two|COMPLETED|0:0|00:08:14|ia[0114,0707]|2|96

@@ -1,0 +1,17 @@
+#!/bin/bash
+# Translate the GCC assembler call for codec.cpp only. The system as 2.27
+# cannot assemble the optional runtime-dispatched VBMI2 kernels.
+set -eu
+ccroot=/public1/soft/oneAPI/2022.1/compiler/latest/linux
+export LD_LIBRARY_PATH="$ccroot/compiler/lib/intel64_lin:$ccroot/lib:$ccroot/compiler/lib:${LD_LIBRARY_PATH:-}"
+out=""
+src=""
+while (( $# ));do
+    case "$1" in
+        -o) shift; out="$1";;
+        *.s) src="$1";;
+    esac
+    shift
+done
+test -n "$src" && test -n "$out" || exit 1
+exec "$ccroot/bin-llvm/clang" -fintegrated-as -c -x assembler -o "$out" "$src"
