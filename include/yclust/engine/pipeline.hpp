@@ -57,7 +57,11 @@ struct PipelineOptions {
     uint32_t lsh_round_workers = 1;    // Concurrent round limit per batch, 0 = auto
     uint32_t radix_bits = 0;            // 0 = auto from memory_limit_bytes; B > 0 streams 2^B MSB hash partitions
     size_t threads = 1;
-    uint64_t memory_limit_bytes = 32ULL * 1024 * 1024 * 1024;
+    // MPI uses the OpenMP default for the deterministic partition and edge
+    // schedule only. Physical shard admission is separate from these rules.
+    static constexpr uint64_t default_plan_bytes = 32ULL << 30;
+    uint64_t memory_limit_bytes = default_plan_bytes;
+    bool resident_shards = false;
 
     bool enable_edge_validation = true;
     bool enable_final_clustering = true;

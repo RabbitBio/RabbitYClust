@@ -651,7 +651,7 @@ public:
         release_parent_active();
         active_ = active;
         sketch_.begin(plan_.profile, active, plan_.active, plan_.columns, plan_.band,
-                      plan_.radix_bits, plan_.streamed, plan_.row_spill, plan_.blacklist, local_active);
+                      plan_.radix_bits, plan_.streamed, plan_.blacklist, local_active);
         subset_ = sketch_.subset();
         // Compare all boundaries on every rank, including empty tail shards.
         // Cascades and unequal sequence/parent partitions use the usual
@@ -748,7 +748,7 @@ public:
         const bool direct = raw_lsh_wave(plan_.active, plan_.band, waves) &&
                             !cache_.pairs() && !cache_.roots();
         std::vector<Edge> aligned;
-        // Keep complete spans together. A file-backed wave may contain
+        // Keep complete spans together. A bucket wave may contain
         // much more data than can be reserved for one owner pull. In this
         // case every rank participates until the last local group finishes.
         // No CC mutation or negative cache update is visible between groups.

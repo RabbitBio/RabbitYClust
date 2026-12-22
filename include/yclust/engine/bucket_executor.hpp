@@ -12,7 +12,7 @@ struct BucketPlan {
     SimilarityProfile profile;
     uint64_t active;
     uint32_t columns, band, radix_bits;
-    bool streamed, row_spill, blacklist;
+    bool streamed, blacklist;
 };
 
 // This is the CPU's existing raw-task path. Decide per pass using the

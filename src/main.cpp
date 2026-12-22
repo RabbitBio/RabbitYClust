@@ -197,10 +197,12 @@ struct LshRoundFlags {
 
 int main(int argc, char* argv[]) {
 #ifdef YCLUST_HAS_MPI
+    // Missing shards are served from their owners, including on the default
+    // easy-cluster path. Their MPI windows may be accessed by OpenMP threads.
     const bool request_rma = std::any_of(argv + 1, argv + argc, [](const char* arg) {
         const std::string_view value(arg);
         const auto option = value.substr(0, value.find('='));
-        return option == "--mpi-sequence-rma" || option == "--mpi-sequence-packed";
+        return option == "easy-cluster" || option == "--mpi-sequence-rma" || option == "--mpi-sequence-packed";
     });
     yclust::mpi::MpiSession mpi_session(&argc, &argv, request_rma ? MPI_THREAD_MULTIPLE : MPI_THREAD_FUNNELED);
 #endif
@@ -412,7 +414,7 @@ int main(int argc, char* argv[]) {
     sub_easy->add_option("-r,--band-size", ez_r_override, "Hashes per band R (default 1)");
     sub_easy->add_option("--radix-bits", ez_radix_bits, "MSB radix partition bits 0..8 (0 = auto)");
     sub_easy->add_option("-b,--blacklist", ez_blacklist, "Optional high-frequency k-mer blacklist file");
-    sub_easy->add_option("--memory-limit", ez_mem_gib, "Max sequence preload budget in GiB (default 32)");
+    sub_easy->add_option("--memory-limit", ez_mem_gib, "OpenMP only: max sequence preload budget in GiB (default 32)");
     sub_easy->add_option("-t,--threads", ez_threads, "Number of worker threads per process (default 1)");
     sub_easy->add_flag("--no-edge-validate", ez_no_edge_val, "Disable per-round bad-edge breaking");
     ez_components.add_to(*sub_easy);
@@ -433,7 +435,8 @@ int main(int argc, char* argv[]) {
     sub_easy->add_flag("--no-hub-tiers", ez_no_hub_tiers, "Ablation: disable 3-tier mega/hub/recent k-mer inverted index");
     sub_easy->add_flag("--no-boundary-check", ez_no_boundary_check, "Ablation: disable multi-hop cascade boundary re-homing");
     sub_easy->add_flag("--force-64bit", ez_force_64bit, "Force 64-bit SeqId64 execution engine even when sequence count < 4.29B");
-    sub_easy->add_flag("--stream-sketch-rows", ez_stream_sketch_rows, "Force 0 B/seq 8-lane radix-spill row-streaming sketch");
+    sub_easy->add_flag("--stream-sketch-rows", ez_stream_sketch_rows,
+        "Stream eight sketch columns per block. MPI keeps blocks in memory. OpenMP can spill to disk.");
     sub_easy->add_option("--mpi-group-size", ez_mpi_group_size, "MPI 2D grid intra-group size hint (0 = auto)");
     sub_easy->add_option("--mpi-shm-size", ez_mpi_shm_size, "Max intra-node shared-memory group size (0 = auto hardware node)");
     sub_easy->add_flag("--mpi-replicate-input", ez_mpi_replicate_input,
@@ -456,9 +459,9 @@ int main(int argc, char* argv[]) {
         "Report per-rank LSH wave traffic and synchronization timings. Requires --mpi-bucket-profile.");
     auto* cache_option = sub_easy->add_option("--mpi-cache-mib", ez_mpi_cache_mib,
         "Remote sequence cache per canonical MPI rank in MiB (default 4096, minimum 1). "
-        "Use --mpi-sequence-rma, --mpi-sequence-packed or a shared .dist_aastore for larger inputs.")->check(CLI::PositiveNumber);
+        "Remote blocks are fetched from resident sequence shards.")->check(CLI::PositiveNumber);
     sub_easy->add_flag("--mpi-prefetch", ez_mpi_prefetch,
-        "Use part of the file-backed cache to prefetch remote sequences from MPI owners.");
+        "Prefetch remote sequences from MPI owners (enabled by default for partitioned input).");
     sub_easy->add_flag("--mpi-push-sequences", ez_mpi_push,
         "Include remote 5-bit sequences in canonical MPI bucket transfers (extra partition memory).");
     sub_easy->add_flag("--mpi-parallel-buckets", ez_parallel_buckets,
@@ -478,7 +481,7 @@ int main(int argc, char* argv[]) {
         "Maximum root-change payload replicated per rank at a CC round boundary in MiB "
         "(0 disables, index and temporary buffers extra).")->check(CLI::Range(0, 2047));
     sub_easy->add_flag("--mpi-cache-profile", ez_cache_profile,
-        "Report sequence access, file cache and communication counters by rank and stage.");
+        "Report sequence access, remote cache and communication counters by rank and stage.");
     auto* basin_option = sub_easy->add_option("--mpi-basin-weight", ez_basin_weight,
         "Whole-basin scheduling weight in distributed CC: members (default) or residues. "
         "MPI batched LSH rounds require members.")
@@ -735,7 +738,6 @@ int main(int argc, char* argv[]) {
         popts.hashes_per_band_override = ez_r_override;
         popts.radix_bits = ez_radix_bits;
         popts.threads = ez_threads;
-        popts.memory_limit_bytes = static_cast<uint64_t>(std::max(0.0, ez_mem_gib) * 1024.0 * 1024.0 * 1024.0);
         popts.enable_edge_validation = !ez_no_edge_val;
         ez_components.apply(popts);
         popts.enable_final_clustering = !ez_no_final;
@@ -909,6 +911,12 @@ int main(int argc, char* argv[]) {
             multi_rank || ez_mpi_replicate_input || ez_mpi_coordinator || ez_force_mpi || ez_sharded_output ||
             ez_mpi_sharded_engine || mpi_cache_requested ||
             (fs::is_directory(ez_in) && fs::exists(fs::path(ez_in) / "manifest.txt"));
+        if (run_mpi_easy && sub_easy->count("--memory-limit")) {
+            if (mpi_session.world_rank() == 0)
+                std::cerr << "--memory-limit is only supported by OpenMP. Remove it for MPI. "
+                             "MPI keeps sequence shards in memory.\n";
+            return 1;
+        }
         if (run_mpi_easy && ((!ez_storage.policy.empty() && ez_storage.policy != "auto") ||
                              sub_easy->count("--final-buffer-mib"))) {
             std::cerr << "--storage full/disk and --final-buffer-mib require the OpenMP path. "
@@ -1024,8 +1032,14 @@ int main(int argc, char* argv[]) {
         } catch (const yclust::mpi::CollectiveValidationError& e) {
             if (mpi_session.world_rank() == 0) std::cerr << "[MPI easy-cluster] " << e.what() << '\n';
             return 1;
+        } catch (const std::bad_alloc&) {
+            std::fprintf(stderr, "[MPI easy-cluster] rank %d ran out of memory. Request more memory or nodes.\n",
+                         mpi_session.world_rank());
+            MPI_Abort(MPI_COMM_WORLD, 1);
+            return 1;
         }
 #endif
+        popts.memory_limit_bytes = static_cast<uint64_t>(std::max(0.0, ez_mem_gib) * 1024.0 * 1024.0 * 1024.0);
         const bool input_is_db = fs::is_directory(ez_in);
         fs::path db_path = ez_in;
         bool created_temp_db = false;

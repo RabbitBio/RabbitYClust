@@ -2289,11 +2289,13 @@ void execute_single_pass(const SeqProvider& provider,
                                        ? std::min<uint32_t>(max_bands, opts.max_rounds_override / std::max<uint32_t>(1, r_band))
                                        : max_bands;
 
-    // Row spill is available for single-hash bands on streamed sketches.
-    const bool use_row_spill_sketch =
+    // Preserve the OpenMP partition boundaries even when MPI streams the
+    // same sketch blocks directly from memory.
+    const bool partition_rows =
         sketch_src.is_block_streamed() &&
         (sketch_src.raw_sketcher() != nullptr) &&
         ((r_band == 1u && opts.stream_sketch_rows) || needs_row_spill(sub_n, r_band, opts.memory_limit_bytes));
+    const bool use_row_spill_sketch = partition_rows && !opts.resident_shards;
     if (use_row_spill_sketch) {
         stats_accum.used_row_spill_sketch = true;
     }
@@ -2301,9 +2303,9 @@ void execute_single_pass(const SeqProvider& provider,
     auto* buckets = opts.bucket_executor;
     // Auto-select MSB radix streaming bits (scaled up to 11 bits = 2,048 partitions for 10B..30B!)
     uint32_t radix_bits = opts.radix_bits;
-    const uint32_t max_radix_bits = use_row_spill_sketch ? 11u : 8u;
+    const uint32_t max_radix_bits = partition_rows ? 11u : 8u;
     if (radix_bits == 0) {
-        if (use_row_spill_sketch) radix_bits = 1u;
+        if (partition_rows) radix_bits = 1u;
         if (opts.memory_limit_bytes > 0) {
             const uint64_t sort_bytes = sub_n * sizeof(RoundSortEntry);
             const uint64_t budget = std::max<uint64_t>(64ULL * 1024 * 1024, opts.memory_limit_bytes / 4);
@@ -2320,7 +2322,7 @@ void execute_single_pass(const SeqProvider& provider,
     if (buckets) {
         stats_accum.sketch_seconds += buckets->begin(
             {prof, sub_n, avail_cols, r_band, radix_bits, sketch_src.is_block_streamed(),
-             use_row_spill_sketch, is_final_pass && !opts.blacklist_path.empty()}, active_ids);
+             is_final_pass && !opts.blacklist_path.empty()}, active_ids);
     } else if (use_row_spill_sketch) {
         row_spill_engine = std::make_unique<RowSpillBlockSketcher<IdT>>(
             provider, active_ids, *sketch_src.raw_sketcher(), prof, opts,
@@ -5111,8 +5113,7 @@ void rehome_small_clusters_to_mega_hubs(const SeqProvider& provider,
     }
     const size_t total_n = cascade ? provider.num_sequences() : inout_rep_of.size();
     if (total_n < 1024 || total_n > 200000000ULL) return;
-    // MPI shards report a logical AAStore preload mode. For sequential CPU
-    // CC, partial preload must not suppress a pass performed by OpenMP.
+    // Disk-backed OpenMP must run the same final refinement as resident input.
     const bool centroids_only_mode = (total_n > 20000000ULL);
     if (centroids_only_mode && !opts.supports_disk_schedule() &&
         provider.storage_mode() != aastore::StorageMode::FullMemory) {

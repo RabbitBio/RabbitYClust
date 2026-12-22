@@ -9,6 +9,7 @@
 #include "yclust/cluster/edge_validator.hpp"
 #include "yclust/cluster/greedy_clusterer.hpp"
 #include "yclust/mpi/checked_io.hpp"
+#include "yclust/mpi/memory_plan.hpp"
 #include "yclust/mpi/sharded_uf.hpp"
 #include "yclust/sketch/khf_sketcher.hpp"
 #include "yclust/sketch/kmer_blacklist.hpp"
@@ -1011,18 +1012,20 @@ void run_single_distributed_pass(const MpiGrid& grid,
     const uint32_t req_stalled_streak = (stop_t >= 0.35) ? 2u : 3u;
     uint32_t stalled_rounds = 0;
 
-    // Cache full pass sketch matrix in local RAM when `max_local_act * avail_cols * 8B <= memory_limit / 4`
-    // (`~96 MB/rank` on 1M / 4 ranks, sketches each sequence ONCE and unlocks `interleave_seed_blocks`!).
-    // Automatically falls back to 0-resident per-Epoch streaming on low-RAM ultra-scale runs!
+    // Preserve P18's seed order, inherited edge prefix and epoch layout.
+    // Larger matrices are computed in memory one epoch at a time.
+    constexpr auto plan_bytes = PipelineOptions::default_plan_bytes;
     const size_t n_act = active_local_ids.size();
     const uint64_t max_sk_bytes =
         grid.allreduce_max_u64(static_cast<uint64_t>(n_act) * avail_cols * sizeof(PackedSketch));
     const bool cache_full_sketches =
-        (opts.base.memory_limit_bytes == 0ULL) || (max_sk_bytes * 4ULL <= opts.base.memory_limit_bytes);
+        max_sk_bytes <= plan_bytes / 4;
     const bool interleave_seed_blocks =
         cache_full_sketches && (r_band == 1u && num_blocks8 >= 2u && (avail_cols % 8u == 0u));
 
     std::vector<PackedSketch> resident_sketches;
+    if (cache_full_sketches)
+        memory_detail::check_input_allocation(grid, n_act * avail_cols * sizeof(PackedSketch));
     if (cache_full_sketches && n_act > 0) {
         const auto t_sk0 = std::chrono::steady_clock::now();
         resident_sketches.resize(n_act * avail_cols);
@@ -1042,15 +1045,8 @@ void run_single_distributed_pass(const MpiGrid& grid,
             std::chrono::duration<double>(std::chrono::steady_clock::now() - t_sk0).count();
     }
 
-    // Cap inherited LSH verified edges only when an explicit `--memory-limit` is tight; keep >= 4M floor
-    // so medium runs (`1M .. 50M`) never truncate edges differently across different rank counts `P`!
-    const size_t max_inherited_edges =
-        !opts.base.enable_lsh_edge_inheritance
-            ? 0u
-            : ((opts.base.memory_limit_bytes == 0ULL)
-                   ? SIZE_MAX
-                   : std::max<size_t>(1u << 22,
-                                      static_cast<size_t>(opts.base.memory_limit_bytes / (4ULL * sizeof(VerifiedEdge64)))));
+    const size_t max_inherited_edges = opts.base.enable_lsh_edge_inheritance
+        ? std::max<size_t>(1u << 22, plan_bytes / (4ULL * sizeof(VerifiedEdge64))) : 0;
     std::vector<VerifiedEdge64> inherited_edges;
 
     uint32_t rounds_done = 0;
@@ -1074,13 +1070,14 @@ void run_single_distributed_pass(const MpiGrid& grid,
         const uint32_t num_blks = blk_end - blk_beg;
 
         // ---- Step A: Compute & Reuse Block-8 Sketches across all Epochs inside `[blk_beg, blk_end)` ----
-        if (!cache_full_sketches &&
-            !(blk_beg >= cached_blk_beg && blk_end <= cached_blk_end && cached_ep_sketches != nullptr)) {
+        // All ranks enter together, including ranks with no active rows.
+        if (!cache_full_sketches && (blk_beg < cached_blk_beg || blk_end > cached_blk_end)) {
             const auto t_sk0 = std::chrono::steady_clock::now();
             cached_blk_beg = blk_beg;
             cached_blk_end = blk_end;
             cached_lanes_in_ep = static_cast<size_t>(num_blks) * 8u;
             cached_ep_sketches.reset();
+            memory_detail::check_input_allocation(grid, n_act * cached_lanes_in_ep * sizeof(PackedSketch));
             cached_ep_sketches.reset(new PackedSketch[n_act * cached_lanes_in_ep]);
             #pragma omp parallel num_threads(nthreads)
             {
@@ -1109,8 +1106,8 @@ void run_single_distributed_pass(const MpiGrid& grid,
         uint32_t sub_waves = 1u;
         if (opts.base.radix_bits > 0) {
             sub_waves = 1u << std::min<uint32_t>(6u, opts.base.radix_bits);
-        } else if (opts.base.memory_limit_bytes > 0 && est_tuple_bytes > opts.base.memory_limit_bytes) {
-            while (sub_waves < 64u && (est_tuple_bytes / sub_waves) > opts.base.memory_limit_bytes) {
+        } else if (est_tuple_bytes > plan_bytes) {
+            while (sub_waves < 64u && (est_tuple_bytes / sub_waves) > plan_bytes) {
                 sub_waves <<= 1u;
             }
         }

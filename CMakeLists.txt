@@ -96,6 +96,7 @@ endif()
 if(YCLUST_ENABLE_MPI)
     list(APPEND YCLUST_CORE_SOURCES
         src/mpi/mpi_grid.cpp
+        src/mpi/memory_plan.cpp
         src/mpi/dist_store.cpp
         src/mpi/cache_profile.cpp
         src/mpi/sequence_cache.cpp
@@ -230,6 +231,10 @@ if(YCLUST_BUILD_TESTS)
     add_test(NAME ClusteredNrPostProcessorTest COMMAND test_clustered_nr)
 
     if(YCLUST_ENABLE_MPI)
+        add_executable(test_mpi_memory_plan tests/test_mpi_memory_plan.cpp)
+        target_link_libraries(test_mpi_memory_plan PRIVATE yclust_core)
+        add_test(NAME MpiMemoryPlan COMMAND test_mpi_memory_plan)
+
         add_executable(test_sequence_cache tests/test_sequence_cache.cpp)
         target_link_libraries(test_sequence_cache PRIVATE yclust_core)
         add_test(NAME SequenceCacheLargeOffsets COMMAND test_sequence_cache)

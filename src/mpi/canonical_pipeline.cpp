@@ -1,3 +1,4 @@
+#include "yclust/mpi/memory_plan.hpp"
 #include "yclust/mpi/dist_pipeline.hpp"
 #include "yclust/engine/round_executor.hpp"
 #include "yclust/mpi/round_shards.hpp"
@@ -629,8 +630,8 @@ public:
                     else handle_graph<uint32_t>(h);
                 } else if (h.wide) exchange<AlignPairTask64>(h, nullptr, nullptr);
                 else exchange<AlignPairTask>(h, nullptr, nullptr);
-            } catch (const std::bad_alloc& err) {
-                abort_pipeline(grid_, err.what());
+            } catch (const std::bad_alloc&) {
+                abort_pipeline(grid_, "insufficient memory, request more memory or nodes");
             } catch (const std::length_error& err) {
                 abort_pipeline(grid_, err.what());
             } catch (const CollectiveValidationError&) {
@@ -686,8 +687,14 @@ public:
 }  // namespace
 
 PipelineStats DistClusteringPipeline::run_end_to_end(
-    const MpiGrid& grid, DistSeqStore& store, const DistPipelineOptions& opts,
+    const MpiGrid& grid, DistSeqStore& store, const DistPipelineOptions& requested,
     std::vector<GlobalSeqId>& out_local_rep_of) {
+    // Keep the same logical schedule on all hosts and ranks, irrespective of
+    // available RAM. Neither sequence storage nor scratch placement uses it.
+    DistPipelineOptions opts;
+    checked_io(grid.comm(), [&] { opts = requested; });
+    opts.base.resident_shards = true;
+    opts.base.memory_limit_bytes = PipelineOptions::default_plan_bytes;
     if (opts.coordinator && opts.sharded_engine)
         throw std::invalid_argument("Cannot combine the coordinator and sharded engines");
     const bool round_teams = opts.base.lsh_round_batch != 1;
@@ -738,19 +745,14 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
         throw std::invalid_argument("On-demand buckets require prefetch and exclude bucket push");
     if (opts.bucket_window_batches < 1 || opts.bucket_window_batches > 8)
         throw std::invalid_argument("Expected 1 to 8 compute batches per bucket window");
+    check_memory_plan(grid, store, opts);
     if (opts.sharded_engine) return run_sharded(grid, store, opts, out_local_rep_of);
     if (!opts.checkpoint_dir.empty() || opts.resume)
         throw std::invalid_argument("MPI cascade checkpoints require --mpi-sharded-engine");
     if (opts.base.use_gpu)
         throw std::invalid_argument("The canonical MPI path is CPU only");
     if (opts.replicate_input) {
-        // All current similarity profiles default to one hash per band. The
-        // first pass has the largest active set, including in cascade mode.
-        const auto band = std::max(1u, opts.base.hashes_per_band_override);
-        if (round_teams && needs_row_spill(store.global_num_sequences(), band, opts.base.memory_limit_bytes))
-            throw CollectiveValidationError("MPI round teams need resident sketch columns. "
-                                            "Increase --memory-limit or use --lsh-round-batch 1.");
-        store.replicate_input(grid, opts.base.threads, opts.base.memory_limit_bytes);
+        store.replicate_input(grid, opts.base.threads);
         if (grid.allreduce_max_u64(!store.all_shards_local_or_shm()))
             throw CollectiveValidationError("Incomplete local replica after input exchange");
         if (!grid.rank() && opts.base.verbose)
@@ -776,33 +778,37 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
     // bucket shards. Avoid a second, global compact-length table on rank 0.
     const bool distributed = !round_teams && grid.size() > 1 && !opts.coordinator && opts.base.enable_edge_validation &&
                              opts.base.component_mode == ComponentMode::ConnectedComponents;
+    // Finish local allocations collectively before any workers wait for
+    // commands. On failure all ranks can then close the RMA windows together.
     std::optional<SeqProvider> input;
+    std::optional<DistributedBatches> commands;
     checked_io(grid.comm(), [&] {
         input.emplace(source, opts.base.threads, distributed || round_teams || grid.rank() != 0,
-                      opts.base.memory_limit_bytes, store.global_residues());
+                      store.global_residues());
+        commands.emplace(grid, *input, source, opts, distributed);
     });
     const auto& provider = *input;
-    DistributedBatches batches(grid, provider, source, opts, distributed);
+    auto& batches = *commands;
     DualWidthIdBuffer representatives;
     PipelineStats stats{};
     if (grid.rank() == 0) {
-        auto cpu = opts.base;
-        if (distributed) {
-            cpu.bucket_executor = &batches;
-            cpu.cascade_executor = &batches;
-        }
-        if (grid.size() > 1) {
-            if (round_teams) cpu.round_executor = &batches;
-            else cpu.lsh_executor = &batches;
-            if (!opts.coordinator) {
-                cpu.refinement_executor = &batches;
-                cpu.basin_executor = &batches;
-            }
-        }
         try {
+            auto cpu = opts.base;
+            if (distributed) {
+                cpu.bucket_executor = &batches;
+                cpu.cascade_executor = &batches;
+            }
+            if (grid.size() > 1) {
+                if (round_teams) cpu.round_executor = &batches;
+                else cpu.lsh_executor = &batches;
+                if (!opts.coordinator) {
+                    cpu.refinement_executor = &batches;
+                    cpu.basin_executor = &batches;
+                }
+            }
             stats = ClusteringPipeline::run_end_to_end(provider, cpu, representatives);
-        } catch (const std::bad_alloc& err) {
-            abort_pipeline(grid, err.what());
+        } catch (const std::bad_alloc&) {
+            abort_pipeline(grid, "insufficient memory, request more memory or nodes");
         } catch (const std::length_error& err) {
             abort_pipeline(grid, err.what());
         } catch (const std::exception& err) {

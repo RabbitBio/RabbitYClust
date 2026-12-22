@@ -48,17 +48,16 @@ class SeqProvider {
 public:
     SeqProvider(const std::filesystem::path& aastore_path,
                 const SeqProviderOptions& opts = {});
-    // MPI workers may only have a local view of the current work unit.
-    // Lazy readers can still reproduce AAStore's preload policy using
-    // the pass-independent global residue count from the shard directory.
+    // Resident sequence sources may be partitioned across ranks. Lazy
+    // lengths avoid creating a second, global array on the coordinator.
     SeqProvider(const SequenceSource& source, size_t threads, bool lazy_lengths = false,
-                uint64_t logical_preload_bytes = UINT64_MAX, uint64_t residues = 0);
+                uint64_t residues = 0);
 
     uint64_t num_sequences() const noexcept { return num_seqs_; }
     uint64_t total_residues() const noexcept { return store_ ? store_->total_residues() : source_residues_; }
     uint64_t packed_bytes() const noexcept { return store_ ? store_->packed_bytes() : source_packed_bytes_; }
     aastore::StorageMode storage_mode() const noexcept {
-        return store_ ? store_->storage_mode() : source_storage_mode_;
+        return store_ ? store_->storage_mode() : aastore::StorageMode::FullMemory;
     }
     const char* decode_kernel_name() const noexcept {
         return store_ ? store_->decode_kernel_name() : "resident source";
@@ -117,7 +116,6 @@ private:
 
     std::optional<aastore::Store> store_;
     const SequenceSource* source_ = nullptr;
-    aastore::StorageMode source_storage_mode_ = aastore::StorageMode::FullMemory;
     uint64_t source_residues_ = 0;
     uint64_t source_packed_bytes_ = 0;
     uint64_t num_seqs_ = 0;

@@ -30,7 +30,7 @@ struct DistPipelineOptions {
     bool sequence_rma = false;              // Expose only each input owner's packed shard
     bool sequence_packed = false;           // Use owner-packed replies for batches, keeping RMA for misses
     uint64_t sequence_cache_bytes = 4096ULL << 20;  // Remote sequence data and index, per rank
-    bool prefetch_sequences = false;          // Trade MPI traffic for fewer shared-file reads
+    bool prefetch_sequences = false;          // Request explicit prefetch from resident owners
     bool push_sequences = false;              // Carry remote sequences in LSH bucket messages
     bool local_cc = false;                   // Distributed local contraction and shared-root propagation
     uint64_t cc_delta_bytes = 0;              // Max replicated root-change payload per rank, 0 disables

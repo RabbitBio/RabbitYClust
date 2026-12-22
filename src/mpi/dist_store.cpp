@@ -4,6 +4,7 @@
 
 #include "aastore/store.hpp"
 #include "yclust/mpi/checked_io.hpp"
+#include "yclust/mpi/memory_plan.hpp"
 
 #include <fcntl.h>
 #include <omp.h>
@@ -142,16 +143,29 @@ uint64_t packed_start(const DiskShard& shard) {
     return overflow_start(shard) + shard.overflow_count * kOverflowBytes;
 }
 
+struct ColumnRange { size_t shard; uint64_t file_offset, dest, bytes; };
+
+template<class Byte>
+void read_payload(const std::vector<DiskShard>& shards, const std::vector<ColumnRange>& ranges,
+                  std::vector<Byte>& payload, uint64_t bytes, bool padded) {
+    payload.resize(bytes + (padded ? 16 : 0));
+    if (padded) std::fill_n(payload.data() + bytes, 16, 0);
+    for (const auto& range : ranges) {
+        const auto file = open_shard(shards[range.shard]);
+        pread_exact(fileno(file.get()), payload.data() + range.dest, range.bytes, range.file_offset);
+    }
+}
+
 // Each V1 column starts with N+1 offsets. Read only the intersecting offsets
 // into their final slots. Plan the byte ranges before allocating the payload
 // so crossing a shard boundary never reallocates a multi-GiB buffer.
 template<class Byte, class Describe>
 void read_column(const std::vector<DiskShard>& shards, uint64_t first, uint64_t n,
                  std::vector<uint64_t>& offsets, std::vector<Byte>& payload,
-                 Describe describe, std::vector<uint16_t>* lengths = nullptr) {
+                 Describe describe, std::vector<uint16_t>* lengths = nullptr,
+                 std::vector<ColumnRange>* deferred = nullptr) {
     static_assert(sizeof(Byte) == 1);
-    struct Range { size_t shard; uint64_t file_offset, dest, bytes; };
-    std::vector<Range> ranges;
+    std::vector<ColumnRange> ranges;
     offsets.assign(n + 1, 0);
     if (lengths) lengths->resize(n);
     for (size_t i = 0; i < shards.size(); ++i) {
@@ -186,12 +200,8 @@ void read_column(const std::vector<DiskShard>& shards, uint64_t first, uint64_t 
         if (begin != base)
             for (size_t j = 0; j <= count; ++j) out[j] = base + (out[j] - begin);
     }
-    payload.resize(offsets.back() + (lengths ? 16 : 0));
-    if (lengths) std::fill_n(payload.data() + offsets.back(), 16, 0);
-    for (const auto& range : ranges) {
-        const auto file = open_shard(shards[range.shard]);
-        pread_exact(fileno(file.get()), payload.data() + range.dest, range.bytes, range.file_offset);
-    }
+    if (deferred) *deferred = std::move(ranges);
+    else read_payload(shards, ranges, payload, offsets.back(), lengths != nullptr);
 }
 
 std::string shard_rel_path(int shard_idx) {
@@ -294,8 +304,8 @@ void DistSeqStore::free_shm_window() noexcept {
     }
 }
 
-DistSeqStore::ShardBuffers DistSeqStore::allocate_shm_window(const MpiGrid& grid) {
-    if (grid.shm_size() <= 1) return {};
+DistSeqStore::ShardBuffers DistSeqStore::allocate_shm_window(const MpiGrid& grid, bool copy_existing) {
+    if (grid.size() <= 1) return {};
     const auto comm = grid.shm_comm();
     const uint64_t ov_cnt = overflow_lengths_.size();
     const uint64_t packed_alloc = local_packed_bytes_ + 16;
@@ -305,18 +315,27 @@ DistSeqStore::ShardBuffers DistSeqStore::allocate_shm_window(const MpiGrid& grid
     const uint64_t pack_boff = align_up_64(ov_boff + ov_cnt * sizeof(ShmOverflowEntry));
     const uint64_t seg_bytes = align_up_64(pack_boff + packed_alloc);
 
-    // Decide on the whole node before anybody starts writing. Keep the
-    // existing 2 GiB /dev/shm headroom, including for the direct path.
-    uint64_t node_bytes = 0;
-    MPI_Allreduce(&seg_bytes, &node_bytes, 1, MPI_UINT64_T, MPI_SUM, comm);
+    // Independent --mpi-shm-size groups still share one host's /dev/shm.
+    // Singleton groups allocate on the heap and take part only in this vote.
+    MPI_Comm host = MPI_COMM_NULL;
+    MPI_Comm_split_type(grid.comm(), MPI_COMM_TYPE_SHARED, grid.rank(), MPI_INFO_NULL, &host);
+    int host_rank;
+    MPI_Comm_rank(host, &host_rank);
+    uint64_t node_bytes = grid.shm_size() > 1 ? seg_bytes : 0;
+    MPI_Allreduce(MPI_IN_PLACE, &node_bytes, 1, MPI_UINT64_T, MPI_SUM, host);
     int usable = node_bytes <= uint64_t(std::numeric_limits<MPI_Aint>::max());
-    if (grid.shm_rank() == 0) {
+    if (host_rank == 0) {
         struct statvfs sv{};
         if (::statvfs("/dev/shm", &sv) == 0)
             usable &= node_bytes + (2ULL << 30) <= uint64_t(sv.f_bavail) * sv.f_frsize;
     }
-    MPI_Bcast(&usable, 1, MPI_INT, 0, comm);
-    if (!usable) return {};
+    MPI_Bcast(&usable, 1, MPI_INT, 0, host);
+    MPI_Comm_free(&host);
+    // The original heap shard remains live until the last memcpy. Every
+    // rank joins the check, including those that cannot use a shared window.
+    if (copy_existing && !memory_detail::can_stage_shm_copy(
+            grid, usable && grid.shm_size() > 1 ? seg_bytes : 0)) return {};
+    if (!usable || grid.shm_size() <= 1) return {};
 
     // Avoid changing the error handler on the grid's borrowed communicator.
     MPI_Comm allocation = MPI_COMM_NULL;
@@ -371,7 +390,7 @@ DistSeqStore::ShardBuffers DistSeqStore::allocate_shm_window(const MpiGrid& grid
 // Formats with unknown packed sizes are already resident when we can
 // allocate their window. AAStore fills the same layout directly.
 void DistSeqStore::copy_to_shm(const MpiGrid& grid, size_t threads) {
-    const auto dest = allocate_shm_window(grid);
+    const auto dest = allocate_shm_window(grid, true);
     if (!dest.packed) return;
     const int nt = static_cast<int>(std::max<size_t>(1, threads));
     #pragma omp parallel for schedule(static) num_threads(nt) if(local_n_ >= 16384 && nt > 1)
@@ -428,7 +447,14 @@ void DistSeqStore::publish_shm_window(const MpiGrid& grid) {
     all_shards_local_or_shm_ = grid.size() == 1 || (grid.num_nodes() == 1 && shm_win_ != MPI_WIN_NULL);
 }
 
-void DistSeqStore::replicate_input(const MpiGrid& grid, size_t threads, uint64_t budget_bytes) {
+uint64_t DistSeqStore::replica_segment_bytes() const noexcept {
+    return align_up_64((local_n_ + 1) * sizeof(uint64_t)) +
+           align_up_64(local_n_ * sizeof(uint16_t)) +
+           align_up_64(overflow_lengths_.size() * sizeof(ShmOverflowEntry)) +
+           align_up_64(local_packed_bytes_ + 16);
+}
+
+void DistSeqStore::replicate_input(const MpiGrid& grid, size_t threads) {
     const double start = MPI_Wtime();
     const MPI_Comm comm = grid.comm();
     const bool leader = grid.shm_rank() == 0;
@@ -486,9 +512,6 @@ void DistSeqStore::replicate_input(const MpiGrid& grid, size_t threads, uint64_t
             packed += payload;
             if (node != mine[2]) receive += s.end - s.offsets;
         }
-        if (budget_bytes && bytes > budget_bytes)
-            throw std::length_error("MPI input replica requires " + std::to_string(bytes) +
-                " bytes per node, exceeding budget " + std::to_string(budget_bytes));
     });
     const auto report = [&](const char* path, uint64_t received) {
         const auto peak = grid.allreduce_max_u64(received);
@@ -820,7 +843,10 @@ void DistSeqStore::ingest_from_aastore_slice(const MpiGrid& grid,
         std::vector<uint8_t>().swap(packed_data_);
     });
 
-    auto dest = opts.publish_shm ? allocate_shm_window(grid) : ShardBuffers{};
+    // The payload is known before the first large allocation for AAStore.
+    memory_detail::check_input_allocation(grid, local_packed_bytes_ + 16 +
+        (local_n_ + 1) * sizeof(uint64_t) + local_n_ * sizeof(uint16_t));
+    auto dest = opts.publish_shm ? allocate_shm_window(grid, false) : ShardBuffers{};
     checked_io(grid.comm(), [&] {
         if (!dest.packed) {
             seq_byte_offsets_.resize(local_n_ + 1);
@@ -1468,6 +1494,7 @@ void DistSeqStore::ingest_from_dist_aastore(const MpiGrid& grid,
 
     const bool direct = disk_shards_.size() == ranks;
     std::vector<uint64_t> boundaries, actual;
+    std::vector<ColumnRange> ranges;
     checked_io(comm, [&] {
         uint64_t remaining = residues;
         disk_text_.resize(headers.size());
@@ -1496,8 +1523,14 @@ void DistSeqStore::ingest_from_dist_aastore(const MpiGrid& grid,
             throw std::runtime_error("Re-sharded .dist_aastore exceeds local ID capacity");
         read_column(disk_shards_, global_id_offset_, local_n_, seq_byte_offsets_, packed_data_,
                     [&](size_t i) { return std::make_pair(kHeaderBytes, disk_shards_[i].packed_bytes); },
-                    &compact_lengths_);
+                    &compact_lengths_, &ranges);
         overflow_lengths_.clear();
+    });
+    // The offsets are already resident. Check only the still-pending payload,
+    // including when the requested rank count differs from the disk layout.
+    memory_detail::check_input_allocation(grid, seq_byte_offsets_.back() + 16);
+    checked_io(comm, [&] {
+        read_payload(disk_shards_, ranges, packed_data_, seq_byte_offsets_.back(), true);
     });
 
     // V1 writes the overflow map in arbitrary order. Scan it once per file

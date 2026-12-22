@@ -5,6 +5,7 @@
 #include "yclust/mpi/dist_pipeline.hpp"
 #include "yclust/mpi/dist_store.hpp"
 #include "yclust/mpi/mpi_grid.hpp"
+#include "yclust/mpi/memory_plan.hpp"
 #include "yclust/mpi/sharded_uf.hpp"
 #include "yclust/store/seq_provider.hpp"
 
@@ -218,6 +219,24 @@ void test_flat_known_5bit_pull(int ranks) {
     }
     // A clean transfer on the same communicator must still complete.
     check_pull(valid, 1);
+}
+
+void test_collective_memory_refusal() {
+#ifdef __linux__
+    using namespace yclust::mpi;
+    // Split the node into independent shared groups. Only the last rank
+    // asks for an impossible input shard. No payload is actually allocated.
+    MpiGrid grid(MPI_COMM_WORLD, 2, 2);
+    bool rejected = false;
+    try {
+        memory_detail::check_input_allocation(grid, grid.rank() == grid.size() - 1 ? 1ULL << 60 : 1);
+    } catch (const CollectiveValidationError& e) {
+        rejected = std::string(e.what()).find("[MPI memory] insufficient memory") != std::string::npos;
+    }
+    YCLUST_MPI_REQUIRE(rejected);
+    // All ranks must have left the failing collective together.
+    memory_detail::check_input_allocation(grid, 0);
+#endif
 }
 
 void test_2d_grid_and_sharded_sv_uf() {
@@ -944,11 +963,12 @@ void test_end_to_end_modes_cascade_megabasin_shortfrag_and_ckpt(const yclust::mp
 }  // namespace
 
 int main(int argc, char* argv[]) {
-    yclust::mpi::MpiSession session(&argc, &argv);
+    yclust::mpi::MpiSession session(&argc, &argv, MPI_THREAD_MULTIPLE);
     world_rank_dbg = session.world_rank();
 
     test_ultra_scale_seed_schedule();
     test_flat_known_5bit_pull(session.world_size());
+    test_collective_memory_refusal();
     test_2d_grid_and_sharded_sv_uf();
     yclust::mpi::DistPipelineOptions options{};
     test_end_to_end_modes_cascade_megabasin_shortfrag_and_ckpt(options);

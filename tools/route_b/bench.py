@@ -1,4 +1,8 @@
-"""Serial A5000 CPU experiments. Run from an isolated directory containing build/yclust."""
+"""Run A5000 OpenMP experiments serially from a directory containing build/yclust.
+
+Each run uses a single process with the original 128 GiB OpenMP planning budget.
+MPI runs use resident shards and reject --memory-limit.
+"""
 import argparse
 import datetime
 import fcntl

@@ -10,23 +10,18 @@
 #include "yclust/sketch/khf_sketcher.hpp"
 
 #include <algorithm>
-#include <array>
-#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
-#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <numeric>
 #include <omp.h>
 #include <optional>
 #include <stdexcept>
-#include <system_error>
 #include <type_traits>
 #include <vector>
-#include <unistd.h>
 
 namespace yclust::mpi {
 
@@ -47,7 +42,6 @@ public:
     SketchShards(const MpiGrid& grid, const OrdinalSource& source, const PipelineOptions& opts)
         : grid_(grid), input_(source.input_shards()), push_(source.bucket_push()), opts_(opts),
           threads_(static_cast<int>(std::max<size_t>(1, opts.threads))) {}
-    ~SketchShards() { close_spill(); }
     SketchShards(const SketchShards&) = delete;
     SketchShards& operator=(const SketchShards&) = delete;
 
@@ -59,7 +53,6 @@ public:
 
     void clear() noexcept {
         if (push_) push_->clear();
-        close_spill();
         sketcher_.reset();
         blacklist_ = {};
         active_ = nullptr;
@@ -77,9 +70,9 @@ public:
 
     void begin(const SimilarityProfile& prof, const std::vector<IdT>* active, uint64_t n,
                uint32_t columns, uint32_t band, uint32_t radix_bits,
-               bool streamed, bool row_spill, bool use_blacklist, bool local_active = false) {
+               bool streamed, bool use_blacklist, bool local_active = false) {
         clear();
-        if (!band || radix_bits > 11 || (row_spill && (!streamed || band != 1)) ||
+        if (!band || radix_bits > 11 ||
             input_.global_num_sequences() > std::numeric_limits<IdT>::max())
             throw CollectiveValidationError("Invalid distributed sketch plan");
         profile_ = prof;
@@ -90,10 +83,6 @@ public:
         streamed_ = streamed;
         distribute_active(active, local_active);
         chunks_ = (rows_ + chunk - 1) / chunk;
-        // Keep the global streamed schedule even when this shard fits in RAM.
-        const uint64_t budget = opts_.memory_limit_bytes
-            ? std::max<uint64_t>(2ULL << 30, opts_.memory_limit_bytes / 4 * 3) : UINT64_MAX;
-        spill_ = row_spill && (opts_.stream_sketch_rows || rows_ > budget / (64 + sizeof(Slot)));
         if (use_blacklist) distribute_blacklist();
         checked_io(grid_.comm(), [&] {
             SketchBuildOptions sb{};
@@ -119,14 +108,12 @@ public:
         auto timer = grid_.metrics().detail(MetricDetail::Index);
         if (!sketcher_ || part >= parts_ || round >= sketcher_->num_hashes() / band_)
             throw CollectiveValidationError("Invalid distributed sketch partition");
-        const uint32_t base = spill_ ? round & ~7u : round;
-        const size_t lane = round - base;
         std::vector<size_t> prefix;
         checked_io(grid_.comm(), [&] {
-            if (indexed_ != base) build_index(base);
+            if (indexed_ != round) build_index(round);
             prefix.resize(chunks_ + 1);
             for (size_t c = 0; c < chunks_; ++c) {
-                const auto* offsets = index(lane, c);
+                const auto* offsets = index(c);
                 prefix[c+1] = prefix[c] + offsets[part+1] - offsets[part];
             }
         });
@@ -135,12 +122,12 @@ public:
         timer.next(MetricDetail::Exchange);
         std::vector<uint64_t> bounds;
         const uint64_t largest = raw_minima_ && grid_.size() > 1
-            ? sample_ranges(lane, part, prefix, bounds)
+            ? sample_ranges(part, prefix, bounds)
             : grid_.allreduce_max_u64(prefix.back());
         if (carry && (subset_ || push_ || (rows_ && !snapshot)))
             throw CollectiveValidationError("Invalid sketch label source");
-        if (subset_ || carry) exchange<SubsetPacket>(lane, part, prefix, largest, bounds, out, snapshot);
-        else exchange<FullPacket>(lane, part, prefix, largest, bounds, out);
+        if (subset_ || carry) exchange<SubsetPacket>(part, prefix, largest, bounds, out, snapshot);
+        else exchange<FullPacket>(part, prefix, largest, bounds, out);
 
         // Neither the grid's relay order nor the radix sort is stable.
         timer.next(MetricDetail::Sort);
@@ -193,9 +180,8 @@ private:
     size_t rows_ = 0, chunks_ = 0;
     uint32_t band_ = 1, parts_ = 1, shift_ = 48;
     uint32_t block_ = UINT32_MAX, indexed_ = UINT32_MAX;
-    bool subset_ = false, streamed_ = false, spill_ = false, raw_minima_ = false;
+    bool subset_ = false, streamed_ = false, raw_minima_ = false;
     double seconds_ = 0;
-    int fd_ = -1;
     // In a sharded cascade the input owner lends this sorted slice through
     // clear(). Only the coordinator-driven path needs a local receive buffer.
     const IdT* active_ = nullptr;
@@ -315,7 +301,7 @@ private:
         checked_io(grid_.comm(), [&] { blacklist_.build(codes); });
     }
 
-    // OpenMP workers never issue MPI calls. Local disk/allocation errors
+    // OpenMP workers never issue MPI calls. Local allocation errors
     // rejoin checked_io on the main thread before the next collective.
     template<class Fn>
     void parallel(size_t count, Fn fn) const {
@@ -354,120 +340,63 @@ private:
         seconds_ += MPI_Wtime() - start;
     }
 
-    void close_spill() noexcept {
-        if (fd_ >= 0) ::close(fd_);
-        fd_ = -1;
+    uint32_t* index(size_t c) noexcept {
+        return index_.data() + c * (parts_+1);
     }
 
-    void open_spill() {
-        close_spill();
-        const auto dir = opts_.spill_dir.empty() ? std::filesystem::current_path()
-                                                 : std::filesystem::path(opts_.spill_dir);
-        std::filesystem::create_directories(dir);
-        auto file = (dir / "yclust-local-XXXXXX").string();
-        fd_ = ::mkstemp(file.data());
-        if (fd_ < 0) throw std::system_error(errno, std::generic_category(), "Open sketch spill");
-        if (::unlink(file.c_str()) < 0)
-            throw std::system_error(errno, std::generic_category(), "Unlink sketch spill");
-    }
-
-    template<bool Write>
-    void file_slots(Slot* ptr, size_t offset, size_t n) const {
-        auto* data = reinterpret_cast<char*>(ptr);
-        size_t left = n * sizeof(Slot);
-        off_t pos = static_cast<off_t>(offset * sizeof(Slot));
-        while (left) {
-            const auto bytes = Write ? ::pwrite(fd_, data, left, pos) : ::pread(fd_, data, left, pos);
-            if (bytes < 0 && errno == EINTR) continue;
-            if (bytes <= 0) throw std::system_error(bytes < 0 ? errno : EIO, std::generic_category(),
-                                                   Write ? "Write sketch spill" : "Read sketch spill");
-            data += bytes;
-            pos += bytes;
-            left -= bytes;
-        }
-    }
-
-    uint32_t* index(size_t lane, size_t c) noexcept {
-        return index_.data() + (lane * chunks_ + c) * (parts_+1);
-    }
-
-    // Classify each chunk once. Logical partitions can then be requested
-    // independently without rescanning the local shard for each partition.
-    void build_index(uint32_t base) {
-        const double start = MPI_Wtime();
-        const auto width = sketcher_->num_hashes();
-        const unsigned lanes = spill_ ? std::min(8u, width-base) : 1u;
-        std::array<SketchRoundKey, 8> rules;
-        for (unsigned l = 0; l < lanes; ++l)
-            rules[l] = SketchRoundKey(profile_, total_, width, band_, base+l, streamed_,
-                                      opts_.enable_length_pos_keying);
-        raw_minima_ = band_ == 1 && !rules[0].use_length;
-        index_.assign(lanes * chunks_ * (parts_+1), 0);
+    // Keep only the current round's index, even when the sketch itself is
+    // generated eight columns at a time. Every radix partition reuses it.
+    void build_index(uint32_t round) {
+        const SketchRoundKey rule(profile_, total_, sketcher_->num_hashes(), band_, round,
+                                  streamed_, opts_.enable_length_pos_keying);
+        raw_minima_ = band_ == 1 && !rule.use_length;
+        index_.assign(chunks_ * (parts_+1), 0);
         std::vector<PackedSketch> carry;
-        const auto col = rules[0].col0;
-        if (spill_) {
-            if (rows_) open_spill();
-        } else {
-            if (streamed_ && block_ != col/8) build_columns(col/8);
-            // Non-power-of-two band strides can straddle adjacent blocks.
-            if (streamed_ && band_ >= 2 && col % 8 == 7) {
-                carry.assign(columns_.begin()+7*rows_, columns_.end());
-                build_columns(col/8+1);
-            }
-            ordered_.resize(rows_);
+        const auto col = rule.col0;
+        if (streamed_ && block_ != col/8) build_columns(col/8);
+        // Non-power-of-two band strides can straddle adjacent blocks.
+        if (streamed_ && band_ >= 2 && col % 8 == 7) {
+            carry.assign(columns_.begin()+7*rows_, columns_.end());
+            build_columns(col/8+1);
         }
+        ordered_.resize(rows_);
         const size_t c0 = (streamed_ ? col % 8 : col) * rows_;
         const size_t c1 = (streamed_ ? (col+1) % 8 : col+1) * rows_;
         parallel(chunks_, [&](size_t c) {
             const size_t begin = c * chunk, count = std::min(chunk, rows_ - begin);
-            std::vector<uint64_t> packed(count * lanes);
-            ScratchArena arena(0);
-            alignas(64) PackedSketch sk[8];
+            auto* offsets = index(c);
+            std::vector<uint64_t> packed(count);
             for (size_t i = begin; i < begin+count; ++i) {
-                if (spill_) {
-                    arena.reset();
-                    sketcher_->sketch_sequence_block8(input_.decode_local_into_arena(local_id(i), arena),
-                                                       base/8, sk);
-                } else {
-                    sk[0] = carry.empty() ? columns_[c0+i] : carry[i];
-                }
-                const PackedSketch second = band_ >= 2 ? columns_[c1+i] : PackedSketch{};
-                const double log_s = rules[0].use_length ? std::log(double(std::max(1u, lengths_[i]))) : 0;
-                for (unsigned l = 0; l < lanes; ++l) {
-                    const auto key = rules[l].key_with_log(sk[l], second, lengths_[i], log_s);
-                    auto& val = packed[l*count + i-begin];
-                    if (key == UINT64_MAX) { val = UINT64_MAX; continue; }
-                    val = (key << 16) | sk[l].pos16();
-                    ++index(l,c)[(key >> shift_) + 1];
-                }
+                const auto sk = carry.empty() ? columns_[c0+i] : carry[i];
+                const auto second = band_ >= 2 ? columns_[c1+i] : PackedSketch{};
+                const double log_s = rule.use_length ? std::log(double(std::max(1u, lengths_[i]))) : 0;
+                const auto key = rule.key_with_log(sk, second, lengths_[i], log_s);
+                auto& val = packed[i-begin];
+                if (key == UINT64_MAX) { val = UINT64_MAX; continue; }
+                val = (key << 16) | sk.pos16();
+                ++offsets[(key >> shift_) + 1];
             }
-            std::vector<Slot> temp(spill_ ? count : 0);
             std::vector<uint32_t> cursor(parts_);
-            for (unsigned l = 0; l < lanes; ++l) {
-                auto* offsets = index(l,c);
-                for (uint32_t p = 0; p < parts_; ++p) {
-                    cursor[p] = offsets[p];
-                    offsets[p+1] += offsets[p];
-                }
-                auto* dst = spill_ ? temp.data() : ordered_.data()+begin;
-                for (size_t k = 0; k < count; ++k) {
-                    const auto val = packed[l*count+k];
-                    if (val == UINT64_MAX) continue;
-                    const auto part = (val >> 16) >> shift_;
-                    dst[cursor[part]++] = {val, static_cast<IdT>(first_+begin+k)};
-                }
-                if (spill_) file_slots<true>(dst, l*rows_+begin, offsets[parts_]);
+            for (uint32_t p = 0; p < parts_; ++p) {
+                cursor[p] = offsets[p];
+                offsets[p+1] += offsets[p];
+            }
+            auto* dst = ordered_.data()+begin;
+            for (size_t k = 0; k < count; ++k) {
+                const auto val = packed[k];
+                if (val == UINT64_MAX) continue;
+                const auto part = (val >> 16) >> shift_;
+                dst[cursor[part]++] = {val, static_cast<IdT>(first_+begin+k)};
             }
         });
-        if (spill_) seconds_ += MPI_Wtime() - start;
-        indexed_ = base;
+        indexed_ = round;
     }
 
     // Unmixed MinHash minima concentrate near zero. Equal-width ranges
     // would send nearly every record to rank zero. Estimate quantiles within
     // this logical partition, weighting each sample by the exact number of
     // local records it represents, even with highly unequal input shards.
-    uint64_t sample_ranges(size_t lane, uint32_t part, const std::vector<size_t>& prefix,
+    uint64_t sample_ranges(uint32_t part, const std::vector<size_t>& prefix,
                            std::vector<uint64_t>& bounds) {
         const int peers = grid_.size();
         const uint64_t local = prefix.back();
@@ -494,25 +423,13 @@ private:
             if (!grid_.rank()) all.resize(samples);
             const size_t take = counts[grid_.rank()] / sizeof(Sample);
             mine.resize(take);
-            // Monotone sample offsets permit short read-ahead on spilled
-            // chunks without reading an entire partition a second time.
-            std::array<Slot, 256> page;
-            size_t page_begin = 0, page_end = 0;
             size_t start = 0;
             for (size_t j = 0; j < take; ++j) {
                 const size_t stop = static_cast<size_t>((__uint128_t(j+1) * local) / take);
                 const size_t pos = start + (stop-start)/2;
-                uint64_t packed;
-                if (pos >= page_end) {
-                    const size_t c = std::upper_bound(prefix.begin(), prefix.end(), pos)-prefix.begin()-1;
-                    const size_t off = c*chunk + index(lane,c)[part] + pos-prefix[c];
-                    if (spill_) {
-                        page_begin = pos;
-                        page_end = std::min(prefix[c+1], pos + page.size());
-                        file_slots<false>(page.data(), lane*rows_+off, page_end-page_begin);
-                        packed = page[0].packed;
-                    } else packed = ordered_[off].packed;
-                } else packed = page[pos-page_begin].packed;
+                const size_t c = std::upper_bound(prefix.begin(), prefix.end(), pos)-prefix.begin()-1;
+                const size_t off = c*chunk + index(c)[part] + pos-prefix[c];
+                const auto packed = ordered_[off].packed;
                 mine[j] = {packed >> 16, stop-start};
                 start = stop;
             }
@@ -541,7 +458,7 @@ private:
     }
 
     template<class Packet>
-    void exchange(size_t lane, uint32_t part, const std::vector<size_t>& prefix,
+    void exchange(uint32_t part, const std::vector<size_t>& prefix,
                   uint64_t largest, const std::vector<uint64_t>& bounds, std::vector<Entry>& out,
                   const IdT* snapshot = nullptr) {
         constexpr size_t wave = 1u << 21;
@@ -587,13 +504,8 @@ private:
                     const size_t c = first+j;
                     const size_t a = std::max(start,prefix[c]), b = std::min(end,prefix[c+1]);
                     if (a == b) return;
-                    const size_t off = c*chunk + index(lane,c)[part] + (a-prefix[c]);
-                    std::vector<Slot> temp;
-                    if (spill_) {
-                        temp.resize(b-a);
-                        file_slots<false>(temp.data(), lane*rows_+off, b-a);
-                    }
-                    const Slot* src = spill_ ? temp.data() : ordered_.data()+off;
+                    const size_t off = c*chunk + index(c)[part] + (a-prefix[c]);
+                    const Slot* src = ordered_.data()+off;
                     auto* hist = count ? loads.data() + peers * omp_get_thread_num() : nullptr;
                     for (size_t k = a; k < b; ++k) {
                         const Slot& row = src[k-a];

@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <exception>
 #include <limits>
+#include <new>
 
 namespace yclust::mpi {
 
@@ -18,6 +19,9 @@ void checked_io(MPI_Comm comm, Fn work) {
     char message[1024]{};
     try {
         work();
+    } catch (const std::bad_alloc&) {
+        MPI_Comm_rank(comm, &failed);
+        std::snprintf(message, sizeof(message), "rank %d: insufficient memory, request more memory or nodes", failed);
     } catch (const std::exception& e) {
         MPI_Comm_rank(comm, &failed);
         std::snprintf(message, sizeof(message), "rank %d: %s", failed, e.what());

@@ -172,14 +172,14 @@ def check_rejections(args, src, root):
         ([], "with --mpi-replicate-input"),
         (["--mpi-replicate-input", "--lsh-round-workers", "2"], "requires --lsh-round-workers 1"),
         (["--mpi-replicate-input", "--mpi-shm-size", "1", "--memory-limit", "0.000001"],
-         "exceeding budget"),
+         "--memory-limit is only supported by OpenMP"),
     ]:
         result = subprocess.run(prefix + flags, cwd=root, env=dict(os.environ, OMP_NUM_THREADS="1"),
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
         if (result.returncode <= 0 or reason not in result.stdout or dest.exists()
                 or "terminate called" in result.stdout or "MPI_ABORT" in result.stdout):
             raise AssertionError(f"Expected clean rejection for {flags}\n{result.stdout}")
-    print("Unsupported MPI round settings and insufficient replica budget rejected cleanly.")
+    print("Unsupported MPI round settings and the OpenMP memory limit were rejected cleanly.")
 
 
 def main():

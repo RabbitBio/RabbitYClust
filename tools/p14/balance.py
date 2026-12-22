@@ -58,7 +58,7 @@ def placement(folder, nodes):
     return rows
 
 
-def layout(folder, nodes, profile, scan):
+def layout(folder, nodes, profile, scan, *, resident):
     cmd = shlex.split((folder / "command.txt").read_text())
     flags = {"--mpi=pmi2", "--mpi-sequence-packed", "--mpi-local-cc", "--mpi-parallel-buckets",
              "--mpi-bucket-overlap", "--mpi-bucket-profile", "--mpi-cache-mib"}
@@ -67,8 +67,16 @@ def layout(folder, nodes, profile, scan):
     if scan:
         flags.add("--mpi-basin-parallel-scan")
     check(sorted(f for f in cmd if f.startswith("--mpi")) == sorted(flags), f"{folder}: MPI flags")
+    # Archived runs used the former MPI budget. Validate that exact setting
+    # only for old logs, and reject both spellings of the flag on new runs.
+    limits = [f for f in cmd if f.partition("=")[0] == "--memory-limit"]
+    if resident:
+        check(not limits, f"{folder}: --memory-limit is only supported by OpenMP")
+    else:
+        check(limits == ["--memory-limit"] and cmd[cmd.index("--memory-limit") + 1] == "128",
+              f"{folder}: expected archived --memory-limit 128")
     for opt, expected in (("-s", "0.90"), ("--cov", "0.80"), ("--cov-mode", "0"),
-                          ("--cluster-mode", "0"), ("--memory-limit", "128"), ("-t", "24"),
+                          ("--cluster-mode", "0"), ("-t", "24"),
                           ("--mpi-cache-mib", "1024"), ("-N", str(nodes)), ("-n", str(nodes * 2))):
         check(cmd.count(opt) == 1 and cmd[cmd.index(opt) + 1] == expected, f"{folder}: {opt}")
     hosts, masks = [], {}
@@ -97,8 +105,8 @@ def layout(folder, nodes, profile, scan):
 def read(folder, variant, nodes):
     run = folder.name
     profile, scan = variant.startswith("prof-"), variant.endswith("scan")
-    hosts = layout(folder, nodes, profile, scan)
     text = (folder / "run.log").read_text(errors="replace")
+    hosts = layout(folder, nodes, profile, scan, resident="[MPI memory]" in text)
     # These receipts were created by the full byte comparison on NC-E.
     # Cross-check against the independent OMP reference retained by P13.
     receipt = P13 / f"mpi{nodes}-parity.log" if variant == "p13" else folder / "parity.log"

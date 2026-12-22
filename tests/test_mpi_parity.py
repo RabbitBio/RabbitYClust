@@ -55,14 +55,14 @@ def sha256(path):
 
 
 def run(args, path, fasta, threshold, ranks, forced, extra=(), mode=0, coverage_mode=0, coverage="0.80",
-        timing_parts=None):
+        timing_parts=None, tmp_dir=None):
     path.mkdir()
     cmd = [args.cpu]
     if ranks:
         cmd = [args.mpirun] + shlex.split(args.mpirun_args) + ["-np", str(ranks), args.mpi]
     outputs = [path / "clusters.tsv", path / "representatives.fa"]
     cmd += ["easy-cluster", "-i", str(fasta), "-o", str(outputs[0]),
-            "--rep-fasta", str(outputs[1]), "--tmp-dir", str(path),
+            "--rep-fasta", str(outputs[1]), "--tmp-dir", str(tmp_dir or path),
             "-s", str(threshold), "--cov", str(coverage), "--cov-mode", str(coverage_mode),
             "--cluster-mode", str(mode), "-t", str(args.threads), "--no-progress"]
     if forced:
@@ -519,40 +519,27 @@ def check_cache_profile(path, mode):
     def total(field):
         return sum(int(row[field]) for row in cache)
 
-    pages = re.search(r"total fills=(\d+), total bytes read=(\d+)", text)
-    pulls = re.search(r"Sequence prefetch: records=(\d+), packed bytes=(\d+)", text)
     decoded = {r["stage"] for r in cache if int(r["decode_calls"])}
     if not {"Filter", "BasinCompute"} <= decoded or not total("length_calls"):
         raise RuntimeError("Missing instrumented sequence accesses in {}".format(log))
-    if mode in ("rma", "packed"):
-        data = re.search(r"\[P13\] RMA records=(\d+) packed_bytes=(\d+).* peak_cache_bytes=(\d+)", text)
-        if (not data or not total("fetched") or total("file_decodes") or pages
-                or not 0 < int(data[3]) <= (1 << 20)
-                or (total("fetched"), total("fetched_bytes")) != (int(data[1]), int(data[2]))):
-            raise RuntimeError("RMA budget or transfer accounting mismatch in {}".format(log))
+    if (any(total(field) for field in ("file_lengths", "file_decodes", "file_bytes", "page_hits",
+                                        "page_fills", "page_bytes", "opens"))
+            or "Sequence cache: file" in text or "rank 0 replica" in text):
+        raise RuntimeError("Unexpected file cache or coordinator replica in {}".format(log))
+    data = re.search(r"\[P13\] RMA records=(\d+) packed_bytes=(\d+).* peak_cache_bytes=(\d+)", text)
+    if mode == "shared" and "(shared input)" in text:
+        if data or total("remote_lengths") or total("remote_decodes") or total("fetched"):
+            raise RuntimeError("Shared input used remote transport in {}".format(log))
         return
-    if mode == "shared":
-        # A small /dev/shm or a multi-host launcher can select the resident backend.
-        if "(shared input)" in text:
-            if total("remote_lengths") or total("remote_decodes"):
-                raise RuntimeError("Shared accesses reported as remote in {}".format(log))
-        elif "Sequence cache: resident," not in text:
-            raise RuntimeError("Unexpected shared-input fallback in {}".format(log))
-        if pages or total("page_hits") or total("page_fills") or total("page_bytes") or total("file_decodes"):
-            raise RuntimeError("Unexpected file access in {}".format(log))
-    elif (not pages or not total("page_fills") or not total("remote_decodes")
-          or (mode == "file" and not total("page_hits"))
-          or (total("page_fills"), total("page_bytes")) != tuple(map(int, pages.groups()))):
-        raise RuntimeError("File page totals differ in {}".format(log))
-    if mode == "prefetch":
-        if (not pulls or not total("fetched") or total("file_decodes") >= total("remote_decodes")
-                or (total("fetched"), total("fetched_bytes")) != tuple(map(int, pulls.groups()))):
-            raise RuntimeError("Prefetch totals differ in {}".format(log))
-    elif pulls or total("fetched") or (mode == "file" and total("file_decodes") != total("remote_decodes")):
-        raise RuntimeError("Unexpected prefetch in {}".format(log))
+    # With small /dev/shm or a multi-host launcher, even the shared fixture
+    # can require remote access. Only the forced split cases set a 1 MiB cap.
+    if (not data or not total("fetched") or not total("remote_decodes")
+            or int(data[3]) <= 0 or (mode != "shared" and int(data[3]) > (1 << 20))
+            or (total("fetched"), total("fetched_bytes")) != (int(data[1]), int(data[2]))):
+        raise RuntimeError("RMA budget or transfer accounting mismatch in {}".format(log))
 
 
-def check_bucket_profile(path, ranks, enabled):
+def check_bucket_profile(path, ranks, enabled, expect_launch=None):
     """Require a worker launch, not a scheduling-dependent time intersection."""
     log = path / "run.log"
     rows = re.findall(r"\[MPI bucket profile\] rank=(\d+) enabled=([01]) windows=(\d+) overlapped=(\d+) launched=(\d+)",
@@ -562,7 +549,9 @@ def check_bucket_profile(path, ranks, enabled):
     if any(bool(int(active)) != enabled or not (int(overlap) <= int(launched) <= int(windows))
            for _, active, windows, overlap, launched in rows):
         raise RuntimeError("Invalid bucket overlap accounting in {}".format(log))
-    if any(int(row[4]) for row in rows) != enabled:
+    if expect_launch is None:
+        expect_launch = enabled
+    if any(int(row[4]) for row in rows) != expect_launch:
         raise RuntimeError("Unexpected bucket overlap activity in {}".format(log))
 
 
@@ -584,7 +573,7 @@ def check_cache_modes(args, root):
     flags = ["--fast", "--no-cascade", "--no-edge-inherit", "-m", "2"]
     cpu = root / "cache-cpu"
     reference = run(args, cpu, fasta, 0.90, 0, False, flags)
-    for mode in ("shared", "file", "prefetch", "push", "demand", "relay", "overlap",
+    for mode in ("shared", "default", "prefetch", "push", "demand", "relay", "overlap",
                  "rma", "rma-overlap", "packed", "packed-overlap"):
         path = root / ("cache-" + mode)
         extra = list(flags)
@@ -612,32 +601,29 @@ def check_cache_modes(args, root):
         if run(args, path, db, 0.90, 2, False, extra) != reference:
             raise RuntimeError("Cache profiling changed CPU output in {}".format(path))
         check_lsh(cpu, path)
-        if demand or mode == "shared":
-            check_bucket_profile(path, 2, enabled=mode == "overlap" and args.threads >= 2)
-        if transport in ("rma", "packed"):
-            check_bucket_profile(path, 2, enabled=mode.endswith("-overlap") and args.threads >= 2)
-        if transport == "packed":
-            log = (path / "run.log").read_text()
-            requests = re.search(r"\bpacked_requests=(\d+)", log)
-            records = re.search(r"\[P13\] RMA records=(\d+)", log)
-            if not requests or not records or not 0 < int(requests[1]) < int(records[1]):
-                raise RuntimeError("Expected multi-record replies in {}".format(path))
-        if demand:
-            counters = re.search(r"Bucket pull: records=(\d+), packed bytes=(\d+), waves=(\d+), fallback_batches=(\d+)",
-                                 (path / "run.log").read_text())
-            if not counters:
-                raise RuntimeError("Missing on-demand counters")
-            records, payload, waves, fallback = map(int, counters.groups())
-            if not records or payload != 640 * records or not waves or fallback:
-                raise RuntimeError("Expected one-pass on-demand transfers in {}".format(path))
-            protocol = "relay" if mode == "relay" else "known-length"
-            if "protocol=" + protocol not in (path / "run.log").read_text():
-                raise RuntimeError("Missing {} protocol in {}".format(protocol, path))
+        text = (path / "run.log").read_text()
+        if "--mpi-bucket-profile" in extra:
+            enabled = ("--mpi-bucket-overlap" in extra and args.threads >= 2
+                       and "--mpi-cache-profile" not in extra and "(partitioned input)" in text)
+            check_bucket_profile(path, 2, enabled=enabled)
+        if "(partitioned input)" in text:
+            expected = "get" if transport == "rma" else "packed"
+            if "transport=" + expected not in text:
+                raise RuntimeError("Unexpected sequence transport in {}".format(path))
+            if expected == "packed":
+                requests = re.search(r"\bpacked_requests=(\d+)", text)
+                records = re.search(r"\[P13\] RMA records=(\d+)", text)
+                if not requests or not records or not 0 < int(requests[1]) < int(records[1]):
+                    raise RuntimeError("Expected multi-record replies in {}".format(path))
+            if mode != "push":
+                counters = re.search(r"bucket_records=(\d+) bucket_bytes=(\d+)", text)
+                if not counters or not int(counters[1]) or int(counters[2]) != 640 * int(counters[1]):
+                    raise RuntimeError("Missing or invalid on-demand payload in {}".format(path))
         if mode == "push":
             check_bucket_push(path, record_bytes=640)
         if "--mpi-cache-profile" not in extra:
             continue
-        check_cache_profile(path, "prefetch" if demand else mode)
+        check_cache_profile(path, mode)
         tool = Path(__file__).resolve().parents[1] / "tools" / "mpi_cache_profile.py"
         summary = subprocess.check_output([sys.executable, str(tool), str(path / "run.log")])
         if b"sum_rank_est_remote_decode_ids" not in summary or b",BasinCompute," not in summary:
@@ -681,6 +667,8 @@ def check_component_flags(args, root, fasta):
             raise RuntimeError("Expected --mpi-sharded-engine to reject {}".format(flag))
 
     for flags, message in (
+            (["--force-mpi", "--memory-limit", "32"], b"--memory-limit is only supported by OpenMP"),
+            (["--mpi-sharded-engine", "--memory-limit", "0"], b"--memory-limit is only supported by OpenMP"),
             (["--force-mpi", "--storage", "disk"], b"require the OpenMP path"),
             (["--force-mpi", "--storage", "full"], b"require the OpenMP path"),
             (["--force-mpi", "--final-buffer-mib", "1"], b"require the OpenMP path"),
@@ -720,7 +708,7 @@ def check_options(args, root, fasta):
                     out.write(line[pos:pos + 8] + "\n")
     cases = [
         (0.90, 0, 0, ["--fast"]),
-        (0.70, 0, 0, ["--no-edge-inherit", "--no-cascade", "--memory-limit", "0"]),
+        (0.70, 0, 0, ["--no-edge-inherit", "--no-cascade"]),
         (0.70, 1, 0, ["--force-64bit"]),
         (0.50, 2, 0, ["--no-dynamic-setcover", "--stream-sketch-rows"]),
         (0.50, 2, 1, ["--force-64bit", "--no-cascade"]),
@@ -807,7 +795,8 @@ def check_basin_execution(args, root, fasta):
         actual = run(args, root / "tiny-mpi", tiny, 0.90, 4, False, extra)
         if expected != actual:
             raise RuntimeError("Single basin parity failed in {}".format(root))
-        check_bucket_profile(root / "tiny-mpi", 4, enabled=False)
+        # A single bucket has no second window to prefetch.
+        check_bucket_profile(root / "tiny-mpi", 4, enabled=args.threads >= 2, expect_launch=False)
 
 
 def check_cc_delta(path, width, budget_mib):
@@ -914,22 +903,54 @@ def check_bucket_prune(args, root, database):
             pruned, before, after))
 
 
-def check_inheritance_cutoff(args, root, database):
-    """Force a 64-bit inheritance cap inside each of the two first-wave prefixes."""
-    # The fixture starts with 119 ungapped edges and 286 DP tasks. These
-    # budgets retain 56 and 134 edges respectively, including after dedup.
-    for gib, cap in (("0.00001", 56), ("0.000027", 134)):
-        cpu, mpi = (root / ("cutoff-{}-{}".format(cap, kind)) for kind in ("cpu", "mpi"))
-        common = ["--force-64bit", "--memory-limit", gib]
-        expected = run(args, cpu, database, 0.90, 0, False, common)
-        flags = common + ["--mpi-local-cc", "--mpi-sequence-packed", "--mpi-shm-size", "1",
-                          "--mpi-group-size", "2", "--mpi-cache-mib", "1"]
-        if run(args, mpi, database, 0.90, 3, False, flags) != expected:
-            raise RuntimeError("Inheritance cutoff changed outputs in {}".format(mpi))
-        check_rounds(cpu, mpi)
-        counts = re.search(r"Inherited edges on workers: \d+ of (\d+)", (mpi / "run.log").read_text())
-        if not counts or int(counts[1]) != cap:
-            raise RuntimeError("Inheritance cap {} not exercised in {}".format(cap, mpi))
+def check_resident_sketch(args, root, database):
+    """Keep the reference partition order while streaming sketch blocks in RAM."""
+    cpu, mpi = root / "streamed-cpu", root / "streamed-mpi"
+    common = ["--force-64bit", "--stream-sketch-rows"]
+    expected = run(args, cpu, database, 0.90, 0, False, common + ["--memory-limit", "32"], timing_parts=2)
+    flags = common + ["--mpi-local-cc", "--mpi-sequence-packed", "--mpi-shm-size", "1",
+                      "--mpi-group-size", "2", "--mpi-cache-mib", "1"]
+    # Spill files are unlinked immediately. Check whether their directory was
+    # ever created, using an existing AAStore so no FASTA conversion needs it.
+    scratch = mpi / "sketch-spill"
+    if run(args, mpi, database, 0.90, 3, False, flags, timing_parts=2, tmp_dir=scratch) != expected:
+        raise RuntimeError("Resident sketch output differs from CPU in {}".format(mpi))
+    check_lsh(cpu, mpi)
+    text = (mpi / "run.log").read_text()
+    if scratch.exists() or "[MPI memory]" not in text:
+        raise RuntimeError("Expected resident MPI sketch blocks in {}".format(mpi))
+    counts = re.search(r"Inherited edges on workers: (\d+) of (\d+)", text)
+    if not counts or not 0 < int(counts[1]) <= int(counts[2]):
+        raise RuntimeError("No inherited edges reached workers in {}".format(mpi))
+
+
+def check_resident_boundary(args, root):
+    """Produce more than 16,384 multi-hop pairs, crossing the former local SW cutoff."""
+    rng = random.Random(913895)
+    alphabet = "ACDEFGHIKLMNPQRSTVWY"
+    rows = []
+    for family in range(100):
+        ancestor = rng.choices(alphabet, k=128)
+        for variant in range(10):
+            seq = ancestor.copy()
+            for pos in rng.sample(range(len(seq)), 24):
+                seq[pos] = rng.choice(alphabet.replace(seq[pos], ""))
+            sequence = "".join(seq)
+            for copy in range(24):
+                rows.append(">x{}_{}_{}\n{}\n".format(family, variant, copy, sequence))
+    rng.shuffle(rows)
+    fasta = root / "boundary.fa"
+    fasta.write_text("".join(rows))
+    cpu, mpi = root / "boundary-cpu", root / "boundary-mpi"
+    expected = run(args, cpu, fasta, 0.50, 0, False, ["--memory-limit", "32"])
+    flags = ["--mpi-shm-size", "1", "--mpi-sequence-packed", "--mpi-local-cc", "--mpi-cache-mib", "8"]
+    if run(args, mpi, fasta, 0.50, 2, False, flags) != expected:
+        raise RuntimeError("Resident boundary output differs from CPU in {}".format(mpi))
+    check_lsh(cpu, mpi)
+    text = (mpi / "run.log").read_text()
+    counts = re.search(r"Boundary alignments on workers: (\d+) of (\d+)", text)
+    if not counts or not 0 < int(counts[1]) < int(counts[2]) or int(counts[2]) < 16384:
+        raise RuntimeError("Expected distributed boundary alignments in {}".format(mpi))
 
 
 def check_shared_roots(args, root, database):
@@ -1104,12 +1125,13 @@ def main():
     if not args.fasta:
         check_component_flags(args, root, fasta)
         check_bucket_prune(args, root, root / "input.aastore")
-        check_inheritance_cutoff(args, root, root / "input.aastore")
+        check_resident_sketch(args, root, root / "input.aastore")
         check_shared_roots(args, root, root / "input.aastore")
         check_basin_execution(args, root, fasta)
         if 3 in args.ranks:
             check_push_cascade(args, root, fasta)
         if 2 in args.ranks:
+            check_resident_boundary(args, root)
             check_basin_weights(args, root, fasta)
             check_parallel_scan(args, root)
             check_cache_modes(args, root)

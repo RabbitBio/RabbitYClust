@@ -19,8 +19,8 @@ Unlike heuristic-only prefilter pipelines that sacrifice cluster purity or split
 - **CPU and MPI output parity** is checked on the raw TSV and representative FASTA, in input order. The default CPU and MPI paths use the same candidate and representative selection rules and deterministic connected components. The separate `--mpi-sharded-engine` has different heuristics.
 - **True `10B–30B` Ultra-Scale Architecture**:
   - **Runtime Dual-Width IDs**: Zero-overhead `32-bit` (`uint32_t`) execution below `4.29B` sequences, automatically promoting to `64-bit` (`uint64_t`) above `4,294,967,294` sequences (or via `--force-64bit`).
-  - **`0 B/seq` Paged Radix-Spill Sketching**: Automatically activates 8-lane MSB radix-partitioned disk spill (`--stream-sketch-rows`) when in-memory row buffers would exceed `--memory-limit`, keeping sketch RAM flat regardless of sequence count.
-  - **Memory planning**. `--memory-limit` guides sequence preload, radix partitioning, sketch spilling and edge retention. Peak process memory also includes task lists and alignment workspaces.
+  - **OpenMP memory planning** uses `--memory-limit` for sequence preload, radix partitioning, sketch spilling and edge retention. Peak memory also includes task lists and alignment workspaces.
+  - **MPI memory planning** keeps packed sequence shards and sketch blocks in RAM. Each host must have space for its ranks' shards and working data. Omit `--memory-limit` from MPI commands.
 - **Zero-MPI-IO SMP & Supercomputer MPI Distributed Engine (`-DYCLUST_ENABLE_MPI=ON`, `--mpi-sharded-engine`)**:
   - **Adaptive SMP Topology + 2D Grid Collectives (`MpiGrid`)**: Automatically detects physical node shared-memory domains (`MPI_COMM_TYPE_SHARED`), uses zero-framing 1-hop direct RDMA `MPI_Alltoallv` across `<= 100+` multi-NUMA compute nodes (`P <= 512` ranks), and switches seamlessly to bounded $\approx \sqrt{P} \times \sqrt{P}$ `col_comm` + `row_comm` 2D relays above `512` ranks (supporting arbitrary/prime rank counts $P$ and automatic `> 1 GiB` 64-bit chunking).
   - **Zero-Extra-RAM `MPI_Win_allocate_shared` Store + Cross-Epoch `RemotePivotCache` + Lazy Headers**: Publishes NUMA-first-touched 5-bit sequence shards in-place into intra-node MPI-3 shared memory (`0` MPI messages and `0` intermediate copies across same-node NUMA ranks), caches up to `~2.1M` (`512 MiB`) hot remote Hub Pivots across LSH epochs, cascade passes, and `BoundaryCheck` so power-law hubs traverse inter-node links once, and defers FASTA/`.aastore`/`.dist_aastore` headers on demand until output writing (`0 B/seq` header RAM during LSH & `FinalCluster`).
@@ -173,8 +173,8 @@ AAStore preload policy.
 
 Use `--storage full` to force complete preload, overriding the preload budget.
 Use `--storage disk` to read candidates in batches without preloading the payload.
-Distributed MPI uses its own sequence shards. Omit the OpenMP storage options
-when invoking MPI. The default `--storage auto` leaves the MPI transport unchanged.
+For MPI, omit `--memory-limit`, `--storage full`, `--storage disk` and
+`--final-buffer-mib`. The default `--storage auto` leaves MPI shard access unchanged.
 Both modes use the same clustering parameters. In disk mode the final pass first
 checks whether verified edges and sequence lengths already determine a cluster.
 Only unresolved components need sequence data. They are loaded in ID order within
@@ -192,7 +192,7 @@ and physical request accounting for `packed.bin` on supported filesystems.
 
 ### 4. Ultra-Scale `1B–30B` Metagenomic Clustering
 
-When clustering billions of sequences on bounded-RAM nodes, point `--tmp-dir` to fast local NVMe storage and set `--memory-limit` (in GiB). RabbitYClust automatically activates `64-bit` sequence IDs (`N >= 4.29B`) and `0 B/seq` radix-spill sketching whenever row buffers exceed the memory budget:
+For large single-node OpenMP jobs, point `--tmp-dir` to fast local NVMe storage and set `--memory-limit` in GiB. OpenMP selects 64-bit sequence IDs for large inputs and can spill single-hash sketch rows to disk when the row buffers exceed the planning budget.
 
 ```bash
 ./build/yclust easy-cluster \
@@ -239,8 +239,8 @@ two rounds in parallel on 32 CPU threads, run
 B2 through B-All require CPU execution, default CC and edge validation.
 Multi-rank runs require `easy-cluster --mpi-replicate-input`. Block streaming
 is supported if the current columns fit in memory. Each concurrent round
-has its own sort buffers, candidate vectors and edge storage. The memory
-limit for preloading sequences does not bound all of this scratch space.
+has its own sort buffers, candidate vectors and edge storage. Allow memory
+for this workspace in addition to the input.
 
 Batching evaluates the early stop rule at batch boundaries using the mean
 merge yield per round. The total round count can therefore change. The
@@ -251,9 +251,31 @@ sketch time is included in the grouping timer. Set `YCLUST_OMP_DP_METRICS=1`
 for LSH kernel cell counts during CPU diagnosis. This adds instrumentation
 overhead. See [the A5000 experiments](tools/route_b/README.md).
 
+#### MPI memory requirements
+
+MPI `easy-cluster` keeps packed sequence shards in RAM and processes sketch
+blocks in memory. **Remove `--memory-limit` from MPI commands.** Both MPI
+engines reject any explicit value, including `0` and `32`, before loading
+input. A single process using the OpenMP path of an MPI-enabled binary
+still accepts the option.
+
+At startup, MPI checks the minimum memory needed on each physical host
+and under any detected Linux cgroup limits. The `[MPI memory]` line reports
+the largest host totals for input shards, replica copies and minimum
+workspace. These maxima can come from different hosts. If a check fails,
+the job reports the available and required bytes and stops. Request more
+memory or distribute the input over more nodes.
+
+Leave headroom for buckets, whole basins, alignment tasks, caches and
+communication buffers. Their sizes depend on the data, so a job can still
+run out of memory after passing the check. The default MPI engine follows
+the OpenMP 32 GiB default for logical partitioning and edge inheritance
+regardless of physical memory. `--stream-sketch-rows` processes eight
+columns at a time in RAM on MPI. OpenMP can spill these blocks to disk.
+
 **Experimental MPI input replication.** Add `--mpi-replicate-input` to a
 multi-rank CPU `easy-cluster` run to share one complete packed sequence
-database per node (P11.0). With the default batch size of 1, this retains
+database per shared-memory group (P11.0). With the default batch size of 1, this retains
 distributed bucket processing. With B2, B4, B8 or B-All, ranks work on
 different LSH rounds (P11.1). For example, these two commands select B4
 with four rounds in each full batch.
@@ -261,7 +283,7 @@ with four rounds in each full batch.
 ```bash
 ./build/yclust easy-cluster -i proteins.fa -o omp.tsv -s 0.90 -t 18 \
   --lsh-round-batch 4 --rep-fasta omp.fa
-mpirun -np 4 ./build-mpi/yclust easy-cluster -i proteins.fa -o mpi.tsv -s 0.90 -t 18 \
+mpirun -np 4 ./build_mpi/yclust easy-cluster -i proteins.fa -o mpi.tsv -s 0.90 -t 18 \
   --mpi-replicate-input --lsh-round-batch 4 --rep-fasta mpi.fa
 cmp omp.tsv mpi.tsv && cmp omp.fa mpi.fa
 ```
@@ -274,20 +296,20 @@ cache updates follow logical round order. Early stopping is checked once
 per batch. The target is identical output to OpenMP at the **same batch
 size**, including representative IDs and output order.
 
-The input replica includes offsets, compact lengths, overflow records and
-packed residues. It must fit the per-node `--memory-limit` in GiB (32 by
-default). Allow additional memory for the original input shards during
-transfer and for per-rank sketches, snapshots, caches and working buffers.
-Check the capacity of the MPI shared-memory backing store. On one node
-the original shared mapping can be reused. The output writer still needs
-sequence names. P11.1 keeps cascade coordination and the direct assignment
-table on rank 0. Neither path can split a single replica across nodes.
+Each replica includes offsets, compact lengths, overflow records and packed
+residues. During transfer, the original shards and the new replica may
+coexist. Check shared-memory capacity and allow space for per-rank
+sketches, snapshots and working buffers. By default each node forms one
+shared-memory group. Setting `--mpi-shm-size` can create multiple groups
+and copies per host. MPI reuses an existing shared mapping when all ranks
+already have access to the full input.
 
 Replication requires the default MPI engine, CC and edge validation. It
-excludes GPU execution, forced row spill and remote cache, push and bucket
-fetch flags. MPI round batching also excludes row-spilled sketches,
-`--mpi-parallel-buckets`, `--mpi-cc-delta-mib` and
-`--mpi-basin-weight residues`. The default MPI path below is unchanged.
+excludes GPU execution, `--stream-sketch-rows` and remote cache, push and
+bucket fetch flags. MPI round batching also excludes `--mpi-parallel-buckets`,
+`--mpi-cc-delta-mib` and `--mpi-basin-weight residues`.
+
+#### Default MPI execution
 
 Default CPU-only MPI uses the same sketch schedule, bucket validation rules, deterministic connected components (CC) and refinement tiers as OpenMP. With multiple ranks and edge validation enabled, each input owner sketches its active records. Each hash-range owner constructs complete buckets and filters candidates. Rank 0 drives the pass and wave boundaries. The ordered Union-Find control and runs with edge validation disabled keep the coordinator's bucket generator.
 
@@ -351,7 +373,7 @@ Two independent switches change work sharing within a rank during medium-basin g
 - `--mpi-basin-parallel-scan` lets workers query an already constructed hub index for consecutive ranges of members. Each range writes its own results. The owner joins the tasks and appends them in member order before deduplication. A basin can use up to two ranges per worker, with at least eight members and about 8,192 residues on average per range. Small scans stay serial. Each worker reuses its own additional scratch across the medium tier.
 - `--mpi-basin-scalar-first` dispatches scalar fallbacks in descending estimated DP cell count before handing out existing SIMD chunks. Workers can start those chunks while other workers complete scalar alignments. This only affects the initial and residual batches, and keeps the original SIMD packet composition for a given task array.
 
-Add `--mpi-basin-profile` to either run to print one `[MPI basin]` line per rank per pass. Compare identical inputs, parameters and bindings. Repeat with profiling off for performance measurements. The profile adds timers and counters in the alignment kernels, plus a post-refinement length scan and a gather. The scan may cause extra file reads on file-backed runs.
+Add `--mpi-basin-profile` to either run to print one `[MPI basin]` line per rank per pass. Compare identical inputs, parameters and bindings. Repeat with profiling off for performance measurements. The profile adds timers and counters in the alignment kernels, plus a post-refinement length scan and a gather. The scan can trigger additional remote length requests.
 
 - `prepare_s`, `align_s`, `cover_s`, `residual_s` and `finish_s` measure graph preparation, initial alignments, initial SetCover, residual alignments and final assignment for medium waves. They include serial setup and result commits.
 - For each parallel region, `*_tail_s` averages the time from each worker's last recorded completion to the last worker's completion, then sums the averages across waves. This estimates finish-time spread. It excludes earlier idle intervals and MPI waits. `*_scalar_tail_s` only includes batches whose last reporting worker finished on a direct scalar fallback. `*_fallbacks` excludes internal retries within SIMD packets.
@@ -373,26 +395,34 @@ Build the database once in a **new directory on storage readable by every rank**
 mpirun -np "$P" ./build_mpi/yclust makedb --sharded-db \
   -i /shared/input.fa -o /shared/input.dist_aastore -t "$T"
 
-# Run on the host that will serve as rank 0. Use the same scratch path as the job.
-python3 tools/mpi_cache_plan.py /shared/input.dist_aastore \
-  --ranks "$P" --mpi-cache-mib 4096 --tmp-dir /local/nvme
-
 mpirun -np "$P" ./build_mpi/yclust easy-cluster \
   -i /shared/input.dist_aastore -o /shared/clusters.tsv \
-  --tmp-dir /local/nvme --mpi-cache-mib 4096 \
+  --mpi-cache-mib 4096 \
   -s 0.90 --cov 0.80 --cov-mode 0 --cluster-mode 0 -t "$T"
 ```
 
 Use `--keep-descriptions` at both build and clustering time if representative FASTA descriptions are needed. Each rank still loads its own compressed slice into RAM. Building the archive skips the extra shared-memory copy. For multiple ranks per node, allow for both heap and shared copies during clustering startup, or use `--mpi-shm-size 1` to disable sharing.
 
-`--mpi-cache-mib` sets the per-rank budget for remote sequence payloads and their indexes in canonical MPI (default 4096 MiB, minimum 1). Local and shared-memory records always take precedence. **By default**, when the largest possible remote set fits, the coordinator receives its missing shards and workers pull records for each work unit. Above that limit the default path requires a shared `.dist_aastore`.
+#### Remote sequence access
 
-**Experimental sharded input with MPI RMA.** Add `--mpi-sequence-rma` to keep
-each packed shard on its owner and read remote sequences in bounded batches.
-This skips the coordinator copy even on small inputs and accepts ordinary
-AAStore input. Add `--mpi-bucket-overlap` to prefetch during verification.
-See [P13 configuration and memory accounting](docs/p13-sequence-rma.md)
-for requirements and how to distinguish logical RMA traffic from NIC traffic.
+The default MPI engine reads local and shared-memory records directly.
+For records outside that group, it sends batches of IDs to the owning
+ranks and receives packed 5-bit replies. FASTA, AAStore and distributed
+AAStore inputs all use this path. There is no automatic full copy on rank 0
+or file cache for remote sequences.
+
+Use `--mpi-sequence-rma` to fetch batches with passive MPI reads instead.
+Both transports use MPI RMA for individual misses, including records too
+large for a batch. Remote access requires `MPI_THREAD_MULTIPLE`. When all
+ranks can read every shard through shared memory, MPI bypasses the remote
+transport. On partitioned input, the startup log reports `transport=packed`
+or `transport=get`.
+
+`--mpi-cache-mib` limits retained remote batches and their indexes per
+rank (default 4096 MiB, minimum 1). Allow extra space for local shards,
+request arrays, owner reply buffers and the graph. Increasing the cache
+can reduce individual reads. Compare `miss_decode`, `miss_bytes` and
+`peak_cache_bytes` in the `[P13] RMA` summary on the same input and layout.
 
 **Experimental distributed local CC.** Add `--mpi-local-cc` to run the
 [P12 pipeline](docs/p12-local-cc.md). Each rank contracts its verified
@@ -408,33 +438,43 @@ The value (0 to 2047 MiB, default 0 to disable) limits the replicated list **per
 
 **Optional direct sequence transfer.** Add `--mpi-push-sequences` to the clustering command above to send each 5-bit sequence with its sketch record when the bucket owner cannot access the input shard through shared memory. This requires at least two ranks, canonical distributed CC and edge validation. The receiver uses the original sequence ID to look up the payload during filtering and bucket-local DP. The key, tie order, candidate checks and edge decisions stay the same. A fully shared input keeps the metadata-only route.
 
-The sender transfers records before singleton removal and root pruning. The receiver retains the current radix partition's messages and lookup index across all filter waves. **Budget this extra memory separately from `--mpi-cache-mib`.** Peak memory depends on actual bucket skew. `[MPI] Bucket push` reports cumulative pushed records and compressed bytes across rounds, excluding metadata, framing and relay hops. Compare `Partition`, `Filter` and `LocalDP` together. Coordinator DP replay, FinalCluster and boundary checks still use the normal sequence source and may read the shared archive.
+The sender transfers records before singleton removal and root pruning. The receiver retains the current partition's messages and lookup index across all filter waves. Budget this memory separately from `--mpi-cache-mib`. The `[MPI] Bucket push` line reports pushed records and packed bytes. Coordinator replay, FinalCluster and boundary checks still fetch remote sequences from their owners.
 
-**Optional file-backed prefetch.** By default the full file-backed budget goes to page caching. Use `--mpi-prefetch` to reduce shared-file reads at the cost of additional MPI traffic and synchronization. This option affects only the file-backed path. About one quarter of the budget then goes to file pages. Ranks use the remainder for prepared sequence batches, including IDs, lengths, offsets and packed data. They request exact lengths from input owners before fetching the 5-bit records that fit. Bucket filtering and eligible LSH replay divide large working sets using the global mean record size. An entire bucket span stays together. Records outside the prepared set, including any oversized records, are available through file pages. When combined with `--mpi-push-sequences`, bucket filtering skips prefetch and other phases retain their usual prefetch behavior.
+**Parallel bucket preparation.** Use `--mpi-parallel-buckets` to process sorted runs in parallel. Each rank assembles the resulting spans in key order. Allow extra memory for the partition's run descriptors, labels and lengths.
 
-**Parallel bucket preparation (P8).** Use `--mpi-parallel-buckets` to split sorted records at key boundaries and process runs in parallel. The rank assembles the resulting spans in key order. Flat parent labels can be requested directly by owner, while later partitions still follow parent chains. Up to 16 threads per rank can prepare packed sequence replies. Allow extra memory for the partition's run descriptors, labels and lengths.
+**On-demand bucket transfers.** For partitioned input, ranks prepare
+remote records for surviving bucket spans by default. To set the window,
+overlap or profiling options explicitly, include `--mpi-sequence-packed`,
+`--mpi-sequence-rma` or the compatibility pair
+`--mpi-prefetch --mpi-bucket-on-demand`. These options require at least
+two ranks, canonical CC and edge validation. They exclude
+`--mpi-push-sequences`. Use the same flags on all ranks.
 
-**Packed sequence requests (P13 and P16).** Use `--mpi-sequence-packed --mpi-bucket-overlap` to prefetch compressed replies during bucket verification. Add `--mpi-bucket-window-batches 1` for one compute batch per window, and independently add `--mpi-bucket-rotate` to stagger requests across owners. See [sharded sequence access](docs/p13-sequence-rma.md#packed-replies) for memory bounds, shared-memory behavior and timing.
+For example, profile one compute batch per transfer window with overlap enabled.
 
-**On-demand bucket transfer (P9).** Use `--mpi-prefetch --mpi-bucket-on-demand` without `--mpi-push-sequences`. With a file-backed cache, ranks exchange metadata first, discard singletons and redundant roots, then request distinct remote records for the surviving spans. Exact compact lengths avoid a separate length query. If any rank needs a full length or a span exceeds the fast path's batch limit, all ranks use ordinary prefetch for that batch. Shared input and resident caches keep their usual path. The startup line reports whether on-demand transfer is active.
+```bash
+mpirun -np "$P" ./build_mpi/yclust easy-cluster \
+  -i /shared/input.dist_aastore -o /shared/profile.tsv -s 0.90 -t "$T" \
+  --mpi-sequence-packed --mpi-parallel-buckets --mpi-bucket-overlap \
+  --mpi-bucket-window-batches 1 --mpi-bucket-profile
+```
 
-On a single MPI group, each 8-byte request carries the owner's local sequence ID and the exact residue count. The owner verifies the count and packed size. The requester computes the byte offsets in advance and receives the reply directly into the packed batch. A mismatch stops all ranks before they exchange the reply. Multiple MPI groups keep their existing relay protocol.
+Both `--mpi-bucket-rotate` and `--mpi-bucket-prune` require the explicit
+`--mpi-sequence-packed` flag. Rotation staggers requests
+across owners. Pruning applies metadata checks and representative selection
+before requesting records.
 
-Use `--mpi-bucket-window-batches 1` to prepare one compute batch at a time. The default of 8 allows one transfer window to cover up to eight consecutive compute batches from the same filtering wave. The original compute batch boundaries and the order of CC updates are preserved. A window can contain multiple transfers if the record count or byte limit binds. For P ranks on a flat grid, each requester takes at most 8,388,608 / P records and 1 GiB / P bytes per transfer (also capped at 512 MiB, or 128 MiB for a single batch). A multi-group grid uses one compute batch per window. The cache budget still controls retained data. Account separately for transient request arrays, previous indexes and owner-side packing buffers. Up to 256 MiB of reply scratch can be reused per rank.
+A flat grid can group up to eight compute batches in one transfer window
+by default. A grid with multiple groups uses one batch per window. Adding
+`--mpi-bucket-overlap` lets a worker validate one window during the next
+fetch. Both windows share the rank's cache budget. Overlap requires remote
+access and at least two threads per rank. `--mpi-cache-profile` disables it.
 
-In the `Bucket pull` log, `windows` counts collective preparations, including those that require the ordinary length protocol. `waves` counts transfers with known lengths. `fallback_batches` counts windows that use ordinary prefetch. Sequences excluded by the cache budget can still be read from file pages. The active protocol is logged as `known-length` or `relay`.
-
-**Optional bucket overlap (P10).** Add `--mpi-bucket-overlap` to the P9 options to validate one window while pulling the next. After parallel request preparation, the MPI initialization thread progresses nonblocking request and reply exchanges. With `--mpi-parallel-buckets`, each rank reserves one thread per 16 cores for progress and packing, rounded down and clamped to 1–4 threads. Otherwise only the primary handles transfers. The remaining threads run validation and eligible local DP. Both slots share the original prefetch budget. If any rank cannot fit both windows, all ranks finish the current one before preparing the next with the full budget. `drained` counts these retries and those needed for full lengths. Short waves may contain only a single window and offer no overlap. The last window drains before edge commits, negative-cache replay or a new wave. Use close binding with one OpenMP place per core.
-
-The pipeline needs a flat grid, file-backed on-demand pulls, at least two threads per rank and MPI thread support of at least `MPI_THREAD_FUNNELED`. Other configurations and `--mpi-cache-profile` use synchronous execution. A window requiring the full length protocol takes the synchronous fallback. Both P10 flags default to off.
-
-With `--mpi-bucket-profile` each rank contributes one timing summary. `enabled` indicates eligibility, `launched` counts windows dispatched to the worker and `overlapped` counts positive intersections with the next fetch. `worker_dp_tasks` excludes synchronous tail work. `fetch_s` includes planning, request exchange, packing and direct receive into the final buffer. `wait_s` is the subset spent inside explicit nonblocking MPI waits. `gate_s` separately measures the collective that checks for remaining work. `overlap_s` measures the intersection of fetch and verification intervals on the same rank. `exposed_s` is the remainder of fetch time. Fetch and MPI timing can overlap LocalDP. Compare end-to-end wall times to assess actual speedup.
-
-These options require canonical distributed CC, validated edges and at least two MPI ranks. Pass the same options to every rank. The `[MPI buckets]` lines report cumulative time by rank for each step. The maximum can come from a different rank for each step. `Bucket pull` bytes are included in `Sequence prefetch`, while `Bucket push` bytes are additional. These counters measure compressed sequence payloads and exclude protocol overhead.
-
-The log lists capacities, prefetch counts and compressed payload bytes, and total bytes returned by cache reads. Repeated reads may hit the kernel page cache. Measure both traffic and shared storage loads on a pilot run. `--memory-limit` separately governs the CPU pipeline's logical preload mode and sketch spilling. Neither setting caps process RSS. Local shards, the shard directory, file handles, temporary request and relay buffers, thread workspaces, graph state, output headers and the kernel page cache have separate costs.
-
-Before a database is available, `python3 tools/mpi_cache_plan.py --sequences 19B --mean-length 300 --ranks 32` gives an illustrative estimate assuming one rank per node. Replace the example mean and rank count. Check rank 0 memory and temporary disk independently. The planner models 64-bit IDs and a full eight-lane spill block. It cannot predict the graph, allocator or filesystem peak.
+With `--mpi-bucket-profile`, each rank reports whether overlap was enabled,
+how many windows were launched and how many overlapped a fetch. Compare
+`fetch_s`, `overlap_s`, `exposed_s` and total wall time across runs. The
+`[P13] RMA` summary includes bucket payloads in `packed_bytes` and reports
+their subset as `bucket_bytes`. Pushed payloads are counted separately.
 
 Use `--mpi-coordinator` as a control to distribute only LSH alignments. The original `--mpi-sharded-engine` is a separate distributed heuristic with its own candidate selection, refinement and checkpoint support. It may produce different clusters and cannot be combined with `--mpi-coordinator`, `--ordered-uf` or `--no-uf-root-length-limit`. The independent `--sharded-output` option controls file organization.
 
@@ -446,10 +486,9 @@ A single unsplit bucket or basin is limited to 4,294,967,295 records by its 32-b
 
 #### Profiling remote sequence traffic
 
-Use `--mpi-cache-profile` on a canonical run with at least two ranks. The
-flag also works on the shared-memory and resident paths. Use the same
-build without the flag for timing. Counters, hashing and reporting have
-measurable overhead. Keep one complete stderr log per run.
+Use `--mpi-cache-profile` with at least two ranks on the default MPI engine
+without input replication. Keep a complete stderr log. Repeat with profiling
+off for timings because the profiler adds overhead and disables bucket overlap.
 
 ```bash
 # Single-host diagnostic. Use an existing sharded database.
@@ -462,38 +501,20 @@ python3 tools/mpi_cache_profile.py cache.log > stages.csv
 python3 tools/mpi_cache_profile.py --ranks cache.log > ranks.csv
 ```
 
-Remove `--mpi-shm-size 1` for the normal hardware topology. Check the input
-and cache log lines to distinguish shared, resident and file-backed runs.
-Only file-backed runs use `--mpi-prefetch`. Keep the same sharded database,
-rank count and binding when comparing budgets. Record separate storage and
-network counters for a multi-node deployment.
-
-The file cache maps payload pages separately from metadata. If metadata
-exceeds its page budget and all compact length pages fit in half of that
-budget, each compact length page gets a dedicated slot. The remaining
-metadata slots cover offsets and overflow records. Pages are still filled on
-demand. This policy keeps repeated length lookups from evicting one another
-through offset reads without increasing the configured page budget.
+Remove `--mpi-shm-size 1` for the normal hardware topology. Keep the same
+database, rank count and binding when comparing cache budgets.
 
 - `[MPI cache]` counts length requests and decodes at the ordinal source.
-  Direct reads on input owners outside that interface, including parts of
-  sketching, are outside its scope. Remote means outside the local and
-  shared-memory shards, even if a prior transfer made the record resident.
-  `remote_bytes` and `file_bytes` count the 5-bit records consumed by decodes,
-  including repeated access. Length-only requests do not add payload bytes.
-- `requested` counts remote IDs admitted to each preparation list, `clipped`
-  counts those skipped at the list limit, and `unique` sums exact per-list
-  deduplicated counts. `fetched` and `fetched_bytes` count records retained by
-  the optional file-backed prefetcher. Resident worker pulls also generate
-  traffic. The two `est_remote_*` fields use 4,096 HyperLogLog registers per
-  rank, stage and access type. Stage totals sum rank estimates, so an ID
-  accessed by two ranks contributes to both.
-- `page_hits`, `page_fills` and `page_bytes` include the index-page subset
-  reported as `index_*`. A hit refers to one 1 KiB cache page lookup. The
-  last page of a shard can be shorter. File reads may hit the OS cache.
-  `opens` counts successful file handle replacements including first opens.
-  Startup probes count in Other. The optional basin profiler's extra length
-  scan has its own ProfileScan stage.
+  Remote records belong to shards outside the local shared-memory group,
+  even when a batch already holds them. `remote_bytes` counts packed bytes
+  consumed by decodes, including repeated access. Length queries add no
+  payload bytes. Legacy file and page counters stay at zero.
+- `requested` counts submitted remote IDs. `unique` sums per-list counts
+  after deduplication. `clipped` counts distinct requests omitted from
+  retained batches. `fetched` and `fetched_bytes` count retained records
+  and their packed bytes. The two `est_remote_*` fields estimate distinct
+  IDs per rank, stage and access type. Stage totals sum rank estimates,
+  so the same ID can contribute once per rank.
 - `[MPI traffic]` reports per-rank times and payloads. `grid_mpi_calls`
   counts instrumented MpiGrid communication calls, including waits.
   `route_messages` counts nonempty remote destinations in each routed
@@ -616,10 +637,10 @@ makeblastdb -in nr_cluster_seq.fasta -dbtype prot -parse_seqids -out nr_cluster_
 | `--ordered-uf` | `false` | Select the previous ordered Union-Find and its mode-dependent root length test. The default uses deterministic connected components. |
 | `--no-uf-root-length-limit` | `false` | Disable the root length test in `--ordered-uf`. The default component algorithm already skips this test. |
 | `-t, --threads INT` | `1` | Number of OpenMP worker threads per process (defaults to `1` to prevent oversubscription). |
-| `--memory-limit FLOAT` | `32.0` | Memory budget in GiB governing sequence preload, MSB radix partitioning, sketch spilling, and LSH edge inheritance. |
+| `--memory-limit FLOAT` | `32.0` | OpenMP planning budget in GiB for preload, radix partitioning, sketch spilling and edge inheritance. MPI rejects any explicit value. |
 | `--storage MODE` | `auto` | OpenMP AAStore policy, one of `auto`, `full` or `disk`. |
-| `--final-buffer-mib INT` | `0` | Combined budget for decoded final clustering buffers. Zero selects the automatic size. |
-| `--tmp-dir PATH` | Output dir | Scratch directory for temporary `.aastore` creation (when input is FASTA) and radix-spill sketch files. |
+| `--final-buffer-mib INT` | `0` | OpenMP budget for decoded final clustering buffers. Zero selects the automatic size. |
+| `--tmp-dir PATH` | Output dir | OpenMP scratch directory for temporary AAStore creation and radix-spill sketch files. |
 | `--keep-db` | `false` | Retain generated `.aastore` directory when `-i` is a FASTA file. |
 | `--mmseqs-tsv` | `false` | Emit `<rep_id>\t<member_id>` (MMseqs2 order) instead of default `<member_id>\t<rep_id>`. |
 | `--fast` | `false` | Linear `O(L)` ungapped + single-shift splice validator for `s >= 0.85` (bypasses banded SW DP). |
@@ -632,18 +653,21 @@ makeblastdb -in nr_cluster_seq.fasta -dbtype prot -parse_seqids -out nr_cluster_
 | `--lsh-round-workers INT` | `1` | Maximum concurrent rounds within a batch. `1` processes rounds sequentially. Automatic scheduling (`0`) and limits above `1` require batching. |
 | `--radix-bits INT` | `0` (auto) | Manual MSB radix partition bits (`2^b` partitions; auto-scales up to `11` bits = `2,048` partitions). |
 | `-b, --blacklist PATH` | None | Optional high-frequency seed blacklist file. |
-| `--stream-sketch-rows` | `false` | Force `0 B/seq` 8-lane paged radix-spill sketching regardless of sequence count. |
+| `--stream-sketch-rows` | `false` | Process eight sketch columns at a time. MPI keeps blocks in memory. OpenMP can spill to disk. Incompatible with MPI input replication. |
 | `--force-64bit` | `false` | Force `64-bit` (`SeqId64`) engine even when `N < 4.29B` (for ultra-scale parity testing). |
 | `--mpi-group-size INT` | `0` (auto) | Intra-group size hint for MPI 2D grid collectives (`0` = automatic 1-hop direct RDMA for `P <= 512`, $\lfloor\sqrt{P}\rfloor$ 2D grid for `P > 512`). |
 | `--mpi-shm-size INT` | `0` (auto) | Max intra-node shared-memory (`MPI_Win_allocate_shared`) group size (`0` = automatic hardware SMP node via `MPI_COMM_TYPE_SHARED`). |
-| `--mpi-cache-mib INT` | `4096` | Per-rank remote sequence cache budget in MiB for canonical MPI. Includes file pages and retained prefetch batches. |
-| `--mpi-sequence-rma` | `false` | Publish local sequence shards for passive MPI reads. Enables on-demand bucket prefetch and requires MPI thread level MULTIPLE when remote access is needed. |
-| `--mpi-sequence-packed` | `false` | Request compressed sequence batches from owners. Enables on-demand prefetch and uses MPI RMA for individual misses. Requires MPI thread level MULTIPLE and excludes `--mpi-sequence-rma`. |
+| `--mpi-replicate-input` | `false` | Share a full input replica per shared-memory group. Required for multi-rank LSH round batching. |
+| `--mpi-cache-mib INT` | `4096` | Per-rank budget in MiB for retained remote batches and their indexes, minimum 1. |
+| `--mpi-cache-profile` | `false` | Report sequence access and communication counters by rank and stage. Disables bucket overlap. |
+| `--mpi-sequence-rma` | `false` | Fetch remote batches using passive MPI reads. Excludes `--mpi-sequence-packed`. Remote access requires `MPI_THREAD_MULTIPLE`. |
+| `--mpi-sequence-packed` | Automatic for remote batches | Request packed replies from owners. Specify this flag explicitly for bucket rotation or pruning. Individual misses use MPI RMA. |
 | `--mpi-bucket-rotate` | `false` | Interleave LSH payload requests across owners within each transfer window. Requires `--mpi-sequence-packed`. |
-| `--mpi-prefetch` | `false` | Fetch remote records from their MPI owners within the file-backed cache budget. Benchmark against page caching on the target filesystem. |
+| `--mpi-bucket-prune` | `false` | Check metadata and select representatives before requesting remote sequences. Requires `--mpi-sequence-packed`. |
+| `--mpi-prefetch` | Automatic for partitioned input | Explicitly enable remote prefetch for compatibility with `--mpi-bucket-on-demand`. |
 | `--mpi-push-sequences` | `false` | Include remote 5-bit sequences in canonical bucket transfers. Requires additional memory for the current partition. |
 | `--mpi-parallel-buckets` | `false` | Parallelize bucket preparation, parent label queries and packed sequence responses. |
-| `--mpi-bucket-on-demand` | `false` | Fetch surviving bucket members using known lengths when the cache is file-backed. Requires `--mpi-prefetch` and excludes `--mpi-push-sequences`. |
+| `--mpi-bucket-on-demand` | Automatic for remote bucket pulls | Enabled by either explicit sequence transport flag. When set separately, requires `--mpi-prefetch`. Excludes `--mpi-push-sequences`. |
 | `--mpi-bucket-window-batches INT` | `8` | Prepare 1 to 8 compute batches together on a flat grid. Requires `--mpi-bucket-on-demand`. |
 | `--mpi-bucket-overlap` | `false` | Validate the current window during the next on-demand pull. Requires `--mpi-bucket-on-demand`. |
 | `--mpi-bucket-profile` | `false` | Report rank-local window, transfer and overlap statistics. Requires `--mpi-bucket-on-demand`. |

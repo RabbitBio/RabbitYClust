@@ -98,8 +98,7 @@ public:
 
     // Collective after ingestion, before constructing readers. Only sequence
     // data is replicated. Ownership and output headers stay on the input cuts.
-    // The budget bounds the complete per-node image (0 = no explicit bound).
-    void replicate_input(const MpiGrid& grid, size_t threads, uint64_t budget_bytes);
+    void replicate_input(const MpiGrid& grid, size_t threads);
 
     // Build a sharded `.dist_aastore` directory on disk (`group_XXXX/shard_YYYYYY.bin` + `manifest.txt`).
     static DistStoreStats build_dist_aastore(const MpiGrid& grid,
@@ -115,6 +114,8 @@ public:
     const std::vector<uint64_t>& shard_offsets() const noexcept { return shard_global_offsets_; }
     uint64_t local_residues() const noexcept { return local_residues_; }
     uint64_t global_residues() const noexcept { return global_residues_; }
+    // Aligned contribution of this shard to one packed input replica.
+    uint64_t replica_segment_bytes() const noexcept;
     uint64_t local_packed_bytes() const noexcept {
         return local_packed_bytes_;
     }
@@ -241,7 +242,7 @@ private:
         uint16_t* lengths = nullptr;
         uint8_t* packed = nullptr;
     };
-    ShardBuffers allocate_shm_window(const MpiGrid& grid);
+    ShardBuffers allocate_shm_window(const MpiGrid& grid, bool copy_existing);
     void copy_to_shm(const MpiGrid& grid, size_t threads);
     void bind_local_vector_views() noexcept;
     void publish_shm_window(const MpiGrid& grid);

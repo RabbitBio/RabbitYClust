@@ -167,7 +167,7 @@ def plan(args):
         local = estimate(n // ranks)
         print("Local array estimate assumes evenly distributed sequence lengths.")
         print(f"Estimated arrays for a rank with {peak_count:,} sequences  {size(estimate(peak_count))}")
-    cache = args.mpi_cache_mib << 20
+    cache = (args.mpi_cache_mib << 20) if ranks > 1 else 0
     print(f"Rank 0 local input arrays  {size(local)}")
     print(f"Configured remote cache budget per rank  {size(cache)}")
     print("Default validated CC assuming 64-bit IDs")
@@ -186,25 +186,25 @@ def plan(args):
         print(f"  Final statistics counters per rank, upper bound  {size(8 * parent_rows)}")
         print(f"  Parent and priority arrays per rank, upper bound  {size(12 * ((n + ranks - 1) // ranks))}")
         print(f"  In-memory eight-column block per rank, upper bound  {size(64 * peak_count)}")
-        spill = 8 * 16 * peak_count  # packed key/position and 64-bit active ID
+        print(f"  Ordered index for one round on the largest shard  {size(16 * peak_count)}")
+        print(f"  Owner length index for remote access  {size(4 * peak_count)}")
+        lengths += 4 * local_count
     else:
         local_count = n
         lengths = 2 * n
         print(f"  Global compact lengths  {size(lengths)}")
-        spill = 8 * 24 * n
+        print(f"  In-memory eight-column block  {size(64 * n)}")
     print(f"  Rank 0 assignments  {size(8 * local_count)}")
     print(f"  Rank 0 cascade active IDs if all survive  {size(8 * local_count)}")
     print(f"  Rank 0 input, cache, lengths and assignments subtotal  {size(local + cache + lengths + 8 * local_count)}")
     print("This subtotal excludes active IDs, metadata, sketch columns, counters, overflow maps,")
     print("graph state, skew, routing, DP, refinement, output and allocator overhead.")
     print("Arrays have different lifetimes. This is not a peak memory estimate.")
-    print(f"Largest per-rank row-spill scratch, eight full lanes  {size(spill)}")
+    print("MPI keeps sketch blocks in RAM. Allow extra memory for full-column passes.")
     if args.tmp_dir is not None:
         free = shutil.disk_usage(args.tmp_dir).free
         print(f"Available on this host at {args.tmp_dir}  {size(free)}")
-        if free < spill:
-            print(f"WARNING  Available space falls short of the full block by {size(spill - free)}")
-        print("Snapshot only. Allow for quotas, other jobs and filesystem overhead.")
+        print("Storage snapshot for inputs, outputs and explicit checkpoints.")
 
 
 def main():

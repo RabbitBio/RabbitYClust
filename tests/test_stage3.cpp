@@ -26,7 +26,8 @@
 
 namespace {
 
-// Check the same row-spill boundary that MPI uses before replicating input.
+// Check the reference sketch partition thresholds independently of physical storage.
+static_assert(yclust::PipelineOptions::default_plan_bytes == (32ULL << 30));
 constexpr uint64_t budget_4g = 4ULL << 30;
 constexpr uint64_t resident_rows = (3ULL << 30) / 72;
 static_assert(!yclust::needs_row_spill(resident_rows, 1, budget_4g));
@@ -1155,16 +1156,17 @@ void test_ultra_scale_64bit_and_row_spill_sketch_parity() {
             YCLUST_REQUIRE(rep_m8_spill.get(i) == rep_m8_mem.get(i));
         }
 
-        // Verify strict `--memory-limit` cap on `lsh_verified_edges` & basin edge partitioning:
-        // a tiny budget (`12 KiB` -> `edge_ram_budget = 4096 B` -> `<= 56` 64-bit edges) strictly caps
-        // `inherited_lsh_edges` while `LocalGreedyClustererT` rediscovers intra-basin edges with 100% SW purity!
-        if (sim == 0.90f) {
+        // Exercise both historical 64-bit cutoffs through the internal pipeline.
+        // MPI users cannot change the logical edge prefix with a memory flag.
+        if (sim != 0.90f) continue;
+        YCLUST_REQUIRE(st64.inherited_lsh_edges > 134);
+        for (const uint64_t cap : {56ULL, 134ULL}) {
             yclust::PipelineOptions capped_opts = opts64;
             capped_opts.allow_micro_core_cascade = false;
-            capped_opts.memory_limit_bytes = 12ULL * 1024ULL;
+            capped_opts.memory_limit_bytes = 9ULL * sizeof(yclust::VerifiedEdge64) * cap;
             yclust::DualWidthIdBuffer rep_cap;
             const auto st_cap = yclust::ClusteringPipeline::run_end_to_end(provider, capped_opts, rep_cap);
-            YCLUST_REQUIRE(st_cap.inherited_lsh_edges <= (4096ULL / (sizeof(yclust::VerifiedEdge64) * 3ULL)));
+            YCLUST_REQUIRE(st_cap.inherited_lsh_edges == cap);
             for (size_t i = 0; i < seqs.size(); ++i) {
                 const uint64_t r = rep_cap.get(i);
                 if (r != i) {
