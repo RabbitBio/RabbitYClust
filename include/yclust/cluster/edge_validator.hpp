@@ -329,6 +329,19 @@ public:
                                         EdgeValidatorWorkspaceT<IdT>& ws,
                                         std::vector<std::pair<IdT, IdT>>& out_edges) const;
 
+    // Account for the bucket and apply the metadata gates before fetching sequences.
+    // On success, dedup_items has dense prior roots indexing group_orig_root.
+    bool prepare_representatives(const BucketItemT<IdT>* items,
+                                 size_t count,
+                                 EdgeValidatorWorkspaceT<IdT>& ws,
+                                 EdgeValidationStats& st) const;
+
+    // Requires both vectors from a successful prepare_representatives, in order.
+    // Only pair and edge statistics are returned here.
+    EdgeValidationStats collect_prepared_tasks(EdgeValidatorWorkspaceT<IdT>& ws,
+                                               std::vector<VerifiedEdgeT<IdT>>& out_ungapped_edges,
+                                               std::vector<AlignPairTaskT<IdT>>& out_gpu_tasks) const;
+
     EdgeValidationStats collect_gpu_tasks(const BucketItemT<IdT>* items,
                                           size_t count,
                                           EdgeValidatorWorkspaceT<IdT>& ws,
@@ -336,6 +349,12 @@ public:
                                           std::vector<AlignPairTaskT<IdT>>& out_gpu_tasks) const;
 
 private:
+    CoverageMode basin_coverage_mode() const noexcept {
+        return profile_.cluster_mode == ClusterMode::ConnectedComponent
+                   ? profile_.cov_mode
+                   : CoverageMode::Bidirectional;
+    }
+
     SimilarityProfile profile_;
     const SeqProvider& provider_;
     NegativePairCache* neg_cache_ = nullptr;

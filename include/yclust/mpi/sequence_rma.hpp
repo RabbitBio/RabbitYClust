@@ -33,6 +33,12 @@ public:
     uint32_t length(GlobalSeqId gid) const;
     uint32_t decode(GlobalSeqId gid, char* dst) const;
     void report(bool verbose) const;
+    struct Traffic {
+        uint64_t records, bytes, request_bytes, metadata_bytes, miss_bytes;
+    };
+    // Requester-side logical bytes. Snapshot only at wave boundaries,
+    // when the prefetch and verification threads have joined.
+    Traffic traffic() const noexcept;
     int service_threads() const noexcept;
 
 private:

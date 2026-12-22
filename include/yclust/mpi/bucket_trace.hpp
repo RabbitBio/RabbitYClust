@@ -1,0 +1,92 @@
+#pragma once
+
+#ifdef YCLUST_HAS_MPI
+
+#include "yclust/mpi/bucket_sync.hpp"
+#include "yclust/mpi/mpi_grid.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <iomanip>
+#include <sstream>
+#include <type_traits>
+#include <vector>
+
+namespace yclust::mpi {
+
+struct BucketTrace {
+    uint64_t rows = 0, reps = 0, records = 0, bytes = 0, request_bytes = 0, metadata_bytes = 0;
+    uint64_t miss_bytes = 0, dp_tasks = 0, windows = 0, round = 0, part = 0, wave = 0;
+    double partition_s = 0, partition_mpi_s = 0, collect_s = 0, plan_s = 0, fetch_s = 0;
+    double first_s = 0, overlap_s = 0, compute_s = 0, dp_s = 0, ready_s = 0;
+    double first_commit_s = 0, second_commit_s = 0, cc_s = 0, gather_s = 0, filter_s = 0;
+    CommitTiming u, d;
+    CcTiming cc;
+};
+
+// Append locally during filtering. Gather only after the last measured wave.
+class BucketTraces {
+    std::vector<BucketTrace> traces_;
+
+    static void print(int rank, size_t step, const BucketTrace& t) {
+        std::ostringstream out;
+        out << std::fixed << std::setprecision(9)
+            << "[P16 sync] rank=" << rank << " step=" << step << " round=" << t.round
+            << " part=" << t.part << " wave=" << t.wave << " rows=" << t.rows << " reps=" << t.reps
+            << " records=" << t.records << " bytes=" << t.bytes << " request_bytes=" << t.request_bytes
+            << " metadata_bytes=" << t.metadata_bytes << " miss_bytes=" << t.miss_bytes
+            << " dp_tasks=" << t.dp_tasks << " windows=" << t.windows
+            << " partition_s=" << t.partition_s << " partition_mpi_s=" << t.partition_mpi_s
+            << " collect_s=" << t.collect_s << " plan_s=" << t.plan_s << " fetch_s=" << t.fetch_s
+            << " first_s=" << t.first_s << " overlap_s=" << t.overlap_s << " compute_s=" << t.compute_s
+            << " dp_s=" << t.dp_s << " ready_s=" << t.ready_s << " first_commit_s=" << t.first_commit_s
+            << " second_commit_s=" << t.second_commit_s << " cc_s=" << t.cc_s
+            << " gather_s=" << t.gather_s << " filter_s=" << t.filter_s;
+        const auto commit = [&](const char* prefix, const CommitTiming& c) {
+            out << prefix << "enter_s=" << c.enter_s << prefix << "dedup_s=" << c.dedup_s
+                << prefix << "count_s=" << c.count_s << prefix << "budget_s=" << c.budget_s
+                << prefix << "connect_s=" << c.connect_s << prefix << "retain_s=" << c.retain_s
+                << prefix << "budget_mpi_s=" << c.budget_mpi_s
+                << prefix << "connect_mpi_s=" << c.connect_mpi_s
+                << prefix << "retain_mpi_s=" << c.retain_mpi_s;
+        };
+        commit(" u_", t.u);
+        commit(" d_", t.d);
+        out << " cc_enter_s=" << t.cc.enter_s << " cc_local_s=" << t.cc.local_s
+            << " cc_global_s=" << t.cc.global_s << " cc_publish_s=" << t.cc.publish_s
+            << " cc_local_mpi_s=" << t.cc.local_mpi_s << " cc_global_mpi_s=" << t.cc.global_mpi_s
+            << " cc_publish_mpi_s=" << t.cc.publish_mpi_s << '\n';
+        std::fputs(out.str().c_str(), stderr);
+    }
+
+public:
+    BucketTrace& append() { return traces_.emplace_back(); }
+
+    void report(const MpiGrid& grid, bool verbose) const {
+        static_assert(std::is_trivially_copyable_v<BucketTrace>);
+        const size_t count = traces_.size();
+        const auto largest = grid.allreduce_max_u64(count);
+        if (grid.allreduce_max_u64(count != largest))
+            throw CollectiveValidationError("Inconsistent bucket trace counts across ranks");
+        if (!count) return;
+
+        // Keep root scratch within 4 MiB or one complete step, whichever is larger.
+        constexpr size_t capacity = (4u << 20) / sizeof(BucketTrace);
+        const size_t batch = std::min(count, std::max<size_t>(1, capacity / grid.size()));
+        std::vector<BucketTrace> rows(grid.rank() ? 0 : batch * grid.size());
+        for (size_t start = 0; start < count; start += batch) {
+            const size_t n = std::min(batch, count - start);
+            const int bytes = static_cast<int>(n * sizeof(BucketTrace));
+            MPI_Gather(traces_.data() + start, bytes, MPI_BYTE, rows.data(), bytes, MPI_BYTE, 0, grid.comm());
+            if (grid.rank() || !verbose) continue;
+            for (size_t i = 0; i < n; ++i)
+                for (int rank = 0; rank < grid.size(); ++rank)
+                    print(rank, start + i, rows[rank * n + i]);
+        }
+    }
+};
+
+}  // namespace yclust::mpi
+
+#endif  // YCLUST_HAS_MPI

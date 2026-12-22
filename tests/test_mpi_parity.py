@@ -95,6 +95,16 @@ def run(args, path, fasta, threshold, ranks, forced, extra=(), mode=0, coverage_
         raise RuntimeError("Unexpected opt-in cache profile in {}".format(log))
     if "--mpi-bucket-profile" not in extra and "[MPI bucket profile]" in text:
         raise RuntimeError("Unexpected opt-in bucket profile in {}".format(log))
+    if "--mpi-bucket-sync-profile" in extra:
+        waves = {}
+        for line in re.findall(r"\[P16 sync\] (.*)", text):
+            row = dict(re.findall(r"(\w+)=(\S+)", line))
+            key = tuple(row[k] for k in ("step", "round", "part", "wave"))
+            waves.setdefault(key, []).append(int(row["rank"]))
+        if not waves or any(sorted(group) != list(range(ranks)) for group in waves.values()):
+            raise RuntimeError("Incomplete per-rank synchronization profiles in {}".format(log))
+    elif "[P16 sync]" in text:
+        raise RuntimeError("Unexpected opt-in synchronization profile in {}".format(log))
     if "--mpi-push-sequences" not in extra and "[MPI] Bucket push:" in text:
         raise RuntimeError("Unexpected sequence push in {}".format(log))
     if "--mpi-cc-delta-mib" not in extra and "[MPI] CC flatten:" in text:
@@ -663,6 +673,8 @@ def check_component_flags(args, root, fasta):
     for flags, message in (
             (["--mpi-bucket-window-batches", "2"], b"requires --mpi-bucket-on-demand"),
             (["--mpi-bucket-rotate"], b"requires --mpi-sequence-packed"),
+            (["--mpi-bucket-prune"], b"requires --mpi-sequence-packed"),
+            (["--mpi-bucket-sync-profile"], b"requires --mpi-bucket-profile"),
             (["--mpi-bucket-overlap"], b"--mpi-bucket-overlap requires --mpi-bucket-on-demand"),
             (["--mpi-bucket-profile"], b"--mpi-bucket-profile requires --mpi-bucket-on-demand"),
             (["--mpi-bucket-on-demand"], b"requires --mpi-prefetch"),
@@ -859,6 +871,36 @@ def check_local_dp(args, root):
     print("Owner-local DP across both passes matches the CPU rounds, TSV and FASTA.")
 
 
+def bucket_traffic(path):
+    text = (path / "run.log").read_text()
+    rows = re.findall(r"\[P13\] RMA (records=.*)", text)
+    if len(rows) != 1:
+        raise RuntimeError("Expected one transfer summary in {}".format(path))
+    return {key: int(value) for key, value in re.findall(r"(\w+)=(\d+)", rows[0])}
+
+
+def check_bucket_prune(args, root, database):
+    """Force collisions across lengths, then reject them before any sequence fetch."""
+    cpu, base, pruned = (root / ("prune-" + name) for name in ("cpu", "base", "enabled"))
+    common = ["--no-2d-keying", "--no-cascade", "--fast", "-k", "8"]
+    expected = run(args, cpu, database, 0.90, 0, False, common, coverage="1.0")
+    # Exercise the full distributed CC path without Local CC or profiling.
+    flags = common + ["--mpi-shm-size", "1", "--mpi-cache-mib", "1", "--mpi-sequence-packed"]
+    for path, extra in ((base, []), (pruned, ["--mpi-bucket-prune"])):
+        if run(args, path, database, 0.90, 3, False, flags + extra, coverage="1.0") != expected:
+            raise RuntimeError("Bucket pruning changed CPU output in {}".format(path))
+        rounds = check_rounds(cpu, path)
+        if not any(re.search(r"meta_prune=[1-9]", line) for line in rounds):
+            raise RuntimeError("No rejected length collisions in {}".format(path))
+        if not any(re.search(r"neg_hit=[1-9]", line) for line in rounds):
+            raise RuntimeError("No negative-cache hits in {}".format(path))
+    before, after = bucket_traffic(base), bucket_traffic(pruned)
+    if (not 0 < after["bucket_bytes"] < before["bucket_bytes"]
+            or any(after[key] > before[key] for key in ("miss_length", "miss_decode", "miss_bytes"))):
+        raise RuntimeError("Expected fewer bucket bytes without extra misses in {}: {} -> {}".format(
+            pruned, before, after))
+
+
 def check_shared_roots(args, root, database):
     """Check tagged full-pass buckets, partition boundaries and cascade refresh."""
     for i, (threshold, ranks, common, mpi_flags) in enumerate([
@@ -919,6 +961,15 @@ def check_shared_roots(args, root, database):
         if ("window_batches={} rotate=1".format(1 if i else 8) not in text
                 or not re.search(r"\bbucket_records=[1-9]", text)):
             raise RuntimeError("Expected rotated remote bucket fetches in {}".format(rotated))
+
+        pruned = root / ("local-cc-prune-" + str(i))
+        flags += ["--mpi-bucket-prune", "--mpi-bucket-profile", "--mpi-bucket-sync-profile"]
+        if run(args, pruned, database, threshold, 3, False, flags, timing_parts=parts) != expected:
+            raise RuntimeError("Pruned sequence requests changed CPU output in {}".format(pruned))
+        check_rounds(cpu, pruned)
+        text = (pruned / "run.log").read_text()
+        if "window_batches={} rotate=1 prune=1 sync=1".format(1 if i else 8) not in text:
+            raise RuntimeError("Missing bucket pruning or synchronization profile in {}".format(pruned))
 
 
 def check_multi_wave(args, root):
@@ -1011,6 +1062,7 @@ def main():
         raise SystemExit("Byte mismatches: {}\nRetained {}".format(", ".join(differences), root))
     if not args.fasta:
         check_component_flags(args, root, fasta)
+        check_bucket_prune(args, root, root / "input.aastore")
         check_shared_roots(args, root, root / "input.aastore")
         check_basin_execution(args, root, fasta)
         if 3 in args.ranks:

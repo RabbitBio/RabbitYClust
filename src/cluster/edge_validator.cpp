@@ -354,25 +354,29 @@ EdgeValidationStats AnchorEdgeValidatorT<IdT>::collect_gpu_tasks(
     EdgeValidatorWorkspaceT<IdT>& ws,
     std::vector<VerifiedEdgeT<IdT>>& out_ungapped_edges,
     std::vector<AlignPairTaskT<IdT>>& out_gpu_tasks) const {
-    using Edge = VerifiedEdgeT<IdT>;
-    using Task = AlignPairTaskT<IdT>;
-    const bool defer = ws.defer_neg_cache_writes || (neg_cache_ && neg_cache_->read_only()) ||
-                       (root_neg_cache_ && root_neg_cache_->read_only());
     EdgeValidationStats st{};
-    if (count <= 1) return st;
+    if (prepare_representatives(items, count, ws, st)) {
+        st += collect_prepared_tasks(ws, out_ungapped_edges, out_gpu_tasks);
+    }
+    return st;
+}
+
+template <typename IdT>
+bool AnchorEdgeValidatorT<IdT>::prepare_representatives(
+    const BucketItemT<IdT>* items,
+    size_t count,
+    EdgeValidatorWorkspaceT<IdT>& ws,
+    EdgeValidationStats& st) const {
+    if (count <= 1) return false;
     ++st.buckets_seen;
 
     if (!select_representatives(items, count, ws.dedup_items, ws.group_orig_root)) {
         ++st.buckets_same_root_skipped;
-        return st;
+        return false;
     }
-    const auto num_prior_groups = static_cast<uint32_t>(ws.group_orig_root.size());
     const size_t m = ws.dedup_items.size();
 
-    const CoverageMode basin_cov_mode =
-        (profile_.cluster_mode == ClusterMode::ConnectedComponent)
-            ? profile_.cov_mode
-            : CoverageMode::Bidirectional;
+    const CoverageMode basin_cov_mode = basin_coverage_mode();
     bool any_viable_pair = false;
     const size_t scan_pivots = std::min<size_t>(m, kMaxPivotsPerBucket);
     for (size_t i = 0; i < scan_pivots && !any_viable_pair; ++i) {
@@ -392,8 +396,24 @@ EdgeValidationStats AnchorEdgeValidatorT<IdT>::collect_gpu_tasks(
     }
     if (!any_viable_pair) {
         ++st.buckets_meta_pruned;
-        return st;
+        return false;
     }
+    return true;
+}
+
+template <typename IdT>
+EdgeValidationStats AnchorEdgeValidatorT<IdT>::collect_prepared_tasks(
+    EdgeValidatorWorkspaceT<IdT>& ws,
+    std::vector<VerifiedEdgeT<IdT>>& out_ungapped_edges,
+    std::vector<AlignPairTaskT<IdT>>& out_gpu_tasks) const {
+    using Edge = VerifiedEdgeT<IdT>;
+    using Task = AlignPairTaskT<IdT>;
+    const bool defer = ws.defer_neg_cache_writes || (neg_cache_ && neg_cache_->read_only()) ||
+                       (root_neg_cache_ && root_neg_cache_->read_only());
+    EdgeValidationStats st{};
+    const auto num_prior_groups = static_cast<uint32_t>(ws.group_orig_root.size());
+    const size_t m = ws.dedup_items.size();
+    const CoverageMode basin_cov_mode = basin_coverage_mode();
 
     ws.arena.reset();
     size_t total_seq_bytes = 0;

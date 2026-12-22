@@ -48,6 +48,8 @@ class BucketShards {
     std::vector<uint64_t> ordinals_;
     std::vector<EdgeValidatorWorkspaceT<IdT>> work_;
     double initial_time_ = 0;
+    uint32_t round_ = 0, part_ = 0;
+    double partition_s_ = 0, partition_mpi_s_ = 0;
 
     // The sorted entries stay in place. Compact only the labels and span
     // descriptors, so no worker ever overwrites another worker's input.
@@ -65,6 +67,71 @@ class BucketShards {
         std::vector<RangeSpan> ranges;
         std::vector<uint32_t> order;
     } wave_buffer_;
+
+    // Store only two transport windows, never a second wave. A span owns
+    // its original row range in each array. Dense labels are private to
+    // validation; CC still receives the untouched input labels in WaveBuffer.
+    struct PreparedWindow {
+        struct Counts { uint32_t items, groups; };
+        std::vector<Counts> counts;
+        std::vector<BucketItemT<IdT>> reps;
+        std::vector<IdT> roots;
+        std::vector<uint8_t> selected;
+        size_t first = 0;
+
+        bool restore(size_t span, size_t offset, EdgeValidatorWorkspaceT<IdT>& ws) const {
+            const auto n = counts[span];
+            if (!n.items) return false;
+            const auto i = offset - first;
+            ws.dedup_items.assign(reps.data() + i, reps.data() + i + n.items);
+            ws.group_orig_root.assign(roots.data() + i, roots.data() + i + n.groups);
+            return true;
+        }
+    };
+
+    uint64_t prepare_window(const AnchorEdgeValidatorT<IdT>& validator, const WaveBuffer& data,
+                            size_t start, size_t end, PreparedWindow& dst, EdgeValidationStats& local) {
+        const auto& last = data.ranges[end - 1];
+        dst.first = data.ranges[start].offset;
+        const size_t n = last.offset + last.length - dst.first;
+        dst.counts.resize(end - start);
+        dst.reps.resize(n);
+        dst.roots.resize(n);
+        dst.selected.resize(n);
+        std::exception_ptr failure;
+        uint64_t total = 0;
+        #pragma omp parallel num_threads(threads_) if(n >= 4096) reduction(+:total)
+        {
+            auto& ws = work_[omp_get_thread_num()];
+            EdgeValidationStats stats{};
+            #pragma omp for schedule(dynamic, 64)
+            for (size_t i = start; i < end; ++i) {
+                try {
+                    const auto s = data.ranges[i];
+                    const size_t pos = s.offset - dst.first;
+                    const bool keep = validator.prepare_representatives(
+                        data.items.data() + s.offset, s.length, ws, stats);
+                    const uint32_t m = keep ? static_cast<uint32_t>(ws.dedup_items.size()) : 0;
+                    const uint32_t g = keep ? static_cast<uint32_t>(ws.group_orig_root.size()) : 0;
+                    dst.counts[i - start] = {m, g};
+                    if (keep) {
+                        std::copy_n(ws.dedup_items.data(), m, dst.reps.data() + pos);
+                        std::copy_n(ws.group_orig_root.data(), g, dst.roots.data() + pos);
+                    }
+                    std::fill_n(dst.selected.data() + pos, m, 1);
+                    std::fill_n(dst.selected.data() + pos + m, s.length - m, 0);
+                    total += m;
+                } catch (...) {
+                    #pragma omp critical(yclust_bucket_prepare_failure)
+                    { if (!failure) failure = std::current_exception(); }
+                }
+            }
+            #pragma omp critical(yclust_bucket_prepare_stats)
+            local += stats;
+        }
+        if (failure) std::rethrow_exception(failure);
+        return total;
+    }
 
     // Allocation inside an OpenMP loop must not throw across the team
     // boundary. The MPI main thread handles failure in partition().
@@ -463,7 +530,7 @@ class BucketShards {
     using Inverse = std::vector<std::pair<IdT,IdT>>;
 
     BucketEdgeCommit commit(std::vector<Edge>& edges, uint64_t remaining,
-                            Inverse& inverse, BucketCommitMode mode) {
+                            Inverse& inverse, BucketCommitMode mode, CommitTiming* timing = nullptr) {
         auto meter = grid_.metrics().scope(MetricStage::Commit);
         const double start = MPI_Wtime();
         // The global input-to-active inverse can be enormous. Only endpoints
@@ -489,7 +556,7 @@ class BucketShards {
             return it->second;
         };
         auto result = commit_bucket_edges(grid_, components_, basins_, provider_, source_.input_shards(),
-                                          active_, edges, remaining, threads_, index, mode);
+                                          active_, edges, remaining, threads_, index, mode, timing);
         connected += result.local_count;
         meter.add_work(result.local_count);
         merge_seconds += MPI_Wtime() - start;
@@ -601,11 +668,21 @@ public:
 
     BucketCounts partition(uint32_t round, uint32_t part, LshRoundTiming* timing = nullptr) try {
         auto meter = grid_.metrics().scope(MetricStage::Partition);
+        const bool trace = source_.bucket_traces() != nullptr;
+        const double start = trace ? MPI_Wtime() : 0;
+        const double mpi = trace ? grid_.metrics().mpi_seconds() : 0;
         carried_labels_ = aligned_labels_ && (round || part);
         sketch_.partition(round, part, entries_, carried_labels_,
                           carried_labels_ ? parents_.local_data() : nullptr, timing);
         meter.add_work(entries_.size());
-        return group(round, part);
+        const auto counts = group(round, part);
+        if (trace) {
+            round_ = round;
+            part_ = part;
+            partition_s_ = MPI_Wtime() - start;
+            partition_mpi_s_ = grid_.metrics().mpi_seconds() - mpi;
+        }
+        return counts;
     } catch (const std::bad_alloc&) {
         std::fprintf(stderr, "[MPI] rank %d cannot allocate LSH partition scratch\n", grid_.rank());
         MPI_Abort(grid_.comm(), 1);
@@ -615,6 +692,19 @@ public:
     void filter(unsigned wave, unsigned waves, NegativePairCache* neg, RootPairNegCache* root_neg,
                 FilteredWave<IdT>* out) try {
         auto meter = grid_.metrics().scope(MetricStage::Filter);
+        auto* traces = source_.bucket_traces();
+        auto* trace = traces ? &traces->append() : nullptr;
+        const double start_filter = trace ? MPI_Wtime() : 0;
+        const auto traffic = trace ? source_.bucket_traffic() : SequenceRma::Traffic{};
+        const auto previous_dp = local_dp;
+        if (trace) {
+            trace->round = round_;
+            trace->part = part_;
+            trace->wave = wave;
+            // Only the first wave of this partition pays for grouping.
+            trace->partition_s = std::exchange(partition_s_, 0.);
+            trace->partition_mpi_s = std::exchange(partition_mpi_s_, 0.);
+        }
         WaveBuffer temporary;
         const bool parallel = source_.parallel_buckets() && threads_ > 1 && spans_.size() >= 16384;
         auto& data = parallel ? wave_buffer_ : temporary;
@@ -629,6 +719,12 @@ public:
         filtered += ranges.size();
         meter.add_work(ranges.size());
         cache_.prepare(items, ranges, plan_.profile, provider_, neg, root_neg);
+        const bool prune = source_.bucket_prune();
+        if (trace) {
+            trace->collect_s = MPI_Wtime() - start_filter;
+            trace->rows = items.size();
+            trace->reps = prune ? 0 : items.size();
+        }
         AnchorEdgeValidatorT<IdT> validator(plan_.profile, provider_, cache_.pairs(), cache_.roots());
         std::vector<std::vector<Edge>> edges(threads_);
         std::vector<std::vector<Task>> tasks(threads_);
@@ -665,6 +761,8 @@ public:
         };
         auto* worker = source_.bucket_worker();
         auto* profile = demand ? source_.bucket_profile() : nullptr;
+        const auto previous = trace && profile ? *profile : BucketProfile{};
+        PreparedWindow prepared, upcoming;
         const auto window = [&](size_t start) {
             Window w;
             w.start = w.end = start;
@@ -700,7 +798,12 @@ public:
                         ws.cur_bucket_ord = order[i];
                         ws.cur_local_neg_seq = 0;
                         const auto before = tasks[t].size();
-                        stats += validator.collect_gpu_tasks(items.data()+s.offset, s.length, ws, accepted, tasks[t]);
+                        if (prune) {
+                            if (!prepared.restore(i - w.start, s.offset, ws)) continue;
+                            stats += validator.collect_prepared_tasks(ws, accepted, tasks[t]);
+                        } else {
+                            stats += validator.collect_gpu_tasks(items.data()+s.offset, s.length, ws, accepted, tasks[t]);
+                        }
                         stats.pairs_banded_dp -= tasks[t].size()-before;
                         edges[t].insert(edges[t].end(), accepted.begin(), accepted.end());
                     }
@@ -722,6 +825,7 @@ public:
                         timer.add_work(local_dp - before);
                     }
                     const double elapsed = std::chrono::duration<double>(Clock::now() - start).count();
+                    if (trace) trace->dp_s += elapsed;
                     if (async) dp_time += elapsed;
                     if (out) out->alignment_seconds += elapsed;
                 }
@@ -751,6 +855,16 @@ public:
             double retry = 0;
             work = {};
             if (rows) {
+                // Plan before starting the worker. It reuses work_ for the
+                // previous window while this thread pulls the next one.
+                if (prune) {
+                    const double start = trace ? MPI_Wtime() : 0;
+                    const auto kept = prepare_window(validator, data, next.start, next.end, upcoming, local);
+                    if (trace) {
+                        trace->reps += kept;
+                        trace->plan_s += MPI_Wtime() - start;
+                    }
+                }
                 std::future<void> pending;
                 bool ready = true;
                 std::optional<BucketProgressPlace> place;
@@ -765,8 +879,10 @@ public:
                             place.emplace(threads_);
                             return true;
                         };
-                        ready = source_.prepare_bucket(next.count ? items.data() + first : items.data(),
-                            last - first, pipeline ? &standby : nullptr, start);
+                        const auto* input = next.count ? items.data() + first : items.data();
+                        ready = source_.prepare_bucket(prune ? upcoming.reps.data() : input,
+                            last - first, pipeline ? &standby : nullptr, start,
+                            prune ? upcoming.selected.data() : nullptr);
                     } else {
                         fetch.clear();
                         fetch.reserve(last - first);
@@ -814,6 +930,7 @@ public:
                 } else if (pipeline) source_.advance_bucket(standby);
             }
             current = next;
+            if (prune) std::swap(prepared, upcoming);
             if (!worker) compute(current, false);
             if (profile) profile->record(io, work, initial, false, retry);
             initial = false;
@@ -824,6 +941,10 @@ public:
             if (profile) profile->record({}, work, false, true);
         }
         std::vector<PulledPackedSeqBatch>().swap(standby);
+        if (prune) {
+            prepared = {};
+            upcoming = {};
+        }
         if (direct) std::vector<std::vector<Task>>().swap(tasks);
         // Reuse ordinary buffers across rounds. Let large transient waves go
         // before the CC exchange and the next partition's receive buffers.
@@ -846,10 +967,23 @@ public:
         join(accepted, [&](int t) -> auto& { return edges[t]; });
         const auto remaining = out ? out->remaining : 0;
         Inverse inverse;
+        if (trace && profile) {
+            trace->windows = profile->windows - previous.windows;
+            trace->fetch_s = profile->fetch - previous.fetch;
+            trace->first_s = profile->first - previous.first;
+            trace->overlap_s = profile->concurrent - previous.concurrent;
+            trace->compute_s = profile->compute - previous.compute;
+        }
+        const double first_commit = trace ? MPI_Wtime() : 0;
+        if (trace) {
+            trace->dp_tasks = local_dp - previous_dp;
+            trace->ready_s = first_commit - start_filter;
+        }
         const auto result = commit(accepted, remaining, inverse, direct
-            ? BucketCommitMode::Ungapped : BucketCommitMode::CoordinatorPrefix);
+            ? BucketCommitMode::Ungapped : BucketCommitMode::CoordinatorPrefix, trace ? &trace->u : nullptr);
         if (result.fallback) gather(accepted, out ? &out->accepted : nullptr);
         if (out) out->retained += result.retained;
+        if (trace) trace->first_commit_s = MPI_Wtime() - first_commit;
         if (direct) {
             ++local_waves;
             const double start = MPI_Wtime();
@@ -857,7 +991,8 @@ public:
             // All ranks commit, including empty workers. Preserve priority of
             // the ungapped prefix over DP edges when the global budget binds.
             const auto dp = commit(aligned, out ? remaining - result.retained : 0,
-                                   inverse, BucketCommitMode::Aligned);
+                                   inverse, BucketCommitMode::Aligned, trace ? &trace->d : nullptr);
+            if (trace) trace->second_commit_s = MPI_Wtime() - start;
             if (out) {
                 out->retained += dp.retained;
                 out->alignment_seconds += MPI_Wtime() - start;
@@ -871,12 +1006,16 @@ public:
         if (components_.local_enabled()) {
             const double stamp = MPI_Wtime();
             components_.finish_wave(subset_ ? nullptr : &items,
-                !subset_ && source_.input_shards().all_shards_local_or_shm() ? &provider_ : nullptr);
+                !subset_ && source_.input_shards().all_shards_local_or_shm() ? &provider_ : nullptr,
+                trace ? &trace->cc : nullptr);
+            if (trace) trace->cc_s = MPI_Wtime() - stamp;
             merge_seconds += MPI_Wtime() - stamp;
             if (release_wave) data = {};
         }
         std::vector<EdgeValidationStats> stats(out ? grid_.size() : 0);
+        const double gather_start = trace ? MPI_Wtime() : 0;
         MPI_Gather(&local, sizeof(local), MPI_BYTE, stats.data(), sizeof(local), MPI_BYTE, 0, grid_.comm());
+        if (trace) trace->gather_s = MPI_Wtime() - gather_start;
         if (out) for (const auto& s : stats) out->stats += s;
         if (cache_.pairs()) {
             uint64_t n = 0;
@@ -888,6 +1027,15 @@ public:
                 join(deferred, [&](int t) -> auto& { return work_[t].deferred_neg_updates; });
                 gather(deferred, out ? &out->deferred : nullptr);
             } else if (out) out->deferred.clear();
+        }
+        if (trace) {
+            trace->filter_s = MPI_Wtime() - start_filter;
+            const auto end = source_.bucket_traffic();
+            trace->records = end.records - traffic.records;
+            trace->bytes = end.bytes - traffic.bytes;
+            trace->request_bytes = end.request_bytes - traffic.request_bytes;
+            trace->metadata_bytes = end.metadata_bytes - traffic.metadata_bytes;
+            trace->miss_bytes = end.miss_bytes - traffic.miss_bytes;
         }
     } catch (const std::bad_alloc&) {
         std::fprintf(stderr, "[MPI] rank %d cannot allocate LSH wave scratch\n", grid_.rank());

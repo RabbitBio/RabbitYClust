@@ -3,6 +3,7 @@
 #ifdef YCLUST_HAS_MPI
 
 #include "yclust/mpi/basin_shards.hpp"
+#include "yclust/mpi/bucket_sync.hpp"
 #include "yclust/mpi/component_shards.hpp"
 #include "ips2ra.hpp"
 
@@ -167,10 +168,17 @@ BucketEdgeCommit commit_bucket_edges(const MpiGrid& grid, ComponentShards<IdT>& 
                                      const DistSeqStore& input, const std::vector<IdT>* active,
                                      std::vector<VerifiedEdgeT<IdT>>& edges, uint64_t remaining,
                                      int threads, Lookup&& index,
-                                     BucketCommitMode mode = BucketCommitMode::CoordinatorPrefix) try {
+                                     BucketCommitMode mode = BucketCommitMode::CoordinatorPrefix,
+                                     CommitTiming* timing = nullptr) try {
     const uint64_t local[] = {edges.size(), !grid.rank() && active, grid.rank() ? 0 : remaining};
     uint64_t global[3];
+    double wall = timing ? MPI_Wtime() : 0;
+    const auto elapsed = [&] {
+        const double now = MPI_Wtime();
+        return now - std::exchange(wall, now);
+    };
     grid.allreduce_sum_u64_array(local, global, 3);
+    if (timing) timing->enter_s += elapsed();
     if (!global[0]) return {};
     const bool subset = global[1] != 0;
     remaining = global[2];
@@ -185,6 +193,7 @@ BucketEdgeCommit commit_bucket_edges(const MpiGrid& grid, ComponentShards<IdT>& 
         #pragma omp parallel for schedule(static) num_threads(threads) if(edges.size() >= 16384) reduction(+:bins[:16])
         for (size_t i = 0; i < edges.size(); ++i)
             ++bins[edge_detail::delta_bin(edge_detail::delta(provider, edges[i]))];
+        if (timing) timing->budget_s += elapsed();
     }
 
     // Keep raw inputs for the coordinator only on the legacy replay path.
@@ -193,8 +202,15 @@ BucketEdgeCommit commit_bucket_edges(const MpiGrid& grid, ComponentShards<IdT>& 
     if (replay) scratch = edges;
     auto& normalized = replay ? scratch : edges;
     const size_t unique = dedup_bucket_edges(normalized, threads);
+    if (timing) timing->dedup_s += elapsed();
     const uint64_t total = grid.allreduce_sum_u64(normalized.size());
+    if (timing) timing->count_s += elapsed();
     if (replay && total > remaining) return {0, 0, true};
+    double mpi = timing ? grid.metrics().mpi_seconds() : 0;
+    const auto elapsed_mpi = [&] {
+        const double now = grid.metrics().mpi_seconds();
+        return now - std::exchange(mpi, now);
+    };
     if (replay) edges = std::move(scratch);
     if (!total) return {};
 
@@ -204,6 +220,10 @@ BucketEdgeCommit commit_bucket_edges(const MpiGrid& grid, ComponentShards<IdT>& 
         if (binned) grid.allreduce_sum_u64_array(bins, sort_sizes.data(), sort_sizes.size());
         else sort_sizes.fill(mode == BucketCommitMode::Ungapped ? grid.allreduce_sum_u64(unique) : global[0]);
         keep = partition_inherited_edges(grid, provider, edges, remaining, sort_sizes, threads);
+    }
+    if (timing) {
+        timing->budget_s += elapsed();
+        timing->budget_mpi_s += elapsed_mpi();
     }
 
     // Stripe the conceptual concatenation by window number. A worker sends
@@ -238,7 +258,17 @@ BucketEdgeCommit commit_bucket_edges(const MpiGrid& grid, ComponentShards<IdT>& 
         if (subset && grid.allreduce_max_u64(failed))
             throw CollectiveValidationError("Missing active ID for a verified bucket edge");
         result.local_count += cc.connect_local(pairs, length, subset ? nullptr : &input);
-        if (remaining) basins.retain_local(slice, first < keep ? std::min(n, keep-first) : 0, threads);
+        if (timing) {
+            timing->connect_s += elapsed();
+            timing->connect_mpi_s += elapsed_mpi();
+        }
+        if (remaining) {
+            basins.retain_local(slice, first < keep ? std::min(n, keep-first) : 0, threads);
+            if (timing) {
+                timing->retain_s += elapsed();
+                timing->retain_mpi_s += elapsed_mpi();
+            }
+        }
         first += n;
     }
     result.retained = std::min(remaining, total);

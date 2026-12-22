@@ -45,6 +45,8 @@ struct DistPipelineOptions {
     bool bucket_overlap = false;             // Prefetch the next window during verification
     bool bucket_profile = false;             // Measure on-demand transfer and compute intervals
     bool bucket_rotate = false;              // Interleave owner-packed LSH payload requests
+    bool bucket_prune = false;               // Select representatives before owner requests
+    bool bucket_sync_profile = false;        // Report rank-local wave and collective timings
 };
 
 class DistClusteringPipeline {

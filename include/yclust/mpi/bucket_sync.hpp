@@ -1,0 +1,22 @@
+#pragma once
+
+#ifdef YCLUST_HAS_MPI
+
+namespace yclust::mpi {
+
+// Rank-local elapsed seconds, accumulated across calls in one wave. Entry
+// and count are reductions. The *_mpi_s values are subsets of their phase,
+// measured inside MPI calls (including any wait for other ranks).
+struct CommitTiming {
+    double enter_s = 0, dedup_s = 0, count_s = 0, budget_s = 0, connect_s = 0, retain_s = 0;
+    double budget_mpi_s = 0, connect_mpi_s = 0, retain_mpi_s = 0;
+};
+
+struct CcTiming {
+    double enter_s = 0, local_s = 0, global_s = 0, publish_s = 0;
+    double local_mpi_s = 0, global_mpi_s = 0, publish_mpi_s = 0;
+};
+
+}  // namespace yclust::mpi
+
+#endif  // YCLUST_HAS_MPI

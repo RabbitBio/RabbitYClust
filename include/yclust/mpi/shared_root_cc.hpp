@@ -4,6 +4,7 @@
 #include "yclust/cluster/edge_validator.hpp"
 #include "yclust/cluster/union_find.hpp"
 #include "yclust/engine/basin_executor.hpp"
+#include "yclust/mpi/bucket_sync.hpp"
 #include "yclust/mpi/parent_shards.hpp"
 #include "yclust/store/seq_provider.hpp"
 
@@ -344,15 +345,21 @@ public:
     // Bucket waves keep a complete key on one worker. A scattered CPU
     // commit may repeat an endpoint across ranks even in the first epoch.
     void finish(std::vector<Id>& parent, const std::vector<uint32_t>& lengths,
-                std::vector<Item>* items, const SeqProvider* resident, bool whole_buckets) try {
-        if (!grid_.allreduce_max_u64(endpoints_.size())) return;
+                std::vector<Item>* items, const SeqProvider* resident, bool whole_buckets,
+                CcTiming* timing = nullptr) try {
+        const double enter = timing ? MPI_Wtime() : 0;
+        const auto endpoints = grid_.allreduce_max_u64(endpoints_.size());
         const double start = MPI_Wtime();
+        if (timing) timing->enter_s += start - enter;
+        if (!endpoints) return;
+        const double mpi_start = timing ? grid_.metrics().mpi_seconds() : 0;
         Stats s;
         std::vector<Occurrence> nodes;
         std::vector<Best> best;
         map_roots(items);
         contract(nodes, best, lengths, resident, s);
         const double local_end = MPI_Wtime();
+        const double mpi_local_end = timing ? grid_.metrics().mpi_seconds() : 0;
         std::vector<Id> delta(parent.size(), nil);
         std::vector<uint8_t> shared(nodes.size());
         if (lost_ || !whole_buckets) propagate(nodes, best, delta, shared, s);
@@ -370,10 +377,19 @@ public:
         const auto first = shard_.begin_id(grid_.rank());
         for (const auto& x : changed) delta[x.root-first] = x.best;
         const double global_end = MPI_Wtime();
+        const double mpi_global_end = timing ? grid_.metrics().mpi_seconds() : 0;
         publish(parent, delta, s);
         uint64_t v[]{s.edges, s.incidences, s.shared, s.shared_inc, s.boundary,
                      s.changed, s.notifications, s.subscriptions, s.bytes}, sum[9]{};
         grid_.allreduce_sum_u64_array(v, sum, 9);
+        if (timing) {
+            timing->local_s += local_end - start;
+            timing->global_s += global_end - local_end;
+            timing->publish_s += MPI_Wtime() - global_end;
+            timing->local_mpi_s += mpi_local_end - mpi_start;
+            timing->global_mpi_s += mpi_global_end - mpi_local_end;
+            timing->publish_mpi_s += grid_.metrics().mpi_seconds() - mpi_global_end;
+        }
         lost_ += sum[5];
         ++epoch_;
         if (lost_ > shard_.begin_id(grid_.size()))

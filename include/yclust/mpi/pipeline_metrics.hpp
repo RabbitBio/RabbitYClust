@@ -127,6 +127,13 @@ public:
     PipelineMetrics(const PipelineMetrics&) = delete;
     PipelineMetrics& operator=(const PipelineMetrics&) = delete;
 
+    // Main-thread snapshot for intervals which may cross nested stage scopes.
+    double mpi_seconds() const noexcept {
+        double total = 0;
+        for (const auto& s : local_.stages) total += s.mpi;
+        return total;
+    }
+
     // Verbosity is rank-local. Only rank zero uses this flag, for printing.
     void start(bool verbose = true, bool profiling = false) noexcept {
         local_ = {};

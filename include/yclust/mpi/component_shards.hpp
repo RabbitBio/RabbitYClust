@@ -3,6 +3,7 @@
 #ifdef YCLUST_HAS_MPI
 
 #include "yclust/engine/basin_executor.hpp"
+#include "yclust/mpi/bucket_sync.hpp"
 #include "yclust/mpi/checked_io.hpp"
 #include "yclust/mpi/dist_store.hpp"
 #include "yclust/mpi/parent_shards.hpp"
@@ -185,10 +186,13 @@ public:
     }
     bool local_enabled() const noexcept { return bool(local_cc_); }
     bool local_verbose() const noexcept { return local_cc_ && local_cc_->verbose(); }
-    void finish_wave(std::vector<BucketItemT<IdT>>* items, const SeqProvider* resident) {
+    void finish_wave(std::vector<BucketItemT<IdT>>* items, const SeqProvider* resident,
+                     CcTiming* timing = nullptr) {
         // All processes must use the same priority lookup protocol.
+        const double enter = timing ? MPI_Wtime() : 0;
         if (grid_.allreduce_max_u64(!resident)) resident = nullptr;
-        local_cc_->finish(parents_.parents_, priority_, items, resident, true);
+        if (timing) timing->enter_s += MPI_Wtime() - enter;
+        local_cc_->finish(parents_.parents_, priority_, items, resident, true, timing);
     }
 
     void enable_incremental(uint64_t bytes, int threads = 1) noexcept { delta_.enable(bytes, threads); }

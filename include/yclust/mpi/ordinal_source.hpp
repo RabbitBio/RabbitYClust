@@ -4,6 +4,7 @@
 
 #include "yclust/mpi/bucket_push.hpp"
 #include "yclust/mpi/bucket_pipeline.hpp"
+#include "yclust/mpi/bucket_trace.hpp"
 #include "yclust/mpi/checked_io.hpp"
 #include "yclust/mpi/cache_profile.hpp"
 #include "yclust/mpi/dist_store.hpp"
@@ -44,6 +45,8 @@ class OrdinalSource final : public SequenceSource {
     using Batches = std::vector<PulledPackedSeqBatch>;
     mutable Batches batches_;
     std::unique_ptr<BucketProfile> bucket_profile_;
+    std::unique_ptr<BucketTraces> traces_;
+    const bool prune_;
     std::unique_ptr<BucketWorker> worker_;
     std::unique_ptr<CacheProfile> profile_;
     std::unique_ptr<SequenceCache> cache_;
@@ -73,7 +76,8 @@ class OrdinalSource final : public SequenceSource {
     // while peers are still in their independent verification loops.
     template<class T>
     void prepare_rma(const T* rows, size_t n, Batches* next = nullptr,
-                     const std::function<bool()>& start_work = {}) const try {
+                     const std::function<bool()>& start_work = {},
+                     const uint8_t* selected = nullptr) const try {
         constexpr bool bucket = !std::is_integral_v<T>;
         if (n && !rows) throw std::invalid_argument("Missing sequence requests");
         const auto live = next ? retained_bytes(batches_) : 0;
@@ -86,6 +90,7 @@ class OrdinalSource final : public SequenceSource {
             uint64_t id;
             uint32_t len = 0;
             if constexpr (bucket) {
+                if (selected && !selected[i]) continue;
                 id = rows[i].seq_id;
                 if (rows[i].compact_len != kLengthOverflowSentinel) len = rows[i].compact_len;
             } else {
@@ -418,8 +423,10 @@ public:
                   bool prefetch_sequences = false, bool push_sequences = false,
                   int threads = 1, bool parallel_buckets = false, bool bucket_on_demand = false,
                   int window_batches = 8, bool bucket_overlap = false, bool bucket_profile = false,
-                  bool sequence_rma = false, bool sequence_packed = false, bool bucket_rotate = false)
+                  bool sequence_rma = false, bool sequence_packed = false, bool bucket_rotate = false,
+                  bool bucket_prune = false, bool bucket_sync_profile = false)
         : grid_(grid), store_(store), offsets_(store.shard_offsets()),
+          prune_(bucket_prune),
           push_requested_(push_sequences),
           parallel_buckets_(parallel_buckets), demand_requested_(bucket_on_demand),
           // Pulls are bounded batches. Avoid launching a full socket team per
@@ -428,6 +435,7 @@ public:
           window_batches_(grid.num_groups() == 1 ? std::clamp(window_batches, 1, 8) : 1),
           rank_threads_(threads) {
         if (bucket_profile) bucket_profile_ = std::make_unique<BucketProfile>();
+        if (bucket_sync_profile) traces_ = std::make_unique<BucketTraces>();
         if (grid.metrics().profiling()) checked_io(grid.comm(), [&] {
             profile_ = std::make_unique<CacheProfile>(grid.metrics());
         });
@@ -519,6 +527,11 @@ public:
         return demand_requested_ && !push_requested_ && (cache_ || rma_) && prefetch_budget_;
     }
     BucketProfile* bucket_profile() const { return bucket_profile_.get(); }
+    BucketTraces* bucket_traces() const noexcept { return traces_.get(); }
+    bool bucket_prune() const noexcept { return prune_ && rma_ && bucket_on_demand(); }
+    SequenceRma::Traffic bucket_traffic() const noexcept {
+        return rma_ ? rma_->traffic() : SequenceRma::Traffic{};
+    }
     BucketWorker* bucket_worker() const { return worker_.get(); }
     // Reserve at most one in sixteen cores for progress and packing on
     // large teams. The primary alone handles small teams and serial pulls.
@@ -560,6 +573,7 @@ public:
     void report_cache(bool verbose) const {
         if (rma_) rma_->report(verbose);
         if (bucket_profile_) bucket_profile_->report(grid_, verbose, worker_ != nullptr);
+        if (traces_) traces_->report(grid_, verbose);
         if (push_requested_) {
             const auto n = grid_.allreduce_sum_u64(push_ ? push_->records : 0);
             const auto bytes = grid_.allreduce_sum_u64(push_ ? push_->packed_bytes : 0);
@@ -650,9 +664,10 @@ public:
     // reply protocol must agree on any fallback across all workers.
     template<class Item>
     bool prepare_bucket(const Item* items, size_t n, Batches* next = nullptr,
-                        const std::function<bool()>& start_work = {}) const {
+                        const std::function<bool()>& start_work = {},
+                        const uint8_t* selected = nullptr) const {
         if (rma_) {
-            prepare_rma(items, n, next, start_work);
+            prepare_rma(items, n, next, start_work, selected);
             return true;
         }
         const auto previous_records = prefetched_, previous_bytes = prefetched_bytes_;

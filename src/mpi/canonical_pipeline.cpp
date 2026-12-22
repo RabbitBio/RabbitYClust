@@ -689,6 +689,10 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
     const bool round_teams = opts.base.lsh_round_batch != 1;
     if (opts.bucket_rotate && !opts.sequence_packed)
         throw std::invalid_argument("Bucket rotation requires owner-packed sequence replies");
+    if (opts.bucket_prune && !opts.sequence_packed)
+        throw std::invalid_argument("Bucket pruning requires owner-packed sequence replies");
+    if (opts.bucket_sync_profile && !opts.bucket_profile)
+        throw std::invalid_argument("Bucket synchronization profiling requires bucket profiling");
     if (opts.sequence_packed && !opts.sequence_rma)
         throw std::invalid_argument("Packed replies require sharded sequence access");
     if (opts.sequence_rma && (opts.replicate_input || opts.push_sequences ||
@@ -757,12 +761,13 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
                                opts.prefetch_sequences, opts.push_sequences, opts.base.threads,
                                opts.parallel_buckets, opts.bucket_on_demand, opts.bucket_window_batches,
                                opts.bucket_overlap, opts.bucket_profile, opts.sequence_rma, opts.sequence_packed,
-                               opts.bucket_rotate);
+                               opts.bucket_rotate, opts.bucket_prune, opts.bucket_sync_profile);
     if (!grid.rank() && opts.base.verbose && (opts.parallel_buckets || opts.bucket_on_demand))
         std::cerr << "[MPI] Bucket options: parallel=" << source.parallel_buckets()
                   << " on_demand=" << source.bucket_on_demand()
                   << " window_batches=" << source.bucket_window_batches()
-                  << " rotate=" << opts.bucket_rotate << '\n';
+                  << " rotate=" << opts.bucket_rotate << " prune=" << opts.bucket_prune
+                  << " sync=" << opts.bucket_sync_profile << '\n';
     // The distributed frontend carries exact lengths on the input and
     // bucket shards. Avoid a second, global compact-length table on rank 0.
     const bool distributed = !round_teams && grid.size() > 1 && !opts.coordinator && opts.base.enable_edge_validation &&
