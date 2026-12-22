@@ -1,0 +1,38 @@
+[AdaptiveProfile] Measured H2=4.035 bits/aa -> selected k/w=10 (alpha=20)
+[LSH timing] round=0 parts=1 prepare_s=7.180913710 sort_s=0.119577773 buckets_s=0.851787797 validate_cc_s=21.617241165 total_s=29.769520445
+  [Round  0] buckets=10282592 (max=22124, >128=24811), same_root_skip=0, meta_prune=186254, diag_ok=31661191, neg_hit=0, dp=73331610, merged=33621459 -> components=66378541 (29769.5 ms)
+[LSH timing] round=1 parts=1 prepare_s=0.404477492 sort_s=0.105426723 buckets_s=0.519446538 validate_cc_s=9.066177090 total_s=10.095527843
+  [Round  1] buckets=7305934 (max=24934, >128=8773), same_root_skip=656313, meta_prune=249333, diag_ok=5968044, neg_hit=0, dp=51642296, merged=6385162 -> components=59993379 (10095.5 ms)
+[LSH timing] round=2 parts=1 prepare_s=0.560884602 sort_s=0.147341842 buckets_s=0.789186929 validate_cc_s=6.347883200 total_s=7.845296573
+  [Round  2] buckets=6361932 (max=37082, >128=11503), same_root_skip=1426444, meta_prune=251645, diag_ok=1518052, neg_hit=0, dp=41773801, merged=1797354 -> components=58196025 (7845.3 ms)
+[LSH timing] round=3 parts=1 prepare_s=0.508623959 sort_s=0.142263845 buckets_s=0.632752323 validate_cc_s=5.392900539 total_s=6.676540666
+  [Round  3] buckets=6180511 (max=34715, >128=11549), same_root_skip=1661630, meta_prune=257297, diag_ok=748108, neg_hit=0, dp=39243427, merged=912588 -> components=57283437 (6676.5 ms)
+[LSH timing] round=4 parts=1 prepare_s=0.458998771 sort_s=0.142206504 buckets_s=0.563108882 validate_cc_s=5.177616127 total_s=6.341930284
+  [Round  4] buckets=6089429 (max=47153, >128=11695), same_root_skip=1750275, meta_prune=297119, diag_ok=382183, neg_hit=0, dp=37959986, merged=479848 -> components=56803589 (6341.9 ms)
+[LSH timing] round=5 parts=1 prepare_s=0.409859605 sort_s=0.107622507 buckets_s=0.527578631 validate_cc_s=4.877781160 total_s=5.922841903
+  [Round  5] buckets=6062211 (max=24645, >128=11769), same_root_skip=1811986, meta_prune=298004, diag_ok=257773, neg_hit=0, dp=37434080, merged=327540 -> components=56476049 (5922.8 ms)
+[LSH timing] round=6 parts=1 prepare_s=0.459881941 sort_s=0.105402201 buckets_s=0.524800632 validate_cc_s=4.966863588 total_s=6.056948362
+  [Round  6] buckets=6006614 (max=44573, >128=11922), same_root_skip=1912156, meta_prune=253191, diag_ok=152027, neg_hit=0, dp=36788251, merged=199104 -> components=56276945 (6056.9 ms)
+[LSH timing] round=7 parts=1 prepare_s=0.430849077 sort_s=0.106414712 buckets_s=0.562216556 validate_cc_s=4.880423738 total_s=5.979904083
+  [Round  7] buckets=6009280 (max=42684, >128=11823), same_root_skip=1941000, meta_prune=253076, diag_ok=116957, neg_hit=0, dp=36177219, merged=154040 -> components=56122905 (5979.9 ms)
+[LSH timing] round=8 parts=1 prepare_s=6.035856590 sort_s=0.120521653 buckets_s=0.573937566 validate_cc_s=4.582633294 total_s=11.312949103
+  [Round  8] buckets=6019716 (max=40044, >128=11987), same_root_skip=1918587, meta_prune=292462, diag_ok=81110, neg_hit=0, dp=36319239, merged=109151 -> components=56013754 (11312.9 ms)
+[LSH timing] round=9 parts=1 prepare_s=0.414756220 sort_s=0.108387900 buckets_s=0.639760708 validate_cc_s=4.543222027 total_s=5.706126855
+  [Round  9] buckets=5996776 (max=112993, >128=11802), same_root_skip=1985996, meta_prune=249280, diag_ok=63883, neg_hit=0, dp=35652320, merged=87093 -> components=55926661 (5706.1 ms)
+  [EarlyStop] Convergence reached at round 9 after 2 consecutive low-yield rounds (merge_ratio=1.56e-03, dp_yield=0.24%)
+  [UF] min_root_ratio=0.000000, rejected_by_length=0, mode=cc
+  [FinalCluster] Refining 9888241 non-singleton homology basins (seqs=53961580, max_basin=251261, >1k=1105, >10k=29, top5=[251261,118726,65518,53782,32014])...
+  [FinalCluster] Completed pass in 188.876 s (banded_dp=104629250, fast_stars=8168244, max_single_basin=8260.7 ms)
+================ RabbitYClust v2 Summary ================
+Total Sequences      : 100000000 (32-bit LocalSeqId)
+Total Clusters       : 56924601 (singletons: 46565538, max_size: 65529)
+SIMD Sketch Time     : 12.285 s (3.7%)
+LSH Grouping Time    : 95.864 s (28.6%) [Sort/Scan=24.70s, FalseEdgeFilter=17.75s, BandedSW=53.26s]
+Final Cluster Time   : 188.876 s (56.4%) [IntraBasinGreedy=188.88s, BoundaryFalseEdgeCheck=0.00s]
+Output Write Time    : 42.942 s (12.8%)
+Total Wall Time      : 334.937 s
+--- False-Edge & Alignment Overhead ---
+Edge/Boundary Check  : 71.01 s (21.2% of wall) | LSH_diag_rej=170317297, LSH_SW=426322229 (rej=417775403), Greedy_SW=104629250, Boundary_checked=0 (drifted=0)
+--- Final-Stage Basin Long-Tail ---
+Non-Singleton Basins : 9888241 (53961580 seqs) | P50=2, P90=7, P99=50, Max=251261 | >1k=1105, >10k=29, >100k=2 | Top5=[251261,118726,65518,53782,32014] (max_basin_time=8.26s)
+=========================================================

@@ -14,7 +14,7 @@ import csv
 from math import isfinite
 from pathlib import Path
 import re
-from statistics import mean
+from statistics import mean, median
 
 from compare import read
 
@@ -66,6 +66,12 @@ def parse(folder):
             raise ValueError(f"{folder}: invalid request plan {key}")
         # Miss bytes include fallback metadata. Count them only once.
         values["traffic_bytes"] = sum(values[k] for k in ("bytes", "request_bytes", "metadata_bytes", "miss_bytes"))
+        values["exposed_s"] = values["fetch_s"] - values["overlap_s"]
+        values["window_s"] = values["plan_s"] + values["compute_s"] + values["exposed_s"]
+        values["non_dp_s"] = values["compute_s"] - values["dp_s"]
+        values["other_ready_s"] = values["ready_s"] - values["window_s"] - values["collect_s"]
+        if min(values[k] for k in ("exposed_s", "non_dp_s", "other_ready_s")) < -1e-6:
+            raise ValueError(f"{folder}: overlapping phase breakdown in sample {key}")
         samples[key] = values
     if set(samples) != {(i, r) for i in ROUNDS for r in RANKS}:
         raise ValueError(f"{folder}: expected ten waves with 16 rank samples each")
@@ -81,6 +87,18 @@ def parse(folder):
     if (totals["records"], totals["bytes"]) != (records, payload):
         raise ValueError(f"{folder}: sequence totals differ from P13 bucket records or bytes")
     summary.update(totals)
+    # The P16.1/2 reader predates serialized preflight. Include its cost
+    # when reporting complete window times for both versions.
+    spans = [sum(samples[i, r]["window_s"] for i in ROUNDS) for r in RANKS]
+    summary.update(slow_rank=spans.index(max(spans)), window_max_s=max(spans),
+                   window_median_s=median(spans), window_max_minus_median_s=max(spans) - median(spans),
+                   window_max_minus_rank0_s=max(spans) - spans[0])
+    transport = dict(re.findall(r"(\w+)=(\d+)", re.search(r"\[P13\] RMA (.*)", log)[1]))
+    summary["all_sequence_bytes"] = sum(int(transport[k]) for k in (
+        "packed_bytes", "request_bytes", "metadata_bytes", "miss_bytes", "miss_metadata_bytes"))
+    for stage in ("Partition", "Filter", "Commit"):
+        summary[stage.lower() + "_sent_bytes"] = int(re.search(
+            rf"\[MPI metrics\] stage={stage} .*?\bsent_bytes=(\d+)", log)[1])
     summary["pruned_rows_pct"] = 100 * (1 - totals["reps"] / totals["rows"])
     return summary, rounds, samples
 
@@ -92,7 +110,7 @@ def statistics(run, samples):
         for key in COUNTS + ["traffic_bytes"]:
             row[key] = sum(samples[i, r][key] for r in RANKS)
         rounds.append(row)
-    for key in COUNTS + ["traffic_bytes"] + TIMERS:
+    for key in COUNTS + ["traffic_bytes"] + TIMERS + ["exposed_s", "window_s", "non_dp_s", "other_ready_s"]:
         waves = [[samples[i, r][key] for r in RANKS] for i in ROUNDS]
         totals = list(map(sum, zip(*waves)))
         stages.append(dict(run=run, metric=key, rank0=totals[0], min=min(totals), mean=mean(totals),
@@ -111,6 +129,14 @@ def statistics(run, samples):
             if key in ("u_enter_s", "d_enter_s", "cc_enter_s", "u_count_s", "d_count_s"):
                 row[f"mean_excess_{key}"] = mean(w) - min(w)
                 row[f"rank0_excess_{key}"] = w[0] - min(w)
+    # Use the same rank throughout a wave. Adding independent phase
+    # maxima would ascribe work to the critical rank that it did not do.
+    for i, row in enumerate(rounds):
+        slow = samples[i, row["max_rank_ready_s"]]
+        for k in ("ready_s", "collect_s", "plan_s", "exposed_s", "non_dp_s", "dp_s", "other_ready_s"):
+            row["slow_minus_mean_" + k] = slow[k] - mean(samples[i, r][k] for r in RANKS)
+        row["slow_dp_tasks"] = slow["dp_tasks"]
+        row["slow_u_enter_s"] = slow["u_enter_s"]
     return stages, rounds
 
 

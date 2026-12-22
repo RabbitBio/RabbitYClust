@@ -1,0 +1,25 @@
+mpi.test:100% tests passed, 0 tests failed out of 21
+omp.test:100% tests passed, 0 tests failed out of 7
+cdcf411210f0199cd99c8ea9ef134404f6394de3fe52af0ccab6b6920ae33ef4  mpi/yclust
+b814139e793404389d3c266bad3cbe784e8b2f022acb70d6d23c89242ac9a6b6  omp/yclust
+mpirun (Open MPI) 4.1.1
+g++ (GCC) 14.2.1 20250110 (Red Hat 14.2.1-7)
+Separate OMP parity passed including .90 and .50 and mixed 4-rank layout
+prune-base
+[P13] RMA records=1884 packed_bytes=203927 bucket_records=1775 bucket_bytes=191165 batch_gets=0 metadata_bytes=436 skipped=0 miss_length=0 miss_decode=0 miss_bytes=0 miss_metadata_bytes=0 peak_cache_bytes=8105 packed_requests=108 length_requests=6 request_bytes=16808 owner_pack_ns=58513
+prune-enabled
+[P13] RMA records=1386 packed_bytes=148406 bucket_records=1277 bucket_bytes=135644 batch_gets=0 metadata_bytes=436 skipped=0 miss_length=0 miss_decode=0 miss_bytes=0 miss_metadata_bytes=0 peak_cache_bytes=7687 packed_requests=108 length_requests=6 request_bytes=12824 owner_pack_ns=64201
+ranks=3 shm=1 prune=0 rounds=match tsv=b4c460fcebb5c20a4ec0a74ad3c95dd46feccac16c56ec1ba5a62036b8bbf6a0 fasta=cb9c320c33df4d5b3245ad39adfae47ca9032b55211e97a7713a7f87b4d54c70 bucket_bytes=25141961 miss_length=8202 miss_decode=2734
+Worker launches by rank [('0', '11'), ('1', '9'), ('2', '8')]
+ranks=3 shm=1 prune=1 rounds=match tsv=b4c460fcebb5c20a4ec0a74ad3c95dd46feccac16c56ec1ba5a62036b8bbf6a0 fasta=cb9c320c33df4d5b3245ad39adfae47ca9032b55211e97a7713a7f87b4d54c70 bucket_bytes=9438219 miss_length=8216 miss_decode=2734
+Worker launches by rank [('0', '11'), ('1', '9'), ('2', '8')]
+ranks=6 shm=2 prune=0 rounds=match tsv=b4c460fcebb5c20a4ec0a74ad3c95dd46feccac16c56ec1ba5a62036b8bbf6a0 fasta=cb9c320c33df4d5b3245ad39adfae47ca9032b55211e97a7713a7f87b4d54c70 bucket_bytes=25141961 miss_length=8202 miss_decode=2734
+Worker launches by rank [('0', '4'), ('1', '4'), ('2', '4'), ('3', '4'), ('4', '4'), ('5', '4')]
+ranks=6 shm=2 prune=1 rounds=match tsv=b4c460fcebb5c20a4ec0a74ad3c95dd46feccac16c56ec1ba5a62036b8bbf6a0 fasta=cb9c320c33df4d5b3245ad39adfae47ca9032b55211e97a7713a7f87b4d54c70 bucket_bytes=9438219 miss_length=8216 miss_decode=2734
+Worker launches by rank [('0', '4'), ('1', '4'), ('2', '4'), ('3', '4'), ('4', '4'), ('5', '4')]
+100.aastore/meta.bin: OK
+100.aastore/names.bin: OK
+100.aastore/names.meta: OK
+100.aastore/packed.bin: OK
+48981f0c4847998cd2e165a996495a9e054850e7ecf10f39556e98f6938e543c  omp100/out.tsv
+0046709a665923835f3ce404c47cb5357e077abfd82c81a54bf9b2fe9347edad  omp100/reps.fa
