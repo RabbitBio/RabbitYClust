@@ -415,7 +415,7 @@ int main(int argc, char* argv[]) {
         "Reference mode: distribute LSH alignments only and run all graph work on rank 0.");
     sub_easy->add_flag("--mpi-sharded-engine", ez_mpi_sharded_engine,
         "Use the memory-distributed heuristic instead of CPU-equivalent clustering. Results may differ.");
-    sub_easy->add_flag("--sharded-output", ez_sharded_output, "Write 2D-grid group-aggregated POSIX shards (recommended for large clusters)");
+    sub_easy->add_flag("--sharded-output", ez_sharded_output, "Write ordered shards per shared-memory domain (per rank for interleaved placement)");
     sub_easy->add_option("--checkpoint-dir", ez_checkpoint_dir, "Directory for MPI cascade pass checkpoints");
     sub_easy->add_flag("--resume", ez_resume, "Resume MPI cascade from latest completed pass in --checkpoint-dir");
     sub_easy->add_flag("--force-mpi", ez_force_mpi, "Force MPI distributed engine even when world_size == 1");

@@ -680,8 +680,7 @@ void test_end_to_end_modes_cascade_megabasin_shortfrag_and_ckpt(const yclust::mp
             {"aastore", aastore_dir},
             {"dist", dist_db_dir},
         };
-        const int expected_io_groups = grid.num_groups() > 1 ? grid.num_groups()
-            : (grid.shm_ranks_contiguous() ? grid.num_nodes() : grid.size());
+        const int expected_io_groups = grid.shm_ranks_contiguous() ? grid.num_nodes() : grid.size();
 
         for (const auto& [tag, src_path] : lazy_sources) {
             yclust::mpi::DistSeqStore store_lazy;
@@ -728,7 +727,7 @@ void test_end_to_end_modes_cascade_megabasin_shortfrag_and_ckpt(const yclust::mp
                 YCLUST_MPI_REQUIRE(store_lazy.has_descriptions());
             }
 
-            // Also write 2D-Grid Group-Aggregator `--sharded-output` TSV and Rep-FASTA!
+            // The forced 2D routing grid must not change node-local writers.
             yclust::mpi::DistClusteringPipeline::write_cluster_tsv(
                 grid, store_lazy, rep_lazy, shard_tsv_dir, yclust::OutputFormat::YClustMemberRep, 2, true);
             yclust::mpi::DistClusteringPipeline::write_rep_fasta(
@@ -819,6 +818,20 @@ void test_end_to_end_modes_cascade_megabasin_shortfrag_and_ckpt(const yclust::mp
                     YCLUST_MPI_REQUIRE(concat_sharded_manifest(cl_shard_fa, exp_node_writers) == ref_repfa90_bytes);
                 }
                 cluster_grid.barrier();
+
+                // Force an error only on the manifest writer. All other
+                // ranks must leave the writer with the same error.
+                const auto blocked = work_dir / "blocked_manifest";
+                if (!cluster_grid.rank()) fs::create_directories(blocked / "manifest.txt");
+                cluster_grid.barrier();
+                bool rejected = false;
+                try {
+                    yclust::mpi::DistClusteringPipeline::write_cluster_tsv(
+                        cluster_grid, store_cl, rep_cl90, blocked, yclust::OutputFormat::YClustMemberRep, 2, true);
+                } catch (const yclust::mpi::CollectiveValidationError&) {
+                    rejected = true;
+                }
+                YCLUST_MPI_REQUIRE(rejected);
             }
 
             // 6b. Multi-pass `s = 0.50` cascade + `BoundaryCheck` with cross-pass `RemotePivotCache`

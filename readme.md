@@ -24,7 +24,7 @@ Unlike heuristic-only prefilter pipelines that sacrifice cluster purity or split
 - **Zero-MPI-IO SMP & Supercomputer MPI Distributed Engine (`-DYCLUST_ENABLE_MPI=ON`, `--mpi-sharded-engine`)**:
   - **Adaptive SMP Topology + 2D Grid Collectives (`MpiGrid`)**: Automatically detects physical node shared-memory domains (`MPI_COMM_TYPE_SHARED`), uses zero-framing 1-hop direct RDMA `MPI_Alltoallv` across `<= 100+` multi-NUMA compute nodes (`P <= 512` ranks), and switches seamlessly to bounded $\approx \sqrt{P} \times \sqrt{P}$ `col_comm` + `row_comm` 2D relays above `512` ranks (supporting arbitrary/prime rank counts $P$ and automatic `> 1 GiB` 64-bit chunking).
   - **Zero-Extra-RAM `MPI_Win_allocate_shared` Store + Cross-Epoch `RemotePivotCache` + Lazy Headers**: Publishes NUMA-first-touched 5-bit sequence shards in-place into intra-node MPI-3 shared memory (`0` MPI messages and `0` intermediate copies across same-node NUMA ranks), caches up to `~2.1M` (`512 MiB`) hot remote Hub Pivots across LSH epochs, cascade passes, and `BoundaryCheck` so power-law hubs traverse inter-node links once, and defers FASTA/`.aastore`/`.dist_aastore` headers on demand until output writing (`0 B/seq` header RAM during LSH & `FinalCluster`).
-  - **Zero-MPI-IO `GridPosixWaveWriter` + `P`-Way Distributed Canopy + Checkpointing**: Completely eliminates `MPI_File_*` (`MPI-IO`) runtime dependency (zero Lustre/GPFS extent-lock thrashing, zero MDS `MPI_File_set_size` stalls, zero ROMIO collective-buffering deadlocks); provides RTS/CTS flow-controlled single-file POSIX wave streaming (`< 128 MiB` scratch) or node/group-leader aggregated `--sharded-output` (`1` sequential POSIX writer per physical node or 2D grid group + ordered `manifest.txt`), `P`-way distributed Canopy Hub deduplication (`--mpi-mega-basin 32768`), and per-cascade `--checkpoint-dir` / `--resume` fault tolerance.
+  - **Zero-MPI-IO `GridPosixWaveWriter` + `P`-Way Distributed Canopy + Checkpointing**: Completely eliminates `MPI_File_*` (`MPI-IO`) runtime dependency (zero Lustre/GPFS extent-lock thrashing, zero MDS `MPI_File_set_size` stalls, zero ROMIO collective-buffering deadlocks); provides RTS/CTS flow-controlled single-file POSIX wave streaming (`< 128 MiB` scratch) or node-local `--sharded-output` with an ordered `manifest.txt`, `P`-way distributed Canopy Hub deduplication (`--mpi-mega-basin 32768`), and per-cascade `--checkpoint-dir` / `--resume` fault tolerance.
 
 ---
 
@@ -489,7 +489,7 @@ The larger jobs below opt into the original sharded algorithm. Compare their qua
   2. **Gzip FASTA** (`.fa.gz` / `.fasta.gz`): Streaming decompression and multi-rank wave distribution.
   3. **Single-Node `.aastore` Directory**: Parallel contiguous `[r*N/P, (r+1)*N/P)` sequential slice loading with lazy header reload.
   4. **MPI Sharded `.dist_aastore` Directory**: Reusable binary shards with range reads for arbitrary rank counts and deferred headers.
-- **Recommended Topology**: Spawn **1 MPI rank per physical NUMA socket** and set `-t` to the physical core count of that NUMA socket (note: `-t` defaults to `1` when omitted to prevent silent thread oversubscription). Pass `--sharded-output` on multi-node clusters so each physical compute node (for `P <= 512`) or 2D grid group (`P > 512`) writes one clean sequential POSIX shard file with `0` cross-node output traffic:
+- **Recommended topology**. Use one MPI rank per NUMA domain and set `-t` to its physical core count. Assign contiguous world ranks to each node so `--sharded-output` aggregates each output file within a shared-memory domain. The MPI routing grid has no effect on writer placement.
 
 ```bash
 # OpenMPI (mpirun, <= 100 nodes): 1 MPI rank per NUMA socket + node-aggregated POSIX sharded output
@@ -626,7 +626,7 @@ makeblastdb -in nr_cluster_seq.fasta -dbtype prot -parse_seqids -out nr_cluster_
 | `--mpi-coordinator` | `false` | Keep the graph and refinement on rank 0, distributing only eligible LSH alignment batches. |
 | `--mpi-sharded-engine` | `false` | Select the original distributed heuristic. Required for cascade checkpoints. |
 | `--mpi-round-sync` | `false` | Synchronize the sharded algorithm after each round. This alone does not restore CPU equivalence. |
-| `--sharded-output` | `false` | Write node-leader (`P <= 512`) or 2D-group-leader (`P > 512`) aggregated POSIX shard files + `manifest.txt` instead of streaming a single file via Rank 0 (zero `MPI-IO`). |
+| `--sharded-output` | `false` | Write ordered POSIX shards and a `manifest.txt` per output. Each shared-memory domain writes one shard. Interleaved domains use one shard per rank to preserve record order. |
 | `--checkpoint-dir PATH` | None | Save cascade pass checkpoints (with intra-group buddy-rank mirror) after each pass. |
 | `--resume` | `false` | Resume distributed cascade from the latest valid pass in `--checkpoint-dir`. |
 | `--force-mpi` | `false` | Force MPI distributed execution engine even when `world_size == 1`. |
@@ -649,7 +649,7 @@ RabbitYClust writes one tab-separated line per input sequence:
   WP_000111222.1	WP_012345678.1
   ```
 - **With `--sharded-output` (MPI directory output for `-o` and `--rep-fasta`)**:
-  Creates `<output_dir>/manifest.txt` and `<output_dir>/group_XXXX/part_YYYYYY.{tsv,fa}` (one file per physical compute node or 2D grid group leader). Concatenating the `part` entries listed in `manifest.txt` in order reproduces the exact single-file `.tsv` or `.fa` byte-for-byte.
+  Each output directory contains `manifest.txt` and files under `group_XXXX/`. Concatenate the `part` entries in manifest order to reproduce the single-file TSV or representative FASTA byte for byte. The `--mpi-shm-size` setting can split one physical node into several shared-memory domains.
 
 ---
 

@@ -21,7 +21,7 @@ struct DistPipelineOptions {
     uint32_t mega_basin_threshold = 32768;  // Switch to parallel Hub-Canopy stripping above this size
     bool round_sync_lsh = false;            // Per-round LSH sync for the sharded engine only
     bool keep_descriptions = false;
-    bool sharded_output = false;            // Write 2D-grid group-aggregated POSIX shards instead of single file
+    bool sharded_output = false;            // Ordered node-local shards, independent of the routing grid
     std::string checkpoint_dir;             // Optional cascade pass checkpoint directory
     bool resume = false;                    // Resume from latest valid cascade pass in checkpoint_dir
     bool coordinator = false;               // Only LSH alignments run on workers
@@ -64,7 +64,7 @@ public:
                                      const DistPipelineOptions& opts,
                                      std::vector<GlobalSeqId>& out_local_rep_of);
 
-    // Zero-MPI-IO POSIX wave TSV writer (single-file via Rank-0 wave streaming, or 2D-grid group-aggregated shards).
+    // POSIX wave TSV writer (single file via rank 0 or ordered node-local shards).
     static double write_cluster_tsv(const MpiGrid& grid,
                                     DistSeqStore& store,
                                     const std::vector<GlobalSeqId>& local_rep_of,
@@ -73,7 +73,7 @@ public:
                                     size_t threads,
                                     bool sharded_output = false);
 
-    // Zero-MPI-IO POSIX wave representative FASTA writer (single-file or 2D-grid group-aggregated shards).
+    // POSIX wave representative FASTA writer (single file or ordered node-local shards).
     static double write_rep_fasta(const MpiGrid& grid,
                                   DistSeqStore& store,
                                   const std::vector<GlobalSeqId>& local_rep_of,

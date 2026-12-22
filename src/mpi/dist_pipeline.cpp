@@ -8,6 +8,7 @@
 #include "yclust/align/simd_banded_sw.hpp"
 #include "yclust/cluster/edge_validator.hpp"
 #include "yclust/cluster/greedy_clusterer.hpp"
+#include "yclust/mpi/checked_io.hpp"
 #include "yclust/mpi/sharded_uf.hpp"
 #include "yclust/sketch/khf_sketcher.hpp"
 #include "yclust/sketch/kmer_blacklist.hpp"
@@ -23,11 +24,13 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <memory>
 #include <numeric>
+#include <sstream>
 #include <queue>
 #include <stdexcept>
 #include <unordered_map>
@@ -416,19 +419,15 @@ void pwrite_all_fd(int fd, const void* src, size_t len, uint64_t offset, const s
             if (errno == EINTR) continue;
             throw std::runtime_error("POSIX pwrite failed on " + path_str + ": " + std::strerror(errno));
         }
+        if (!w) throw std::runtime_error("Zero-byte pwrite on " + path_str);
         p += w;
         rem -= static_cast<size_t>(w);
         cur += static_cast<uint64_t>(w);
     }
 }
 
-// Zero-MPI-IO 2D-Grid Aggregator POSIX Wave Writer:
-// - Eliminates `MPI_File_*` completely (zero Lustre/GPFS extent-lock thrashing, zero `MPI_File_set_size` MDS stalls,
-//   zero ROMIO/OMPIO collective-buffering deadlocks at 20,000+ nodes).
-// - In `--sharded-output` mode: aggregates each 2D grid group (`col_comm_`, `G <= ~141` leaders at `P = 20,000`)
-//   onto its exclusive Group Leader (`io_rank == 0`), matching parallel filesystem OST count with 1-writer-per-file
-//   POSIX writes and writing an ordered `manifest.txt` on World Rank 0 so `cat` reproduces exact global row order!
-// - In single-file mode: streams RTS/CTS flow-controlled waves to World Rank 0's exclusive POSIX FD (`< 128 MiB` peak buffer).
+// A shard covers a contiguous range of world ranks. Keep aggregation local
+// to shared memory regardless of the grid used to route clustering work.
 class GridPosixWaveWriter {
 public:
     GridPosixWaveWriter(const MpiGrid& grid,
@@ -440,61 +439,37 @@ public:
                         const char* shard_ext,
                         const char* manifest_kind)
         : grid_(grid), sharded_(sharded_output) {
-        if (!sharded_) {
+        if (!sharded_output) {
             io_comm_ = grid.comm();
-            owns_comm_ = false;
             io_rank_ = grid.rank();
             io_size_ = grid.size();
             io_group_id_ = 0;
             num_io_groups_ = 1;
 
-            if (grid.rank() == 0) {
+            checked_io(grid.comm(), [&] {
+                if (grid.rank()) return;
                 if (!output_path.parent_path().empty()) {
                     std::filesystem::create_directories(output_path.parent_path());
                 }
                 file_path_str_ = output_path.string();
-                fd_ = ::open(file_path_str_.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
-                if (fd_ < 0) {
-                    throw std::runtime_error("Failed to open output file " + file_path_str_ + ": " +
-                                             std::strerror(errno));
-                }
-            }
-            grid.barrier();
+            });
         } else {
-            if (grid.num_groups() > 1) {
-                io_comm_ = grid.col_comm();
-                owns_comm_ = false;
-                io_rank_ = grid.my_lane();
-                io_size_ = grid.my_group_size();
-                io_group_id_ = grid.my_group();
-                num_io_groups_ = grid.num_groups();
-            } else if (grid.size() > grid.num_nodes() && grid.shm_ranks_contiguous()) {
-                // Use one writer per shared-memory node on a flat grid.
-                // This includes the single-node case with multiple NUMA ranks.
+            if (grid.shm_ranks_contiguous()) {
                 io_comm_ = grid.shm_comm();
-                owns_comm_ = false;
                 io_rank_ = grid.shm_rank();
                 io_size_ = grid.shm_size();
                 io_group_id_ = grid.shm_node_id();
                 num_io_groups_ = grid.num_nodes();
             } else {
-                const int grp_width = (grid.size() <= 4) ? 1 : std::clamp(grid.size() / 16, 2, 8);
-                io_group_id_ = grid.rank() / grp_width;
-                num_io_groups_ = (grid.size() + grp_width - 1) / grp_width;
-                if (grp_width == 1) {
-                    io_comm_ = MPI_COMM_SELF;
-                    owns_comm_ = false;
-                    io_rank_ = 0;
-                    io_size_ = 1;
-                } else {
-                    MPI_Comm_split(grid.comm(), io_group_id_, grid.rank(), &io_comm_);
-                    owns_comm_ = true;
-                    MPI_Comm_rank(io_comm_, &io_rank_);
-                    MPI_Comm_size(io_comm_, &io_size_);
-                }
+                // Cyclic placement interleaves different nodes' records.
+                // A part per rank preserves the original concatenation order.
+                io_comm_ = MPI_COMM_SELF;
+                io_group_id_ = grid.rank();
+                num_io_groups_ = grid.size();
             }
 
-            if (grid.rank() == 0) {
+            checked_io(grid.comm(), [&] {
+                if (grid.rank()) return;
                 std::filesystem::create_directories(output_path);
                 const int subdirs = (num_io_groups_ + 255) / 256;
                 for (int sd = 0; sd < subdirs; ++sd) {
@@ -502,38 +477,23 @@ public:
                     std::snprintf(dbuf, sizeof(dbuf), "group_%04d", sd);
                     std::filesystem::create_directories(output_path / dbuf);
                 }
-            }
-            grid.barrier();
+            });
 
-            if (io_rank_ == 0) {
-                const std::filesystem::path pfile =
-                    output_path / sharded_part_rel_path(io_group_id_, shard_prefix, shard_ext);
-                file_path_str_ = pfile.string();
-                fd_ = ::open(file_path_str_.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
-                if (fd_ < 0) {
-                    throw std::runtime_error("Failed creating sharded output " + file_path_str_ + ": " +
-                                             std::strerror(errno));
-                }
-            }
-
-            // Collect per-aggregator record & byte counts onto World Rank 0 (`<= 2.2 KiB` at 20,000 nodes!)
-            std::vector<uint64_t> loc_grp_rec(static_cast<size_t>(num_io_groups_), 0ULL);
-            std::vector<uint64_t> loc_grp_bytes(static_cast<size_t>(num_io_groups_), 0ULL);
-            loc_grp_rec[static_cast<size_t>(io_group_id_)] = my_total_records;
-            loc_grp_bytes[static_cast<size_t>(io_group_id_)] = my_total_bytes;
-
-            std::vector<uint64_t> glob_grp_rec(static_cast<size_t>(num_io_groups_), 0ULL);
-            std::vector<uint64_t> glob_grp_bytes(static_cast<size_t>(num_io_groups_), 0ULL);
-            grid.allreduce_sum_u64_array(loc_grp_rec.data(), glob_grp_rec.data(), loc_grp_rec.size());
-            grid.allreduce_sum_u64_array(loc_grp_bytes.data(), glob_grp_bytes.data(), loc_grp_bytes.size());
-
+            // Only the manifest writer needs counts for all parts.
+            const uint64_t local[] = {static_cast<uint64_t>(io_group_id_), my_total_records, my_total_bytes};
+            std::vector<uint64_t> counts(grid.rank() == 0 ? 3ULL * grid.size() : 0);
+            MPI_Gather(local, 3, MPI_UINT64_T, counts.data(), 3, MPI_UINT64_T, 0, grid.comm());
             if (grid.rank() == 0) {
+                std::vector<uint64_t> glob_grp_rec(num_io_groups_), glob_grp_bytes(num_io_groups_);
                 uint64_t tot_r = 0, tot_b = 0;
-                for (int g = 0; g < num_io_groups_; ++g) {
-                    tot_r += glob_grp_rec[static_cast<size_t>(g)];
-                    tot_b += glob_grp_bytes[static_cast<size_t>(g)];
+                for (size_t i = 0; i < counts.size(); i += 3) {
+                    glob_grp_rec[counts[i]] += counts[i+1];
+                    glob_grp_bytes[counts[i]] += counts[i+2];
+                    tot_r += counts[i+1];
+                    tot_b += counts[i+2];
                 }
-                std::ofstream mfs(output_path / "manifest.txt");
+                manifest_path_ = output_path / "manifest.txt";
+                std::ostringstream mfs;
                 mfs << "magic YCLUST_SHARDED_OUTPUT_V1\n"
                     << "kind " << manifest_kind << "\n"
                     << "num_parts " << num_io_groups_ << "\n"
@@ -544,6 +504,7 @@ public:
                         << " " << glob_grp_bytes[static_cast<size_t>(g)]
                         << " " << sharded_part_rel_path(g, shard_prefix, shard_ext) << "\n";
                 }
+                manifest_ = mfs.str();
             }
         }
 
@@ -562,6 +523,19 @@ public:
                 }
             }
         }
+        try {
+            checked_io(grid.comm(), [&] {
+                if (io_rank_) return;
+                if (sharded_output)
+                    file_path_str_ = (output_path / sharded_part_rel_path(io_group_id_, shard_prefix, shard_ext)).string();
+                fd_ = ::open(file_path_str_.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
+                if (fd_ < 0)
+                    throw std::runtime_error("Failed opening output " + file_path_str_ + ": " + std::strerror(errno));
+            });
+        } catch (...) {
+            if (fd_ >= 0) ::close(fd_);
+            throw;
+        }
     }
 
     ~GridPosixWaveWriter() {
@@ -569,18 +543,12 @@ public:
             ::close(fd_);
             fd_ = -1;
         }
-        if (owns_comm_ && io_comm_ != MPI_COMM_NULL) {
-            int fin = 0;
-            MPI_Finalized(&fin);
-            if (!fin) MPI_Comm_free(&io_comm_);
-        }
     }
 
     void write_wave(const char* my_data, uint64_t my_bytes) {
         if (io_size_ == 1) {
             if (my_bytes > 0) {
-                pwrite_all_fd(fd_, my_data, static_cast<size_t>(my_bytes), peer_cursor_[0], file_path_str_);
-                peer_cursor_[0] += my_bytes;
+                write_part(0, my_data, my_bytes);
             }
             return;
         }
@@ -591,8 +559,7 @@ public:
 
         if (io_rank_ == 0) {
             if (my_bytes > 0) {
-                pwrite_all_fd(fd_, my_data, static_cast<size_t>(my_bytes), peer_cursor_[0], file_path_str_);
-                peer_cursor_[0] += my_bytes;
+                write_part(0, my_data, my_bytes);
             }
             for (int r = 1; r < io_size_; ++r) {
                 const uint64_t rb = wave_bytes[static_cast<size_t>(r)];
@@ -604,10 +571,7 @@ public:
                 }
                 MpiGrid::sendrecv_bytes(
                     io_comm_, MPI_PROC_NULL, nullptr, 0, r, recv_scratch_.data(), rb, 3100);
-                pwrite_all_fd(
-                    fd_, recv_scratch_.data(), static_cast<size_t>(rb),
-                    peer_cursor_[static_cast<size_t>(r)], file_path_str_);
-                peer_cursor_[static_cast<size_t>(r)] += rb;
+                write_part(r, recv_scratch_.data(), rb);
             }
         } else if (my_bytes > 0ULL) {
             uint8_t ready = 0u;
@@ -619,26 +583,44 @@ public:
 
     void close() {
         std::vector<uint8_t>().swap(recv_scratch_);
-        if (fd_ >= 0) {
+        checked_io(grid_.comm(), [&] {
+            if (fd_ < 0) return;
             const int rc = ::close(fd_);
             fd_ = -1;
+            if (write_error_) std::rethrow_exception(write_error_);
             if (rc != 0) {
                 throw std::runtime_error("POSIX close failed on " + file_path_str_ + ": " +
                                          std::strerror(errno));
             }
-        }
-        if (owns_comm_ && io_comm_ != MPI_COMM_NULL) {
-            MPI_Comm_free(&io_comm_);
-            owns_comm_ = false;
-        }
-        grid_.barrier();
+        });
+        // Never publish the new manifest until every writer has closed.
+        if (sharded_) checked_io(grid_.comm(), [&] {
+            if (grid_.rank()) return;
+            std::ofstream out(manifest_path_);
+            out << manifest_;
+            out.close();
+            if (!out) throw std::runtime_error("Failed writing " + manifest_path_.string());
+        });
     }
 
 private:
+    // Drain the matching sends even if a writer runs out of disk space.
+    // Report the first error to all ranks at the existing close boundary.
+    void write_part(size_t rank, const void* data, uint64_t bytes) {
+        if (write_error_) return;
+        try {
+            pwrite_all_fd(fd_, data, static_cast<size_t>(bytes), peer_cursor_[rank], file_path_str_);
+            peer_cursor_[rank] += bytes;
+        } catch (...) {
+            write_error_ = std::current_exception();
+        }
+    }
     const MpiGrid& grid_;
-    bool sharded_ = false;
+    const bool sharded_;
+    std::exception_ptr write_error_;
+    std::filesystem::path manifest_path_;
+    std::string manifest_;
     MPI_Comm io_comm_ = MPI_COMM_NULL;
-    bool owns_comm_ = false;
     int io_rank_ = 0;
     int io_size_ = 1;
     int io_group_id_ = 0;
