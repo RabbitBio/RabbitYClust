@@ -1,0 +1,10 @@
+100% tests passed, 0 tests failed out of 21
+Total Test time (real) =  66.72 sec
+66ded35d4805285c9428960745b35bcaf387412a8acf6b61bbf4ad8406debc59  mpi/yclust
+b814139e793404389d3c266bad3cbe784e8b2f022acb70d6d23c89242ac9a6b6  omp/yclust
+2 ranks / 1 shared-memory domains: 1 TSV and 1 FASTA shards identical to OpenMP
+4 ranks / 2 shared-memory domains: 2 TSV and 2 FASTA shards identical to OpenMP
+8 ranks / 4 shared-memory domains: 4 TSV and 4 FASTA shards identical to OpenMP
+16 ranks / 8 shared-memory domains: 8 TSV and 8 FASTA shards identical to OpenMP
+334f7e4665524afc24afc5fa9746d30b947161555925dddd3963e2bf6ffea3bc  omp/out.tsv
+967619069c1c12773ba4d2df59178d15417a8807498479d8b029fedcaa931050  omp/reps.fa
