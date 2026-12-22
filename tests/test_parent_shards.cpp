@@ -65,6 +65,25 @@ void check(const yclust::mpi::MpiGrid& grid) {
     };
     auto identity = [](size_t i) { return i; };
 
+    // Use the original cuts, including empty first, middle and last shards.
+    // A normal reset must forget the input layout before the next pass.
+    for (const size_t n : {size_t(1), ranks * 5 + 1, ranks * 7}) {
+        std::vector<uint64_t> cuts(ranks + 1);
+        for (size_t r = 0; r <= ranks; ++r) cuts[r] = r * n / ranks;
+        for (int layout = 0; layout < 3; ++layout) {
+            if (layout == 1 && ranks >= 3) cuts[2] = cuts[1];
+            if (layout == 2 && ranks >= 2) cuts[ranks-1] = n;
+            parents.reset(n, false, cuts);
+            for (size_t r = 0; r < ranks; ++r) {
+                require(parents.begin_id(r) == cuts[r], "input cut changed");
+                for (size_t id = cuts[r]; id < cuts[r+1]; ++id)
+                    require(parents.owner_of(id) == int(r), "wrong input owner");
+            }
+            range(0, n, identity);
+            write({IdT(n-1)}, {0});
+            read({0, IdT(n-1)}, {0, 0});
+        }
+    }
     reset(0);
     reset(1);  // More ranks than vertices.
     parents.read(nullptr, nullptr, 0);

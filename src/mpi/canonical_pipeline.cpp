@@ -80,7 +80,11 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor, 
                 batches_.front<IdT>().release_parent_active();
             }
             components.reset();
-            data_.reset(n, !components.local_enabled());
+            const auto& input = batches_.source_.input_shards();
+            if (components.local_enabled() && n && n == input.global_num_sequences())
+                data_.reset(n, false, input.shard_offsets());
+            else
+                data_.reset(n, !components.local_enabled());
         }
         void reset(uint64_t n) override {
             batches_.graph_command<IdT>(Op::Reset, 0, 0, n);

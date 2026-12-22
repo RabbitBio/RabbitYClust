@@ -35,6 +35,10 @@ class ParentShards {
     static constexpr int batch_limit = 1 << 20;
     const MpiGrid& grid_;
     uint64_t total_ = 0, base_ = 0, extra_ = 0, first_ = 0;
+    // Full Local CC passes follow the input owners. Keep the existing
+    // balanced layout for pass-local ordinals in a reduced cascade.
+    std::vector<uint64_t> input_cuts_;
+    bool floor_cuts_ = false;
     std::vector<IdT> parents_;
     MPI_Win window_ = MPI_WIN_NULL;
     IdT* shared_ = nullptr;
@@ -43,12 +47,19 @@ class ParentShards {
         return sizeof(IdT) == 4 ? MPI_UINT32_T : MPI_UINT64_T;
     }
 
-    // The first extra_ ranks get one more element. This also handles N < P.
     uint64_t begin(uint64_t rank) const noexcept {
+        if (!input_cuts_.empty()) return input_cuts_[rank];
         return rank * base_ + std::min(rank, extra_);
     }
 
     int owner(uint64_t id) const noexcept {
+        if (!input_cuts_.empty()) {
+            // Invert floor(r*N/P) in O(1), even for empty AAStore slices.
+            if (floor_cuts_) return static_cast<int>(((id + 1) * grid_.size() - 1) / total_);
+            // FASTA byte ranges and existing disk shards can be uneven.
+            return static_cast<int>(std::upper_bound(input_cuts_.begin(), input_cuts_.end(), id)
+                                    - input_cuts_.begin() - 1);
+        }
         const uint64_t split = begin(extra_);
         if (id < split) return static_cast<int>(id / (base_ + 1));
         return static_cast<int>(extra_ + (id - split) / base_);
@@ -386,19 +397,36 @@ public:
     // mapping outside collective reset, CC and flatten operations.
     IdT* shared_data() noexcept { return shared_; }
 
-    void reset(uint64_t n, bool allow_shared = true) {
+    void reset(uint64_t n, bool allow_shared = true,
+               const std::vector<uint64_t>& input_cuts = {}) {
         if (n && n - 1 > std::numeric_limits<IdT>::max())
             throw std::length_error("Pass exceeds parent ID width");
         release_window();
         total_ = n;
         base_ = n / grid_.size();
         extra_ = n % grid_.size();
+        input_cuts_.clear();
+        floor_cuts_ = false;
+        uint64_t largest = begin(1);
+        if (!input_cuts.empty()) {
+            const uint64_t p = grid_.size();
+            if (input_cuts.size() != p + 1 || input_cuts.front() || input_cuts.back() != n ||
+                !std::is_sorted(input_cuts.begin(), input_cuts.end()))
+                throw std::invalid_argument("Invalid input cuts for distributed parents");
+            // Check the multiplication bound before enabling the fast inverse.
+            floor_cuts_ = n <= std::numeric_limits<uint64_t>::max() / p;
+            for (uint64_t r = 1; r <= p; ++r) {
+                largest = std::max(largest, input_cuts[r] - input_cuts[r-1]);
+                floor_cuts_ = floor_cuts_ && input_cuts[r] == r * n / p;
+            }
+            input_cuts_ = input_cuts;
+        }
         first_ = begin(grid_.rank());
         const uint64_t count = begin(grid_.rank() + 1) - first_;
-        if (begin(1) > parents_.max_size())
+        if (largest > parents_.max_size())
             throw std::length_error("Parent shard exceeds vector capacity");
         std::vector<IdT>().swap(parents_);
-        if (allow_shared && try_shared(static_cast<size_t>(count))) return;
+        if (allow_shared && input_cuts_.empty() && try_shared(static_cast<size_t>(count))) return;
         parents_.resize(static_cast<size_t>(count));
         std::iota(parents_.begin(), parents_.end(), first_);
     }

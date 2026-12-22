@@ -112,7 +112,17 @@ def run(args, path, fasta, threshold, ranks, forced, extra=(), mode=0, coverage_
     if forced or ranks > 1:
         if ranks > 1 and "--mpi-coordinator" not in extra:
             shards = re.findall(r"Parent shard on rank 0: (\d+) of (\d+) \((\d+) bytes/ID\)", text)
-            if not shards or any(int(local) != (int(n) + ranks - 1) // ranks or
+            full = re.search(r"Ingested (\d+) sequences", text)
+
+            def valid_cut(local, n):
+                if "--mpi-local-cc" in extra and full and n == int(full[1]):
+                    if fasta.is_dir() and not (fasta / "manifest.txt").exists():
+                        return local == n // ranks
+                    # FASTA byte cuts and pre-existing disk shards may be uneven.
+                    return local <= n and "labels=in-bucket" in text
+                return local == (n + ranks - 1) // ranks
+
+            if not shards or any(not valid_cut(int(local), int(n)) or
                                  int(width) != (8 if "--force-64bit" in extra else 4)
                                  for local, n, width in shards):
                 raise RuntimeError("Invalid parent distribution in {}".format(log))
@@ -916,8 +926,11 @@ def check_shared_roots(args, root, database):
             raise RuntimeError("Local CC output differs in {}".format(mpi))
         check_rounds(cpu, mpi)
         text = (mpi / "run.log").read_text()
-        route = "labels=in-bucket" if ranks == 2 else "labels=collision-query"
-        if route not in text or "[P12] epoch=" not in text or "shared window" in text:
+        # The 700-record input is uneven over three ranks. Its full pass
+        # must still carry labels. Reduced active sets need their own lookup.
+        routes = re.findall(r"\[P12\] distributed sketch rows=\d+ labels=(\S+)", text)
+        if (not routes or routes[0] != "in-bucket" or (i and "collision-query" not in routes[1:])
+                or "[P12] epoch=" not in text or "shared window" in text):
             raise RuntimeError("Local CC was not exercised in {}".format(mpi))
 
         # Both transports must enable on-demand fetches and prefetching
