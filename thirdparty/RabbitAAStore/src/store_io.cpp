@@ -1,13 +1,17 @@
 #include "store_io.hpp"
+#include "aastore/direct_io.hpp"
 
 #include "codec.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -15,6 +19,128 @@
 #include <vector>
 
 namespace aastore {
+namespace direct_io {
+
+bool enabled() {
+    static const bool direct = [] {
+        const char* value = std::getenv("YCLUST_AA_DIRECT");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return direct;
+}
+
+namespace {
+
+// Only account transitions under this lock. No read, allocation or memcpy
+// is performed while holding it.
+struct Timeline {
+    std::mutex lock;
+    Clock::time_point last = Clock::now();
+    size_t readers = 0;
+    size_t workers = 0;
+    Stats stats;
+
+    void advance() {
+        const auto now = Clock::now();
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            now - last).count();
+        last = now;
+        if (readers) stats.active_ns += ns;
+        if (workers) stats.compute_ns += ns;
+        if (readers && workers) stats.overlap_ns += ns;
+    }
+};
+
+Timeline& timeline() {
+    static Timeline t;
+    return t;
+}
+
+ssize_t timed_read(int descriptor, void* buffer, size_t bytes, off_t offset) {
+    auto& t = timeline();
+    {
+        std::lock_guard<std::mutex> guard(t.lock);
+        t.advance();
+        ++t.readers;
+    }
+    const ssize_t n = ::pread(descriptor, buffer, bytes, offset);
+    const int error = errno;
+    {
+        std::lock_guard<std::mutex> guard(t.lock);
+        t.advance();
+        --t.readers;
+        ++t.stats.calls;
+        if (n > 0) t.stats.bytes += static_cast<uint64_t>(n);
+    }
+    if (n < 0) errno = error;
+    return n;
+}
+
+// AAStore ranges, IDs and destination buffers need not be page-aligned.
+// Bound each thread's scratch independent of the size of the request.
+void read_aligned(int descriptor, void* output, uint64_t bytes, uint64_t offset) {
+    constexpr size_t page = 4096;
+    constexpr size_t limit = 2 * 1024 * 1024;
+    thread_local std::unique_ptr<void, decltype(&std::free)> scratch(nullptr, std::free);
+    thread_local size_t capacity = 0;
+    auto* dst = static_cast<char*>(output);
+    while (bytes) {
+        const size_t skip = offset % page;
+        const size_t take = static_cast<size_t>(std::min<uint64_t>(bytes, limit - skip));
+        const size_t span = ((skip + take + page - 1) / page) * page;
+        if (capacity < span) {
+            void* ptr = nullptr;
+            const size_t next = std::max(span, std::min(limit, 2 * capacity));
+            if (::posix_memalign(&ptr, page, next)) throw std::bad_alloc();
+            scratch.reset(ptr);
+            capacity = next;
+        }
+        const auto n = timed_read(descriptor, scratch.get(), span,
+                                  static_cast<off_t>(offset - skip));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            throw std::runtime_error("O_DIRECT pread packed.bin failed: " +
+                                     std::string(std::strerror(errno)));
+        }
+        // The last page can be short at EOF. Never copy bytes beyond
+        // the kernel's return value, even after a partial read.
+        if (static_cast<size_t>(n) <= skip) {
+            throw std::runtime_error("short direct read from packed.bin");
+        }
+        const size_t copied = std::min(take, static_cast<size_t>(n) - skip);
+        std::memcpy(dst, static_cast<const char*>(scratch.get()) + skip, copied);
+        offset += copied;
+        dst += copied;
+        bytes -= copied;
+    }
+}
+
+}  // namespace
+
+Stats snapshot() {
+    auto& t = timeline();
+    std::lock_guard<std::mutex> guard(t.lock);
+    t.advance();
+    return t.stats;
+}
+
+void begin_compute() {
+    auto& t = timeline();
+    std::lock_guard<std::mutex> guard(t.lock);
+    t.advance();
+    ++t.workers;
+}
+
+void end_compute() {
+    auto& t = timeline();
+    std::lock_guard<std::mutex> guard(t.lock);
+    t.advance();
+    if (t.workers == 0) throw std::logic_error("unbalanced compute interval");
+    --t.workers;
+}
+
+}  // namespace direct_io
+
 namespace {
 
 constexpr uint64_t kMinPreloadBytesPerThread = 64ULL * 1024ULL * 1024ULL;
@@ -82,6 +208,10 @@ uint64_t elapsed_ns(Clock::time_point start) {
 
 void pread_exact(int descriptor, void* output, uint64_t bytes,
                  uint64_t offset) {
+    if (direct_io::enabled()) {
+        direct_io::read_aligned(descriptor, output, bytes, offset);
+        return;
+    }
     char* destination = static_cast<char*>(output);
     uint64_t completed = 0;
     while (completed < bytes) {

@@ -390,6 +390,40 @@ void test_paralog_bucket_and_greedy_clusterer() {
     yclust::EdgeValidatorWorkspace vws;
     std::vector<std::pair<yclust::LocalSeqId, yclust::LocalSeqId>> edges;
 
+    // Preselecting before an AAStore read or an MPI fetch must preserve the
+    // representative order, directed DP tasks and one set of bucket counters.
+    {
+        using namespace yclust;
+        std::vector<VerifiedEdge> direct, prepared;
+        std::vector<AlignPairTask> tasks, pending;
+        const auto baseline = validator.collect_gpu_tasks(bucket.data(), bucket.size(), vws, direct, tasks);
+        EdgeValidatorWorkspace staged;
+        EdgeValidationStats first{};
+        YCLUST_REQUIRE(validator.prepare_representatives(bucket.data(), bucket.size(), staged, first));
+        const auto second = validator.collect_prepared_tasks(staged, prepared, pending);
+        YCLUST_REQUIRE(first.buckets_seen == 1 && second.buckets_seen == 0);
+        YCLUST_REQUIRE(baseline.pairs_banded_dp == second.pairs_banded_dp);
+        YCLUST_REQUIRE(!direct.empty() && direct.size() == prepared.size());
+        YCLUST_REQUIRE(!tasks.empty() && tasks.size() == pending.size());
+        for (size_t i = 0; i < tasks.size(); ++i) {
+            const auto& a = tasks[i];
+            const auto& b = pending[i];
+            YCLUST_REQUIRE(a.query_id == b.query_id && a.target_id == b.target_id &&
+                           a.diag_hint == b.diag_hint && a.band_width == b.band_width);
+        }
+        for (size_t i = 0; i < direct.size(); ++i) {
+            YCLUST_REQUIRE(direct[i].u == prepared[i].u && direct[i].v == prepared[i].v &&
+                           direct[i].id_q15 == prepared[i].id_q15);
+        }
+        BucketItem rejected[] = {bucket.front(), bucket.back()};
+        EdgeValidationStats skips{};
+        YCLUST_REQUIRE(!validator.prepare_representatives(rejected, 2, staged, skips));
+        rejected[1].prior_root = rejected[0].prior_root;
+        YCLUST_REQUIRE(!validator.prepare_representatives(rejected, 2, staged, skips));
+        YCLUST_REQUIRE(skips.buckets_seen == 2 && skips.buckets_meta_pruned == 1 &&
+                       skips.buckets_same_root_skipped == 1);
+    }
+
     const auto t0 = std::chrono::steady_clock::now();
     const auto vst = validator.validate_bucket(bucket.data(), bucket.size(), vws, edges);
     const double ms = std::chrono::duration<double, std::milli>(

@@ -72,43 +72,10 @@ EdgeValidationStats AnchorEdgeValidatorT<IdT>::validate_bucket(
     EdgeValidatorWorkspaceT<IdT>& ws,
     std::vector<std::pair<IdT, IdT>>& out_edges) const {
     EdgeValidationStats st{};
-    if (count <= 1) return st;
-    ++st.buckets_seen;
-
-    if (!select_representatives(items, count, ws.dedup_items, ws.group_orig_root)) {
-        ++st.buckets_same_root_skipped;
-        return st;
-    }
+    if (!prepare_representatives(items, count, ws, st)) return st;
     const auto num_prior_groups = static_cast<uint32_t>(ws.group_orig_root.size());
     const size_t m = ws.dedup_items.size();
-
-    const CoverageMode basin_cov_mode =
-        (profile_.cluster_mode == ClusterMode::ConnectedComponent)
-            ? profile_.cov_mode
-            : CoverageMode::Bidirectional;
-    bool any_viable_pair = false;
-    const size_t scan_pivots = std::min<size_t>(m, kMaxPivotsPerBucket);
-    for (size_t i = 0; i < scan_pivots && !any_viable_pair; ++i) {
-        const uint32_t len_i = ws.dedup_items[i].length(provider_);
-        for (size_t j = i + 1; j < m; ++j) {
-            if (ws.dedup_items[i].prior_root == ws.dedup_items[j].prior_root) continue;
-            const uint32_t len_j = ws.dedup_items[j].length(provider_);
-            if (!pass_length_gate(len_i, len_j, profile_.coverage, basin_cov_mode)) continue;
-            const uint32_t max_l = std::max(len_i, len_j);
-            const uint32_t slack = static_cast<uint32_t>(profile_.max_indel_ratio * static_cast<float>(max_l)) + 4u;
-            if (pass_geometric_overhang(len_i, ws.dedup_items[i].pos16,
-                                        len_j, ws.dedup_items[j].pos16,
-                                        profile_.coverage, slack, basin_cov_mode)) {
-                any_viable_pair = true;
-                break;
-            }
-        }
-    }
-
-    if (!any_viable_pair) {
-        ++st.buckets_meta_pruned;
-        return st;
-    }
+    const CoverageMode basin_cov_mode = basin_coverage_mode();
 
     ws.arena.reset();
     size_t total_seq_bytes = 0;

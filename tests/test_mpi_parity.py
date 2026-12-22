@@ -681,6 +681,9 @@ def check_component_flags(args, root, fasta):
             raise RuntimeError("Expected --mpi-sharded-engine to reject {}".format(flag))
 
     for flags, message in (
+            (["--force-mpi", "--storage", "disk"], b"require the OpenMP path"),
+            (["--force-mpi", "--storage", "full"], b"require the OpenMP path"),
+            (["--force-mpi", "--final-buffer-mib", "1"], b"require the OpenMP path"),
             (["--mpi-bucket-window-batches", "2"], b"requires --mpi-bucket-on-demand"),
             (["--mpi-bucket-rotate"], b"requires --mpi-sequence-packed"),
             (["--mpi-bucket-prune"], b"requires --mpi-sequence-packed"),

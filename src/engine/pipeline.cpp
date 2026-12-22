@@ -7,6 +7,8 @@
 #include "yclust/engine/sketch_round.hpp"
 #include "yclust/engine/round_executor.hpp"
 #include "yclust/engine/lsh_team.hpp"
+#include "yclust/engine/aa_window.hpp"
+#include "yclust/engine/aa_final.hpp"
 
 #include "ips2ra.hpp"
 #include "yclust/align/banded_align.hpp"
@@ -3284,6 +3286,34 @@ void execute_single_pass(const SeqProvider& provider,
                     wb.tasks.clear();
                 };
 
+                // A pass-local index addresses the component table. AAStore,
+                // alignment and retained edges always use the original ID.
+                const auto make_disk_bucket = [&](size_t i, std::vector<BucketItemId>& items) {
+                    const auto& span = collision_buckets[i];
+                    const size_t hc = span.head_count;
+                    items.resize(hc + span.length);
+                    for (size_t j = 0; j < items.size(); ++j) {
+                        const auto& e = sort_entries[j < hc ? span.head_offset+j : span.offset+j-hc];
+                        const auto id = map_to_seq_id(e.seq_id);
+                        items[j] = BucketItemId{id, find_read(e.seq_id), provider.compact_length(id), e.pos16};
+                    }
+                };
+                const bool staged_disk = provider.disk_schedule() && raw_lsh_wave(sub_n, r_band, num_waves);
+                std::optional<ScanSource> gathered;
+                std::optional<SeqProvider> cached_input;
+                std::optional<AnchorEdgeValidatorT<IdT>> cached_validator;
+                if (provider.disk_schedule()) {
+                    if (buckets || batched || gpu_aligner || parents || !cc || opts.lsh_executor)
+                        throw std::invalid_argument("AAStore disk scheduling requires CPU CC with sequential LSH rounds");
+                    if (!staged_disk) {
+                        gathered.emplace(provider);
+                        aa_window::gather_partition<IdT>(*gathered, provider, prof, nb, num_waves,
+                                                        nthreads, round, part, make_disk_bucket);
+                        cached_input.emplace(*gathered, 1, true);
+                        cached_validator.emplace(prof, *cached_input, neg_cache.get(), root_neg_cache.get());
+                    }
+                }
+                const auto& wave_validator = cached_validator ? *cached_validator : validator;
                 auto run_cpu_wave_align = [&](WaveBuf& wb) {
                     const size_t cnt = wb.tasks.size();
                     if (cnt == 0) return;
@@ -3305,7 +3335,7 @@ void execute_single_pass(const SeqProvider& provider,
                             prof.similarity, prof.coverage, lsh_cov_mode, fmode);
                     } else {
                         align::align_banded_batch_provider_simd(
-                            provider, wb.tasks.data(), wb.results.data(), cnt,
+                            cached_input ? *cached_input : provider, wb.tasks.data(), wb.results.data(), cnt,
                             prof.similarity, prof.coverage, lsh_cov_mode, fmode, nthreads, batched ? 32 : requested_threads);
                     }
                 };
@@ -3320,7 +3350,18 @@ void execute_single_pass(const SeqProvider& provider,
                     std::vector<std::vector<VerEdgeId>> thread_ungapped(static_cast<size_t>(filter_threads));
 
                     std::vector<DeferredNegCacheUpdateT<IdT>> distributed_updates;
-                    if (buckets) {
+                    std::vector<VerEdgeId> staged_aligned;
+                    if (staged_disk) {
+                        const auto mode = provider.read_schedule();
+                        if (mode == ReadSchedule::Scan || mode == ReadSchedule::Ready || mode == ReadSchedule::Disk) {
+                            aa_window::scan_wave<IdT>(provider, prof, nb, nthreads, requested_threads,
+                                round, part, make_disk_bucket, thread_ungapped, staged_aligned, round_vst,
+                                align_only_wall_s, mode != ReadSchedule::Scan, mode == ReadSchedule::Disk);
+                        } else {
+                            aa_window::stream<IdT>(provider, prof, nb, nthreads, requested_threads,
+                                round, part, make_disk_bucket, thread_ungapped, staged_aligned, round_vst, align_only_wall_s);
+                        }
+                    } else if (buckets) {
                         const size_t remaining = collect_verified_edges
                             ? max_verified_edges - flushed_edges - lsh_verified_edges.size() : 0;
                         buckets->filter(w, num_waves, neg_cache.get(), root_neg_cache.get(),
@@ -3380,7 +3421,7 @@ void execute_single_pass(const SeqProvider& provider,
                                 vws.cur_bucket_ord = static_cast<uint32_t>(wi);
                                 vws.cur_local_neg_seq = 0;
                                 const size_t before_dp = my_tasks.size();
-                                local_vst += validator.collect_gpu_tasks(
+                                local_vst += wave_validator.collect_gpu_tasks(
                                     bucket_items.data(), bucket_items.size(), vws, ungapped_edges, my_tasks);
                                 local_vst.pairs_banded_dp -= (my_tasks.size() - before_dp);
 
@@ -3493,6 +3534,9 @@ void execute_single_pass(const SeqProvider& provider,
                         }
                     }
 
+                    // No window can publish its own edges early. Commit only
+                    // after the live wave's complete ungapped edge stream.
+                    if (!staged_aligned.empty()) apply_deterministic_unions(staged_aligned);
                     size_t wave_task_cnt = cur_buf.tasks.size();
                     for (const auto& v : thread_dp_tasks) wave_task_cnt += v.size();
                     if (wave_task_cnt > 0) {
@@ -4191,10 +4235,16 @@ void execute_single_pass(const SeqProvider& provider,
     sub_uf.reset(0, 1);
     const BasinView<IdT> view{basins, root_pairs, active_ids, global_to_sub.empty() ? nullptr : global_to_sub.data(),
                               subtree_meta, subtree_sorted_ids, subtree_sorted_cnt, neg_cache.get(), out_active_rep};
-    const auto metrics = opts.basin_executor
-        ? opts.basin_executor->refine(prof, view)
-        : refine_basin_tiers(provider, prof, opts, view, basin_edges, basin_edge_off, gpu_aligner,
-                             pass_tag, total_basin_seqs);
+    const auto refine = [&](const SeqProvider& local) {
+        return refine_basin_tiers(local, prof, opts, view, basin_edges, basin_edge_off,
+                                  gpu_aligner, pass_tag, total_basin_seqs);
+    };
+    const auto metrics = [&] {
+        if (opts.basin_executor) return opts.basin_executor->refine(prof, view);
+        if (!provider.disk_schedule()) return refine(provider);
+        return aa_window::refine_disk_basins(provider, prof, opts, view, basin_edges,
+                                             basin_edge_off, gpu_aligner, pass_tag);
+    }();
     const auto total_dp = metrics.dp;
     const auto fast_stars = metrics.fast_stars;
     const auto max_single_basin_ms = metrics.max_ms;
@@ -5036,7 +5086,7 @@ BasinStats refine_basin_tiers(const SeqProvider& provider, const SimilarityProfi
 namespace {
 
 // Scale-Invariant L3-Resident Mega-Hub Re-Homing Pass:
-// Indexes ONLY the top M <= 16,384 largest cluster representatives (|C_h| >= 4) in a 2 MiB L2
+// Indexes only the top M <= 4096 largest cluster representatives (|C_h| >= 16) in a 2 MiB L2
 // presence bitset + 16 MiB 22-bit k-mer table over the 15-class BLOSUM62 spaced 6-of-8 template
 // (`11010111`), then streams candidate sequences from smaller clusters in bounded 4,096-sequence
 // sorted chunks. Every re-homed edge is directly verified by 1-hop AVX-512 Gotoh Banded SW, and
@@ -5045,12 +5095,12 @@ template <typename IdT>
 void rehome_small_clusters_to_mega_hubs(const SeqProvider& provider,
                                         const SimilarityProfile& prof,
                                         std::vector<IdT>& inout_rep_of,
-                                        LshBatchExecutor* executor,
-                                        size_t threads,
-                                        bool verbose,
-                                        bool show_progress,
+                                        const PipelineOptions& opts,
                                         uint64_t& out_dp_calls,
                                         CascadeStore<IdT>* cascade = nullptr) {
+    auto* executor = opts.refinement_executor;
+    const auto threads = opts.threads;
+    const bool verbose = opts.verbose, show_progress = opts.show_progress;
     out_dp_calls = 0;
     if (prof.cluster_mode != ClusterMode::SetCover ||
         prof.cov_mode == CoverageMode::TargetShort ||
@@ -5060,11 +5110,11 @@ void rehome_small_clusters_to_mega_hubs(const SeqProvider& provider,
     }
     const size_t total_n = cascade ? provider.num_sequences() : inout_rep_of.size();
     if (total_n < 1024 || total_n > 200000000ULL) return;
-    // Milestone-2 ultra-scale bound: never rescan out-of-core databases (`707M..30B`) from disk,
-    // and for `total_n > 20M` in-memory databases (`50M`), avoid copying/sorting `inout_rep_of` and
-    // scan ONLY surviving isolated singleton centroids in memory!
+    // MPI shards report a logical AAStore preload mode. For sequential CPU
+    // CC, partial preload must not suppress a pass performed by OpenMP.
     const bool centroids_only_mode = (total_n > 20000000ULL);
-    if (centroids_only_mode && provider.storage_mode() != aastore::StorageMode::FullMemory) {
+    if (centroids_only_mode && !opts.supports_disk_schedule() &&
+        provider.storage_mode() != aastore::StorageMode::FullMemory) {
         return;
     }
 
@@ -5149,7 +5199,7 @@ void rehome_small_clusters_to_mega_hubs(const SeqProvider& provider,
     }
     if (mega_hubs.empty()) return;
 
-    // Sort mega-hubs by descending cluster size (tie-broken by ascending rep_id) and cap at 16,384
+    // Sort mega-hubs by descending cluster size (tie-broken by ascending rep_id).
     std::sort(mega_hubs.begin(), mega_hubs.end(),
               [](const MegaHubInfo& a, const MegaHubInfo& b) noexcept {
                   return (a.sz != b.sz) ? (a.sz > b.sz) : (a.rep_id < b.rep_id);
@@ -5357,6 +5407,8 @@ void rehome_small_clusters_to_mega_hubs(const SeqProvider& provider,
 
     constexpr size_t kScanChunk = 4096;
     const size_t num_chunks = (total_n + kScanChunk - 1) / kScanChunk;
+    std::atomic<bool> read_failed{false};
+    std::exception_ptr read_error;
     const int32_t diag_tol = static_cast<int32_t>(prof.band_width);
     const uint64_t* present_ptr = present24.data();
     uint64_t total_dp = 0;
@@ -5488,6 +5540,7 @@ void rehome_small_clusters_to_mega_hubs(const SeqProvider& provider,
 
         #pragma omp for schedule(dynamic, 1)
         for (size_t ci = first; ci < last; ++ci) {
+            if (read_failed.load(std::memory_order_relaxed)) continue;
             const size_t c0 = ci * kScanChunk;
             const size_t c1 = std::min<size_t>(total_n, c0 + kScanChunk);
 
@@ -5528,8 +5581,15 @@ void rehome_small_clusters_to_mega_hubs(const SeqProvider& provider,
             scan_arena.ensure_capacity(
                 total_chars + n_cand * (sizeof(char*) + sizeof(std::string_view)) + 65536);
             std::string_view* cand_views = scan_arena.allocate<std::string_view>(n_cand);
-            provider.fetch_into_arena(
-                cand_ids.data(), n_cand, scan_arena, cand_views, id_sc, /*input_sorted=*/true, 1);
+            try {
+                provider.fetch_into_arena(
+                    cand_ids.data(), n_cand, scan_arena, cand_views, id_sc, /*input_sorted=*/true, 1);
+            } catch (...) {
+                // Propagate I/O errors after the OpenMP team joins and before
+                // any assignments are changed.
+                if (!read_failed.exchange(true)) read_error = std::current_exception();
+                continue;
+            }
 
             dp_items.clear();
             dp_tasks.clear();
@@ -5687,6 +5747,7 @@ void rehome_small_clusters_to_mega_hubs(const SeqProvider& provider,
             }
         }
     }
+    if (read_error) std::rethrow_exception(read_error);
     };
     constexpr size_t chunks_per_wave = 128;
     if (executor) {
@@ -6695,7 +6756,7 @@ PipelineStats run_from_sketch_file_impl(
         const auto t_mh0 = std::chrono::steady_clock::now();
         uint64_t mh_dp = 0;
         rehome_small_clusters_to_mega_hubs<IdT>(
-            provider, prof, out_rep_of, opts.refinement_executor, opts.threads, opts.verbose, opts.show_progress, mh_dp);
+            provider, prof, out_rep_of, opts, mh_dp);
         uint64_t frag_dp = 0;
         absorb_short_fragments_into_reps<IdT>(
             provider, prof, opts.min_seq_len, opts.memory_limit_bytes,
@@ -7251,15 +7312,37 @@ PipelineStats run_end_to_end_impl(
             if (!verify_pairs.empty()) {
                 constexpr size_t kBvChunk = 256;
                 if (provider.storage_mode() != aastore::StorageMode::FullMemory && verify_pairs.size() >= 16384) {
-                    constexpr size_t kOutWave = 262144;
+                    // Keep the reference 256-pair SIMD groups intact. Sort
+                    // their I/O requests together to reuse shared disk pages.
+                    const auto before_boundary = aastore::direct_io::snapshot();
+                    uint64_t loaded_ids = 0, loaded_aa = 0, reads = 0;
                     ScratchArena wave_arena(128ULL * 1024 * 1024);
                     std::vector<IdT> uniq_ids;
                     std::vector<aastore::SequenceId> wave_id_sc;
                     std::vector<uint32_t> pair_m_slot;
                     std::vector<uint32_t> pair_fr_slot_w;
 
-                    for (size_t w0 = 0; w0 < verify_pairs.size(); w0 += kOutWave) {
-                        const size_t w1 = std::min<size_t>(verify_pairs.size(), w0 + kOutWave);
+                    for (size_t w0 = 0, w1 = 0; w0 < verify_pairs.size(); w0 = w1) {
+                        if (!provider.disk_schedule()) {
+                            w1 = std::min<size_t>(verify_pairs.size(), w0 + 262144);
+                        } else {
+                            // Pairs are ordered by representative. Count
+                            // each such sequence once, plus each member.
+                            size_t chars = 0;
+                            IdT prev = invalid_seq_id<IdT>();
+                            const size_t last = std::min(verify_pairs.size(), w0 + (size_t{1} << 24));
+                            while (w1 < last) {
+                                const size_t end = std::min(last, w1 + kBvChunk);
+                                for (size_t k = w1; k < end; ++k) {
+                                    const auto& v = verify_pairs[k];
+                                    chars += provider.length(v.m_id);
+                                    if (prev != v.fr) chars += provider.length(v.fr);
+                                    prev = v.fr;
+                                }
+                                if (w1 != w0 && chars > provider.final_buffer_bytes()) break;
+                                w1 = end;
+                            }
+                        }
                         const size_t wn = w1 - w0;
                         uniq_ids.resize(wn * 2);
                         #pragma omp parallel for schedule(static) num_threads(nthreads)
@@ -7273,6 +7356,9 @@ PipelineStats run_end_to_end_impl(
 
                         size_t wave_chars = 0;
                         for (IdT id : uniq_ids) wave_chars += provider.length(id);
+                        loaded_ids += uniq_ids.size();
+                        loaded_aa += wave_chars;
+                        ++reads;
                         wave_arena.reset();
                         wave_arena.ensure_capacity(
                             wave_chars + uniq_ids.size() * (sizeof(char*) + sizeof(std::string_view)) +
@@ -7387,6 +7473,12 @@ PipelineStats run_end_to_end_impl(
                                 }
                             }
                         }
+                    }
+                    if (provider.disk_schedule()) {
+                        const auto bytes = aastore::direct_io::snapshot().bytes - before_boundary.bytes;
+                        std::fprintf(stderr, "[AA boundary] pairs=%zu batches=%llu ids=%llu residues=%llu bytes=%llu\n",
+                            verify_pairs.size(), (unsigned long long)reads, (unsigned long long)loaded_ids,
+                            (unsigned long long)loaded_aa, (unsigned long long)bytes);
                     }
                 } else {
                     const size_t num_chunks = (verify_pairs.size() + kBvChunk - 1) / kBvChunk;
@@ -7574,6 +7666,7 @@ PipelineStats run_end_to_end_impl(
                 }
             }
             bv_bar.finish();
+            std::vector<BoundaryTriple>().swap(verify_pairs);
 
             if (!drifted.empty()) {
                 // Sort drifted members by `(fr, m_id)` (64-bit clean!)
@@ -7755,7 +7848,7 @@ PipelineStats run_end_to_end_impl(
         const auto t_mh0 = std::chrono::steady_clock::now();
         uint64_t mh_dp = 0;
         rehome_small_clusters_to_mega_hubs<IdT>(
-            provider, target_prof, out_rep_of, opts.refinement_executor, opts.threads, opts.verbose, opts.show_progress, mh_dp, cascade);
+            provider, target_prof, out_rep_of, opts, mh_dp, cascade);
         uint64_t frag_dp = 0;
         absorb_short_fragments_into_reps<IdT>(
             provider, target_prof, opts.min_seq_len, opts.memory_limit_bytes,

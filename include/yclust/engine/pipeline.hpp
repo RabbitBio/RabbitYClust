@@ -92,6 +92,12 @@ struct PipelineOptions {
     CascadeExecutor* cascade_executor = nullptr;
     RoundExecutor* round_executor = nullptr;
     LshBatchExecutor* lsh_executor = nullptr; // borrowed for the duration of the call
+
+    // Storage can change how sequences arrive, never which refinement passes
+    // run. Use the same eligibility rule for the CLI and the shared pipeline.
+    bool supports_disk_schedule() const noexcept {
+        return !use_gpu && lsh_round_batch == 1 && component_mode == ComponentMode::ConnectedComponents;
+    }
 };
 
 struct PipelineStats {

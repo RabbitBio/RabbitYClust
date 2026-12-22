@@ -20,7 +20,7 @@ Unlike heuristic-only prefilter pipelines that sacrifice cluster purity or split
 - **True `10B–30B` Ultra-Scale Architecture**:
   - **Runtime Dual-Width IDs**: Zero-overhead `32-bit` (`uint32_t`) execution below `4.29B` sequences, automatically promoting to `64-bit` (`uint64_t`) above `4,294,967,294` sequences (or via `--force-64bit`).
   - **`0 B/seq` Paged Radix-Spill Sketching**: Automatically activates 8-lane MSB radix-partitioned disk spill (`--stream-sketch-rows`) when in-memory row buffers would exceed `--memory-limit`, keeping sketch RAM flat regardless of sequence count.
-  - **Bounded Memory Lifecycle**: `--memory-limit` strictly bounds sequence preload, MSB radix sort partitions, LSH verified-edge inheritance, compact basin maps, and wave-streamed TSV output.
+  - **Memory planning**. `--memory-limit` guides sequence preload, radix partitioning, sketch spilling and edge retention. Peak process memory also includes task lists and alignment workspaces.
 - **Zero-MPI-IO SMP & Supercomputer MPI Distributed Engine (`-DYCLUST_ENABLE_MPI=ON`, `--mpi-sharded-engine`)**:
   - **Adaptive SMP Topology + 2D Grid Collectives (`MpiGrid`)**: Automatically detects physical node shared-memory domains (`MPI_COMM_TYPE_SHARED`), uses zero-framing 1-hop direct RDMA `MPI_Alltoallv` across `<= 100+` multi-NUMA compute nodes (`P <= 512` ranks), and switches seamlessly to bounded $\approx \sqrt{P} \times \sqrt{P}$ `col_comm` + `row_comm` 2D relays above `512` ranks (supporting arbitrary/prime rank counts $P$ and automatic `> 1 GiB` 64-bit chunking).
   - **Zero-Extra-RAM `MPI_Win_allocate_shared` Store + Cross-Epoch `RemotePivotCache` + Lazy Headers**: Publishes NUMA-first-touched 5-bit sequence shards in-place into intra-node MPI-3 shared memory (`0` MPI messages and `0` intermediate copies across same-node NUMA ranks), caches up to `~2.1M` (`512 MiB`) hot remote Hub Pivots across LSH epochs, cascade passes, and `BoundaryCheck` so power-law hubs traverse inter-node links once, and defers FASTA/`.aastore`/`.dist_aastore` headers on demand until output writing (`0 B/seq` header RAM during LSH & `FinalCluster`).
@@ -160,6 +160,35 @@ For large databases (such as NCBI NR or UniRef) or multi-threshold runs, build t
   -s 0.90 --cov 0.80 \
   --memory-limit 128 -t 64
 ```
+
+#### OpenMP sequence storage
+
+For OpenMP clustering with deterministic connected components and one LSH round at a time,
+`easy-cluster` and `cluster` select `--storage auto` by default. The complete 5-bit
+sequence payload is preloaded when it fits the configured preload budget and
+available memory leaves room for estimated working data. The estimate reserves
+192 bytes per sequence for 32-bit IDs and 256 for 64-bit IDs. These are planning
+estimates, and peak RSS depends on the input. Other backends retain their existing
+AAStore preload policy.
+
+Use `--storage full` to force complete preload, overriding the preload budget.
+Use `--storage disk` to read candidates in batches without preloading the payload.
+Distributed MPI uses its own sequence shards. Omit the OpenMP storage options
+when invoking MPI. The default `--storage auto` leaves the MPI transport unchanged.
+Both modes use the same clustering parameters. In disk mode the final pass first
+checks whether verified edges and sequence lengths already determine a cluster.
+Only unresolved components need sequence data. They are loaded in ID order within
+each batch. When multiple batches are needed, the next can load while the current
+batch is processed. Smaller buffers can increase repeated reads of the same pages.
+
+`--final-buffer-mib` limits the combined decoded sequence data in the two
+final clustering buffers. The automatic size uses half the planning budget
+(32 GiB if zero) and at most a quarter of available memory, with a 1 MiB floor
+and 16 GiB ceiling. A component larger than the budget goes directly to the
+clustering workspace. That workspace, lookup tables, and LSH allocations
+are separate. The `[AA final]` log reports skipped members, decoded residues,
+batch counts and buffer usage. Setting `YCLUST_AA_DIRECT=1` enables direct I/O
+and physical request accounting for `packed.bin` on supported filesystems.
 
 ### 4. Ultra-Scale `1B–30B` Metagenomic Clustering
 
@@ -588,6 +617,8 @@ makeblastdb -in nr_cluster_seq.fasta -dbtype prot -parse_seqids -out nr_cluster_
 | `--no-uf-root-length-limit` | `false` | Disable the root length test in `--ordered-uf`. The default component algorithm already skips this test. |
 | `-t, --threads INT` | `1` | Number of OpenMP worker threads per process (defaults to `1` to prevent oversubscription). |
 | `--memory-limit FLOAT` | `32.0` | Memory budget in GiB governing sequence preload, MSB radix partitioning, sketch spilling, and LSH edge inheritance. |
+| `--storage MODE` | `auto` | OpenMP AAStore policy, one of `auto`, `full` or `disk`. |
+| `--final-buffer-mib INT` | `0` | Combined budget for decoded final clustering buffers. Zero selects the automatic size. |
 | `--tmp-dir PATH` | Output dir | Scratch directory for temporary `.aastore` creation (when input is FASTA) and radix-spill sketch files. |
 | `--keep-db` | `false` | Retain generated `.aastore` directory when `-i` is a FASTA file. |
 | `--mmseqs-tsv` | `false` | Emit `<rep_id>\t<member_id>` (MMseqs2 order) instead of default `<member_id>\t<rep_id>`. |

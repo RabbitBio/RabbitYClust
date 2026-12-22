@@ -1,4 +1,5 @@
 #include "aastore/store.hpp"
+#include "aastore/direct_io.hpp"
 #include "CLI11.hpp"
 #include "yclust/core/profile.hpp"
 #include "yclust/core/simd.hpp"
@@ -17,6 +18,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <fstream>
 #include <omp.h>
 #include <filesystem>
 #include <iomanip>
@@ -27,6 +30,79 @@
 #include <vector>
 
 namespace {
+
+// Account for the process' available memory as well as the preload limit.
+// A missing host/cgroup counter leaves the explicit preload limit in force.
+uint64_t available_memory() {
+    uint64_t available = UINT64_MAX;
+    std::ifstream info("/proc/meminfo");
+    std::string key, units;
+    uint64_t kib;
+    while (info >> key >> kib >> units) {
+        if (key == "MemAvailable:") {
+            available = kib * 1024;
+            break;
+        }
+    }
+    auto restrict_to = [&](const std::string& limit_file, const std::string& usage_file) {
+        uint64_t limit, used;
+        if (std::ifstream(limit_file) >> limit && std::ifstream(usage_file) >> used)
+            available = std::min(available, limit - std::min(limit, used));
+    };
+    restrict_to("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current");
+    restrict_to("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes");
+    return available;
+}
+
+struct StorageFlags {
+    std::string policy;
+    uint64_t final_mib = 0;
+
+    void add_to(CLI::App& cmd) {
+        cmd.add_option("--storage", policy,
+                       "CPU AAStore storage: auto (default), full preload, or disk with batched reads")
+            ->check(CLI::IsMember({"auto", "full", "disk"}));
+        cmd.add_option("--final-buffer-mib", final_mib,
+                       "Decoded sequence budget across both final clustering buffers in MiB (0 = automatic)")
+            ->check(CLI::Range(uint64_t{0}, UINT64_MAX >> 20));
+    }
+
+    void configure(const std::filesystem::path& path, const yclust::PipelineOptions& opts,
+                   yclust::SeqProviderOptions& input) const {
+        using yclust::ReadSchedule;
+        const char* legacy = std::getenv("YCLUST_AA_MODE");
+        std::string mode = !policy.empty() ? policy : legacy ? legacy : "auto";
+        const bool supported = opts.supports_disk_schedule();
+        if (!supported && mode == "auto") return; // Preserve native AAStore for other backends.
+        const aastore::Store metadata(path);
+        const uint64_t packed = metadata.packed_bytes();
+        const uint64_t available = available_memory();
+        if (mode == "auto") {
+            // Allow for the sketch, sort records, edges and per-thread work.
+            // This is a planning estimate, not a hard bound on process RSS.
+            const bool wide = opts.force_64bit_ids || metadata.size() >= yclust::kInvalidLocalId;
+            const uint64_t reserve = (wide ? 256ULL : 192ULL) * metadata.size();
+            const bool fits = packed <= opts.memory_limit_bytes && packed <= available &&
+                              reserve <= available - packed;
+            mode = fits ? "full" : "disk";
+        }
+        if (mode == "full") input.memory_limit_bytes = packed;
+        else if (!supported)
+            throw std::invalid_argument("Disk scheduling requires CPU CC with sequential LSH rounds");
+        else if (mode == "disk" || mode == "pairs") input.schedule = ReadSchedule::Disk;
+        else if (mode == "sync") input.schedule = ReadSchedule::Sync;
+        else if (mode == "async") input.schedule = ReadSchedule::Async;
+        else if (mode == "ready") input.schedule = ReadSchedule::Ready;
+        else if (mode == "scan") input.schedule = ReadSchedule::Scan;
+        else throw std::invalid_argument("Unknown YCLUST_AA_MODE: " + mode);
+        const uint64_t planning = opts.memory_limit_bytes ? opts.memory_limit_bytes : (32ULL << 30);
+        input.final_buffer_bytes = final_mib ? final_mib << 20 :
+            std::clamp<uint64_t>(std::min(planning / 2, available / 4), 1ULL << 20, 16ULL << 30);
+        std::cerr << "[Storage] mode=" << mode << " packed=" << packed
+                  << " preload_limit=" << opts.memory_limit_bytes << " available=" << available
+                  << " final_buffer=" << input.final_buffer_bytes << '\n';
+    }
+};
 
 void print_basin_summary(const yclust::PipelineStats& stats) {
     std::cerr << "--- Final-Stage Basin Long-Tail ---\n"
@@ -205,6 +281,7 @@ int main(int argc, char* argv[]) {
     uint32_t cl_r_override = 0;
     uint32_t cl_radix_bits = 0;
     double cl_mem_gib = 32.0;
+    StorageFlags cl_storage;
     size_t cl_threads = default_threads;
     bool cl_no_edge_val = false;
     ComponentFlags cl_components;
@@ -216,6 +293,7 @@ int main(int argc, char* argv[]) {
     bool cl_no_progress = false;
 
     auto* sub_cluster = app.add_subcommand("cluster", "Run percolation-controlled streaming LSH clustering");
+    cl_storage.add_to(*sub_cluster);
     sub_cluster->add_option("-i,--input,-d,--db", cl_db, "Input .aastore database directory")->required();
     sub_cluster->add_option("-S,--sketch", cl_sketch, "Input .sketch file path")->required();
     sub_cluster->add_option("-o,--output", cl_out, "Output cluster TSV path (optional if --rep-fasta is set)");
@@ -259,6 +337,7 @@ int main(int argc, char* argv[]) {
     uint32_t ez_r_override = 0;
     uint32_t ez_radix_bits = 0;
     double ez_mem_gib = 32.0;
+    StorageFlags ez_storage;
     size_t ez_threads = default_threads;
     bool ez_no_edge_val = false;
     ComponentFlags ez_components;
@@ -313,6 +392,7 @@ int main(int argc, char* argv[]) {
     bool ez_resume = false;
 
     auto* sub_easy = app.add_subcommand("easy-cluster", "End-to-end FASTA/FASTA.gz/.aastore -> sketch -> cluster/dedup pipeline");
+    ez_storage.add_to(*sub_easy);
     sub_easy->add_option("-i,--input", ez_in, "Input FASTA / FASTA.gz file OR prebuilt .aastore directory")->required();
     sub_easy->add_option("-o,--output", ez_out, "Output cluster TSV path (optional if --rep-fasta is set)");
     sub_easy->add_option("--rep-fasta", ez_rep_fasta, "Optional output FASTA path for non-redundant representative sequences");
@@ -561,6 +641,9 @@ int main(int argc, char* argv[]) {
         }
         const auto mode = yclust::parse_coverage_mode(cl_cov_mode);
         const auto cl_mode = yclust::parse_cluster_mode(cl_cluster_mode);
+        omp_set_dynamic(0);
+        cl_threads = std::clamp<size_t>(cl_threads, 1, omp_get_thread_limit());
+        omp_set_num_threads(static_cast<int>(cl_threads));
         yclust::SeqProviderOptions sp_opts{};
         sp_opts.memory_limit_bytes = static_cast<uint64_t>(std::max(0.0, cl_mem_gib) * 1024.0 * 1024.0 * 1024.0);
         sp_opts.io_threads = cl_threads;
@@ -591,6 +674,7 @@ int main(int argc, char* argv[]) {
                                             : yclust::OutputFormat::YClustMemberRep;
         if (!cl_rounds.apply(popts, multi_rank, *sub_cluster, cl_db)) return 1;
 
+        cl_storage.configure(cl_db, popts, sp_opts);
         yclust::SeqProvider provider(cl_db, sp_opts);
         yclust::DualWidthIdBuffer rep_of;
         auto stats = yclust::ClusteringPipeline::run_from_sketch_file(provider, cl_sketch, popts, rep_of);
@@ -825,6 +909,12 @@ int main(int argc, char* argv[]) {
             multi_rank || ez_mpi_replicate_input || ez_mpi_coordinator || ez_force_mpi || ez_sharded_output ||
             ez_mpi_sharded_engine || mpi_cache_requested ||
             (fs::is_directory(ez_in) && fs::exists(fs::path(ez_in) / "manifest.txt"));
+        if (run_mpi_easy && ((!ez_storage.policy.empty() && ez_storage.policy != "auto") ||
+                             sub_easy->count("--final-buffer-mib"))) {
+            std::cerr << "--storage full/disk and --final-buffer-mib require the OpenMP path. "
+                         "Distributed MPI uses its own sequence shards.\n";
+            return 1;
+        }
         if (run_mpi_easy) try {
             yclust::mpi::MpiGrid grid(MPI_COMM_WORLD, ez_mpi_group_size, ez_mpi_shm_size);
             yclust::mpi::DistIngestOptions ing_opts{};
@@ -962,6 +1052,7 @@ int main(int argc, char* argv[]) {
         yclust::SeqProviderOptions sp_opts{};
         sp_opts.memory_limit_bytes = popts.memory_limit_bytes;
         sp_opts.io_threads = ez_threads;
+        ez_storage.configure(db_path, popts, sp_opts);
         std::error_code ec_nm;
         const uint64_t nm_bytes = fs::exists(db_path / "names.bin", ec_nm)
                                       ? fs::file_size(db_path / "names.bin", ec_nm)
@@ -969,11 +1060,21 @@ int main(int argc, char* argv[]) {
         sp_opts.preload_names = (nm_bytes > 0ULL && nm_bytes <= (1ULL << 30));
 
         yclust::SeqProvider provider(db_path, sp_opts);
+        auto log_io = [&](const char* after) {
+            if (!aastore::direct_io::enabled() && !std::getenv("YCLUST_AA_MODE")) return;
+            const auto io = aastore::direct_io::snapshot();
+            std::cerr << "[AA totals] after=" << after << " direct=" << aastore::direct_io::enabled()
+                      << " resident=" << (provider.storage_mode() == aastore::StorageMode::FullMemory)
+                      << " bytes=" << io.bytes << " calls=" << io.calls
+                      << " active_ns=" << io.active_ns << " overlap_ns=" << io.overlap_ns << "\n";
+        };
+        log_io("open");
 
         if (popts.spill_dir.empty()) popts.spill_dir = db_path.parent_path().string();
 
         yclust::DualWidthIdBuffer rep_of;
         auto stats = yclust::ClusteringPipeline::run_end_to_end(provider, popts, rep_of);
+        log_io("cluster");
         stats.output_seconds = 0.0;
         if (!ez_out.empty()) {
             stats.output_seconds += yclust::ClusteringPipeline::write_cluster_tsv(
@@ -984,6 +1085,7 @@ int main(int argc, char* argv[]) {
                 provider, rep_of, ez_rep_fasta, ez_threads, popts.show_progress);
         }
 
+        log_io("output");
         if (created_temp_db && !ez_keep_db) {
             fs::remove_all(db_path);
         }

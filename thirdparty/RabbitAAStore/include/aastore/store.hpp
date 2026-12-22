@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <new>
@@ -160,6 +161,14 @@ public:
     bool has_names() const noexcept;
     bool has_descriptions() const noexcept;
     uint64_t sequence_length(SequenceId id) const;
+    // Absolute residue offset. The sentinel id == size() gives total_residues().
+    uint64_t sequence_offset(SequenceId id) const;
+    // Read an arbitrary byte interval of packed.bin, including unaligned ranges.
+    void read_packed(uint64_t offset, size_t bytes, void* dst) const;
+    // src starts at a complete group of eight residues (a five-byte boundary).
+    // The offset and length are in residues, relative to that buffer.
+    static void decode_packed(const uint8_t* src, uint64_t residue_offset,
+                              uint64_t length, char* dst);
     uint64_t name_length(SequenceId id) const;
     uint64_t description_length(SequenceId id) const;
     const char* decode_kernel_name() const noexcept;
@@ -175,6 +184,16 @@ public:
     BatchStats get_into(const std::vector<SequenceId>& ids,
                         const std::vector<char*>& outputs,
                         const ReadOptions& options = {}) const;
+    // One pread plan over all selected IDs, in increasing order. Bit i of
+    // word w selects ID 64*w+i. Each by_id[id] must have length(id) writable
+    // bytes. Publish contiguous completed prefixes (exclusive ends in cuts)
+    // with the batch index, selected ID count and count of new read ranges.
+    // The callback runs serially on a worker. Consumers must synchronize
+    // with it before accessing a prefix; keep unpublished buffers alive.
+    void get_into_ready(const std::vector<uint64_t>& selected, char* const* by_id,
+                        const std::vector<uint64_t>& cuts, const ReadOptions& options,
+                        const std::function<void(size_t, uint64_t, uint64_t)>& publish,
+                        const std::function<void(size_t)>& init_worker) const;
     Batch sequential_get(SequenceId first_sequence,
                          SequenceId end_sequence,
                          const ReadOptions& options = {}) const;
