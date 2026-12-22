@@ -177,13 +177,14 @@ public:
                           const CentroidSubtreeMeta* subtree_meta = nullptr,
                           bool enable_hub_tiers = true,
                           const IdT* subtree_sorted_ids = nullptr,
-                          size_t subtree_sorted_cnt = 0)
+                          size_t subtree_sorted_cnt = 0,
+                          bool distributed_worker = false)
         : profile_(profile),
           provider_(&provider),
           subtree_meta_(subtree_meta),
           subtree_sorted_ids_(subtree_sorted_ids),
           subtree_sorted_cnt_(subtree_sorted_cnt),
-          enable_hub_tiers_(enable_hub_tiers) {}
+          enable_hub_tiers_(enable_hub_tiers), distributed_worker_(distributed_worker) {}
 
     // Provider-free constructor for distributed / in-memory predecoded basin clustering!
     explicit LocalGreedyClustererT(const SimilarityProfile& profile,
@@ -416,6 +417,7 @@ private:
     const IdT* subtree_sorted_ids_ = nullptr;
     size_t subtree_sorted_cnt_ = 0;
     bool enable_hub_tiers_ = true;
+    bool distributed_worker_ = false;
 };
 
 using LocalGreedyClusterer = LocalGreedyClustererT<LocalSeqId>;

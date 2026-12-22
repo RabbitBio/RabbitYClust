@@ -1002,6 +1002,13 @@ def check_shared_roots(args, root, database):
         if "window_batches={} rotate=1 prune=1 sync=1".format(1 if i else 8) not in text:
             raise RuntimeError("Missing bucket pruning or synchronization profile in {}".format(pruned))
 
+        # Check the distributed Set Cover candidate index in parallel scan mode.
+        scanned = root / ("local-cc-scan-" + str(i))
+        if run(args, scanned, database, threshold, 3, False, flags + ["--mpi-basin-parallel-scan"],
+               timing_parts=parts) != expected:
+            raise RuntimeError("Distributed scan output differs from CPU in {}".format(scanned))
+        check_rounds(cpu, scanned)
+
 
 def check_multi_wave(args, root):
     """Run two rounds with four waves each and observable negative-cache hits."""

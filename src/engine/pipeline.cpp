@@ -4306,11 +4306,12 @@ BasinStats refine_basin_tiers(const SeqProvider& provider, const SimilarityProfi
     const auto map_to_seq_id = [&](IdT i) { return view.ordinal(i); };
     const auto lookup_sub_idx = [&](IdT id) { return view.index(id); };
 
-    LocalGreedyClustererT<IdT> greedy(
-        prof, provider, view.meta, opts.enable_hub_tier_index, view.meta_ids, view.meta_count);
     const bool use_graph_set_cover = opts.enable_dynamic_graph_set_cover &&
                                      (prof.cluster_mode == ClusterMode::SetCover) &&
                                      (prof.cov_mode != CoverageMode::TargetShort);
+    LocalGreedyClustererT<IdT> greedy(
+        prof, provider, view.meta, opts.enable_hub_tier_index, view.meta_ids, view.meta_count,
+        use_graph_set_cover && view.distributed_workers);
 #ifdef YCLUST_HAS_CUDA
     if (gpu_aligner != nullptr) {
         static_cast<CudaBatchAligner*>(gpu_aligner)->set_criteria(

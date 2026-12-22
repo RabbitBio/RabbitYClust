@@ -490,6 +490,77 @@ void test_high_entropy_macro_rehash() {
     fs::remove_all(tmp_db);
 }
 
+// A wide range of lengths and repeated motifs create both admissible and
+// inadmissible hits in each tier, including lists spanning several words.
+template <class Id>
+void test_compact_hub_lists(const yclust::SeqProvider& provider, bool tiers, float similarity,
+                            yclust::CoverageMode coverage = yclust::CoverageMode::Bidirectional) {
+    std::mt19937_64 rng(23069113);
+    const auto base = random_protein(4300, rng);
+    std::vector<std::string> rows;
+    for (size_t i = 0; i < 384; ++i) {
+        const size_t length = i < 3     ? 4200
+                              : i < 9   ? 2073
+                              : i < 18  ? 1051
+                              : i < 130 ? 336
+                              : i < 240 ? 256
+                              : i < 320 ? 210
+                                        : 145;
+        auto row = mutate_protein(base.substr(0, length), 0.14, 0, rng);
+        row.replace(12, 12, "VILPAACSTNQK");
+        if (i % 29 == 0) row.replace(89, 12, "VILPAACSTNQK");
+        if (i % 41 == 0) row[80] = 'X';
+        if (i && !(i % 17) && rows.back().size() == length) row = rows.back();
+        rows.push_back(std::move(row));
+    }
+    const auto p =
+        yclust::SimilarityProfile::from_similarity(similarity, 0.80f, coverage, yclust::ClusterMode::SetCover);
+    std::vector<Id> ids;
+    std::vector<std::string_view> views;
+    for (const auto& row : rows) {
+        ids.push_back(Id((sizeof(Id) == 8 ? 1ull << 34 : 0) + views.size()));
+        views.push_back(row);
+    }
+    using Graph = yclust::BasinGraphStateT<Id>;
+    using Task = yclust::AlignPairTaskT<Id>;
+    Graph graph[2];
+    std::vector<Task> dp[2];
+    std::vector<yclust::BasinGraphPendingRef> refs[2];
+    bool compacted = false;
+    // A real worker reuses the index across independent basins. Exercise
+    // the reset from compact to ordinary heads as well as the first build.
+    yclust::GreedyClusterWorkspaceT<Id> ws;
+    for (int k : {1, 0}) {
+        yclust::LocalGreedyClustererT<Id> worker(p, provider, nullptr, tiers, nullptr, 0, k != 0);
+        worker.prepare_predecoded_basin_graph(ids.data(), views.data(), ids.size(), nullptr, 0, 5, 1, nullptr, ws,
+                                              graph[k], dp[k], refs[k]);
+        if (k)
+            for (auto s : ws.dirty_slots) {
+                const auto& b = ws.index_table[s];
+                for (uint32_t head : {b.mega_head, b.hub_head, b.recent_head})
+                    compacted |= head != UINT32_MAX && head >= (1u << 31);
+            }
+    }
+    YCLUST_REQUIRE(compacted);
+    YCLUST_REQUIRE(graph[0].ids == graph[1].ids);
+    YCLUST_REQUIRE(graph[0].local_dp_calls == graph[1].local_dp_calls);
+    YCLUST_REQUIRE(graph[0].slot_edges.size() == graph[1].slot_edges.size());
+    for (size_t i = 0; i < graph[0].slot_edges.size(); ++i) {
+        const auto& a = graph[0].slot_edges[i];
+        const auto& b = graph[1].slot_edges[i];
+        YCLUST_REQUIRE(a.u == b.u && a.v == b.v && a.id_q15 == b.id_q15);
+    }
+    YCLUST_REQUIRE(dp[0].size() == dp[1].size() && refs[0].size() == refs[1].size());
+    YCLUST_REQUIRE(dp[0].size() == refs[0].size());
+    for (size_t i = 0; i < dp[0].size(); ++i) {
+        const auto& a = dp[0][i];
+        const auto& b = dp[1][i];
+        YCLUST_REQUIRE(a.query_id == b.query_id && a.target_id == b.target_id && a.diag_hint == b.diag_hint &&
+                       a.band_width == b.band_width);
+        YCLUST_REQUIRE(refs[0][i].u_slot == refs[1][i].u_slot && refs[0][i].v_slot == refs[1][i].v_slot);
+    }
+}
+
 void test_sparse_graph_dynamic_setcover_and_root_neg_cache() {
     // 1. Verify RootPairNegCache saturation & 32-aa diagonal-bin isolation
     {
@@ -561,6 +632,10 @@ void test_sparse_graph_dynamic_setcover_and_root_neg_cache() {
         0.90f, 0.80f, yclust::CoverageMode::Bidirectional, yclust::ClusterMode::SetCover);
     yclust::LocalGreedyClusterer greedy(prof90_sc, provider);
     yclust::GreedyClusterWorkspace gws;
+    test_compact_hub_lists<yclust::LocalSeqId>(provider, true, 0.90f);
+    test_compact_hub_lists<yclust::SeqId64>(provider, false, 0.90f);
+    test_compact_hub_lists<yclust::LocalSeqId>(provider, true, 0.75f);
+    test_compact_hub_lists<yclust::SeqId64>(provider, true, 0.90f, yclust::CoverageMode::QueryRep);
 
     // 2a. Verify 0-DP star fast-path on [0, 2, 3, 4, 5] using pre-verified seed edges
     {
