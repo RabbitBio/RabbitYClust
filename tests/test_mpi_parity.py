@@ -911,6 +911,24 @@ def check_bucket_prune(args, root, database):
             pruned, before, after))
 
 
+def check_inheritance_cutoff(args, root, database):
+    """Force a 64-bit inheritance cap inside each of the two first-wave prefixes."""
+    # The fixture starts with 119 ungapped edges and 286 DP tasks. These
+    # budgets retain 56 and 134 edges respectively, including after dedup.
+    for gib, cap in (("0.00001", 56), ("0.000027", 134)):
+        cpu, mpi = (root / ("cutoff-{}-{}".format(cap, kind)) for kind in ("cpu", "mpi"))
+        common = ["--force-64bit", "--memory-limit", gib]
+        expected = run(args, cpu, database, 0.90, 0, False, common)
+        flags = common + ["--mpi-local-cc", "--mpi-sequence-packed", "--mpi-shm-size", "1",
+                          "--mpi-group-size", "2", "--mpi-cache-mib", "1"]
+        if run(args, mpi, database, 0.90, 3, False, flags) != expected:
+            raise RuntimeError("Inheritance cutoff changed outputs in {}".format(mpi))
+        check_rounds(cpu, mpi)
+        counts = re.search(r"Inherited edges on workers: \d+ of (\d+)", (mpi / "run.log").read_text())
+        if not counts or int(counts[1]) != cap:
+            raise RuntimeError("Inheritance cap {} not exercised in {}".format(cap, mpi))
+
+
 def check_shared_roots(args, root, database):
     """Check tagged full-pass buckets, partition boundaries and cascade refresh."""
     for i, (threshold, ranks, common, mpi_flags) in enumerate([
@@ -1076,6 +1094,7 @@ def main():
     if not args.fasta:
         check_component_flags(args, root, fasta)
         check_bucket_prune(args, root, root / "input.aastore")
+        check_inheritance_cutoff(args, root, root / "input.aastore")
         check_shared_roots(args, root, root / "input.aastore")
         check_basin_execution(args, root, fasta)
         if 3 in args.ranks:

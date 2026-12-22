@@ -266,21 +266,16 @@ void check_incremental(const yclust::mpi::MpiGrid& grid, uint64_t budget) {
 template<class IdT>
 void check_edge_prefix(const yclust::mpi::MpiGrid& grid) {
     using Edge = yclust::VerifiedEdgeT<IdT>;
-    struct Source final : yclust::SequenceSource {
-        uint64_t size() const noexcept override { return (1ULL << 32) + 131075; }
-        uint32_t length(uint64_t id) const override {
-            switch (id) {
-            case 4: case 6: case 65537: return 101;
-            case 34: return 65635;
-            case 33: return 70100;
-            case 65568: return 80100;
-            case 32: return UINT32_MAX - 1;
-            default: return 100;
-            }
+    const auto length = [](IdT id) -> uint32_t {
+        switch (id) {
+        case 4: case 6: case 65537: return 101;
+        case 34: return 65635;
+        case 33: return 70100;
+        case 65568: return 80100;
+        case 32: return UINT32_MAX - 1;
+        default: return 100;
         }
-        void decode(uint64_t, char*) const override { std::abort(); }
-    } source;
-    const yclust::SeqProvider provider(source, 1, true);
+    };
     // Use the score as an independent label. The first four pairs have
     // delta zero, the next three delta one, the last four delta >= 65535.
     std::vector<Edge> all{{1,5,1}, {1,65538,2}, {1,131074,3}, {2,3,4},
@@ -297,6 +292,13 @@ void check_edge_prefix(const yclust::mpi::MpiGrid& grid) {
             local.push_back(e);
     }
     std::reverse(local.begin(), local.end());
+    std::vector<typename yclust::mpi::SketchShards<IdT>::Entry> entries;
+    for (const auto& edge : local)
+        for (IdT id : {edge.u, edge.v})
+            entries.push_back({0, id, id, length(id), 0});
+    std::vector<yclust::RangeSpan> spans{yclust::RangeSpan::checked(0, entries.size())};
+    yclust::mpi::BucketEdgeIndex<IdT> index(entries, spans);
+    index.prepare(2);
     std::array<uint64_t, 16> sort_sizes{};
     const auto check_cutoffs = [&](std::vector<int> order) {
         // Score 12 exists only in the wide case.
@@ -305,7 +307,7 @@ void check_edge_prefix(const yclust::mpi::MpiGrid& grid) {
         for (size_t wanted = 1; wanted < all.size(); ++wanted) {
             auto edges = local;
             const auto keep = yclust::mpi::partition_inherited_edges(
-                grid, provider, edges, wanted, sort_sizes, 2);
+                grid, index, edges, wanted, sort_sizes, 2);
             require(keep <= edges.size() && edges.size() == local.size(), "invalid local cutoff");
             require(grid.allreduce_sum_u64(keep) == wanted, "global inheritance prefix size");
             std::array<bool, 13> seen{};
@@ -353,10 +355,11 @@ void check_bucket_commits(const yclust::mpi::MpiGrid& grid) {
     parents.reset(n);
     cc.reset();
     const auto real = [](IdT i) -> IdT { return base + 2*i; };
-    const auto index = [](IdT id) -> IdT {
-        if (id < base || (id - base) % 2) throw std::out_of_range("Unknown ordinal");
-        return (id - base) / 2;
-    };
+    std::vector<typename yclust::mpi::SketchShards<IdT>::Entry> entries;
+    for (IdT i = 0; i < n; ++i)
+        entries.push_back({0, i, real(i), source.length(real(i)), 0});
+    std::vector<yclust::RangeSpan> spans{yclust::RangeSpan::checked(0, n)};
+    yclust::mpi::BucketEdgeIndex<IdT> index(entries, spans);
     const bool root = grid.rank() == 0;
     std::vector<IdT> active;
     if (root)
@@ -442,6 +445,66 @@ void check_bucket_commits(const yclust::mpi::MpiGrid& grid) {
             require(edges.size() == 2 && edges.front().v == expected, "wrong raw count at cutoff");
         }
         require(parents.flatten_and_count() == n-2, "CC lost the second pair");
+    }
+}
+
+// The crossing commit happens after the sequence window has retired. An
+// exact cutoff must require no remote metadata, even for overflow lengths.
+template<class IdT>
+void check_bucket_cap_lengths(const yclust::mpi::MpiGrid& grid) {
+    using Mode = yclust::mpi::BucketCommitMode;
+    using Edge = yclust::VerifiedEdgeT<IdT>;
+    struct Uncached final : yclust::SequenceSource {
+        uint64_t size() const noexcept override { return 6; }
+        uint32_t length(uint64_t) const override { std::abort(); }
+        void decode(uint64_t, char*) const override { std::abort(); }
+    } source;
+    const yclust::SeqProvider provider(source, 1, true);
+    const yclust::mpi::DistSeqStore unused;
+    const uint32_t lengths[] = {70047, 70092, 70010, 70011, 70000, 100};
+    yclust::mpi::ParentShards<IdT> parents(grid);
+    yclust::mpi::ComponentShards<IdT> cc(grid, parents);
+    cc.enable_local(2, false);
+    for (auto mode : {Mode::Ungapped, Mode::Aligned}) {
+        yclust::mpi::BasinShards<IdT> basins(grid);
+        parents.reset(6, false);
+        cc.reset();
+        cc.initialize_replica([&](IdT id) { return lengths[id]; }, 2);
+        std::vector<typename yclust::mpi::SketchShards<IdT>::Entry> entries;
+        std::vector<yclust::RangeSpan> spans;
+        std::vector<Edge> edges;
+        if (grid.rank() == grid.size() - 1) {
+            // The singleton carries an old root in its real field. Two
+            // slices share pivots 2 and 4, producing the same pair twice.
+            entries.push_back({0, 5, 2, lengths[5], 0});
+            for (IdT id : {2, 4, 0, 1, 3})
+                entries.push_back({0, id, id, lengths[id], 0});
+            spans = {{3, 1, 2, 1}, {4, 2, 2, 1}};
+            edges = {{2, 0, 100}, {2, 4, 101}, {4, 1, 102}, {4, 2, 103}, {3, 2, 104}};
+        }
+        yclust::mpi::BucketEdgeIndex<IdT> index(entries, spans);
+        if (!edges.empty()) {
+            // Exercise the production raw histogram without allocating 16M
+            // rows. Deltas 37, 10, 92, 10, 1 include both pivot directions.
+            auto raw = edges;
+            raw.resize(16384, Edge{2, 4, 99});
+            index.prepare(2);
+            const auto bins = yclust::mpi::edge_detail::raw_bins(index, raw, 2);
+            require(!bins.back() && bins[1] == 1 && bins[6] == 16381 &&
+                    bins[10] == 1 && bins[12] == 1, "incorrect raw length histogram");
+            index.release();
+        }
+        const auto result = yclust::mpi::commit_bucket_edges<IdT>(
+            grid, cc, basins, provider, unused, nullptr, edges, grid.rank() ? 0 : 2, 2, index, mode);
+        require(!result.fallback && result.retained == 2, "missing full-pass inheritance cutoff");
+        if (!edges.empty()) {
+            require(edges.size() == 4, "duplicate sliced edge survived");
+            for (size_t i = 0; i < 2; ++i)
+                require(edges[i].id_q15 == 103 || edges[i].id_q15 == 104,
+                        "cutoff ignored exact lengths or highest duplicate score");
+        }
+        cc.finish_wave(nullptr, nullptr);
+        require(cc.flatten_and_count() == 2, "inheritance cutoff discarded a CC-only edge");
     }
 }
 
@@ -538,5 +601,7 @@ int main(int argc, char** argv) {
     check_edge_prefix<uint64_t>(grid);
     check_bucket_commits<uint32_t>(grid);
     check_bucket_commits<uint64_t>(grid);
+    check_bucket_cap_lengths<uint32_t>(grid);
+    check_bucket_cap_lengths<uint64_t>(grid);
     if (!grid.rank()) std::cout << "Distributed connected components match graph traversal.\n";
 }

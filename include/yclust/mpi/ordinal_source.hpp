@@ -27,6 +27,8 @@
 
 namespace yclust::mpi {
 
+struct ReplayLength { uint64_t id; uint32_t length; };
+
 // The CPU coordinator reads arbitrary input ordinals. Workers only need the
 // ordinals in the current alignment batch or set of complete basins. All MPI
 // collectives stay on the caller. Only opt-in RMA misses can read a
@@ -44,6 +46,9 @@ class OrdinalSource final : public SequenceSource {
     std::vector<Replica> replicas_;  // Only populated on rank 0.
     using Batches = std::vector<PulledPackedSeqBatch>;
     mutable Batches batches_;
+    // Coordinator replay may sort accepted edges after the DP windows
+    // containing their endpoints have been evicted. Only lengths survive.
+    mutable std::vector<ReplayLength> replay_lengths_;
     std::unique_ptr<BucketProfile> bucket_profile_;
     std::unique_ptr<BucketTraces> traces_;
     const bool prune_;
@@ -554,6 +559,16 @@ public:
     bool wants_ids() const noexcept { return needs_pull() && (cache_ || rma_ || grid_.rank() != 0); }
     bool rma_enabled() const noexcept { return rma_ != nullptr; }
 
+    void clear_replay_lengths() const {
+        decltype(replay_lengths_)().swap(replay_lengths_);
+    }
+    void set_replay_lengths(std::vector<ReplayLength> lengths) const {
+        if (lengths.size() > 1)
+            ips2ra::parallel::sort(lengths.begin(), lengths.end(),
+                [](const auto& item) { return item.id; }, rank_threads_);
+        replay_lengths_ = std::move(lengths);
+    }
+
     // A planning estimate only. Exact lengths govern admission, and a
     // single job larger than the budget can still read individual records.
     // Use the same global mean on all ranks, including empty shards.
@@ -719,6 +734,11 @@ public:
         uint32_t len;
         const auto path = lookup<false>(id, data, len);
         if (path == SequencePath::RmaMiss) {
+            if (!replay_lengths_.empty()) {
+                const auto it = std::lower_bound(replay_lengths_.begin(), replay_lengths_.end(), id,
+                    [](const auto& item, uint64_t key) { return item.id < key; });
+                if (it != replay_lengths_.end() && it->id == id) return it->length;
+            }
             len = rma_->length(global_id(id));
         } else if (path == SequencePath::File) {
             try {

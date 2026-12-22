@@ -495,7 +495,7 @@ class BucketShards {
     // The reference DP deduplication and negative replay depend on the
     // complete wave. Chunk by *global* byte offset to fit MPI int counts.
     template<class T>
-    void gather(const std::vector<T>& mine, std::vector<T>* out) {
+    uint64_t gather(const std::vector<T>& mine, std::vector<T>* out) {
         static_assert(std::is_trivially_copyable_v<T>);
         const uint64_t count = mine.size();
         std::vector<uint64_t> offsets(grid_.size()+1);
@@ -503,7 +503,7 @@ class BucketShards {
         std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
         if (!offsets.back()) {
             if (out) out->clear();
-            return;
+            return 0;
         }
         checked_io(grid_.comm(), [&] { if (out) out->resize(offsets.back()); });
         constexpr uint64_t window = (1ULL << 29) / sizeof(T);
@@ -525,36 +525,47 @@ class BucketShards {
                         out ? out->data()+base : nullptr, sizes.data(), starts.data(),
                         MPI_BYTE, 0, grid_.comm());
         }
+        return offsets.back();
     }
 
-    using Inverse = std::vector<std::pair<IdT,IdT>>;
+    // Small or multi-band waves replay on rank zero. Only a wave that can
+    // cross the cap needs cutoff metadata. Its ungapped prefix either fills
+    // the budget on its own, or only pending DP pairs can reach the cutoff.
+    void replay_cutoff_lengths(BucketEdgeIndex<IdT>& index, const std::vector<Edge>& ungapped,
+                               const std::vector<Task>& pending, bool prefix) {
+        std::vector<IdT> ids;
+        if (prefix) {
+            for (const auto& edge : ungapped) {
+                ids.push_back(edge.u);
+                ids.push_back(edge.v);
+            }
+        } else {
+            for (const auto& task : pending) {
+                ids.push_back(task.query_id);
+                ids.push_back(task.target_id);
+            }
+        }
+        std::vector<ReplayLength> local, all;
+        checked_io(grid_.comm(), [&] {
+            if (ids.empty()) return;
+            index.prepare(threads_);
+            std::sort(ids.begin(), ids.end());
+            ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+            local.reserve(ids.size());
+            for (const auto id : ids) {
+                const auto* entry = index.find(id);
+                if (!entry) throw std::logic_error("Missing replay cutoff endpoint");
+                local.push_back({id, entry->length});
+            }
+        });
+        gather(local, grid_.rank() ? nullptr : &all);
+        if (!grid_.rank()) source_.set_replay_lengths(std::move(all));
+    }
 
     BucketEdgeCommit commit(std::vector<Edge>& edges, uint64_t remaining,
-                            Inverse& inverse, BucketCommitMode mode, CommitTiming* timing = nullptr) {
+                            BucketEdgeIndex<IdT>& index, BucketCommitMode mode, CommitTiming* timing = nullptr) {
         auto meter = grid_.metrics().scope(MetricStage::Commit);
         const double start = MPI_Wtime();
-        // The global input-to-active inverse can be enormous. Only endpoints
-        // from this worker's own collision buckets need a translation.
-        if (subset_ && !edges.empty() && inverse.empty()) {
-            for (const auto& s : spans_) {
-                const auto add = [&](size_t pos, size_t n) {
-                    for (size_t j = pos; j < pos+n; ++j)
-                        inverse.emplace_back(entries_[j].real, entries_[j].sub);
-                };
-                if (s.head_count && s.offset == s.head_offset + s.head_count)
-                    add(s.head_offset, s.head_count);
-                add(s.offset, s.length);
-            }
-            if (inverse.size() > 1)
-                ips2ra::parallel::sort(inverse.begin(), inverse.end(),
-                    [](const auto& p) { return p.first; }, threads_);
-        }
-        const auto index = [&](IdT real) {
-            const auto it = std::lower_bound(inverse.begin(), inverse.end(), real,
-                [](const auto& p, IdT id) { return p.first < id; });
-            if (it == inverse.end() || it->first != real) throw std::logic_error("Missing bucket ordinal");
-            return it->second;
-        };
         auto result = commit_bucket_edges(grid_, components_, basins_, provider_, source_.input_shards(),
                                           active_, edges, remaining, threads_, index, mode, timing);
         connected += result.local_count;
@@ -691,6 +702,7 @@ public:
 
     void filter(unsigned wave, unsigned waves, NegativePairCache* neg, RootPairNegCache* root_neg,
                 FilteredWave<IdT>* out) try {
+        source_.clear_replay_lengths();
         auto meter = grid_.metrics().scope(MetricStage::Filter);
         auto* traces = source_.bucket_traces();
         auto* trace = traces ? &traces->append() : nullptr;
@@ -966,7 +978,7 @@ public:
         std::vector<Edge> accepted;
         join(accepted, [&](int t) -> auto& { return edges[t]; });
         const auto remaining = out ? out->remaining : 0;
-        Inverse inverse;
+        BucketEdgeIndex<IdT> index(entries_, spans_);
         if (trace && profile) {
             trace->windows = profile->windows - previous.windows;
             trace->fetch_s = profile->fetch - previous.fetch;
@@ -979,7 +991,7 @@ public:
             trace->dp_tasks = local_dp - previous_dp;
             trace->ready_s = first_commit - start_filter;
         }
-        const auto result = commit(accepted, remaining, inverse, direct
+        const auto result = commit(accepted, remaining, index, direct
             ? BucketCommitMode::Ungapped : BucketCommitMode::CoordinatorPrefix, trace ? &trace->u : nullptr);
         if (result.fallback) gather(accepted, out ? &out->accepted : nullptr);
         if (out) out->retained += result.retained;
@@ -991,7 +1003,7 @@ public:
             // All ranks commit, including empty workers. Preserve priority of
             // the ungapped prefix over DP edges when the global budget binds.
             const auto dp = commit(aligned, out ? remaining - result.retained : 0,
-                                   inverse, BucketCommitMode::Aligned, trace ? &trace->d : nullptr);
+                                   index, BucketCommitMode::Aligned, trace ? &trace->d : nullptr);
             if (trace) trace->second_commit_s = MPI_Wtime() - start;
             if (out) {
                 out->retained += dp.retained;
@@ -1001,8 +1013,12 @@ public:
             std::vector<Task> pending;
             join(pending, [&](int t) -> auto& { return tasks[t]; });
             gathered_dp += pending.size();
-            gather(pending, out ? &out->tasks : nullptr);
+            const auto count = gather(pending, out ? &out->tasks : nullptr);
+            if (source_.rma_enabled() && (result.fallback ||
+                    (result.budget_left && count > result.budget_left)))
+                replay_cutoff_lengths(index, accepted, pending, result.fallback);
         }
+        index.release();
         if (components_.local_enabled()) {
             const double stamp = MPI_Wtime();
             components_.finish_wave(subset_ ? nullptr : &items,
@@ -1044,6 +1060,7 @@ public:
     }
 
     double finish() {
+        source_.clear_replay_lengths();
         const auto seconds = grid_.allreduce_max_f64(sketch_.seconds()) - initial_time_;
         sketch_.clear();
         active_ = nullptr;
