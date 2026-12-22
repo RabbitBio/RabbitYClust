@@ -1,0 +1,11 @@
+mpi.test:100% tests passed, 0 tests failed out of 21
+omp.test:100% tests passed, 0 tests failed out of 7
+6fed8eaa496aaa2562709a18833557d37232b75377c4dd8b45dc1c0beb00f8c6  mpi/yclust
+ff3583fcad23c051e3fcbd79ab12715c8f463860cf89defa9b4eb54df6a27f9f  omp/yclust
+mpirun (Open MPI) 4.1.1
+g++ (GCC) 14.2.1 20250110 (Red Hat 14.2.1-7)
+Separate OMP parity passed including .90 and .50 and mixed 4-rank layout
+ranks=3 shm=1 rounds=match tsv=b4c460fcebb5c20a4ec0a74ad3c95dd46feccac16c56ec1ba5a62036b8bbf6a0 fasta=cb9c320c33df4d5b3245ad39adfae47ca9032b55211e97a7713a7f87b4d54c70
+Worker launches by rank [('0', '11'), ('1', '9'), ('2', '8')]
+ranks=6 shm=2 rounds=match tsv=b4c460fcebb5c20a4ec0a74ad3c95dd46feccac16c56ec1ba5a62036b8bbf6a0 fasta=cb9c320c33df4d5b3245ad39adfae47ca9032b55211e97a7713a7f87b4d54c70
+Worker launches by rank [('0', '4'), ('1', '4'), ('2', '4'), ('3', '4'), ('4', '4'), ('5', '4')]
