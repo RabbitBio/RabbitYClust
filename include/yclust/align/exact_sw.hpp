@@ -37,10 +37,10 @@ inline AlignPairResult exact_smith_waterman(std::string_view query,
     constexpr int32_t kNegInf = -100000000;
 
     struct CellMeta {
-        uint16_t matches;
-        uint16_t cols;
-        uint16_t q_start;
-        uint16_t t_start;
+        uint32_t matches;
+        uint32_t cols;
+        uint32_t q_start;
+        uint32_t t_start;
     };
 
     const size_t checkpoint = arena.checkpoint();
@@ -68,8 +68,8 @@ inline AlignPairResult exact_smith_waterman(std::string_view query,
     for (size_t j = 0; j < row_len; ++j) {
         H[j] = 0;
         F[j] = kNegInf;
-        H_meta[j] = CellMeta{0, 0, 0, static_cast<uint16_t>(j)};
-        F_meta[j] = CellMeta{0, 0, 0, static_cast<uint16_t>(j)};
+        H_meta[j] = CellMeta{0, 0, 0, static_cast<uint32_t>(j)};
+        F_meta[j] = CellMeta{0, 0, 0, static_cast<uint32_t>(j)};
     }
 
     int32_t best_score = 0;
@@ -85,10 +85,10 @@ inline AlignPairResult exact_smith_waterman(std::string_view query,
         CellMeta prev_meta_diag = H_meta[0];
 
         H[0] = 0;
-        H_meta[0] = CellMeta{0, 0, static_cast<uint16_t>(i), 0};
+        H_meta[0] = CellMeta{0, 0, i, 0};
 
         int32_t E = kNegInf;
-        CellMeta E_meta{0, 0, static_cast<uint16_t>(i - 1), 0};
+        CellMeta E_meta{0, 0, i - 1, 0};
 
         for (uint32_t j = 1; j <= tlen; ++j) {
             // Update E (horizontal gap in query / insertion in target)
@@ -119,7 +119,7 @@ inline AlignPairResult exact_smith_waterman(std::string_view query,
             const int32_t diag_score = prev_H_diag + static_cast<int32_t>(score_row[t_enc[j - 1]]);
             CellMeta diag_meta = prev_meta_diag;
             if (prev_H_diag == 0) {
-                diag_meta = CellMeta{0, 0, static_cast<uint16_t>(i - 1), static_cast<uint16_t>(j - 1)};
+                diag_meta = CellMeta{0, 0, i - 1, j - 1};
             }
             diag_meta.cols += 1;
             if (is_exact_match) {
@@ -131,7 +131,7 @@ inline AlignPairResult exact_smith_waterman(std::string_view query,
 
             // Select max(0, diag_score, E, F[j])
             int32_t cur_H = 0;
-            CellMeta cur_meta{0, 0, static_cast<uint16_t>(i), static_cast<uint16_t>(j)};
+            CellMeta cur_meta{0, 0, i, j};
 
             if (diag_score > cur_H) {
                 cur_H = diag_score;
@@ -159,8 +159,8 @@ inline AlignPairResult exact_smith_waterman(std::string_view query,
     }
 
     if (best_score > 0 && best_meta.cols > 0) {
-        const uint16_t q_span = static_cast<uint16_t>(best_q_end - best_meta.q_start);
-        const uint16_t t_span = static_cast<uint16_t>(best_t_end - best_meta.t_start);
+        const uint32_t q_span = best_q_end - best_meta.q_start;
+        const uint32_t t_span = best_t_end - best_meta.t_start;
         // Sequence identity over aligned columns (standard BLAST / MMseqs2 / CD-HIT local definition)
         const float identity = static_cast<float>(best_meta.matches) / static_cast<float>(best_meta.cols);
 

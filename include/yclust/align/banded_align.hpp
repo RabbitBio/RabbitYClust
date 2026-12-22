@@ -2,6 +2,8 @@
 
 #include "yclust/align/batch_aligner.hpp"
 #include "yclust/align/dp_metrics.hpp"
+#include "yclust/align/int32_banded_sw.hpp"
+#include "yclust/align/simd_blosum.hpp"
 #include "yclust/core/arena.hpp"
 #include "yclust/core/profile.hpp"
 #include "yclust/core/types.hpp"
@@ -16,27 +18,6 @@
 namespace yclust::align {
 
 namespace detail {
-
-// Maps the 23 exact-matchable residue letters (20 canonical AAs + J/U/O, case-insensitive) to `0..22`,
-// and all other bytes (`B, Z, X, *`, etc.) to `23` so `code < 23 && q_code == t_code` is 100% equivalent
-// to `(qc_upper == tc_upper) && (q_enc < 20)` in `exact_smith_waterman` and `banded_smith_waterman`.
-inline const std::array<uint8_t, 256>& exact23_table() noexcept {
-    static const std::array<uint8_t, 256> tab = []() {
-        std::array<uint8_t, 256> t{};
-        t.fill(23u);
-        constexpr const char* kAA20 = "ARNDCQEGHILKMFPSTWYV";
-        for (uint8_t idx = 0; idx < 20; ++idx) {
-            const unsigned char up = static_cast<unsigned char>(kAA20[idx]);
-            t[up] = idx;
-            t[static_cast<unsigned char>(up + ('a' - 'A'))] = idx;
-        }
-        t[static_cast<unsigned char>('J')] = t[static_cast<unsigned char>('j')] = 20u;
-        t[static_cast<unsigned char>('U')] = t[static_cast<unsigned char>('u')] = 21u;
-        t[static_cast<unsigned char>('O')] = t[static_cast<unsigned char>('o')] = 22u;
-        return t;
-    }();
-    return tab;
-}
 
 // Selects integer unit-score weights `(a <= 4, b >= 1)` with strictly negative random/paralog drift below
 // `eff_sim` while guaranteeing `250 + a <= 254 < 255` (zero `uint8_t` saturation in SIMD `epu8` screens!).
@@ -298,62 +279,29 @@ inline int32_t estimate_best_diagonal(std::string_view query,
     return best_diag;
 }
 
-// Zero-allocation Narrow-Band Affine-Gap BLOSUM62 Smith-Waterman centered around `center_diag`.
-// Evaluates at most `(2 * band_width + 1) * L` cells entirely inside L1 cache via ScratchArena!
-inline AlignPairResult banded_smith_waterman(std::string_view query,
-                                             std::string_view target,
-                                             int32_t center_diag,
-                                             uint16_t band_width,
-                                             float min_similarity,
-                                             float min_coverage,
-                                             CoverageMode cov_mode,
-                                             ScratchArena& arena,
-                                             bool preserve_fail_meta = false) {
-    AlignPairResult res{};
-    if (query.empty() || target.empty()) return res;
+namespace detail {
 
+// Reference recurrence and portable fallback for a single sequence pair.
+inline BandedBest scalar_banded_sw(std::string_view query, std::string_view target,
+                                   int32_t center_diag, int32_t bw, uint32_t min_req_matches,
+                                   int32_t t_reach_min, int32_t t_reach_max, ScratchArena& arena) {
     const int32_t qlen = static_cast<int32_t>(query.size());
     const int32_t tlen = static_cast<int32_t>(target.size());
-    if (!pass_length_gate(static_cast<uint32_t>(qlen), static_cast<uint32_t>(tlen), min_coverage, cov_mode)) {
-        return res;
-    }
-
-    if (center_diag == kUnknownDiagHint) {
-        center_diag = estimate_best_diagonal(query, target, arena);
-    }
-
-    const int32_t bw = std::max<int32_t>(8, band_width);
+    int32_t last_row = qlen;
     const auto& mat = blosum62_matrix();
     const int32_t gap_open = mat.gap_open;
     const int32_t gap_ext  = mat.gap_extend;
     constexpr int32_t kNegInf = -100000000;
 
     struct CellMeta {
-        uint16_t matches;
-        uint16_t cols;
-        uint16_t q_start;
-        uint16_t t_start;
+        uint32_t matches;
+        uint32_t cols;
+        uint32_t q_start;
+        uint32_t t_start;
     };
 
     const size_t cp = arena.checkpoint();
     const size_t row_len = static_cast<size_t>(tlen) + 1;
-
-    // Only encode the reachable column range of `target` within the band `[1 - center_diag - bw, qlen - center_diag + bw]`
-    const int32_t t_reach_min = std::max<int32_t>(1, 1 - center_diag - bw);
-    const int32_t t_reach_max = std::min<int32_t>(tlen, qlen - center_diag + bw);
-    if (t_reach_min > t_reach_max) {
-        arena.rewind(cp);
-        return res;
-    }
-
-    const detail::DpKernel dp_kernel;
-    int32_t last_row = qlen;
-    // Exact minimum match count required for `res.passed == true` (100% lossless early-exit bound!)
-    const uint32_t min_req_cols = (cov_mode == CoverageMode::TargetShort)
-                                      ? static_cast<uint32_t>(static_cast<float>(std::min(qlen, tlen)) * min_coverage - 1e-3f)
-                                      : static_cast<uint32_t>(static_cast<float>(std::max(qlen, tlen)) * min_coverage - 1e-3f);
-    const uint32_t min_req_matches = static_cast<uint32_t>(
-        static_cast<float>(min_req_cols) * min_similarity - 1e-3f);
 
     if (cp == 0) {
         arena.ensure_capacity(
@@ -380,8 +328,8 @@ inline AlignPairResult banded_smith_waterman(std::string_view query,
     for (int32_t j = 0; j <= init_j_max; ++j) {
         H[j] = 0;
         F[j] = kNegInf;
-        H_meta[j] = CellMeta{0, 0, 0, static_cast<uint16_t>(j)};
-        F_meta[j] = CellMeta{0, 0, 0, static_cast<uint16_t>(j)};
+        H_meta[j] = CellMeta{0, 0, 0, static_cast<uint32_t>(j)};
+        F_meta[j] = CellMeta{0, 0, 0, static_cast<uint32_t>(j)};
     }
 
     int32_t best_score = 0;
@@ -406,26 +354,26 @@ inline AlignPairResult banded_smith_waterman(std::string_view query,
         for (int32_t j = std::max<int32_t>(j_min - 1, prev_j_max + 1); j <= j_max; ++j) {
             H[j] = 0;
             F[j] = kNegInf;
-            H_meta[j] = CellMeta{0, 0, static_cast<uint16_t>(i - 1), static_cast<uint16_t>(j)};
-            F_meta[j] = CellMeta{0, 0, static_cast<uint16_t>(i - 1), static_cast<uint16_t>(j)};
+            H_meta[j] = CellMeta{0, 0, static_cast<uint32_t>(i - 1), static_cast<uint32_t>(j)};
+            F_meta[j] = CellMeta{0, 0, static_cast<uint32_t>(i - 1), static_cast<uint32_t>(j)};
         }
 
         // Save H[j_min - 1] from row i-1 as the diagonal predecessor for j = j_min
         int32_t prev_H_diag = (j_min - 1 >= prev_j_min && j_min - 1 <= prev_j_max) ? H[j_min - 1] : 0;
         CellMeta prev_meta_diag = (j_min - 1 >= prev_j_min && j_min - 1 <= prev_j_max)
                                       ? H_meta[j_min - 1]
-                                      : CellMeta{0, 0, static_cast<uint16_t>(i - 1), static_cast<uint16_t>(j_min - 1)};
+                                      : CellMeta{0, 0, static_cast<uint32_t>(i - 1), static_cast<uint32_t>(j_min - 1)};
 
         if (j_min == 1) {
             H[0] = 0;
-            H_meta[0] = CellMeta{0, 0, static_cast<uint16_t>(i), 0};
+            H_meta[0] = CellMeta{0, 0, static_cast<uint32_t>(i), 0};
         }
 
         const int8_t* score_row = mat.score[q_enc[i - 1]];
         const unsigned char qc_upper = static_cast<unsigned char>(query[static_cast<size_t>(i - 1)]) & ~0x20u;
 
         int32_t E = kNegInf;
-        CellMeta E_meta{0, 0, static_cast<uint16_t>(i - 1), static_cast<uint16_t>(j_min - 1)};
+        CellMeta E_meta{0, 0, static_cast<uint32_t>(i - 1), static_cast<uint32_t>(j_min - 1)};
         uint32_t row_max_matches = 0;
 
         for (int32_t j = j_min; j <= j_max; ++j) {
@@ -433,7 +381,7 @@ inline AlignPairResult banded_smith_waterman(std::string_view query,
             if (j > j_min || j_min == 1) {
                 const int32_t left_H = (j == j_min) ? 0 : H[j - 1];
                 const CellMeta left_meta = (j == j_min)
-                                               ? CellMeta{0, 0, static_cast<uint16_t>(i), 0}
+                                               ? CellMeta{0, 0, static_cast<uint32_t>(i), 0}
                                                : H_meta[j - 1];
                 const int32_t open_E = left_H - gap_open;
                 const int32_t ext_E  = E - gap_ext;
@@ -469,7 +417,7 @@ inline AlignPairResult banded_smith_waterman(std::string_view query,
             const int32_t diag_score = prev_H_diag + static_cast<int32_t>(score_row[t_enc[j - 1]]);
             CellMeta diag_meta = prev_meta_diag;
             if (prev_H_diag == 0) {
-                diag_meta = CellMeta{0, 0, static_cast<uint16_t>(i - 1), static_cast<uint16_t>(j - 1)};
+                diag_meta = CellMeta{0, 0, static_cast<uint32_t>(i - 1), static_cast<uint32_t>(j - 1)};
             }
             diag_meta.cols += 1;
             if (is_exact_match) {
@@ -480,7 +428,7 @@ inline AlignPairResult banded_smith_waterman(std::string_view query,
             prev_meta_diag = H_meta[j];
 
             int32_t cur_H = 0;
-            CellMeta cur_meta{0, 0, static_cast<uint16_t>(i), static_cast<uint16_t>(j)};
+            CellMeta cur_meta{0, 0, static_cast<uint32_t>(i), static_cast<uint32_t>(j)};
 
             if (diag_score > cur_H) {
                 cur_H = diag_score;
@@ -520,13 +468,64 @@ inline AlignPairResult banded_smith_waterman(std::string_view query,
         }
     }
 
-    if (best_score > 0 && best_meta.cols > 0) {
-        const uint16_t q_span = static_cast<uint16_t>(best_q_end - best_meta.q_start);
-        const uint16_t t_span = static_cast<uint16_t>(best_t_end - best_meta.t_start);
-        const float identity = static_cast<float>(best_meta.matches) / static_cast<float>(best_meta.cols);
+    return {best_score, best_meta.matches, best_meta.cols,
+            static_cast<uint32_t>(best_q_end) - best_meta.q_start,
+            static_cast<uint32_t>(best_t_end) - best_meta.t_start, last_row};
+}
 
-        const float q_cov = static_cast<float>(q_span) / static_cast<float>(qlen);
-        const float t_cov = static_cast<float>(t_span) / static_cast<float>(tlen);
+// Keep the length gate, coverage calculation, failure semantics, and
+// wide-band retry identical for the scalar and vector recurrences.
+template<bool AllowSimd>
+inline AlignPairResult banded_sw_impl(
+    std::string_view query, std::string_view target, int32_t center_diag, uint16_t band_width,
+    float min_similarity, float min_coverage, CoverageMode cov_mode, ScratchArena& arena,
+    bool preserve_fail_meta) {
+    AlignPairResult res{};
+    if (query.empty() || target.empty()) return res;
+
+    const int32_t qlen = static_cast<int32_t>(query.size());
+    const int32_t tlen = static_cast<int32_t>(target.size());
+    if (!pass_length_gate(static_cast<uint32_t>(qlen), static_cast<uint32_t>(tlen), min_coverage, cov_mode)) {
+        return res;
+    }
+
+    if (center_diag == kUnknownDiagHint) {
+        center_diag = estimate_best_diagonal(query, target, arena);
+    }
+
+    const int32_t bw = std::max<int32_t>(8, band_width);
+    const int32_t t_reach_min = std::max<int32_t>(1, 1 - center_diag - bw);
+    const int32_t t_reach_max = std::min<int32_t>(tlen, qlen - center_diag + bw);
+    if (t_reach_min > t_reach_max) return res;
+
+    // Exact minimum match count required for `res.passed == true` (100% lossless early-exit bound!)
+    const uint32_t min_req_cols = (cov_mode == CoverageMode::TargetShort)
+                                      ? static_cast<uint32_t>(static_cast<float>(std::min(qlen, tlen)) * min_coverage - 1e-3f)
+                                      : static_cast<uint32_t>(static_cast<float>(std::max(qlen, tlen)) * min_coverage - 1e-3f);
+    const uint32_t min_req_matches = static_cast<uint32_t>(
+        static_cast<float>(min_req_cols) * min_similarity - 1e-3f);
+
+    const size_t cp = arena.checkpoint();
+    const DpKernel dp_kernel;
+    BandedBest best;
+#if defined(__AVX512F__) || defined(__AVX2__)
+    if (AllowSimd && use_int32_sw(query.size(), target.size(), band_width)) {
+        best = int32_banded_sw(query, target, center_diag, bw, min_req_matches, arena);
+        dp_kernel.simd_pair(qlen, tlen, center_diag, bw, best.last_row, best.issued);
+    } else
+#endif
+    {
+        best = scalar_banded_sw(query, target, center_diag, bw, min_req_matches,
+                                t_reach_min, t_reach_max, arena);
+        dp_kernel.scalar(qlen, tlen, center_diag, bw, best.last_row);
+    }
+    arena.rewind(cp);
+
+    if (best.score > 0 && best.cols > 0) {
+        const float identity = static_cast<float>(best.matches) / static_cast<float>(best.cols);
+
+        const float q_cov = static_cast<float>(best.q_span) / static_cast<float>(qlen);
+        const float t_cov = static_cast<float>(best.t_span) / static_cast<float>(tlen);
 
         bool cov_ok = false;
         switch (cov_mode) {
@@ -541,25 +540,21 @@ inline AlignPairResult banded_smith_waterman(std::string_view query,
                 break;
         }
 
-        res.score = best_score;
-        res.matches = best_meta.matches;
-        res.aligned_cols = best_meta.cols;
-        res.q_aligned_span = q_span;
-        res.t_aligned_span = t_span;
+        res.score = best.score;
+        res.matches = best.matches;
+        res.aligned_cols = best.cols;
+        res.q_aligned_span = best.q_span;
+        res.t_aligned_span = best.t_span;
         res.identity = identity;
         res.passed = (identity >= min_similarity) && cov_ok;
     }
-
-    arena.rewind(cp);
-
-    dp_kernel.scalar(qlen, tlen, center_diag, bw, last_row);
 
     // 2-Tier Adaptive Band Escalation for s < 0.80:
     // Only escalate when narrow-band DP aligned at least 1/3 of required span with strong proportional
     // homology score (true homolog split by a >36-aa indel), avoiding 6x wide-band DP on short domain hits!
     const int32_t esc_min_score = std::max<int32_t>(90, static_cast<int32_t>(min_req_matches) * 2);
     if (!res.passed && min_similarity < 0.80f && bw < 96 &&
-        best_score >= esc_min_score &&
+        best.score >= esc_min_score &&
         static_cast<uint32_t>(res.q_aligned_span) * 3u >= min_req_cols) {
         const uint16_t bw_wide = static_cast<uint16_t>(
             std::min<int32_t>(192, std::max<int32_t>(96, std::max(qlen, tlen) / 4)));
@@ -569,13 +564,31 @@ inline AlignPairResult banded_smith_waterman(std::string_view query,
             res.escalated = true;
             return res;
         }
-        auto esc_res = banded_smith_waterman(
+        auto esc_res = banded_sw_impl<AllowSimd>(
             query, target, center_diag, bw_wide, min_similarity, min_coverage, cov_mode, arena, preserve_fail_meta);
         esc_res.escalated = true;
         return esc_res;
     }
 
     return res;
+}
+
+}  // namespace detail
+
+inline AlignPairResult banded_smith_waterman(
+    std::string_view query, std::string_view target, int32_t center_diag, uint16_t band_width,
+    float min_similarity, float min_coverage, CoverageMode cov_mode, ScratchArena& arena,
+    bool preserve_fail_meta = false) {
+    return detail::banded_sw_impl<true>(
+        query, target, center_diag, band_width, min_similarity, min_coverage, cov_mode, arena, preserve_fail_meta);
+}
+
+inline AlignPairResult banded_smith_waterman_scalar(
+    std::string_view query, std::string_view target, int32_t center_diag, uint16_t band_width,
+    float min_similarity, float min_coverage, CoverageMode cov_mode, ScratchArena& arena,
+    bool preserve_fail_meta = false) {
+    return detail::banded_sw_impl<false>(
+        query, target, center_diag, band_width, min_similarity, min_coverage, cov_mode, arena, preserve_fail_meta);
 }
 
 }  // namespace yclust::align

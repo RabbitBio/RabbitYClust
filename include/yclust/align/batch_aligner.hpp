@@ -26,10 +26,10 @@ static_assert(sizeof(AlignPairTask) == 12, "AlignPairTask must remain compact 12
 struct AlignPairResult {
     float identity = 0.0f;       // Exact matched residues / alignment length (or shorter length)
     int32_t score = 0;           // Alignment score (BLOSUM62 affine-gap or -edit_distance)
-    uint16_t matches = 0;
-    uint16_t aligned_cols = 0;
-    uint16_t q_aligned_span = 0;
-    uint16_t t_aligned_span = 0;
+    uint32_t matches = 0;
+    uint32_t aligned_cols = 0;
+    uint32_t q_aligned_span = 0;
+    uint32_t t_aligned_span = 0;
     bool passed = false;
     bool escalated = false;      // True if already evaluated with wide band (`bw >= 96`)
 };

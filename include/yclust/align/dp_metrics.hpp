@@ -170,6 +170,19 @@ public:
         }
     }
 
+    // A single pair evaluated along anti-diagonals. Padded lanes and
+    // speculative rows after the stopping row count only as issued cells.
+    void simd_pair(int32_t q, int32_t t, int32_t diag, int32_t bw,
+                   int32_t rows, uint64_t issued) const {
+        if (!counts_) return;
+        finish_timer();
+        counts_->estimated_cells += band_cells(q, t, diag, bw);
+        counts_->simd_cells += band_cells(rows, t, diag, bw);
+        counts_->simd_issued += issued;
+        ++counts_->simd_pairs;
+        ++counts_->packets;
+    }
+
     void unbanded(uint32_t q, uint32_t t) const {
         if (!counts_) return;
         finish_timer();

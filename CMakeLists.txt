@@ -81,6 +81,7 @@ endif()
 
 # ---- Core Library ----
 set(YCLUST_CORE_SOURCES
+    src/align/int32_banded_sw.cpp
     src/core/profile.cpp
     src/store/seq_provider.cpp
     src/store/sketch_store.cpp
@@ -202,6 +203,10 @@ if(YCLUST_BUILD_TESTS)
     add_executable(test_stage2 tests/test_stage2.cpp)
     target_link_libraries(test_stage2 PRIVATE yclust_core)
     add_test(NAME Stage2ValidatorAndGreedyClusterTest COMMAND test_stage2)
+
+    add_executable(test_int32_sw tests/test_int32_sw.cpp)
+    target_link_libraries(test_int32_sw PRIVATE yclust_core)
+    add_test(NAME Int32BandedSmithWatermanTest COMMAND test_int32_sw)
 
     add_executable(test_stage3 tests/test_stage3.cpp)
     target_link_libraries(test_stage3 PRIVATE yclust_core)

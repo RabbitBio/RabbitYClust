@@ -64,51 +64,6 @@ namespace detail {
 
 constexpr int16_t kSimdNegInf  = -32000;
 constexpr int16_t kSimdNegHalf = -16000;
-constexpr int32_t kSimdMaxLen  = 2800;  // 2800 * 11 = 30800 < 32767 (zero int16 overflow!)
-
-inline uint8_t simd_pack_aa_byte(unsigned char ch, const SubstitutionMatrix& mat) noexcept {
-    const uint8_t idx = mat.ascii_to_idx[ch];
-    const unsigned char up = static_cast<unsigned char>(ch & ~0x20u);
-    uint8_t tag = 0;
-    if (up == 'J') tag = 0x20u;
-    else if (up == 'U') tag = 0x40u;
-    else if (up == 'O') tag = 0x60u;
-    return static_cast<uint8_t>(idx | tag);
-}
-
-struct SimdBlosumTables {
-    alignas(64) int8_t sym384[384];
-    // The unmasked SIMD gather also reads padded lanes. Both packed
-    // symbols have five bits, so a padding byte of 0xff can index 1023.
-    alignas(64) int32_t flat1024[32 * 32];
-    alignas(64) uint8_t pack256[256];
-    alignas(64) uint8_t exact23[256];
-};
-
-inline const SimdBlosumTables& simd_blosum_tables() noexcept {
-    static const SimdBlosumTables tabs = []() {
-        SimdBlosumTables t{};
-        const auto& mat = blosum62_matrix();
-        const auto& ex  = exact23_table();
-        for (int a = 0; a < 24; ++a) {
-            for (int b = 0; b < 24; ++b) {
-                const int8_t sc = mat.score[a][b];
-                t.flat1024[(a << 5) | b] = static_cast<int32_t>(sc);
-                const int u = (a < b) ? a : b;
-                const int v = (a < b) ? b : a;
-                const int r = (u < 12) ? u : (23 - u);
-                const int c = (u < 12) ? (v + 1) : (23 - v);
-                t.sym384[(r << 5) | c] = sc;
-            }
-        }
-        for (int ch = 0; ch < 256; ++ch) {
-            t.pack256[ch] = simd_pack_aa_byte(static_cast<unsigned char>(ch), mat);
-            t.exact23[ch] = ex[static_cast<size_t>(ch)];
-        }
-        return t;
-    }();
-    return tabs;
-}
 
 inline uint32_t compute_lossless_gate_matches(int32_t qlen,
                                               int32_t tlen,
@@ -2527,11 +2482,15 @@ inline void align_banded_batch_views_simd(const AlignPairTaskT<IdT>* tasks,
     const bool run_omp = (eff_threads > 1) && (!omp_in_parallel()) &&
                          (packets.size() >= 2 || fallback_idx.size() >= 16 ||
                           (scalar_first && fallback_idx.size() >= 2));
-    if (profile) profile->scalar_tasks += fallback_idx.size();
+    if (profile) {
+        // A pair with a supported band only lands here if it exceeds
+        // the int16 packet length limit. No second sequence fetch needed.
+        for (const auto ti : fallback_idx)
+            profile->scalar_tasks += !detail::supports_int32_band(tasks[ti].band_width);
+    }
     if (run_omp) {
-        // Keep packet composition, retries, and result indices unchanged.
-        // Long scalar alignments cannot share SIMD lanes. Dispatch them
-        // individually while other workers can still take complete packets.
+        // Keep the scalar_first schedule for all individually dispatched pairs.
+        // Long pairs using int32 SIMD do not share the int16 packet lanes.
         const bool early = scalar_first && !fallback_idx.empty();
         if (early && fallback_idx.size() > 1) {
             std::vector<std::pair<uint64_t, uint32_t>> costs;
@@ -2563,7 +2522,7 @@ inline void align_banded_batch_views_simd(const AlignPairTaskT<IdT>* tasks,
             esc_buf.reserve(pkts_per_chunk * detail::kSimdPacketWidth);
 
             bool last_scalar = false;
-            const auto scalar = [&](uint32_t ti) {
+            const auto single = [&](uint32_t ti) {
                 const auto [qv, tv] = get_views(ti);
                 arena.reset();
                 if (tasks[ti].band_width == 0) {
@@ -2573,11 +2532,11 @@ inline void align_banded_batch_views_simd(const AlignPairTaskT<IdT>* tasks,
                         qv, tv, tasks[ti].diag_hint, tasks[ti].band_width, min_sim, min_cov, cov_mode, arena,
                         fail_mode == FailSpanMode::RootNegOnly);
                 }
-                last_scalar = true;
+                last_scalar = profile && !detail::use_int32_sw(qv.size(), tv.size(), tasks[ti].band_width);
             };
             if (early) {
                 #pragma omp for schedule(dynamic, 1) nowait
-                for (size_t fi = 0; fi < fallback_idx.size(); ++fi) scalar(fallback_idx[fi]);
+                for (size_t fi = 0; fi < fallback_idx.size(); ++fi) single(fallback_idx[fi]);
             }
             #pragma omp for schedule(dynamic, 1) nowait
             for (size_t ci = 0; ci < num_chunks; ++ci) {
@@ -2601,7 +2560,7 @@ inline void align_banded_batch_views_simd(const AlignPairTaskT<IdT>* tasks,
 
             if (!early) {
                 #pragma omp for schedule(dynamic, 4) nowait
-                for (size_t fi = 0; fi < fallback_idx.size(); ++fi) scalar(fallback_idx[fi]);
+                for (size_t fi = 0; fi < fallback_idx.size(); ++fi) single(fallback_idx[fi]);
             }
             if (profile) finish.record(omp_get_thread_num(), last_scalar);
         }

@@ -274,6 +274,7 @@ inline DiagEvalResult evaluate_anchor_diagonal(std::string_view query,
 
     alignas(64) uint16_t chain_dp[128] = {};
     uint16_t cur_max_all = 0;
+    uint32_t chain_base = 0;
     int32_t q_pos = 0;
 
 #if defined(__AVX512F__) && defined(__AVX512BW__)
@@ -315,7 +316,19 @@ inline DiagEvalResult evaluate_anchor_diagonal(std::string_view query,
     }
 
     const __m512i vx512 = _mm512_set1_epi8('X');
-    while (q_pos + 64 <= qlen) {
+    while (qlen - q_pos >= 64) {
+        // The next two windows add at most 64. Scores below max - jump_pen
+        // cannot win the next transition, so we can subtract this common floor.
+        if (cur_max_all > UINT16_MAX - 64) {
+            const uint16_t floor = static_cast<uint16_t>(cur_max_all - jump_pen);
+            const __m512i v_floor = _mm512_set1_epi16(static_cast<int16_t>(floor));
+            v_dp0 = _mm512_subs_epu16(v_dp0, v_floor);
+            v_dp1 = _mm512_subs_epu16(v_dp1, v_floor);
+            v_dp2 = _mm512_subs_epu16(v_dp2, v_floor);
+            v_dp3 = _mm512_subs_epu16(v_dp3, v_floor);
+            chain_base += floor;
+            cur_max_all = jump_pen;
+        }
         const __m512i vq = _mm512_loadu_si512(reinterpret_cast<const void*>(query.data() + q_pos));
         alignas(64) uint16_t w_lo[128] = {};
         alignas(64) uint16_t w_hi[128] = {};
@@ -400,8 +413,8 @@ inline DiagEvalResult evaluate_anchor_diagonal(std::string_view query,
 
         q_pos += 64;
         // Lossless remaining-residue upper bound: at most `(qlen - q_pos)` matches can be added!
-        if (static_cast<int32_t>(cur_max_all) + (qlen - q_pos) < min_multi_matches) {
-            out.max_hsp_blosum = static_cast<int32_t>(cur_max_all) * 5;
+        if (static_cast<int32_t>(chain_base + cur_max_all) + (qlen - q_pos) < min_multi_matches) {
+            out.max_hsp_blosum = static_cast<int32_t>(chain_base + cur_max_all) * 5;
             out.decision = DiagDecision::Reject;
             return out;
         }
@@ -415,12 +428,20 @@ inline DiagEvalResult evaluate_anchor_diagonal(std::string_view query,
 
     // Remainder (< 64 aa, or full sequence on non-AVX512 hosts) in 32-aa / tail chunks
     while (q_pos < qlen) {
-        if (static_cast<int32_t>(cur_max_all) + (qlen - q_pos) < min_multi_matches) {
-            out.max_hsp_blosum = static_cast<int32_t>(cur_max_all) * 5;
+        if (static_cast<int32_t>(chain_base + cur_max_all) + (qlen - q_pos) < min_multi_matches) {
+            out.max_hsp_blosum = static_cast<int32_t>(chain_base + cur_max_all) * 5;
             out.decision = DiagDecision::Reject;
             return out;
         }
         const int32_t wlen = std::min<int32_t>(32, qlen - q_pos);
+        if (cur_max_all > UINT16_MAX - 32) {
+            const uint16_t floor = static_cast<uint16_t>(cur_max_all - jump_pen);
+            for (size_t si = 0; si < num_shifts; ++si) {
+                chain_dp[si] = static_cast<uint16_t>(std::max(chain_dp[si], floor) - floor);
+            }
+            chain_base += floor;
+            cur_max_all = jump_pen;
+        }
         const uint16_t jump_base =
             (cur_max_all > jump_pen) ? static_cast<uint16_t>(cur_max_all - jump_pen) : uint16_t{0};
         uint16_t next_max = 0;
@@ -435,7 +456,7 @@ inline DiagEvalResult evaluate_anchor_diagonal(std::string_view query,
         q_pos += wlen;
     }
 
-    const uint32_t multi_diag_matches = cur_max_all;
+    const uint32_t multi_diag_matches = chain_base + cur_max_all;
     out.max_hsp_blosum = static_cast<int32_t>(multi_diag_matches * 5u);
 
     if (static_cast<int32_t>(multi_diag_matches) >= min_multi_matches) {
@@ -699,10 +720,10 @@ inline AlignPairResult evaluate_fast_single_shift_splice(std::string_view query,
         const uint32_t t_span = static_cast<uint32_t>(std::max<int32_t>(0, c.t_end - c.t_beg));
         const float id = static_cast<float>(c.matches) / static_cast<float>(c.cols);
         r.score = c.score;
-        r.matches = static_cast<uint16_t>(std::min<uint32_t>(65535u, c.matches));
-        r.aligned_cols = static_cast<uint16_t>(std::min<uint32_t>(65535u, c.cols));
-        r.q_aligned_span = static_cast<uint16_t>(std::min<uint32_t>(65535u, q_span));
-        r.t_aligned_span = static_cast<uint16_t>(std::min<uint32_t>(65535u, t_span));
+        r.matches = c.matches;
+        r.aligned_cols = c.cols;
+        r.q_aligned_span = q_span;
+        r.t_aligned_span = t_span;
         r.identity = id;
         r.passed = (id >= profile.similarity) && passes_cov(q_span, t_span);
         return r;
@@ -797,9 +818,9 @@ inline AlignPairResult evaluate_fast_single_shift_splice(std::string_view query,
 
         constexpr size_t kTabMask = 511;
         uint32_t slot_key1[512];
-        uint16_t slot_pos1[512] = {};
+        uint32_t slot_pos1[512] = {};
         uint32_t slot_key2[512];
-        uint16_t slot_pos2[512] = {};
+        uint32_t slot_pos2[512] = {};
         uint16_t shift_votes[145] = {};  // Indexed by `delta + max_shift` for `max_shift <= 72`
         int32_t last_vote_t[145];
         for (int i = 0; i < 145; ++i) last_vote_t[i] = -100;
@@ -826,7 +847,7 @@ inline AlignPairResult evaluate_fast_single_shift_splice(std::string_view query,
             win = ((win << 5) | c) & 0xFFFFFu;
             if (++run >= 4 && kmer4_diverse(win)) {
                 const size_t h = ((win * 2654435761u) >> 23) & kTabMask;
-                const uint16_t p1 = static_cast<uint16_t>(std::min<int32_t>(65535, q - 3 + 1));
+                const uint32_t p1 = static_cast<uint32_t>(q - 3 + 1);
                 if (slot_pos1[h] == 0) {
                     slot_key1[h] = win;
                     slot_pos1[h] = p1;

@@ -93,8 +93,29 @@ void test_dp_metrics() {
     YCLUST_REQUIRE(scalar.scalar_pairs == 2 && scalar.estimated_cells == 2 * full);
     YCLUST_REQUIRE(scalar.scalar_cells == full + partial && scalar.simd_cells == 0);
 
-    // Two lanes bypass screening. One is retired early and the other
-    // keeps the packet running through 100 rows. Check both scalar routes.
+    // The long A/W pair requires 2159 matches and retires at row 843.
+    // Any speculative computation beyond that row counts only as issued work.
+    const auto long_full = band_cells(3001, 3001, 0, 16);
+    const auto long_partial = band_cells(843, 3001, 0, 16);
+    const std::string long_w(3001, 'W');
+    DpMetrics::start();
+    YCLUST_REQUIRE(!yclust::align::banded_smith_waterman(
+        long_a, long_w, 0, 16, .9f, .8f, mode, arena).passed);
+    const auto rejected = DpMetrics::stop();
+    YCLUST_REQUIRE(rejected.estimated_cells == long_full);
+#if defined(__AVX2__) || defined(__AVX512F__)
+    constexpr uint64_t long_packets = 1;
+    YCLUST_REQUIRE(rejected.simd_cells == long_partial && !rejected.scalar_cells);
+    YCLUST_REQUIRE(rejected.simd_issued >= long_partial);
+#else
+    constexpr uint64_t long_packets = 0;
+    YCLUST_REQUIRE(rejected.scalar_cells == long_partial && !rejected.simd_cells);
+#endif
+    YCLUST_REQUIRE(rejected.packets == long_packets && rejected.simd_pairs == long_packets);
+    YCLUST_REQUIRE(rejected.scalar_pairs == 1 - long_packets);
+
+    // Two short lanes bypass screening. One retires early, the other runs
+    // to row 100. The long and unbanded pairs run individually.
     std::vector<yclust::AlignPairTask> tasks{
         {0, 0, 0, 16}, {0, 1, 0, 16}, {2, 2, 0, 16}, {0, 0, 0, 0}, {0, 2, 0, 16}};
     const std::string_view seqs[] = {a, w, long_a};
@@ -111,16 +132,20 @@ void test_dp_metrics() {
     const auto out = run(1);
     const auto mixed = DpMetrics::stop();
     YCLUST_REQUIRE(out[0].passed && !out[1].passed && out[2].passed && out[3].passed && !out[4].passed);
-    const auto fallback = band_cells(3001, 3001, 0, 16) + 100 * 100;
-    YCLUST_REQUIRE(mixed.estimated_cells == 2 * full + fallback);
-    YCLUST_REQUIRE(mixed.simd_cells + mixed.scalar_cells == full + partial + fallback);
+    constexpr uint64_t unbanded = 100 * 100;
+    YCLUST_REQUIRE(mixed.estimated_cells == 2 * full + long_full + unbanded);
+    YCLUST_REQUIRE(mixed.simd_cells + mixed.scalar_cells == full + partial + long_full + unbanded);
 #if defined(__AVX2__) || defined(__AVX512BW__)
-    YCLUST_REQUIRE(mixed.packets == 1 && mixed.simd_pairs == 2 && mixed.scalar_pairs == 2);
-    YCLUST_REQUIRE(mixed.simd_issued == 100 * 33 * yclust::align::detail::kSimdPacketWidth);
-    YCLUST_REQUIRE(mixed.scalar_cells == fallback);
+    constexpr uint64_t short_packets = 1;
+    constexpr uint64_t short_issued = 100 * 33 * yclust::align::detail::kSimdPacketWidth;
 #else
-    YCLUST_REQUIRE(mixed.scalar_pairs == 4 && !mixed.packets);
+    constexpr uint64_t short_packets = 0, short_issued = 0;
 #endif
+    YCLUST_REQUIRE(mixed.packets == short_packets + long_packets);
+    YCLUST_REQUIRE(mixed.simd_pairs == 2 * short_packets + long_packets);
+    YCLUST_REQUIRE(mixed.scalar_pairs == 4 - mixed.simd_pairs);
+    YCLUST_REQUIRE(mixed.simd_cells == short_packets * (full + partial) + long_packets * long_full);
+    YCLUST_REQUIRE(mixed.simd_issued >= short_issued + long_packets * long_full);
 
     // Repeat sessions on the same workers. Prescreens and exact passes
     // each contribute one cell count per lane that enters the kernel.
@@ -174,7 +199,7 @@ void test_scalar_first_layout() {
     const std::string a(39, 'A'), w(39, 'W'), longer(42, 'A');
     const std::string long_a(align::detail::kSimdMaxLen + 1, 'A');
     const std::string_view seqs[] = {a, w, longer, long_a};
-    enum class Batch { Simd, Scalar, Mixed };
+    enum class Batch { Simd, Individual, Mixed };
     const auto run = [&](Batch batch, size_t count, int threads, FailSpanMode mode) {
         std::vector<AlignPairTaskT<IdT>> tasks(count);
         for (size_t i = 0; i < count; ++i) {
@@ -183,11 +208,11 @@ void test_scalar_first_layout() {
             t.target_id = base + static_cast<IdT>(i % 3);
             t.diag_hint = static_cast<int16_t>(static_cast<int>(i % 7) - 3);
             t.band_width = i % 2 ? 8 : 16;
-            if (batch == Batch::Scalar || (batch == Batch::Mixed && i % 17 == 0))
+            if (batch == Batch::Individual || (batch == Batch::Mixed && i % 17 == 16))
                 t.band_width = i % 2 ? 0 : 193;  // Exact and wide-band scalar paths.
         }
         if (batch != Batch::Simd) {
-            // Include a narrow band above the SIMD length limit, both in
+            // Include a narrow band above the int16 length limit, both in
             // the middle and at the tail after the last packet.
             tasks[count / 2] = tasks.back() = {base + 3, base + 3, 0, 8};
         }
@@ -203,8 +228,13 @@ void test_scalar_first_layout() {
         align::BatchProfile profile;
         align::align_banded_batch_views_simd(tasks.data(), actual.data(), count, views,
                                             .90f, .80f, cov, mode, threads, nullptr, true, &profile);
-        if (batch == Batch::Scalar) YCLUST_REQUIRE(profile.scalar_tasks == count);
-        if (batch == Batch::Simd) YCLUST_REQUIRE(profile.scalar_tasks == 0);
+        size_t expected_scalar = 0;
+        for (const auto& task : tasks)
+            expected_scalar += task.band_width == 0 || task.band_width > 192;
+        if (batch != Batch::Simd && !align::detail::use_int32_sw(long_a.size(), long_a.size(), 8))
+            expected_scalar += 2;
+        YCLUST_REQUIRE(profile.scalar_tasks == expected_scalar);
+        if (!expected_scalar) YCLUST_REQUIRE(profile.scalar_last == 0);
         YCLUST_REQUIRE(profile.parallel_batches == (threads > 1 ? 1u : 0u));
         YCLUST_REQUIRE(profile.scalar_last <= profile.parallel_batches);
         YCLUST_REQUIRE(profile.scalar_tail_s <= profile.tail_s);
@@ -217,8 +247,9 @@ void test_scalar_first_layout() {
         if (batch != Batch::Simd) YCLUST_REQUIRE(actual.back().passed);
     };
     run(Batch::Simd, 257, 4, FailSpanMode::None);
-    run(Batch::Scalar, 7, 4, FailSpanMode::None);
-    run(Batch::Scalar, 65, 4, FailSpanMode::None);
+    run(Batch::Individual, 7, 4, FailSpanMode::None);
+    run(Batch::Individual, 65, 4, FailSpanMode::None);
+    run(Batch::Mixed, 7, 4, FailSpanMode::None);  // Two long pairs and no wide or unbanded tasks.
     run(Batch::Mixed, 37, 1, FailSpanMode::None);
     // The task classifier switches to parallel assembly at 4096 pairs.
     run(Batch::Mixed, 4095, 4, FailSpanMode::RootNegOnly);
