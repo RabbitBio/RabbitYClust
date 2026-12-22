@@ -20,6 +20,23 @@ check_run() {
     diff -u <(head -n 3 reference-parity.log) <(head -n 3 "runs/$tag/parity.log")
     echo "Verified $tag $(date -Is)"
 }
+if [[ ${1:-} == --scan12 ]]; then
+    for nodes in 1 2; do
+        test -f "runs/DONE-$nodes"
+        check_run "scan$nodes" &
+        pids[$nodes]=$!
+    done
+    status=0
+    for nodes in 1 2; do
+        if wait "${pids[$nodes]}"; then
+            touch "runs/PARITY-$nodes"
+        else
+            status=1
+        fi
+    done
+    date -Is
+    exit "$status"
+fi
 for nodes in 4 8; do
     test -f "runs/DONE-$nodes"
     pids=()

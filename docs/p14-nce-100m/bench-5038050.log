@@ -1,0 +1,15 @@
+job=5038050 hosts=ia0515 cpus=48
+2026-12-22T11:01:54+0800
+mpi/yclust: OK
+omp/yclust: OK
+Node ready ia0515 2026-12-22T11:03:01+0800
+START scan1 2026-12-22T11:03:01+0800
+[MPI] Giant basins: count=12 members=672774 dp=4075683 max_count=7 max_members=336456 max_dp=2283979 max_s=24.74
+[MPI metrics] stage=BasinCompute work=104629250 max_work=52492639 max_batch_work=52492639 work_max_mean=1.003403 max_s=268.527732 median_s=263.611866 max_mpi_s=0.000000 sent_bytes=0 recv_bytes=0 max_sent_bytes=0 max_recv_bytes=0 rank0_work=52492639 rank0_sent_bytes=0 rank0_recv_bytes=0
+============= RabbitYClust v2 MPI Summary (2 ranks x 24 threads) =============
+Total Clusters       : 56924601 (singletons: 46565538, max_size: 65529)
+LSH Grouping Time    : 225.430 s [Sort/Route=53.492s, Pull/Filter=38.885s, BandedSW=133.028s]
+Final Cluster Time   : 285.611 s [BasinGreedy=285.611s, BoundaryCheck=0.000s]
+POSIX Write Time     : 24.541 s
+Total Wall Time      : 561.476 s
+FINISHED scan1 2026-12-22T11:12:28+0800

@@ -16,7 +16,11 @@ export OMP_PROC_BIND=close OMP_PLACES=cores OMP_DYNAMIC=FALSE
 export OMP_MAX_ACTIVE_LEVELS=1 GOMP_SPINCOUNT=1000 YCLUST_LSH_TIMING=1
 unset OMP_NUM_THREADS
 nodes=$SLURM_JOB_NUM_NODES
-case "$nodes" in 4|8) ;; *) exit 2 ;; esac
+case "$nodes" in
+    1|2) modes=(scan) ;;
+    4|8) modes=(base scan prof-scan prof-base) ;;
+    *) exit 2 ;;
+esac
 ranks=$((nodes * 2))
 ref="$PWD/omp-reference"
 root="$PWD/runs"
@@ -37,8 +41,8 @@ rounds() {
 }
 rounds "$ref" > "$root/omp-rounds-$nodes.txt"
 test "$(wc -l < "$root/omp-rounds-$nodes.txt")" -eq 10
-# Two regular timings, then the two instrumented runs in reverse order.
-for mode in base scan prof-scan prof-base; do
+# Only the missing P14.1 timings on 1 and 2 nodes. Full A/B on 4 and 8.
+for mode in "${modes[@]}"; do
     tag=$mode$nodes
     export RUNDIR="$root/$tag"
     mkdir "$RUNDIR" "$RUNDIR/tmp"
@@ -63,8 +67,13 @@ for mode in base scan prof-scan prof-base; do
         grep -Eq 'Total Sequences +: 100000000 ' run.log
         grep -Fq "across $ranks MPI ranks on $nodes SMP node(s)" run.log
         grep -Fq "MPI Summary ($ranks ranks x 24 threads)" run.log
-        grep -Fq '(partitioned input)' run.log
-        grep -Fq 'thread_multiple=1 transport=packed service_threads=1' run.log
+        if (( nodes == 1 )); then
+            grep -Fq '(shared input)' run.log
+            grep -Fq 'sequence RMA bypassed' run.log
+        else
+            grep -Fq '(partitioned input)' run.log
+            grep -Fq 'thread_multiple=1 transport=packed service_threads=1' run.log
+        fi
         if [[ $mode == prof-* ]]; then
             test "$(grep -Fc '[MPI basin] rank=' run.log)" -eq "$ranks"
         fi

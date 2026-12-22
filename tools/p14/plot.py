@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Draw paired rank breakdowns from the P14 diagnostic runs (requires Matplotlib)."""
+"""Plot strong scaling and paired diagnostic rank breakdowns (requires Matplotlib)."""
 
 import argparse
 import csv
@@ -74,6 +74,41 @@ def plot(rows, nodes, path):
     plt.close(fig)
 
 
+def plot_scaling(rows, path):
+    """Strong scaling uses each configuration's own one-node MPI baseline."""
+    nodes = (1, 2, 4, 8)
+    series = (("p13", "P13", "#a55527", "s"), ("scan", "P14.1", "#006e68", "o"))
+    fig, axes = plt.subplots(1, 2, figsize=(10, 5))
+    fig.subplots_adjust(left=.08, bottom=.135, top=.72, right=.98, wspace=.2)
+    fig.text(.04, .92, "Strong scaling on NR 100M", size=16, color="#102d40", weight="bold")
+    fig.text(.04, .856, "NC-E   ·   2 MPI ranks × 24 threads per node   ·   identity 0.90   ·   coverage 0.80",
+             size=10.5, color="#425368")
+    for ax, (metric, label) in zip(axes, (("final_s", "Final clustering"), ("total_s", "End to end"))):
+        ax.set_title(label, loc="left", weight="bold", size=12, color="#102d40")
+        ax.set(xlim=(.6, 9.6), ylim=(0, 8.4), xticks=nodes, yticks=(0, 2, 4, 6, 8))
+        ax.set_xlabel("Nodes", color="#425368")
+        ax.tick_params(colors="#425368", length=0, pad=6)
+        ax.grid(axis="y", color="#dee6ec", linewidth=.75)
+        ax.set_axisbelow(True)
+        for spine in ax.spines.values():
+            spine.set_visible(False)
+        for key, name, colour, marker in series:
+            points = {int(r["nodes"]): float(r["speedup_vs_1"]) for r in rows
+                      if r["variant"] == key and r["metric"] == metric}
+            ax.plot(nodes, [points[n] for n in nodes], color=colour, lw=2, marker=marker,
+                    markerfacecolor="white" if key == "p13" else colour,
+                    markeredgewidth=1.5, markersize=6, label=name, zorder=4)
+            ax.annotate(f"{points[8]:.2f}×", (8, points[8]), xytext=(7, 0), textcoords="offset points",
+                        color=colour, va="center", size=10, weight="bold")
+        ax.plot(nodes, nodes, color="#8497a4", lw=1.2, ls="--", label="Ideal", zorder=2)
+        ax.plot((2, 8), (1.6, 6.4), color="#526b90", lw=1.5, ls=":", label="80% efficiency", zorder=2)
+    axes[0].set_ylabel("Speedup vs. 1 node", color="#425368")
+    axes[0].legend(loc="upper left", bbox_to_anchor=(.0, .99), frameon=False,
+                   fontsize=9, handlelength=2.1, labelcolor="#253e51")
+    fig.savefig(path, dpi=175)
+    plt.close(fig)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runs", type=Path)
@@ -82,3 +117,5 @@ if __name__ == "__main__":
         rows = list(csv.DictReader(f))
     for n in (4, 8):
         plot(rows, n, runs.parent / f"ranks-{n}.png")
+    with (runs / "strong.csv").open() as f:
+        plot_scaling(list(csv.DictReader(f)), runs.parent / "strong-scaling.png")

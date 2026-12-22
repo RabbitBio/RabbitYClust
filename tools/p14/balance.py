@@ -18,6 +18,7 @@ from statistics import mean, median
 P13 = Path(__file__).resolve().parents[2] / "docs/p13-nce-100m/runs"
 TIMES = ("ingest_s", "lsh_s", "final_s", "write_s", "total_s",
          "schedule_max_s", "seq_prepare_max_s", "compute_max_s", "compute_median_s")
+CURVE_METRICS = TIMES + ("core_s", "sketch_s", "sort_route_s", "pull_filter_s", "banded_sw_s")
 WORK = ("basins", "members", "residues", "dp", "stars", "giant_dp", "medium_dp", "micro_dp")
 METRICS = WORK + (
     "executed_cells", "estimated_cells", "simd_issued", "simd_util", "scalar_cells",
@@ -116,6 +117,13 @@ def read(folder, variant, nodes):
         return matches[0]
 
     check(one(r"MPI Summary \((\d+) ranks x 24 threads\)") == str(2 * nodes), run)
+    if nodes == 1:
+        check("(shared input)" in text and "sequence RMA bypassed" in text
+              and "stage=BasinPrepare " not in text, f"{run}: shared input expected")
+    else:
+        check("(partitioned input)" in text and
+              "thread_multiple=1 transport=packed service_threads=1" in text,
+              f"{run}: packed remote input expected")
     summary = dict(run=run, nodes=nodes, ranks=nodes * 2, profile=int(profile), parallel_scan=int(scan))
     summary["ingest_s"] = float(one(
         rf"Ingested 100000000 sequences \(35989776510 aa\) across {2 * nodes} MPI ranks on "
@@ -127,6 +135,10 @@ def read(folder, variant, nodes):
     for stage, label, work in (("BasinSchedule", "schedule", 9888241),
                                ("BasinPrepare", "seq_prepare", 53961580),
                                ("BasinCompute", "compute", 104629250)):
+        if nodes == 1 and stage == "BasinPrepare":
+            # Shared-memory lookups bypass batched remote preparation entirely.
+            summary["seq_prepare_max_s"] = summary["seq_prepare_median_s"] = None
+            continue
         row = fields(one(r"\[MPI metrics\] stage=" + stage + r" (.+)"))
         check(int(row["work"]) == work, f"{run}: {stage} work")
         summary[label + "_max_s"] = float(row["max_s"])
@@ -139,6 +151,11 @@ def read(folder, variant, nodes):
     summary["srun_s"] = float((folder / "time.txt").read_text().split()[0])
     peak, mid = summary["compute_max_s"], summary["compute_median_s"]
     summary.update(compute_gap_s=peak - mid, compute_max_median=peak / mid)
+    summary["core_s"] = summary["lsh_s"] + summary["final_s"]
+    summary["sketch_s"] = float(one(r"SIMD Sketch Time\s*:\s*([\d.]+) s"))
+    for k, label in (("sort_route_s", "Sort/Route"), ("pull_filter_s", "Pull/Filter"),
+                     ("banded_sw_s", "BandedSW")):
+        summary[k] = float(one(label + r"=([\d.]+)s"))
     rows = [fields(line) for line in re.findall(r"\[MPI basin\] (.+)", text)]
     check(len(rows) == (2 * nodes if profile else 0), f"{run}: profile count")
     for i, row in enumerate(rows):
@@ -175,28 +192,54 @@ def save(path, rows):
             writer.writerow({k: round(v, 6) if isinstance(v, float) else v for k, v in row.items()})
 
 
+def curve(variant, group):
+    """Use the same variant for the current, single-node and previous point."""
+    check([s["nodes"] for s in group] == [1, 2, 4, 8], f"Incomplete curve: {variant}")
+    for metric in CURVE_METRICS:
+        first = group[0][metric]
+        prev = None
+        for sample in group:
+            nodes = sample["nodes"]
+            seconds = sample[metric]
+            cumulative = first / seconds if first is not None else None
+            step = prev / seconds if prev is not None else None
+            yield dict(variant=variant, metric=metric, nodes=nodes, elapsed_s=seconds,
+                       speedup_vs_1=cumulative,
+                       efficiency_vs_1_pct=100 * cumulative / nodes if cumulative else None,
+                       step_speedup=step, step_efficiency_pct=50 * step if step else None,
+                       excess_vs_ideal_s=seconds - first / nodes if first is not None else None)
+            prev = seconds
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runs", type=Path)
     runs = parser.parse_args().runs.resolve()
     summaries, ranks, balance, scaling = [], [], [], []
-    baseline = {}
+    baseline, curves = {}, []
     for variant in ("p13", "base", "scan", "prof-base", "prof-scan"):
-        for n in (4, 8):
+        full = variant in ("p13", "scan")
+        group = []
+        for n in ((1, 2, 4, 8) if full else (4, 8)):
             folder = P13 / f"mpi{n}" if variant == "p13" else runs / f"{variant}{n}"
             summary, rows = read(folder, variant, n)
-            summaries.append(summary)
+            group.append(summary)
             if rows:
                 assignment = [[r[key] for key in WORK] for r in rows]
                 check(assignment == baseline.setdefault(n, assignment), f"{folder}: per-rank work differs")
                 balance.extend(distribution(rows))
                 ranks.extend(sorted(rows, key=lambda r: -float(r["compute_s"])))
-        left, right = summaries[-2:]
+        summaries.extend(group)
+        if full:
+            curves.extend(curve(variant, group))
+        # Preserve the paired 4-to-8 experiment and its original CSV schema.
+        left, right = group[-2:]
         for key in TIMES:
             speedup = left[key] / right[key]
             scaling.append(dict(variant=variant, metric=key, n4_s=left[key], n8_s=right[key],
                                 speedup=speedup, efficiency_pct=50 * speedup))
-    for name, data in (("summary", summaries), ("scaling", scaling), ("ranks", ranks), ("balance", balance)):
+    for name, data in (("summary", summaries), ("scaling", scaling), ("strong", curves),
+                       ("ranks", ranks), ("balance", balance)):
         save(runs / f"{name}.csv", data)
 
 
