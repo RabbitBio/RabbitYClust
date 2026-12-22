@@ -1,0 +1,3 @@
+output,ingest_s,lsh_s,final_s,write_s,total_s,formatted_GB_s,srun_s,max_rank_rss_mib
+single,3.116,45.437,41.475,12.872,103.276,1.739943,105.04,5382.695312
+sharded,3.319,63.402,67.711,3.607,138.439,6.209189,140.51,5341.566406

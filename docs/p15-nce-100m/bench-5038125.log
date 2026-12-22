@@ -1,0 +1,48 @@
+job=5038125 hosts=ib[0101,0107-0108,0305,0307-0308,0310-0311] cpus=48(x8)
+2026-12-22T11:47:50+0800
+mpi/yclust: OK
+omp/yclust: OK
+Node ready ib0108 2026-12-22T11:48:57+0800
+Node ready ib0305 2026-12-22T11:48:57+0800
+Node ready ib0311 2026-12-22T11:48:57+0800
+Node ready ib0107 2026-12-22T11:48:57+0800
+Node ready ib0101 2026-12-22T11:48:57+0800
+Node ready ib0308 2026-12-22T11:48:57+0800
+Node ready ib0310 2026-12-22T11:48:58+0800
+Node ready ib0307 2026-12-22T11:48:58+0800
+START shard8 2026-12-22T11:48:58+0800
+[MPI easy-cluster] Ingested 100000000 sequences (35989776510 aa) across 16 MPI ranks on 8 SMP node(s) (1x16 grid) in 3.319 s
+[MPI metrics] stage=BasinCompute work=104629250 max_work=7138729 max_batch_work=7121850 work_max_mean=1.091661 max_s=62.916768 median_s=33.579952 max_mpi_s=0.000000 sent_bytes=0 recv_bytes=0 max_sent_bytes=0 max_recv_bytes=0 rank0_work=7138729 rank0_sent_bytes=0 rank0_recv_bytes=0
+============= RabbitYClust v2 MPI Summary (16 ranks x 24 threads) =============
+Total Clusters       : 56924601 (singletons: 46565538, max_size: 65529)
+LSH Grouping Time    : 63.402 s [Sort/Route=11.073s, Pull/Filter=35.524s, BandedSW=16.801s]
+Final Cluster Time   : 67.711 s [BasinGreedy=67.711s, BoundaryCheck=0.000s]
+POSIX Write Time     : 3.607 s
+Total Wall Time      : 138.439 s
+magic YCLUST_SHARDED_OUTPUT_V1
+kind cluster_tsv
+num_parts 8
+total_records 100000000
+total_bytes 2690509789
+part 0 12500000 336334191 group_0000/part_000000.tsv
+part 1 12500000 336330587 group_0000/part_000001.tsv
+part 2 12500000 336300517 group_0000/part_000002.tsv
+part 3 12500000 336315930 group_0000/part_000003.tsv
+part 4 12500000 336301129 group_0000/part_000004.tsv
+part 5 12500000 336306456 group_0000/part_000005.tsv
+part 6 12500000 336314964 group_0000/part_000006.tsv
+part 7 12500000 336306015 group_0000/part_000007.tsv
+magic YCLUST_SHARDED_OUTPUT_V1
+kind rep_fasta
+num_parts 8
+total_records 56924601
+total_bytes 19706036390
+part 0 8012741 2794780976 group_0000/rep_part_000000.fasta
+part 1 7608308 2642672973 group_0000/rep_part_000001.fasta
+part 2 7331290 2538492147 group_0000/rep_part_000002.fasta
+part 3 7112417 2458356767 group_0000/rep_part_000003.fasta
+part 4 6931694 2395448812 group_0000/rep_part_000004.fasta
+part 5 6777488 2340575743 group_0000/rep_part_000005.fasta
+part 6 6638216 2289616734 group_0000/rep_part_000006.fasta
+part 7 6512447 2246092238 group_0000/rep_part_000007.fasta
+FINISHED shard8 2026-12-22T11:51:19+0800
