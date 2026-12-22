@@ -116,7 +116,7 @@ submit requests in sorted shard order and reuse the eight slots in order.
 
 ### LSH window size and request scheduling
 
-With `--mpi-sequence-packed`, the following two controls are independent.
+With `--mpi-sequence-packed`, the following controls are independent.
 
 * `--mpi-bucket-window-batches 1` prepares one whole compute batch per
   window. The default on a flat grid allows up to eight, subject to
@@ -131,6 +131,11 @@ With `--mpi-sequence-packed`, the following two controls are independent.
   the ceiling of eight divided by the number of owners with unsent data.
   The total remains eight. MPI_Waitsome allows a slot to be reused as
   soon as both its request and reply have completed.
+* `--mpi-bucket-prune` moves the validator's existing representative
+  selection, length and position checks ahead of the packed pull. It
+  requests remote representatives of viable spans, preserving the original
+  window boundaries, validation order and component snapshot. Verification
+  reuses the prepared representatives. This option defaults to off.
 
 Rotation adds one pointer per admitted directory block and one cursor per
 participating owner on the requester. It preserves admission order, sorted
@@ -138,6 +143,19 @@ lookup, packet boundaries and receive offsets. Length requests, individual
 misses and final clustering retain their existing scheduling. The current
 window must still finish before its sequences are used. With all input
 available in shared memory the program bypasses remote transfers.
+
+Use `--mpi-bucket-profile --mpi-bucket-sync-profile` to record rank-local
+timing and traffic for each LSH wave. The report is gathered after clustering.
+For the packed path, include `plan_s` alongside `compute_s` and uncovered
+fetch time when comparing windows. Planning precedes both the new pull and
+the previous window's verification. The entry reductions measure time
+inside MPI, including transport and waiting. See the
+[NC-E timing definitions](p163-nce-100m/method.md).
+
+Pruning uses up to two extra windows of scratch. Each needs one bucket
+item, one old root and one selection byte per input row, plus two
+32-bit counts per span. These vectors are outside the sequence cache
+budget. Profiling also retains one fixed-size trace per wave on each rank.
 
 ## Memory and accounting
 

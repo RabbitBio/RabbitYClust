@@ -1,0 +1,104 @@
+ic0307
+Thread(s) per core: 1
+Core(s) per socket: 24
+Socket(s): 2
+NUMA node(s): 2
+CPU family: 6
+Model: 85
+Model name: Genuine Intel(R) CPU 0000%@
+Stepping: 5
+L3 cache: 33792K
+hca_id: mlx4_0
+state: PORT_ACTIVE (4)
+link_layer: InfiniBand
+ic0308
+Thread(s) per core: 1
+Core(s) per socket: 24
+Socket(s): 2
+NUMA node(s): 2
+CPU family: 6
+Model: 85
+Model name: Genuine Intel(R) CPU 0000%@
+Stepping: 5
+L3 cache: 33792K
+hca_id: mlx4_0
+state: PORT_ACTIVE (4)
+link_layer: InfiniBand
+ic0310
+Thread(s) per core: 1
+Core(s) per socket: 24
+Socket(s): 2
+NUMA node(s): 2
+CPU family: 6
+Model: 85
+Model name: Genuine Intel(R) CPU 0000%@
+Stepping: 5
+L3 cache: 33792K
+hca_id: mlx4_0
+state: PORT_ACTIVE (4)
+link_layer: InfiniBand
+ic0312
+Thread(s) per core: 1
+Core(s) per socket: 24
+Socket(s): 2
+NUMA node(s): 2
+CPU family: 6
+Model: 85
+Model name: Genuine Intel(R) CPU 0000%@
+Stepping: 5
+L3 cache: 33792K
+hca_id: mlx4_0
+state: PORT_ACTIVE (4)
+link_layer: InfiniBand
+ic0403
+Thread(s) per core: 1
+Core(s) per socket: 24
+Socket(s): 2
+NUMA node(s): 2
+CPU family: 6
+Model: 85
+Model name: Genuine Intel(R) CPU 0000%@
+Stepping: 5
+L3 cache: 33792K
+hca_id: mlx4_0
+state: PORT_ACTIVE (4)
+link_layer: InfiniBand
+ic0404
+Thread(s) per core: 1
+Core(s) per socket: 24
+Socket(s): 2
+NUMA node(s): 2
+CPU family: 6
+Model: 85
+Model name: Genuine Intel(R) CPU 0000%@
+Stepping: 5
+L3 cache: 33792K
+hca_id: mlx4_0
+state: PORT_ACTIVE (4)
+link_layer: InfiniBand
+ic0405
+Thread(s) per core: 1
+Core(s) per socket: 24
+Socket(s): 2
+NUMA node(s): 2
+CPU family: 6
+Model: 85
+Model name: Genuine Intel(R) CPU 0000%@
+Stepping: 5
+L3 cache: 33792K
+hca_id: mlx4_0
+state: PORT_ACTIVE (4)
+link_layer: InfiniBand
+ic0406
+Thread(s) per core: 1
+Core(s) per socket: 24
+Socket(s): 2
+NUMA node(s): 2
+CPU family: 6
+Model: 85
+Model name: Genuine Intel(R) CPU 0000%@
+Stepping: 5
+L3 cache: 33792K
+hca_id: mlx4_0
+state: PORT_ACTIVE (4)
+link_layer: InfiniBand

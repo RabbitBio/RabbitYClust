@@ -1,0 +1,34 @@
+job=5038408 hosts=ic[0307-0308,0310,0312,0403-0406] cpus=48(x8)
+2026-12-22T13:31:31+0800
+mpi/yclust: OK
+omp/yclust: OK
+Node ready ic0404 2026-12-22T13:32:29+0800
+Node ready ic0310 2026-12-22T13:32:30+0800
+Node ready ic0403 2026-12-22T13:32:30+0800
+Node ready ic0312 2026-12-22T13:32:30+0800
+Node ready ic0406 2026-12-22T13:32:30+0800
+Node ready ic0405 2026-12-22T13:32:30+0800
+Node ready ic0307 2026-12-22T13:32:30+0800
+Node ready ic0308 2026-12-22T13:32:31+0800
+START base 2026-12-22T13:32:31+0800
+[MPI easy-cluster] Ingested 100000000 sequences (35989776510 aa) across 16 MPI ranks on 8 SMP node(s) (1x16 grid) in 4.679 s
+[MPI] Bucket options: parallel=1 on_demand=1 window_batches=1 rotate=1 prune=0 sync=1
+[MPI metrics] stage=Commit work=49495187 max_work=3132626 max_batch_work=2008915 work_max_mean=1.012664 max_s=9.142042 median_s=6.702708 max_mpi_s=9.008505 sent_bytes=556770744 recv_bytes=556770744 max_sent_bytes=35233668 max_recv_bytes=34870404 rank0_work=3100694 rank0_sent_bytes=34900716 rank0_recv_bytes=34859904
+============= RabbitYClust v2 MPI Summary (16 ranks x 24 threads) =============
+Total Clusters       : 56924601 (singletons: 46565538, max_size: 65529)
+LSH Grouping Time    : 38.733 s [Sort/Route=8.864s, Pull/Filter=13.591s, BandedSW=16.273s]
+Final Cluster Time   : 38.603 s [BasinGreedy=38.603s, BoundaryCheck=0.000s]
+POSIX Write Time     : 3.608 s
+Total Wall Time      : 86.021 s
+FINISHED base 2026-12-22T13:33:59+0800
+START prune 2026-12-22T13:33:59+0800
+[MPI easy-cluster] Ingested 100000000 sequences (35989776510 aa) across 16 MPI ranks on 8 SMP node(s) (1x16 grid) in 4.199 s
+[MPI] Bucket options: parallel=1 on_demand=1 window_batches=1 rotate=1 prune=1 sync=1
+[MPI metrics] stage=Commit work=49495187 max_work=3132626 max_batch_work=2008915 work_max_mean=1.012664 max_s=9.157667 median_s=6.704846 max_mpi_s=9.036913 sent_bytes=556770744 recv_bytes=556770744 max_sent_bytes=35233668 max_recv_bytes=34870404 rank0_work=3100694 rank0_sent_bytes=34900716 rank0_recv_bytes=34859904
+============= RabbitYClust v2 MPI Summary (16 ranks x 24 threads) =============
+Total Clusters       : 56924601 (singletons: 46565538, max_size: 65529)
+LSH Grouping Time    : 38.718 s [Sort/Route=9.093s, Pull/Filter=13.290s, BandedSW=16.332s]
+Final Cluster Time   : 38.205 s [BasinGreedy=38.205s, BoundaryCheck=0.000s]
+POSIX Write Time     : 3.766 s
+Total Wall Time      : 85.682 s
+FINISHED prune 2026-12-22T13:35:27+0800

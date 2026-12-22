@@ -11,7 +11,7 @@ Use tools/p15/verify_shards.py separately for complete output parity.
 
 import argparse
 import csv
-from math import isfinite
+from math import fsum, isfinite
 from pathlib import Path
 import re
 from statistics import mean, median
@@ -115,8 +115,8 @@ def statistics(run, samples):
         totals = list(map(sum, zip(*waves)))
         stages.append(dict(run=run, metric=key, rank0=totals[0], min=min(totals), mean=mean(totals),
                            max=max(totals), max_rank=totals.index(max(totals)),
-                           sum_wave_mean_minus_min=sum(mean(w) - min(w) for w in waves),
-                           sum_wave_rank0_minus_min=sum(w[0] - min(w) for w in waves)))
+                           sum_wave_mean_minus_min=fsum(mean(w) - min(w) for w in waves),
+                           sum_wave_rank0_minus_min=fsum(w[0] - min(w) for w in waves)))
         for row, w in zip(rounds, waves):
             if key in ("ready_s", "dp_tasks", "dp_s", "fetch_s", "compute_s"):
                 row[f"rank0_{key}"] = w[0]
@@ -148,11 +148,26 @@ def save(path, rows):
             writer.writerow({k: round(v, 9) if isinstance(v, float) else v for k, v in row.items()})
 
 
+def rank_details(run, samples, rounds):
+    # Normalize within each round to separate work imbalance from the
+    # difference between the large first round and later rounds.
+    for i, wave in enumerate(rounds):
+        for r in RANKS:
+            x = samples[i, r]
+            row = dict(run=run, round=i, rank=r, slowest=int(r == wave["max_rank_ready_s"]))
+            for metric in ("dp_tasks", "dp_s", "ready_s"):
+                row[metric] = x[metric]
+                row[metric + "_relative"] = x[metric] / wave["mean_" + metric]
+            for metric in ("bytes", "traffic_bytes", "plan_s", "exposed_s", "non_dp_s", "u_enter_s"):
+                row[metric] = x[metric]
+            yield row
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runs", type=Path)
     runs = parser.parse_args().runs
-    summaries, stages, rounds = [], [], []
+    summaries, stages, rounds, ranks = [], [], [], []
     for run in ("base", "prune"):
         folder = runs / run
         summary, counters, samples = parse(folder)
@@ -170,9 +185,11 @@ def main():
         per_stage, per_round = statistics(run, samples)
         stages.extend(per_stage)
         rounds.extend(per_round)
+        ranks.extend(rank_details(run, samples, per_round))
     save(runs / "summary.csv", summaries)
     save(runs / "stages.csv", stages)
     save(runs / "rounds.csv", rounds)
+    save(runs / "rank_rounds.csv", ranks)
 
 
 if __name__ == "__main__":

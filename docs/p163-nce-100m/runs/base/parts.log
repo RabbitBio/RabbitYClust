@@ -1,0 +1,16 @@
+group_0000/part_000000.tsv  offset=0  records=12500000  bytes=336334191  identical
+group_0000/part_000001.tsv  offset=336334191  records=12500000  bytes=336330587  identical
+group_0000/part_000002.tsv  offset=672664778  records=12500000  bytes=336300517  identical
+group_0000/part_000003.tsv  offset=1008965295  records=12500000  bytes=336315930  identical
+group_0000/part_000004.tsv  offset=1345281225  records=12500000  bytes=336301129  identical
+group_0000/part_000005.tsv  offset=1681582354  records=12500000  bytes=336306456  identical
+group_0000/part_000006.tsv  offset=2017888810  records=12500000  bytes=336314964  identical
+group_0000/part_000007.tsv  offset=2354203774  records=12500000  bytes=336306015  identical
+group_0000/rep_part_000000.fasta  offset=0  records=8012741  bytes=2794780976  identical
+group_0000/rep_part_000001.fasta  offset=2794780976  records=7608308  bytes=2642672973  identical
+group_0000/rep_part_000002.fasta  offset=5437453949  records=7331290  bytes=2538492147  identical
+group_0000/rep_part_000003.fasta  offset=7975946096  records=7112417  bytes=2458356767  identical
+group_0000/rep_part_000004.fasta  offset=10434302863  records=6931694  bytes=2395448812  identical
+group_0000/rep_part_000005.fasta  offset=12829751675  records=6777488  bytes=2340575743  identical
+group_0000/rep_part_000006.fasta  offset=15170327418  records=6638216  bytes=2289616734  identical
+group_0000/rep_part_000007.fasta  offset=17459944152  records=6512447  bytes=2246092238  identical
