@@ -1,0 +1,318 @@
+
+OPENMP DISPLAY ENVIRONMENT BEGIN
+  _OPENMP = '201511'
+  OMP_DYNAMIC = 'FALSE'
+  OMP_NESTED = 'FALSE'
+  OMP_NUM_THREADS = '24'
+
+OPENMP DISPLAY ENVIRONMENT BEGIN
+  _OPENMP = '201511'
+  OMP_DYNAMIC = 'FALSE'
+  OMP_NESTED = 'FALSE'
+  OMP_NUM_THREADS = '24'
+  OMP_SCHEDULE = 'DYNAMIC'
+  OMP_PROC_BIND = 'CLOSE'
+  OMP_SCHEDULE = 'DYNAMIC'
+  OMP_PROC_BIND = 'CLOSE'
+  OMP_PLACES = '{1},{3},{5},{7},{9},{11},{13},{15},{17},{19},{21},{23},{25},{27},{29},{31},{33},{35},{37},{39},{41},{43},{45},{47}'
+  OMP_STACKSIZE = '0'
+  OMP_WAIT_POLICY = 'PASSIVE'
+  OMP_THREAD_LIMIT = '4294967295'
+  OMP_MAX_ACTIVE_LEVELS = '1'
+  OMP_NUM_TEAMS = '0'
+  OMP_TEAMS_THREAD_LIMIT = '0'
+  OMP_CANCELLATION = 'FALSE'
+  OMP_DEFAULT_DEVICE = '0'
+  OMP_MAX_TASK_PRIORITY = '0'
+  OMP_DISPLAY_AFFINITY = 'FALSE'
+  OMP_AFFINITY_FORMAT = 'level %L thread %i affinity %A'
+  OMP_ALLOCATOR = 'omp_default_mem_alloc'
+  OMP_TARGET_OFFLOAD = 'DEFAULT'
+OPENMP DISPLAY ENVIRONMENT END
+
+OPENMP DISPLAY ENVIRONMENT BEGIN
+  _OPENMP = '201511'
+  OMP_DYNAMIC = 'FALSE'
+  OMP_NESTED = 'FALSE'
+  OMP_NUM_THREADS = '24'
+  OMP_SCHEDULE = 'DYNAMIC'
+  OMP_PROC_BIND = 'CLOSE'
+  OMP_PLACES = '{0},{2},{4},{6},{8},{10},{12},{14},{16},{18},{20},{22},{24},{26},{28},{30},{32},{34},{36},{38},{40},{42},{44},{46}'
+  OMP_STACKSIZE = '0'
+  OMP_WAIT_POLICY = 'PASSIVE'
+  OMP_THREAD_LIMIT = '4294967295'
+  OMP_MAX_ACTIVE_LEVELS = '1'
+  OMP_NUM_TEAMS = '0'
+  OMP_TEAMS_THREAD_LIMIT = '0'
+  OMP_CANCELLATION = 'FALSE'
+  OMP_DEFAULT_DEVICE = '0'
+  OMP_MAX_TASK_PRIORITY = '0'
+  OMP_DISPLAY_AFFINITY = 'FALSE'
+  OMP_AFFINITY_FORMAT = 'level %L thread %i affinity %A'
+  OMP_ALLOCATOR = 'omp_default_mem_alloc'
+  OMP_TARGET_OFFLOAD = 'DEFAULT'
+OPENMP DISPLAY ENVIRONMENT END
+[0] MPI startup(): Intel(R) MPI Library, Version 2021.5  Build 20211102 (id: 9279b7d62)
+[0] MPI startup(): Copyright (C) 2003-2021 Intel Corporation.  All rights reserved.
+[0] MPI startup(): library kind: release
+
+OPENMP DISPLAY ENVIRONMENT BEGIN
+  _OPENMP = '201511'
+  OMP_DYNAMIC = 'FALSE'
+  OMP_NESTED = 'FALSE'
+  OMP_NUM_THREADS = '24'
+  OMP_SCHEDULE = 'DYNAMIC'
+  OMP_PROC_BIND = 'CLOSE'
+  OMP_PLACES = '{0},{2},{4},{6},{8},{10},{12},{14},{16},{18},{20},{22},{24},{26},{28},{30},{32},{34},{36},{38},{40},{42},{44},{46}'
+  OMP_STACKSIZE = '0'
+  OMP_WAIT_POLICY = 'PASSIVE'
+  OMP_THREAD_LIMIT = '4294967295'
+  OMP_MAX_ACTIVE_LEVELS = '1'
+  OMP_NUM_TEAMS = '0'
+  OMP_TEAMS_THREAD_LIMIT = '0'
+  OMP_CANCELLATION = 'FALSE'
+  OMP_DEFAULT_DEVICE = '0'
+  OMP_MAX_TASK_PRIORITY = '0'
+  OMP_DISPLAY_AFFINITY = 'FALSE'
+  OMP_AFFINITY_FORMAT = 'level %L thread %i affinity %A'
+  OMP_ALLOCATOR = 'omp_default_mem_alloc'
+  OMP_TARGET_OFFLOAD = 'DEFAULT'
+OPENMP DISPLAY ENVIRONMENT END
+  OMP_PLACES = '{1},{3},{5},{7},{9},{11},{13},{15},{17},{19},{21},{23},{25},{27},{29},{31},{33},{35},{37},{39},{41},{43},{45},{47}'
+  OMP_STACKSIZE = '0'
+  OMP_WAIT_POLICY = 'PASSIVE'
+  OMP_THREAD_LIMIT = '4294967295'
+  OMP_MAX_ACTIVE_LEVELS = '1'
+  OMP_NUM_TEAMS = '0'
+  OMP_TEAMS_THREAD_LIMIT = '0'
+  OMP_CANCELLATION = 'FALSE'
+  OMP_DEFAULT_DEVICE = '0'
+  OMP_MAX_TASK_PRIORITY = '0'
+  OMP_DISPLAY_AFFINITY = 'FALSE'
+  OMP_AFFINITY_FORMAT = 'level %L thread %i affinity %A'
+  OMP_ALLOCATOR = 'omp_default_mem_alloc'
+  OMP_TARGET_OFFLOAD = 'DEFAULT'
+OPENMP DISPLAY ENVIRONMENT END
+
+OPENMP DISPLAY ENVIRONMENT BEGIN
+  _OPENMP = '201511'
+  OMP_DYNAMIC = 'FALSE'
+  OMP_NESTED = 'FALSE'
+  OMP_NUM_THREADS = '24'
+  OMP_SCHEDULE = 'DYNAMIC'
+  OMP_PROC_BIND = 'CLOSE'
+  OMP_PLACES = '{0},{2},{4},{6},{8},{10},{12},{14},{16},{18},{20},{22},{24},{26},{28},{30},{32},{34},{36},{38},{40},{42},{44},{46}'
+  OMP_STACKSIZE = '0'
+  OMP_WAIT_POLICY = 'PASSIVE'
+  OMP_THREAD_LIMIT = '4294967295'
+  OMP_MAX_ACTIVE_LEVELS = '1'
+  OMP_NUM_TEAMS = '0'
+  OMP_TEAMS_THREAD_LIMIT = '0'
+  OMP_CANCELLATION = 'FALSE'
+  OMP_DEFAULT_DEVICE = '0'
+  OMP_MAX_TASK_PRIORITY = '0'
+  OMP_DISPLAY_AFFINITY = 'FALSE'
+  OMP_AFFINITY_FORMAT = 'level %L thread %i affinity %A'
+  OMP_ALLOCATOR = 'omp_default_mem_alloc'
+  OMP_TARGET_OFFLOAD = 'DEFAULT'
+OPENMP DISPLAY ENVIRONMENT END
+
+OPENMP DISPLAY ENVIRONMENT BEGIN
+  _OPENMP = '201511'
+  OMP_DYNAMIC = 'FALSE'
+  OMP_NESTED = 'FALSE'
+  OMP_NUM_THREADS = '24'
+  OMP_SCHEDULE = 'DYNAMIC'
+  OMP_PROC_BIND = 'CLOSE'
+  OMP_PLACES = '{1},{3},{5},{7},{9},{11},{13},{15},{17},{19},{21},{23},{25},{27},{29},{31},{33},{35},{37},{39},{41},{43},{45},{47}'
+  OMP_STACKSIZE = '0'
+  OMP_WAIT_POLICY = 'PASSIVE'
+  OMP_THREAD_LIMIT = '4294967295'
+  OMP_MAX_ACTIVE_LEVELS = '1'
+  OMP_NUM_TEAMS = '0'
+  OMP_TEAMS_THREAD_LIMIT = '0'
+  OMP_CANCELLATION = 'FALSE'
+  OMP_DEFAULT_DEVICE = '0'
+  OMP_MAX_TASK_PRIORITY = '0'
+  OMP_DISPLAY_AFFINITY = 'FALSE'
+  OMP_AFFINITY_FORMAT = 'level %L thread %i affinity %A'
+  OMP_ALLOCATOR = 'omp_default_mem_alloc'
+  OMP_TARGET_OFFLOAD = 'DEFAULT'
+OPENMP DISPLAY ENVIRONMENT END
+
+OPENMP DISPLAY ENVIRONMENT BEGIN
+  _OPENMP = '201511'
+  OMP_DYNAMIC = 'FALSE'
+  OMP_NESTED = 'FALSE'
+  OMP_NUM_THREADS = '24'
+  OMP_SCHEDULE = 'DYNAMIC'
+  OMP_PROC_BIND = 'CLOSE'
+[0] MPI startup(): libfabric version: 1.13.2rc1-impi
+  OMP_PLACES = '{0},{2},{4},{6},{8},{10},{12},{14},{16},{18},{20},{22},{24},{26},{28},{30},{32},{34},{36},{38},{40},{42},{44},{46}'
+  OMP_STACKSIZE = '0'
+  OMP_WAIT_POLICY = 'PASSIVE'
+  OMP_THREAD_LIMIT = '4294967295'
+  OMP_MAX_ACTIVE_LEVELS = '1'
+  OMP_NUM_TEAMS = '0'
+  OMP_TEAMS_THREAD_LIMIT = '0'
+  OMP_CANCELLATION = 'FALSE'
+  OMP_DEFAULT_DEVICE = '0'
+  OMP_MAX_TASK_PRIORITY = '0'
+  OMP_DISPLAY_AFFINITY = 'FALSE'
+  OMP_AFFINITY_FORMAT = 'level %L thread %i affinity %A'
+  OMP_ALLOCATOR = 'omp_default_mem_alloc'
+  OMP_TARGET_OFFLOAD = 'DEFAULT'
+OPENMP DISPLAY ENVIRONMENT END
+
+OPENMP DISPLAY ENVIRONMENT BEGIN
+  _OPENMP = '201511'
+  OMP_DYNAMIC = 'FALSE'
+  OMP_NESTED = 'FALSE'
+  OMP_NUM_THREADS = '24'
+  OMP_SCHEDULE = 'DYNAMIC'
+  OMP_PROC_BIND = 'CLOSE'
+  OMP_PLACES = '{1},{3},{5},{7},{9},{11},{13},{15},{17},{19},{21},{23},{25},{27},{29},{31},{33},{35},{37},{39},{41},{43},{45},{47}'
+  OMP_STACKSIZE = '0'
+  OMP_WAIT_POLICY = 'PASSIVE'
+  OMP_THREAD_LIMIT = '4294967295'
+  OMP_MAX_ACTIVE_LEVELS = '1'
+  OMP_NUM_TEAMS = '0'
+  OMP_TEAMS_THREAD_LIMIT = '0'
+  OMP_CANCELLATION = 'FALSE'
+  OMP_DEFAULT_DEVICE = '0'
+  OMP_MAX_TASK_PRIORITY = '0'
+  OMP_DISPLAY_AFFINITY = 'FALSE'
+  OMP_AFFINITY_FORMAT = 'level %L thread %i affinity %A'
+  OMP_ALLOCATOR = 'omp_default_mem_alloc'
+  OMP_TARGET_OFFLOAD = 'DEFAULT'
+OPENMP DISPLAY ENVIRONMENT END
+[0] MPI startup(): libfabric provider: mlx
+[0] MPI startup(): File "/public1/soft/oneAPI/2022.1/mpi/2021.5.0/etc/tuning_skx_shm-ofi_mlx_56.dat" not found
+[0] MPI startup(): Load tuning file: "/public1/soft/oneAPI/2022.1/mpi/2021.5.0/etc/tuning_skx_shm-ofi.dat"
+[0] MPI startup(): Rank    Pid      Node name
+[0] MPI startup(): 0       73686    ia0709.para.bscc
+[0] MPI startup(): 1       73685    ia0709.para.bscc
+[0] MPI startup(): 2       91963    ia0814.para.bscc
+[0] MPI startup(): 3       91964    ia0814.para.bscc
+[0] MPI startup(): 4       147653   ia0816.para.bscc
+[0] MPI startup(): 5       147654   ia0816.para.bscc
+[0] MPI startup(): 6       113292   ia0903.para.bscc
+[0] MPI startup(): 7       113291   ia0903.para.bscc
+[0] MPI startup(): threading: mode: direct
+[0] MPI startup(): threading: vcis: 1
+[0] MPI startup(): threading: app_threads: 1
+[0] MPI startup(): threading: runtime: generic
+[0] MPI startup(): threading: is_threaded: 1
+[0] MPI startup(): threading: async_progress: 0
+[0] MPI startup(): threading: num_pools: 64
+[0] MPI startup(): threading: lock_level: global
+[0] MPI startup(): threading: enable_sep: 0
+[0] MPI startup(): threading: direct_recv: 0
+[0] MPI startup(): threading: zero_op_flags: 1
+[0] MPI startup(): threading: num_am_buffers: 1
+[0] MPI startup(): threading: library is built with per-vci thread granularity
+[MPI easy-cluster] Ingested 100000000 sequences (35989776510 aa) across 8 MPI ranks on 4 SMP node(s) (1x8 grid) in 7.666 s
+[MPI] CPU decision order, sharded parents, edges and whole basins (partitioned input)
+[P13] sequence RMA max_local_packed=2817842892 max_length_index=50000000 cache_bytes_per_rank=1073741824 thread_multiple=1 transport=packed service_threads=1
+[MPI] Bucket options: parallel=1 on_demand=1 window_batches=8
+[AdaptiveProfile] Measured H2=4.035 bits/aa -> selected k/w=10 (alpha=20)
+[MPI] Parent shard on rank 0: 12500000 of 100000000 (4 bytes/ID) message exchange
+[P12] distributed sketch rows=100000000 labels=in-bucket
+[P12] epoch=1 E=38000342 U=43370631 I=43370631 S=0 H=0 J=0 B=0 T=0 merged=33621459 notify=0 subscribe=16670274 remote_bytes=1582945640 rank0_local_s=0.618177 rank0_global_s=0.172309 rank0_publish_s=0.229545
+[LSH timing] round=0 parts=1 prepare_s=4.523966230 sort_s=0.046742956 buckets_s=0.044419681 validate_cc_s=17.411504745 total_s=22.026633612
+  [Round  0] buckets=10282592 (max=22124, >128=24811), same_root_skip=0, meta_prune=186254, diag_ok=31661191, neg_hit=0, dp=73331610, merged=33621459 -> components=66378541 (22026.6 ms)
+[P12] epoch=2 E=7295464 U=10012211 I=10928341 S=695635 H=1611765 J=916190 B=695575 T=14 merged=6385162 notify=4763036 subscribe=5061800 remote_bytes=626927296 rank0_local_s=0.163536 rank0_global_s=0.211899 rank0_publish_s=0.229045
+[LSH timing] round=1 parts=1 prepare_s=0.669478376 sort_s=0.045754655 buckets_s=0.030086139 validate_cc_s=7.361154745 total_s=8.106473915
+  [Round  1] buckets=7305934 (max=24934, >128=8773), same_root_skip=656313, meta_prune=249333, diag_ok=5968044, neg_hit=0, dp=51642296, merged=6385162 -> components=59993379 (8106.5 ms)
+[P12] epoch=3 E=1877238 U=3257368 I=3406446 S=124423 H=273501 J=203941 B=69560 T=6 merged=1797354 notify=1143453 subscribe=1671538 remote_bytes=186343916 rank0_local_s=0.057287 rank0_global_s=0.044776 rank0_publish_s=0.140944
+[LSH timing] round=2 parts=1 prepare_s=0.614398282 sort_s=0.045846153 buckets_s=0.029561926 validate_cc_s=5.386108214 total_s=6.075914575
+  [Round  2] buckets=6361932 (max=37082, >128=11503), same_root_skip=1426444, meta_prune=251645, diag_ok=1518052, neg_hit=0, dp=41773801, merged=1797354 -> components=58196025 (6075.9 ms)
+[P12] epoch=4 E=939088 U=1718492 I=1775887 S=48346 H=105741 J=80827 B=24914 T=5 merged=912588 notify=613440 subscribe=881980 remote_bytes=96783736 rank0_local_s=0.036443 rank0_global_s=0.024001 rank0_publish_s=0.127508
+[LSH timing] round=3 parts=1 prepare_s=0.631587663 sort_s=0.045171635 buckets_s=0.132892149 validate_cc_s=4.630194691 total_s=5.439846138
+  [Round  3] buckets=6180511 (max=34715, >128=11549), same_root_skip=1661630, meta_prune=257297, diag_ok=748108, neg_hit=0, dp=39243427, merged=912588 -> components=57283437 (5439.8 ms)
+[P12] epoch=5 E=489806 U=922354 I=942462 S=17387 H=37495 J=29727 B=7768 T=3 merged=479848 notify=306310 subscribe=463081 remote_bytes=50799568 rank0_local_s=0.029233 rank0_global_s=0.015981 rank0_publish_s=0.122400
+[LSH timing] round=4 parts=1 prepare_s=0.573055711 sort_s=0.045672920 buckets_s=0.028188455 validate_cc_s=4.735564614 total_s=5.382481700
+  [Round  4] buckets=6089429 (max=47153, >128=11695), same_root_skip=1750275, meta_prune=297119, diag_ok=382183, neg_hit=0, dp=37959986, merged=479848 -> components=56803589 (5382.5 ms)
+[P12] epoch=6 E=334021 U=633536 I=646812 S=11394 H=24670 J=19650 B=5020 T=4 merged=327540 notify=231598 subscribe=317100 remote_bytes=35092368 rank0_local_s=0.024634 rank0_global_s=0.013356 rank0_publish_s=0.119930
+[LSH timing] round=5 parts=1 prepare_s=0.576241288 sort_s=0.046030060 buckets_s=0.054534252 validate_cc_s=4.376063576 total_s=5.052869176
+  [Round  5] buckets=6062211 (max=24645, >128=11769), same_root_skip=1811986, meta_prune=298004, diag_ok=257773, neg_hit=0, dp=37434080, merged=327540 -> components=56476049 (5052.9 ms)
+[P12] epoch=7 E=202705 U=387526 I=394154 S=5693 H=12321 J=10047 B=2274 T=3 merged=199104 notify=145170 subscribe=187264 remote_bytes=21333520 rank0_local_s=0.023313 rank0_global_s=0.012345 rank0_publish_s=0.119034
+[LSH timing] round=6 parts=1 prepare_s=0.591203968 sort_s=0.045001628 buckets_s=0.028299133 validate_cc_s=4.308164099 total_s=4.972668828
+  [Round  6] buckets=6006614 (max=44573, >128=11922), same_root_skip=1912156, meta_prune=253191, diag_ok=152027, neg_hit=0, dp=36788251, merged=199104 -> components=56276945 (4972.7 ms)
+[P12] epoch=8 E=156959 U=300043 I=305618 S=4733 H=10308 J=8332 B=1976 T=4 merged=154040 notify=126507 subscribe=145409 remote_bytes=16728068 rank0_local_s=0.022540 rank0_global_s=0.011031 rank0_publish_s=0.118650
+[LSH timing] round=7 parts=1 prepare_s=0.595228315 sort_s=0.045693501 buckets_s=0.061777344 validate_cc_s=4.012849992 total_s=4.715549152
+  [Round  7] buckets=6009280 (max=42684, >128=11823), same_root_skip=1941000, meta_prune=253076, diag_ok=116957, neg_hit=0, dp=36177219, merged=154040 -> components=56122905 (4715.5 ms)
+[P12] epoch=9 E=111064 U=213153 I=216454 S=2812 H=6113 J=5142 B=971 T=2 merged=109151 notify=90864 subscribe=102411 remote_bytes=11842824 rank0_local_s=0.025857 rank0_global_s=0.011222 rank0_publish_s=0.116269
+[LSH timing] round=8 parts=1 prepare_s=4.062739377 sort_s=0.046253110 buckets_s=0.028874667 validate_cc_s=4.021178098 total_s=8.159045252
+  [Round  8] buckets=6019716 (max=40044, >128=11987), same_root_skip=1918587, meta_prune=292462, diag_ok=81110, neg_hit=0, dp=36319239, merged=109151 -> components=56013754 (8159.0 ms)
+[P12] epoch=10 E=88500 U=170419 I=172883 S=2100 H=4564 J=3900 B=664 T=2 merged=87093 notify=75580 subscribe=80259 remote_bytes=9466312 rank0_local_s=0.021799 rank0_global_s=0.010131 rank0_publish_s=0.112552
+[LSH timing] round=9 parts=1 prepare_s=0.599573726 sort_s=0.046587299 buckets_s=0.035127207 validate_cc_s=3.964132002 total_s=4.645420234
+  [Round  9] buckets=5996776 (max=112993, >128=11802), same_root_skip=1985996, meta_prune=249280, diag_ok=63883, neg_hit=0, dp=35652320, merged=87093 -> components=55926661 (4645.4 ms)
+  [EarlyStop] Convergence reached at round 9 after 2 consecutive low-yield rounds (merge_ratio=1.56e-03, dp_yield=0.24%)
+  [UF] min_root_ratio=0.000000, rejected_by_length=0, mode=cc
+  [FinalCluster] Refining 9888241 non-singleton homology basins (seqs=53961580, max_basin=251261, >1k=1105, >10k=29, top5=[251261,118726,65518,53782,32014])...
+[MPI] Basin members on rank 0: 6745198 (max per rank 6745199)
+[MPI] Basin descriptors on rank 0: 2376784 (max per rank 2376784)
+[MPI basin] rank=0 weight=members basins=1235985 members=6745198 residues=2598852609 dp=13543592 estimated_cells=472417015337 executed_cells=371701498541 simd_cells=356645812319 simd_issued=444392403840 scalar_cells=15055686222 simd_pairs=33377967 scalar_pairs=513412 screen_cells=217311002581 screen_pairs=23516738 packets=879987 simd_util=0.80254705 dp_thread_s=682.36387021 compute_s=54.03925782 cpu_s=1185.15886939 stars=1020829 dp_cpu_s=676.11534108 non_dp_cpu_s=509.04352831 other_slot_s=614.57831759 giant_s=7.02567729 giant_dp=1678242 giant_cells=15498066813 giant_issued=20515734624 giant_dp_thread_s=17.53522671 medium_s=43.63774879 medium_dp=10739845 medium_cells=323079545595 medium_issued=380781980832 medium_dp_thread_s=613.02781993 micro_s=3.37556359 micro_dp=1125505 micro_cells=33123886133 micro_issued=43094688384 micro_dp_thread_s=51.80082357 scalar_first=0 waves=24 parallel_scan=1 scan_chunks=82374 scan_members=1670042 scan_assisted=9393 prepare_s=19.59550031 prepare_tail_s=0.18726785 cover_s=1.93678846 cover_tail_s=0.46464951 finish_s=0.03805425 finish_tail_s=0.01820726 align_s=21.91348093 align_tail_s=0.09337531 align_batches=24 align_fallbacks=66798 align_scalar_last=23 align_scalar_tail_s=0.08319341 residual_s=0.14679580 residual_tail_s=0.06885010 residual_batches=10 residual_fallbacks=20 residual_scalar_last=0 residual_scalar_tail_s=0.00000000
+[MPI basin] rank=1 weight=members basins=1236030 members=6745198 residues=2642175506 dp=12810405 estimated_cells=483515473983 executed_cells=379512017997 simd_cells=363477560979 simd_issued=451291909728 scalar_cells=16034457018 simd_pairs=32764968 scalar_pairs=531480 screen_cells=219964660664 screen_pairs=22893639 packets=868460 simd_util=0.80541564 dp_thread_s=710.40829424 compute_s=65.30468736 cpu_s=1439.30832998 stars=1021092 dp_cpu_s=704.51923514 non_dp_cpu_s=734.78909484 other_slot_s=856.90420235 giant_s=6.84310888 giant_dp=427865 giant_cells=10647413125 giant_issued=12784260192 giant_dp_thread_s=14.94348964 medium_s=55.04215218 medium_dp=11248085 medium_cells=335422720100 medium_issued=395173177344 medium_dp_thread_s=641.79274701 micro_s=3.41914186 micro_dp=1134455 micro_cells=33441884772 micro_issued=43334472192 micro_dp_thread_s=53.67205759 scalar_first=0 waves=24 parallel_scan=1 scan_chunks=84883 scan_members=1810101 scan_assisted=10583 prepare_s=29.61182787 prepare_tail_s=0.31200557 cover_s=2.35278475 cover_tail_s=0.77720483 finish_s=0.03356316 finish_tail_s=0.00323110 align_s=22.90215695 align_tail_s=0.08663167 align_batches=24 align_fallbacks=67252 align_scalar_last=24 align_scalar_tail_s=0.08663167 residual_s=0.13386208 residual_tail_s=0.05486569 residual_batches=9 residual_fallbacks=94 residual_scalar_last=1 residual_scalar_tail_s=0.00456807
+[MPI basin] rank=2 weight=members basins=1236037 members=6745199 residues=2652095436 dp=13210953 estimated_cells=502907481243 executed_cells=390171176242 simd_cells=375536770353 simd_issued=469600557888 scalar_cells=14634405889 simd_pairs=33518227 scalar_pairs=513894 screen_cells=227423049854 screen_pairs=23560289 packets=886525 simd_util=0.79969405 dp_thread_s=712.40945785 compute_s=63.86272545 cpu_s=1451.82931303 stars=1021095 dp_cpu_s=706.48099624 non_dp_cpu_s=745.34831679 other_slot_s=820.29595305 giant_s=3.16342866 giant_dp=447598 giant_cells=9394153242 giant_issued=13696392864 giant_dp_thread_s=13.66088583 medium_s=57.33129650 medium_dp=11628163 medium_cells=347307868778 medium_issued=412425940608 medium_dp_thread_s=646.51207551 micro_s=3.36773717 micro_dp=1135192 micro_cells=33469154222 micro_issued=43478224416 micro_dp_thread_s=52.23649652 scalar_first=0 waves=24 parallel_scan=1 scan_chunks=84804 scan_members=1847500 scan_assisted=18268 prepare_s=31.87467377 prepare_tail_s=0.44207712 cover_s=2.24255465 cover_tail_s=0.59223213 finish_s=0.04754373 finish_tail_s=0.00353012 align_s=22.97803333 align_tail_s=0.09167184 align_batches=24 align_fallbacks=60742 align_scalar_last=24 align_scalar_tail_s=0.09167184 residual_s=0.18132218 residual_tail_s=0.08873890 residual_batches=9 residual_fallbacks=30 residual_scalar_last=1 residual_scalar_tail_s=0.01257523
+[MPI basin] rank=3 weight=members basins=1236037 members=6745197 residues=2658087068 dp=13044998 estimated_cells=482411015865 executed_cells=377294249435 simd_cells=360264053352 simd_issued=452209896864 scalar_cells=17030196083 simd_pairs=33040882 scalar_pairs=533081 screen_cells=219464324184 screen_pairs=23238521 packets=874274 simd_util=0.79667441 dp_thread_s=723.86720268 compute_s=66.48506944 cpu_s=1493.80618124 stars=1021053 dp_cpu_s=718.11527689 non_dp_cpu_s=775.69090436 other_slot_s=871.77446398 giant_s=3.30882858 giant_dp=395158 giant_cells=7198983468 giant_issued=11632449312 giant_dp_thread_s=10.80278479 medium_s=59.74609822 medium_dp=11513699 medium_cells=336699928673 medium_issued=397255844832 medium_dp_thread_s=659.91368806 micro_s=3.42988168 micro_dp=1136141 micro_cells=33395337294 micro_issued=43321602720 micro_dp_thread_s=53.15072983 scalar_first=0 waves=24 parallel_scan=1 scan_chunks=85000 scan_members=1872491 scan_assisted=14944 prepare_s=33.10138497 prepare_tail_s=0.32375177 cover_s=2.79740737 cover_tail_s=1.09323820 finish_s=0.04225785 finish_tail_s=0.00537630 align_s=23.59198065 align_tail_s=0.07710580 align_batches=24 align_fallbacks=78922 align_scalar_last=24 align_scalar_tail_s=0.07710580 residual_s=0.20485351 residual_tail_s=0.09034005 residual_batches=12 residual_fallbacks=61 residual_scalar_last=2 residual_scalar_tail_s=0.01335108
+[MPI basin] rank=4 weight=members basins=1236038 members=6745197 residues=2668513537 dp=12934560 estimated_cells=480857275529 executed_cells=378195593240 simd_cells=358892536615 simd_issued=445359634368 scalar_cells=19303056625 simd_pairs=32929565 scalar_pairs=548526 screen_cells=217652234921 screen_pairs=23027785 packets=871864 simd_util=0.80584882 dp_thread_s=755.90289325 compute_s=70.07370556 cpu_s=1536.33564285 stars=1021129 dp_cpu_s=748.80944511 non_dp_cpu_s=787.52619774 other_slot_s=925.86604029 giant_s=4.57949169 giant_dp=229013 giant_cells=3229763887 giant_issued=4335847296 giant_dp_thread_s=5.12244739 medium_s=62.05749756 medium_dp=11574882 medium_cells=341728182320 medium_issued=397863135648 medium_dp_thread_s=697.77297946 micro_s=3.43644999 micro_dp=1130665 micro_cells=33237647033 micro_issued=43160651424 micro_dp_thread_s=53.00746640 scalar_first=0 waves=24 parallel_scan=1 scan_chunks=84580 scan_members=1871900 scan_assisted=22155 prepare_s=33.75667752 prepare_tail_s=0.50053128 cover_s=2.75147730 cover_tail_s=1.11354573 finish_s=0.06362386 finish_tail_s=0.00664137 align_s=25.27270382 align_tail_s=0.07611247 align_batches=24 align_fallbacks=95415 align_scalar_last=23 align_scalar_tail_s=0.07572063 residual_s=0.20467585 residual_tail_s=0.08326236 residual_batches=9 residual_fallbacks=150 residual_scalar_last=2 residual_scalar_tail_s=0.01896213
+[MPI basin] rank=5 weight=members basins=1236038 members=6745197 residues=2650012843 dp=12908072 estimated_cells=470735178405 executed_cells=370476067458 simd_cells=354064627320 simd_issued=441111691680 scalar_cells=16411440138 simd_pairs=32595361 scalar_pairs=526449 screen_cells=215253498067 screen_pairs=22878643 packets=861772 simd_util=0.80266435 dp_thread_s=704.94681554 compute_s=70.65583703 cpu_s=1532.25272856 stars=1020797 dp_cpu_s=698.75182157 non_dp_cpu_s=833.50090700 other_slot_s=990.79327315 giant_s=6.94528641 giant_dp=326089 giant_cells=4534473702 giant_issued=6107342208 giant_dp_thread_s=6.29094492 medium_s=60.27386862 medium_dp=11440755 medium_cells=332039576739 medium_issued=390974733600 medium_dp_thread_s=645.14157289 micro_s=3.43643072 micro_dp=1141228 micro_cells=33902017017 micro_issued=44029615872 micro_dp_thread_s=53.51429773 scalar_first=0 waves=24 parallel_scan=1 scan_chunks=84857 scan_members=1878617 scan_assisted=31046 prepare_s=34.26786986 prepare_tail_s=0.37803810 cover_s=2.46728985 cover_tail_s=0.85377410 finish_s=0.05123679 finish_tail_s=0.01037359 align_s=23.28369047 align_tail_s=0.13321316 align_batches=24 align_fallbacks=80979 align_scalar_last=23 align_scalar_tail_s=0.13280687 residual_s=0.19604100 residual_tail_s=0.08939491 residual_batches=10 residual_fallbacks=250 residual_scalar_last=2 residual_scalar_tail_s=0.01617858
+[MPI basin] rank=6 weight=members basins=1236038 members=6745197 residues=2642321986 dp=13192261 estimated_cells=483361756708 executed_cells=381489365288 simd_cells=363865877435 simd_issued=451451667744 scalar_cells=17623487853 simd_pairs=33650569 scalar_pairs=518916 screen_cells=220933732834 screen_pairs=23560806 packets=890397 simd_util=0.80599077 dp_thread_s=733.88744120 compute_s=70.03142558 cpu_s=1496.43920027 stars=1021185 dp_cpu_s=726.42331432 non_dp_cpu_s=770.01588595 other_slot_s=946.86677270 giant_s=7.94704648 giant_dp=291826 giant_cells=5878756988 giant_issued=8036767200 giant_dp_thread_s=8.42395264 medium_s=58.69796081 medium_dp=11766059 medium_cells=342354815579 medium_issued=400155137184 medium_dp_thread_s=672.91471381 micro_s=3.38616245 micro_dp=1134376 micro_cells=33255792721 micro_issued=43259763360 micro_dp_thread_s=52.54877474 scalar_first=0 waves=24 parallel_scan=1 scan_chunks=85424 scan_members=1880054 scan_assisted=14544 prepare_s=31.25551711 prepare_tail_s=0.55763114 cover_s=2.94182979 cover_tail_s=1.28194226 finish_s=0.04058558 finish_tail_s=0.00744170 align_s=24.28641660 align_tail_s=0.12649697 align_batches=24 align_fallbacks=65934 align_scalar_last=24 align_scalar_tail_s=0.12649697 residual_s=0.16631231 residual_tail_s=0.07664482 residual_batches=10 residual_fallbacks=26 residual_scalar_last=2 residual_scalar_tail_s=0.01792462
+[MPI basin] rank=7 weight=members basins=1236038 members=6745197 residues=2635715120 dp=12984409 estimated_cells=482616813489 executed_cells=378378449761 simd_cells=364753357982 simd_issued=453222696960 scalar_cells=13625091779 simd_pairs=33118844 scalar_pairs=505045 screen_cells=221229151493 screen_pairs=23197124 packets=877129 simd_util=0.80479941 dp_thread_s=675.64695492 compute_s=68.56923578 cpu_s=1481.83741666 stars=1021064 dp_cpu_s=670.02534917 non_dp_cpu_s=811.81206749 other_slot_s=970.01470375 giant_s=7.13917752 giant_dp=279892 giant_cells=5660424858 giant_issued=7037449056 giant_dp_thread_s=8.17732015 medium_s=58.03131705 medium_dp=11570835 medium_cells=339187319437 medium_issued=402670957920 medium_dp_thread_s=614.77523989 micro_s=3.39847021 micro_dp=1133682 micro_cells=33530705466 micro_issued=43514289984 micro_dp_thread_s=52.69439488 scalar_first=0 waves=24 parallel_scan=1 scan_chunks=85271 scan_members=1882614 scan_assisted=14803 prepare_s=33.47793886 prepare_tail_s=0.32586219 cover_s=2.51134284 cover_tail_s=0.87244721 finish_s=0.03876233 finish_tail_s=0.00693521 align_s=21.85517349 align_tail_s=0.08375118 align_batches=24 align_fallbacks=54905 align_scalar_last=23 align_scalar_tail_s=0.08347356 residual_s=0.14172925 residual_tail_s=0.06813026 residual_batches=10 residual_fallbacks=17 residual_scalar_last=0 residual_scalar_tail_s=0.00000000
+[MPI] Giant basins: count=12 members=672774 dp=4075683 max_count=2 max_members=251261 max_dp=1678242 max_s=7.95
+  [FinalCluster] Completed pass in 77.389 s (banded_dp=104629250, fast_stars=8168244, max_single_basin=7024.2 ms)
+[MPI] Assignment shard on rank 0: 12500000 of 100000000 (4 bytes/ID)
+[MPI] Parent operations: merge=14.3 s flatten=0.0 s exchanged IDs (read/range/write)=0/0/0
+[MPI] Bucket DP: local_waves=10 local_tasks=426322229 local_passed=8546826 replay_tasks=0
+[MPI] LSH alignments on workers: 373176513 of 426322229
+[MPI] CC edges on workers: 43302616 of 49495187
+[MPI] FinalCluster basins on workers: 8652256 of 9888241
+[MPI] Inherited edges on workers: 43310647 of 49495187
+[MPI] Sketch rows on workers: 87500000 of 100000000
+[MPI] LSH buckets on workers: 58030072 of 66316129
+[P13] RMA records=287624740 packed_bytes=70136741927 bucket_records=247156465 bucket_bytes=60206497465 batch_gets=0 metadata_bytes=161873100 skipped=0 miss_length=9216 miss_decode=3072 miss_bytes=690752 miss_metadata_bytes=73728 peak_cache_bytes=857437122 packed_requests=37439 length_requests=1406 request_bytes=2625043632 owner_pack_ns=44562105152
+[MPI bucket profile] rank=0 enabled=1 windows=22 overlapped=12 launched=12 fetch_s=12.454537 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=40.650212 overlap_s=7.293238 exposed_s=5.161299 first_s=5.161033 tail_s=12.703577 max_fetch_s=0.980094 overlap_fraction=0.585589 gate_s=0.000000 worker_dp_tasks=32274939 drained=0
+[MPI bucket profile] rank=1 enabled=1 windows=22 overlapped=12 launched=12 fetch_s=11.783040 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=45.064099 overlap_s=6.777696 exposed_s=5.005344 first_s=5.005067 tail_s=14.364041 max_fetch_s=0.917501 overlap_fraction=0.575208 gate_s=0.000000 worker_dp_tasks=32313980 drained=0
+[MPI bucket profile] rank=2 enabled=1 windows=22 overlapped=12 launched=12 fetch_s=14.696525 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=43.160680 overlap_s=6.254699 exposed_s=8.441825 first_s=8.441557 tail_s=13.145668 max_fetch_s=1.121862 overlap_fraction=0.425590 gate_s=0.000000 worker_dp_tasks=32704197 drained=0
+[MPI bucket profile] rank=3 enabled=1 windows=22 overlapped=12 launched=12 fetch_s=14.194417 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=43.193657 overlap_s=6.290193 exposed_s=7.904224 first_s=7.903933 tail_s=13.681026 max_fetch_s=1.033995 overlap_fraction=0.443146 gate_s=0.000000 worker_dp_tasks=32885659 drained=0
+[MPI bucket profile] rank=4 enabled=1 windows=22 overlapped=12 launched=12 fetch_s=15.720454 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=43.381945 overlap_s=5.714668 exposed_s=10.005787 first_s=10.005537 tail_s=13.272761 max_fetch_s=1.390761 overlap_fraction=0.363518 gate_s=0.000000 worker_dp_tasks=32951297 drained=0
+[MPI bucket profile] rank=5 enabled=1 windows=22 overlapped=12 launched=12 fetch_s=15.551324 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=44.307064 overlap_s=5.674455 exposed_s=9.876868 first_s=9.876531 tail_s=14.466039 max_fetch_s=1.325108 overlap_fraction=0.364886 gate_s=0.000000 worker_dp_tasks=32454018 drained=0
+[MPI bucket profile] rank=6 enabled=1 windows=22 overlapped=12 launched=12 fetch_s=14.379516 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=40.383400 overlap_s=5.713256 exposed_s=8.666260 first_s=8.665998 tail_s=13.584345 max_fetch_s=1.249154 overlap_fraction=0.397319 gate_s=0.000000 worker_dp_tasks=32613684 drained=0
+[MPI bucket profile] rank=7 enabled=1 windows=22 overlapped=12 launched=12 fetch_s=14.093704 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=44.526874 overlap_s=5.971198 exposed_s=8.122505 first_s=8.122235 tail_s=13.811587 max_fetch_s=1.194321 overlap_fraction=0.423678 gate_s=0.000000 worker_dp_tasks=32945357 drained=0
+[MPI metrics] peak_rss_kib_by_rank=8826768,8897456,8810008,9005220,8930708,8855064,8819868,8852752
+[MPI metrics] bytes count instrumented inter-rank payloads including relay hops. MPI seconds include transfer and blocking in timed calls. Stage times exclude nested stages.
+[MPI buckets] step=Index max_s=8.715746 median_s=8.715604 min_s=8.715583
+[MPI buckets] step=Exchange max_s=4.827078 median_s=4.721976 min_s=4.713489
+[MPI buckets] step=Sort max_s=0.633609 median_s=0.553921 min_s=0.533346
+[MPI buckets] step=Runs max_s=0.046749 median_s=0.043627 min_s=0.042793
+[MPI buckets] step=Labels max_s=0.000007 median_s=0.000004 min_s=0.000002
+[MPI buckets] step=Prune max_s=0.086183 median_s=0.069426 min_s=0.069205
+[MPI buckets] step=Spans max_s=0.288012 median_s=0.254594 min_s=0.180037
+[MPI buckets] step=Collect max_s=0.120717 median_s=0.087970 min_s=0.084343
+[MPI buckets] step=Fetch max_s=15.720392 median_s=14.286949 min_s=11.783046
+[MPI metrics] stage=Sketch work=100000000 max_work=12500000 max_batch_work=12500000 work_max_mean=1.000000 max_s=0.016013 median_s=0.016002 max_mpi_s=0.000029 sent_bytes=0 recv_bytes=0 max_sent_bytes=0 max_recv_bytes=0 rank0_work=12500000 rank0_sent_bytes=0 rank0_recv_bytes=0
+[MPI metrics] stage=Partition work=999749800 max_work=125146071 max_batch_work=12609012 work_max_mean=1.001419 max_s=14.372386 median_s=14.370684 max_mpi_s=1.998560 sent_bytes=20294938440 recv_bytes=20294938440 max_sent_bytes=2537206784 max_recv_bytes=2540375032 rank0_work=125124341 rank0_sent_bytes=2536416368 rank0_recv_bytes=2540166976
+[MPI metrics] stage=Filter work=66316129 max_work=8295287 max_batch_work=1288168 work_max_mean=1.000696 max_s=20.425544 median_s=18.371361 max_mpi_s=0.999351 sent_bytes=2638263248 recv_bytes=2638263248 max_sent_bytes=351464916 max_recv_bytes=384743888 rank0_work=8286057 rank0_sent_bytes=351464916 rank0_recv_bytes=384743888
+[MPI metrics] stage=LocalDP work=426322229 max_work=53757932 max_batch_work=953078 work_max_mean=1.008776 max_s=38.256498 median_s=36.107856 max_mpi_s=0.000000 sent_bytes=0 recv_bytes=0 max_sent_bytes=0 max_recv_bytes=0 rank0_work=53145716 rank0_sent_bytes=0 rank0_recv_bytes=0
+[MPI metrics] stage=Commit work=49495187 max_work=6240541 max_batch_work=4009607 work_max_mean=1.008670 max_s=11.276684 median_s=5.701312 max_mpi_s=11.058357 sent_bytes=519687360 recv_bytes=519687360 max_sent_bytes=65546412 max_recv_bytes=65045388 rank0_work=6192571 rank0_sent_bytes=65037648 rank0_recv_bytes=65025396
+[MPI metrics] stage=Basin work=53961580 max_work=6745199 max_batch_work=6745199 work_max_mean=1.000000 max_s=20.923983 median_s=7.105106 max_mpi_s=7.600610 sent_bytes=2513738560 recv_bytes=2513738560 max_sent_bytes=436614984 max_recv_bytes=358214560 rank0_work=6745198 rank0_sent_bytes=436614984 rank0_recv_bytes=358214560
+[MPI metrics] stage=BasinSchedule work=9888241 max_work=2376784 max_batch_work=2376784 work_max_mean=1.922918 max_s=0.329878 median_s=0.308178 max_mpi_s=0.220411 sent_bytes=0 recv_bytes=0 max_sent_bytes=0 max_recv_bytes=0 rank0_work=2376784 rank0_sent_bytes=0 rank0_recv_bytes=0
+[MPI metrics] stage=BasinPrepare work=53961580 max_work=6745199 max_batch_work=2191309 work_max_mean=1.000000 max_s=2.410063 median_s=2.213705 max_mpi_s=0.000000 sent_bytes=0 recv_bytes=0 max_sent_bytes=0 max_recv_bytes=0 rank0_work=6745198 rank0_sent_bytes=0 rank0_recv_bytes=0
+[MPI metrics] stage=BasinCompute work=104629250 max_work=13543592 max_batch_work=11008718 work_max_mean=1.035549 max_s=70.655497 median_s=67.527117 max_mpi_s=0.000000 sent_bytes=0 recv_bytes=0 max_sent_bytes=0 max_recv_bytes=0 rank0_work=13543592 rank0_sent_bytes=0 rank0_recv_bytes=0
+[MPI metrics] stage=CommandWait work=0 max_work=0 max_batch_work=0 work_max_mean=0.000000 max_s=0.145514 median_s=0.135482 max_mpi_s=0.145510 sent_bytes=0 recv_bytes=0 max_sent_bytes=0 max_recv_bytes=0 rank0_work=0 rank0_sent_bytes=0 rank0_recv_bytes=0
+[MPI metrics] stage=Other work=0 max_work=0 max_batch_work=0 work_max_mean=0.000000 max_s=0.539302 median_s=0.434318 max_mpi_s=0.169143 sent_bytes=430708256 recv_bytes=430708256 max_sent_bytes=66358912 max_recv_bytes=102921344 rank0_work=0 rank0_sent_bytes=34447600 rank0_recv_bytes=102921344
+[MPI metrics] stage=ProfileScan work=0 max_work=0 max_batch_work=0 work_max_mean=0.000000 max_s=0.274156 median_s=0.268716 max_mpi_s=0.000000 sent_bytes=0 recv_bytes=0 max_sent_bytes=0 max_recv_bytes=0 rank0_work=0 rank0_sent_bytes=0 rank0_recv_bytes=0
+============= RabbitYClust v2 MPI Summary (8 ranks x 24 threads) =============
+Total Sequences      : 100000000 (64-bit GlobalSeqId)
+Total Clusters       : 56924601 (singletons: 46565538, max_size: 65529)
+SIMD Sketch Time     : 7.167 s
+LSH Grouping Time    : 74.582 s [Sort/Route=14.370s, Pull/Filter=26.155s, BandedSW=34.052s]
+Final Cluster Time   : 77.389 s [BasinGreedy=77.389s, BoundaryCheck=0.000s]
+POSIX Write Time     : 15.259 s
+Total Wall Time      : 175.478 s
+Alignment Telemetry  : Rounds=10 (early_stop) | LSH_diag_ok=40949328, LSH_diag_rej=170317297, LSH_SW=426322229, Greedy_SW=104629250
+--- Final-Stage Basin Long-Tail ---
+Non-Singleton Basins : 9888241 (53961580 seqs) | P50=2, P90=7, P99=50, Max=251261 | >1k=1105, >10k=29, >100k=2 | Top5=[251261,118726,65518,53782,32014] (max_basin_time=7.02s)
+======================================================================

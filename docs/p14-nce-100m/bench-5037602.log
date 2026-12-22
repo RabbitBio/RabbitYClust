@@ -1,0 +1,52 @@
+job=5037602 hosts=ia[0905,0909,0911,1006,1013,1016,1101-1102] cpus=48(x8)
+2026-12-22T08:04:16+0800
+mpi/yclust: OK
+omp/yclust: OK
+Node ready ia1013 2026-12-22T08:05:22+0800
+Node ready ia1016 2026-12-22T08:05:22+0800
+Node ready ia0911 2026-12-22T08:05:23+0800
+Node ready ia1102 2026-12-22T08:05:23+0800
+Node ready ia0905 2026-12-22T08:05:23+0800
+Node ready ia1006 2026-12-22T08:05:23+0800
+Node ready ia1101 2026-12-22T08:05:23+0800
+Node ready ia0909 2026-12-22T08:05:23+0800
+START base8 2026-12-22T08:05:23+0800
+[MPI] Giant basins: count=12 members=672774 dp=4075683 max_count=1 max_members=251261 max_dp=1678242 max_s=6.85
+[MPI metrics] stage=BasinCompute work=104629250 max_work=7138729 max_batch_work=7121850 work_max_mean=1.091661 max_s=64.619492 median_s=38.105144 max_mpi_s=0.000000 sent_bytes=0 recv_bytes=0 max_sent_bytes=0 max_recv_bytes=0 rank0_work=7138729 rank0_sent_bytes=0 rank0_recv_bytes=0
+============= RabbitYClust v2 MPI Summary (16 ranks x 24 threads) =============
+Total Clusters       : 56924601 (singletons: 46565538, max_size: 65529)
+LSH Grouping Time    : 45.664 s [Sort/Route=7.843s, Pull/Filter=20.995s, BandedSW=16.822s]
+Final Cluster Time   : 68.938 s [BasinGreedy=68.938s, BoundaryCheck=0.000s]
+POSIX Write Time     : 11.402 s
+Total Wall Time      : 130.225 s
+FINISHED base8 2026-12-22T08:07:36+0800
+START scan8 2026-12-22T08:07:36+0800
+[MPI] Giant basins: count=12 members=672774 dp=4075683 max_count=1 max_members=251261 max_dp=1678242 max_s=6.80
+[MPI metrics] stage=BasinCompute work=104629250 max_work=7138729 max_batch_work=7121850 work_max_mean=1.091661 max_s=37.286476 median_s=32.834186 max_mpi_s=0.000000 sent_bytes=0 recv_bytes=0 max_sent_bytes=0 max_recv_bytes=0 rank0_work=7138729 rank0_sent_bytes=0 rank0_recv_bytes=0
+============= RabbitYClust v2 MPI Summary (16 ranks x 24 threads) =============
+Total Clusters       : 56924601 (singletons: 46565538, max_size: 65529)
+LSH Grouping Time    : 45.437 s [Sort/Route=7.569s, Pull/Filter=20.970s, BandedSW=16.895s]
+Final Cluster Time   : 41.475 s [BasinGreedy=41.475s, BoundaryCheck=0.000s]
+POSIX Write Time     : 12.872 s
+Total Wall Time      : 103.276 s
+FINISHED scan8 2026-12-22T08:09:21+0800
+START prof-scan8 2026-12-22T08:09:21+0800
+[MPI] Giant basins: count=12 members=672774 dp=4075683 max_count=1 max_members=251261 max_dp=1678242 max_s=7.01
+[MPI metrics] stage=BasinCompute work=104629250 max_work=7138729 max_batch_work=7121850 work_max_mean=1.091661 max_s=37.126476 median_s=32.846587 max_mpi_s=0.000000 sent_bytes=0 recv_bytes=0 max_sent_bytes=0 max_recv_bytes=0 rank0_work=7138729 rank0_sent_bytes=0 rank0_recv_bytes=0
+============= RabbitYClust v2 MPI Summary (16 ranks x 24 threads) =============
+Total Clusters       : 56924601 (singletons: 46565538, max_size: 65529)
+LSH Grouping Time    : 45.058 s [Sort/Route=7.606s, Pull/Filter=20.632s, BandedSW=16.816s]
+Final Cluster Time   : 41.775 s [BasinGreedy=41.775s, BoundaryCheck=0.000s]
+POSIX Write Time     : 11.334 s
+Total Wall Time      : 101.587 s
+FINISHED prof-scan8 2026-12-22T08:11:04+0800
+START prof-base8 2026-12-22T08:11:04+0800
+[MPI] Giant basins: count=12 members=672774 dp=4075683 max_count=1 max_members=251261 max_dp=1678242 max_s=6.93
+[MPI metrics] stage=BasinCompute work=104629250 max_work=7138729 max_batch_work=7121850 work_max_mean=1.091661 max_s=68.576786 median_s=38.093925 max_mpi_s=0.000000 sent_bytes=0 recv_bytes=0 max_sent_bytes=0 max_recv_bytes=0 rank0_work=7138729 rank0_sent_bytes=0 rank0_recv_bytes=0
+============= RabbitYClust v2 MPI Summary (16 ranks x 24 threads) =============
+Total Clusters       : 56924601 (singletons: 46565538, max_size: 65529)
+LSH Grouping Time    : 45.266 s [Sort/Route=7.733s, Pull/Filter=20.644s, BandedSW=16.885s]
+Final Cluster Time   : 72.967 s [BasinGreedy=72.967s, BoundaryCheck=0.000s]
+POSIX Write Time     : 11.269 s
+Total Wall Time      : 133.038 s
+FINISHED prof-base8 2026-12-22T08:13:19+0800
