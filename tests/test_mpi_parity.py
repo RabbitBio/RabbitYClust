@@ -662,6 +662,7 @@ def check_component_flags(args, root, fasta):
 
     for flags, message in (
             (["--mpi-bucket-window-batches", "2"], b"requires --mpi-bucket-on-demand"),
+            (["--mpi-bucket-rotate"], b"requires --mpi-sequence-packed"),
             (["--mpi-bucket-overlap"], b"--mpi-bucket-overlap requires --mpi-bucket-on-demand"),
             (["--mpi-bucket-profile"], b"--mpi-bucket-profile requires --mpi-bucket-on-demand"),
             (["--mpi-bucket-on-demand"], b"requires --mpi-prefetch"),
@@ -903,6 +904,21 @@ def check_shared_roots(args, root, database):
                 if run(args, mixed, database, threshold, 4, False, flags) != expected:
                     raise RuntimeError("Mixed shared/remote output differs from CPU in {}".format(mixed))
                 check_rounds(cpu, mixed)
+
+        # Each rank can request from two owners. Check both default windows
+        # and one batch per window on the partitioned 64-bit cascade.
+        rotated = root / ("local-cc-rotate-" + str(i))
+        flags = common + ["--mpi-local-cc", "--mpi-sequence-packed", "--mpi-shm-size", "1",
+                          "--mpi-bucket-rotate", "--mpi-parallel-buckets", "--mpi-bucket-overlap"]
+        if i:
+            flags += ["--mpi-bucket-window-batches", "1"]
+        if run(args, rotated, database, threshold, 3, False, flags, timing_parts=parts) != expected:
+            raise RuntimeError("Rotated sequence requests changed CPU output in {}".format(rotated))
+        check_rounds(cpu, rotated)
+        text = (rotated / "run.log").read_text()
+        if ("window_batches={} rotate=1".format(1 if i else 8) not in text
+                or not re.search(r"\bbucket_records=[1-9]", text)):
+            raise RuntimeError("Expected rotated remote bucket fetches in {}".format(rotated))
 
 
 def check_multi_wave(args, root):

@@ -285,6 +285,7 @@ int main(int argc, char* argv[]) {
     bool ez_mpi_replicate_input = false;
     bool ez_mpi_sequence_rma = false;
     bool ez_mpi_sequence_packed = false;
+    bool ez_bucket_rotate = false;
     int ez_mpi_cache_mib = 4096;
     bool ez_mpi_prefetch = false;
     bool ez_mpi_push = false;
@@ -363,6 +364,9 @@ int main(int argc, char* argv[]) {
     sub_easy->add_flag("--mpi-sequence-packed", ez_mpi_sequence_packed,
         "Request batches of sequence IDs from shard owners and receive contiguous 5-bit replies. "
         "Enables on-demand buckets and requires MPI_THREAD_MULTIPLE. Excludes --mpi-sequence-rma.");
+    sub_easy->add_flag("--mpi-bucket-rotate", ez_bucket_rotate,
+        "Interleave LSH sequence requests across owners with a rank-dependent starting point. "
+        "Requires --mpi-sequence-packed.");
     auto* cache_option = sub_easy->add_option("--mpi-cache-mib", ez_mpi_cache_mib,
         "Remote sequence cache per canonical MPI rank in MiB (default 4096, minimum 1). "
         "Use --mpi-sequence-rma, --mpi-sequence-packed or a shared .dist_aastore for larger inputs.")->check(CLI::PositiveNumber);
@@ -665,6 +669,10 @@ int main(int argc, char* argv[]) {
             std::cerr << "--mpi-sequence-packed excludes --mpi-sequence-rma.\n";
             return 1;
         }
+        if (ez_bucket_rotate && !ez_mpi_sequence_packed) {
+            std::cerr << "--mpi-bucket-rotate requires --mpi-sequence-packed.\n";
+            return 1;
+        }
         const bool sharded_sequences = ez_mpi_sequence_rma || ez_mpi_sequence_packed;
         if (sharded_sequences) {
             if (ez_mpi_replicate_input || ez_mpi_push) {
@@ -833,6 +841,7 @@ int main(int argc, char* argv[]) {
             dopts.replicate_input = ez_mpi_replicate_input;
             dopts.sequence_rma = sharded_sequences;
             dopts.sequence_packed = ez_mpi_sequence_packed;
+            dopts.bucket_rotate = ez_bucket_rotate;
             dopts.sequence_cache_bytes = static_cast<uint64_t>(ez_mpi_cache_mib) << 20;
             dopts.prefetch_sequences = ez_mpi_prefetch;
             dopts.push_sequences = ez_mpi_push;

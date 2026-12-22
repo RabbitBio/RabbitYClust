@@ -418,7 +418,7 @@ public:
                   bool prefetch_sequences = false, bool push_sequences = false,
                   int threads = 1, bool parallel_buckets = false, bool bucket_on_demand = false,
                   int window_batches = 8, bool bucket_overlap = false, bool bucket_profile = false,
-                  bool sequence_rma = false, bool sequence_packed = false)
+                  bool sequence_rma = false, bool sequence_packed = false, bool bucket_rotate = false)
         : grid_(grid), store_(store), offsets_(store.shard_offsets()),
           push_requested_(push_sequences),
           parallel_buckets_(parallel_buckets), demand_requested_(bucket_on_demand),
@@ -457,7 +457,8 @@ public:
         // supply rank zero even when the small input fits the cache budget.
         if (sequence_rma) {
             prefetch_budget_ = budget;
-            rma_ = std::make_unique<SequenceRma>(grid, store, budget, threads, verbose, sequence_packed);
+            rma_ = std::make_unique<SequenceRma>(grid, store, budget, threads, verbose, sequence_packed,
+                                                 bucket_rotate);
             if (bucket_overlap && !grid.allreduce_max_u64(threads < 2 || grid.metrics().profiling()))
                 checked_io(grid.comm(), [&] { worker_ = std::make_unique<BucketWorker>(); });
             return;

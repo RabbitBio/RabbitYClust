@@ -385,6 +385,8 @@ The sender transfers records before singleton removal and root pruning. The rece
 
 **Parallel bucket preparation (P8).** Use `--mpi-parallel-buckets` to split sorted records at key boundaries and process runs in parallel. The rank assembles the resulting spans in key order. Flat parent labels can be requested directly by owner, while later partitions still follow parent chains. Up to 16 threads per rank can prepare packed sequence replies. Allow extra memory for the partition's run descriptors, labels and lengths.
 
+**Packed sequence requests (P13 and P16).** Use `--mpi-sequence-packed --mpi-bucket-overlap` to prefetch compressed replies during bucket verification. Add `--mpi-bucket-window-batches 1` for one compute batch per window, and independently add `--mpi-bucket-rotate` to stagger requests across owners. See [sharded sequence access](docs/p13-sequence-rma.md#packed-replies) for memory bounds, shared-memory behavior and timing.
+
 **On-demand bucket transfer (P9).** Use `--mpi-prefetch --mpi-bucket-on-demand` without `--mpi-push-sequences`. With a file-backed cache, ranks exchange metadata first, discard singletons and redundant roots, then request distinct remote records for the surviving spans. Exact compact lengths avoid a separate length query. If any rank needs a full length or a span exceeds the fast path's batch limit, all ranks use ordinary prefetch for that batch. Shared input and resident caches keep their usual path. The startup line reports whether on-demand transfer is active.
 
 On a single MPI group, each 8-byte request carries the owner's local sequence ID and the exact residue count. The owner verifies the count and packed size. The requester computes the byte offsets in advance and receives the reply directly into the packed batch. A mismatch stops all ranks before they exchange the reply. Multiple MPI groups keep their existing relay protocol.
@@ -605,6 +607,8 @@ makeblastdb -in nr_cluster_seq.fasta -dbtype prot -parse_seqids -out nr_cluster_
 | `--mpi-shm-size INT` | `0` (auto) | Max intra-node shared-memory (`MPI_Win_allocate_shared`) group size (`0` = automatic hardware SMP node via `MPI_COMM_TYPE_SHARED`). |
 | `--mpi-cache-mib INT` | `4096` | Per-rank remote sequence cache budget in MiB for canonical MPI. Includes file pages and retained prefetch batches. |
 | `--mpi-sequence-rma` | `false` | Publish local sequence shards for passive MPI reads. Enables on-demand bucket prefetch and requires MPI thread level MULTIPLE when remote access is needed. |
+| `--mpi-sequence-packed` | `false` | Request compressed sequence batches from owners. Enables on-demand prefetch and uses MPI RMA for individual misses. Requires MPI thread level MULTIPLE and excludes `--mpi-sequence-rma`. |
+| `--mpi-bucket-rotate` | `false` | Interleave LSH payload requests across owners within each transfer window. Requires `--mpi-sequence-packed`. |
 | `--mpi-prefetch` | `false` | Fetch remote records from their MPI owners within the file-backed cache budget. Benchmark against page caching on the target filesystem. |
 | `--mpi-push-sequences` | `false` | Include remote 5-bit sequences in canonical bucket transfers. Requires additional memory for the current partition. |
 | `--mpi-parallel-buckets` | `false` | Parallelize bucket preparation, parent label queries and packed sequence responses. |

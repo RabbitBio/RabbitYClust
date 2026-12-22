@@ -22,7 +22,7 @@ public:
     };
     using Batches = std::vector<PulledPackedSeqBatch>;
     SequenceRma(const MpiGrid&, const DistSeqStore&, uint64_t budget, int threads, bool verbose,
-                bool packed = false);
+                bool packed = false, bool rotate = false);
     ~SequenceRma();
     SequenceRma(const SequenceRma&) = delete;
     SequenceRma& operator=(const SequenceRma&) = delete;
@@ -38,6 +38,7 @@ public:
 private:
     const MpiGrid& grid_;
     const uint64_t budget_;
+    const bool rotate_;
     std::vector<uint32_t> lengths_;
     std::vector<uint64_t> packed_sizes_;
     MPI_Win offsets_ = MPI_WIN_NULL, sizes_ = MPI_WIN_NULL, data_ = MPI_WIN_NULL;

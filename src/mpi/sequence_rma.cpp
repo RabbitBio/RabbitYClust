@@ -81,7 +81,8 @@ void gather(MPI_Win window, const SequenceRma::Request* requests, size_t n,
 } // namespace
 
 SequenceRma::SequenceRma(const MpiGrid& grid, const DistSeqStore& store, uint64_t budget,
-                         int threads, bool verbose, bool packed) : grid_(grid), budget_(budget) {
+                         int threads, bool verbose, bool packed, bool rotate)
+    : grid_(grid), budget_(budget), rotate_(packed && rotate) {
     int provided = MPI_THREAD_SINGLE;
     MPI_Query_thread(&provided);
     if (grid.allreduce_max_u64(provided < MPI_THREAD_MULTIPLE))
@@ -152,6 +153,11 @@ void SequenceRma::fetch(std::vector<Request>& requests, Batches& out, uint64_t l
     uint64_t used = live + out.capacity() * sizeof(PulledPackedSeqBatch);
     std::vector<uint64_t> offsets;
     std::vector<uint32_t> lengths;
+    // Each admitted block is compacted in place, but different blocks can
+    // have holes between them. Remember the first request of each block.
+    const bool rotate = bucket && rotate_;
+    std::vector<const Request*> blocks;
+    if (rotate) blocks.reserve(directory);
     // The reply targets (including the length scratch) must outlive posted
     // receives even when allocating a later packet or batch fails.
     struct Drain {
@@ -211,7 +217,9 @@ void SequenceRma::fetch(std::vector<Request>& requests, Batches& out, uint64_t l
             batch.residue_lengths[i] = r[i].length;
             batch.byte_offsets[i+1] = batch.byte_offsets[i] + size;
         }
-        if (service_) {
+        if (rotate) {
+            blocks.push_back(r);
+        } else if (service_) {
             service_->submit(r, batch, batch.packed_bytes.data());
         } else {
             gather(data_, r, count, batch.packed_bytes.data(), [&](size_t i) {
@@ -224,6 +232,11 @@ void SequenceRma::fetch(std::vector<Request>& requests, Batches& out, uint64_t l
         records_ += count;
         bytes_ += packed;
         if (bucket) { bucket_records_ += count; bucket_bytes_ += packed; }
+    }
+    if (rotate && !out.empty()) {
+        // For contiguous ranks, the same NUMA lane on the next host goes first.
+        const int stride = grid_.shm_ranks_contiguous() ? grid_.shm_size() : 1;
+        service_->submit_rotated(blocks, out, (grid_.rank() + stride) % grid_.size());
     }
     peak_ = std::max(peak_, used);
 }

@@ -111,9 +111,33 @@ in both modes.
 
 The retained cache limit excludes the fixed number of in-flight ID arrays,
 owner scratch, MPI buffers, the immutable sequence shard and its indices.
-Service memory does not grow with the number of peers. Requests are submitted
-in sorted shard order. Large runs should check for contention at popular
-owners and waits on the oldest in-flight request before increasing depth.
+Service memory does not grow with the number of peers. By default, clients
+submit requests in sorted shard order and reuse the eight slots in order.
+
+### LSH window size and request scheduling
+
+With `--mpi-sequence-packed`, the following two controls are independent.
+
+* `--mpi-bucket-window-batches 1` prepares one whole compute batch per
+  window. The default on a flat grid allows up to eight, subject to
+  the cache budget. Shorter windows can start computation earlier when
+  `--mpi-bucket-overlap` is enabled. They also reduce the scope of
+  deduplication. Measure the resulting `bucket_bytes` and `exposed_s`.
+* `--mpi-bucket-rotate` schedules payloads over the entire admitted LSH
+  window, across the 65,536-row directory blocks. With equally sized,
+  contiguous shared-memory groups, each requester starts at its lane in
+  the next group, skipping absent owners. It cycles through owners one
+  packet at a time. The per-owner limit is the larger of two packets and
+  the ceiling of eight divided by the number of owners with unsent data.
+  The total remains eight. MPI_Waitsome allows a slot to be reused as
+  soon as both its request and reply have completed.
+
+Rotation adds one pointer per admitted directory block and one cursor per
+participating owner on the requester. It preserves admission order, sorted
+lookup, packet boundaries and receive offsets. Length requests, individual
+misses and final clustering retain their existing scheduling. The current
+window must still finish before its sequences are used. With all input
+available in shared memory the program bypasses remote transfers.
 
 ## Memory and accounting
 

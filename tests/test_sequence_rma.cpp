@@ -94,5 +94,51 @@ int main(int argc, char** argv) {
         }
         // Other ranks enter the destructor while rank 1 is still fetching.
     }
+    // Two remote owners per requester. Each sends over 9 MiB, so the
+    // 2 MiB packets must reuse the eight slots. The middle 65,536-row
+    // directory block straddles owners, with both owners spanning blocks.
+    if (grid.size() == 3) {
+        constexpr size_t rows = 65536 + 4;
+        const auto payload = [](size_t id) {
+            std::string seq(240 + id % 4, 'A');
+            for (size_t k = 0; id; ++k, id /= 20)
+                seq[k] = "ACDEFGHIKLMNPQRSTVWY"[id % 20];
+            return seq;
+        };
+        if (!grid.rank()) {
+            std::ofstream out(path);
+            // Fixed-width names and a whole number of length cycles give
+            // each FASTA byte partition exactly the same record count.
+            for (size_t id = 0; id < 3 * rows; ++id)
+                out << '>' << 1000000 + id << '\n' << payload(id) << '\n';
+            require(out.good());
+        }
+        MPI_Barrier(grid.comm());
+        store.open_or_ingest(grid, path);
+        require(store.local_num_sequences() == rows);
+        SequenceRma remote(grid, store, 32ULL << 20, 2, false, true, true);
+        std::vector<SequenceRma::Request> requests;
+        for (int peer = 2; peer >= 0; --peer) {
+            if (peer == grid.rank()) continue;
+            for (size_t i = rows; i-- > 0;)
+                requests.push_back({make_global_id(peer, i), uint32_t(240 + i % 4)});
+        }
+        requests.push_back(requests.front());
+        SequenceRma::Batches batches;
+        remote.fetch(requests, batches, 0, 2, true);
+        require(batches.size() == 3);
+        size_t seen = 0;
+        for (const auto& b : batches) {
+            for (size_t i = 0; i < b.size(); ++i, ++seen) {
+                const size_t peer = seen / rows + (seen / rows >= size_t(grid.rank()));
+                const size_t local = seen % rows;
+                require(b.gids[i] == make_global_id(peer, local));
+                std::string decoded(b.residue_lengths[i], ' ');
+                DistSeqStore::unpack_5bit_sequence(b.packed_ptr(i), b.residue_lengths[i], decoded.data());
+                require(decoded == payload(peer * rows + local));
+            }
+        }
+        require(seen == 2 * rows);
+    }
     if (!grid.rank()) std::filesystem::remove(path);
 }

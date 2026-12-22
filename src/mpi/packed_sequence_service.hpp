@@ -22,6 +22,8 @@ public:
     void lengths(const SequenceRma::Request* rows, size_t n, uint32_t* dst);
     void submit(const SequenceRma::Request* rows, const PulledPackedSeqBatch& layout,
                 uint8_t* dst);
+    void submit_rotated(const std::vector<const SequenceRma::Request*>& blocks,
+                        SequenceRma::Batches& batches, int first_peer);
     void finish();
 
     uint64_t requests() const noexcept { return requests_; }
@@ -34,16 +36,17 @@ private:
     static constexpr size_t max_records = 32768, max_payload = 2u << 20;
     struct Slot {
         std::vector<uint64_t> ids;
-        MPI_Request pending[2] = {MPI_REQUEST_NULL, MPI_REQUEST_NULL};
         int expected = 0;
         MPI_Datatype type = MPI_BYTE;
-        void wait();
     };
     struct Reply {
         std::vector<uint32_t> storage;
         MPI_Request pending = MPI_REQUEST_NULL;
     };
     void transfer(const SequenceRma::Request*, size_t, const uint64_t* offsets, void* dst);
+    size_t post(size_t slot, const SequenceRma::Request* rows, size_t first, size_t n,
+                const uint64_t* offsets, void* dst);
+    void wait(size_t slot);
     void serve() noexcept;
 
     const DistSeqStore& store_;
@@ -51,7 +54,10 @@ private:
     const int rank_threads_, pack_threads_;
     MPI_Comm comm_ = MPI_COMM_NULL;
     // Fixed total depth, independent of the number of ranks.
-    std::array<Slot, 8> slots_;
+    static constexpr size_t depth = 8;
+    std::array<Slot, depth> slots_;
+    // One contiguous array for MPI_Waitsome, ordered as (receive, send) pairs.
+    std::array<MPI_Request, 2 * depth> pending_;
     size_t next_ = 0;
     uint64_t requests_ = 0, request_bytes_ = 0, length_requests_ = 0;
     std::atomic<uint64_t> pack_ns_{0};
