@@ -7,6 +7,8 @@
 #include "yclust/mpi/cascade_stats.hpp"
 #include "yclust/mpi/parent_shards.hpp"
 
+#include <algorithm>
+#include <cstring>
 #include <functional>
 #include <iostream>
 #include <numeric>
@@ -15,6 +17,45 @@
 namespace yclust::mpi {
 
 enum class CascadeOp : uint8_t { Sample, Translate, Advance, Flatten, Boundary, Read, Range, Write, Emit, Summary };
+
+namespace cascade_detail {
+
+// Each stream rounds up by <1 record. Even a relay sees at most
+// (min_lanes+1) sources times 2*num_groups destinations, i.e. <=4P streams.
+// Reserve 2 slots per stream for rounding and framing (at most 16 bytes
+// per assignment and 12 per frame). A tiny target still allows O(P) framing.
+constexpr uint64_t writeback_target = 1u << 22;
+constexpr uint64_t writeback_waves(uint64_t peak, uint64_t ranks, uint64_t target = writeback_target) {
+    const auto budget = target - std::min(target / 2, 8 * ranks);
+    return peak ? 1 + (peak - 1) / budget : 0;
+}
+
+// Count each source and each destination once, plus the load passing through
+// each first-hop relay. All three tables together have O(P) entries per rank.
+// A ragged group's extra lane can share a regular lane for transport. Charge
+// the entire extra column to the busiest regular lane, regardless of which
+// relay the grid chooses. This also bounds the second hop and tail handoff.
+inline uint64_t writeback_peak(const MpiGrid& grid, const std::vector<uint64_t>& counts) {
+    const size_t p = grid.size(), width = grid.min_lanes() + 1;
+    const size_t slots = grid.num_groups() * width;
+    std::vector<uint64_t> local(p + 2 * slots), global(local.size());
+    for (int dst = 0; dst < grid.size(); ++dst) {
+        const auto coord = grid.rank_to_coord(dst);
+        local[grid.rank()] += counts[dst];
+        local[p + coord.grp * width + coord.lane] += counts[dst];
+        local[p + slots + grid.my_group() * width + coord.lane] += counts[dst];
+    }
+    grid.allreduce_sum_u64_array(local.data(), global.data(), global.size());
+    uint64_t peak = *std::max_element(global.begin(), global.begin() + p);
+    for (size_t base = p; base < global.size(); base += width) {
+        const auto row = global.begin() + base;
+        const auto tail = row + grid.min_lanes();
+        peak = std::max(peak, *std::max_element(row, tail) + *tail);
+    }
+    return peak;
+}
+
+} // namespace cascade_detail
 
 // Persistent state is partitioned by original input ordinal. This domain
 // survives pass-local CC resets, empty passes and changing active prefixes.
@@ -295,17 +336,81 @@ public:
     void parent_active(const std::vector<IdT>* ids) { parent_active_ = ids; }
     auto fetch_meta(const std::vector<IdT>& sorted) const { return metadata_->fetch(sorted); }
 
-    // Called collectively by basin workers. Use disjoint bounded batches
-    // so skewed basins cannot force the coordinator to stage all assignments.
+    // Basin workers already have sorted ordinals. Split every source/owner
+    // stream across the same number of waves, proportional to the busiest
+    // sender, receiver or relay.
+    template<uint64_t TargetRecords = cascade_detail::writeback_target>
     void collect(const std::vector<IdT>& ids, const std::vector<IdT>& reps) {
-        if (grid_.allreduce_max_u64(ids.size() != reps.size()))
-            throw CollectiveValidationError("Mismatched cascade assignments");
+        static_assert(TargetRecords > 0);
+        const auto total = total_size();
+        int invalid = 0, unordered = 0;
+        if (ids.size() == reps.size()) {
+            #pragma omp parallel for schedule(static) num_threads(threads_) if(ids.size() >= 65536) reduction(|:invalid,unordered)
+            for (size_t i = 0; i < ids.size(); ++i) {
+                invalid |= ids[i] >= total || reps[i] >= total;
+                unordered |= i && ids[i] <= ids[i-1];
+            }
+        }
+        const auto status = grid_.allreduce_max_u64(ids.size() != reps.size() ? 3 : invalid ? 2 : unordered);
+        if (status == 3) throw CollectiveValidationError("Mismatched cascade assignments");
+        if (status == 2) throw CollectiveValidationError("Cascade assignment outside the input");
         identity();
-        const auto peak = grid_.allreduce_max_u64(ids.size());
-        const auto step = batch();
-        for (size_t base = 0; base < peak; base += step) {
-            const size_t n = base < ids.size() ? std::min(step,ids.size()-base) : 0;
-            patch(n ? ids.data()+base : nullptr, n ? reps.data()+base : nullptr, n);
+        if (status == 1) {
+            // Preserve input order for other callers without a full-size permutation.
+            const auto peak = grid_.allreduce_max_u64(ids.size());
+            const auto step = batch();
+            for (size_t base = 0; base < peak; base += step) {
+                const size_t n = base < ids.size() ? std::min(step, ids.size()-base) : 0;
+                patch(n ? ids.data()+base : nullptr, n ? reps.data()+base : nullptr, n);
+            }
+            return;
+        }
+
+        const int p = grid_.size(), me = grid_.rank();
+        const auto& cuts = input_.shard_offsets();
+        std::vector<uint64_t> cursor(p), counts(p);
+        auto first = ids.begin();
+        for (int dst = 0; dst < p; ++dst) {
+            const auto end = std::lower_bound(first, ids.end(), cuts[dst+1]);
+            cursor[dst] = first - ids.begin();
+            counts[dst] = end - first;
+            first = end;
+        }
+        #pragma omp parallel for schedule(static) num_threads(threads_) if(counts[me] >= 65536)
+        for (uint64_t i = cursor[me]; i < cursor[me] + counts[me]; ++i)
+            direct_[ids[i] - start_] = reps[i];
+        counts[me] = 0;
+
+        const auto peak = cascade_detail::writeback_peak(grid_, counts);
+        const auto waves = cascade_detail::writeback_waves(peak, p, TargetRecords);
+        if (!waves) return;
+        std::vector<uint64_t> bytes(p), offsets(p+1);
+        std::vector<Change> send;
+        std::vector<uint8_t> received;
+        for (uint64_t wave = 0; wave < waves; ++wave) {
+            for (int dst = 0; dst < p; ++dst) {
+                const auto n = counts[dst] / waves + (wave < counts[dst] % waves);
+                bytes[dst] = n * sizeof(Change);
+                offsets[dst+1] = offsets[dst] + n;
+            }
+            send.resize(offsets.back());
+            #pragma omp parallel for schedule(dynamic,1) num_threads(threads_) if(send.size() >= 65536)
+            for (int dst = 0; dst < p; ++dst) {
+                auto src = cursor[dst];
+                for (auto i = offsets[dst]; i < offsets[dst+1]; ++i, ++src)
+                    send[i] = {ids[src], reps[src]};
+                cursor[dst] = src;
+            }
+            grid_.route_2d_variable_bytes(bytes, reinterpret_cast<const uint8_t*>(send.data()),
+                                          received, threads_);
+            // Unique basin ownership makes the destination writes disjoint.
+            const auto n = received.size() / sizeof(Change);
+            #pragma omp parallel for schedule(static) num_threads(threads_) if(n >= 65536)
+            for (size_t i = 0; i < n; ++i) {
+                Change x;
+                std::memcpy(&x, received.data() + i * sizeof(Change), sizeof(Change));
+                direct_[x.id - start_] = x.value;
+            }
         }
     }
 

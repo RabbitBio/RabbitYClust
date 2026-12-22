@@ -48,6 +48,75 @@ void fixture(const MpiGrid& grid, DistSeqStore& input) {
 }
 
 template<class IdT>
+void check_writeback(const MpiGrid& grid, const DistSeqStore& input) {
+    using Ids = std::vector<IdT>;
+    const int rank = grid.rank();
+    ParentShards<IdT> parents(grid);
+    CascadeShards<IdT> state(grid, input, parents, 2, false, [](CascadeOp, size_t, uint64_t) {});
+    auto check = [&](const Ids& all) {
+        const auto& cuts = input.shard_offsets();
+        require(state.local() == Ids(all.begin() + cuts[rank], all.begin() + cuts[rank+1]),
+                "incorrect assignments after batched writeback");
+    };
+
+    // The worker with an empty input shard sends several waves to every
+    // nonempty owner. Two owners have no assignments of their own to send.
+    Ids ids, reps;
+    if (rank == 2) {
+        ids = {0, 1, 2, 3, 4, 5, 6};
+        reps = {8, 0, 1, 2, 3, 4, 5};
+    } else if (rank == 3) {
+        ids = {7, 8};
+        reps = {6, 8};
+    }
+    state.template collect<3>(ids, reps);
+    state.collect({}, {});
+    check({8, 0, 1, 2, 3, 4, 5, 6, 8});
+
+    if (rank < 3) state.template collect<3>({static_cast<IdT>(6+rank)}, {0});
+    else state.template collect<3>({}, {});
+    check({8, 0, 1, 2, 3, 4, 0, 0, 0});
+
+    // Only one caller is unsorted. All ranks must take the same fallback.
+    if (!rank) state.collect({4, 3}, {8, 7});
+    else if (rank == 3) state.collect({2}, {7});
+    else state.collect({}, {});
+    check({8, 0, 7, 7, 8, 4, 0, 0, 0});
+
+    for (const auto& bad : {Ids{}, Ids{9}}) {
+        bool rejected = false;
+        try {
+            if (rank == 2) state.collect({1}, bad);
+            else if (!rank) state.collect({0}, {0});
+            else state.collect({}, {});
+        } catch (const CollectiveValidationError&) { rejected = true; }
+        require(rejected, "writeback validation did not fail collectively");
+        check({8, 0, 7, 7, 8, 4, 0, 0, 0});
+    }
+}
+
+void check_writeback_plan(const MpiGrid& grid) {
+    using namespace cascade_detail;
+    // Use counts only. Exercise >32-bit peer and relay loads without
+    // allocating the corresponding assignments.
+    constexpr uint64_t n = 1ull << 33;
+    std::vector<uint64_t> counts(grid.size());
+    require(writeback_peak(grid, counts) == 0, "empty writeback");
+    if (grid.rank() == 0) counts[2] = n;
+    if (grid.rank() == 1) counts[0] = n;
+    // Both flows pass through lane zero of the first group on a 2D grid.
+    require(writeback_peak(grid, counts) == (grid.num_groups() == 1 ? n : 2*n),
+            "first hop load ignored");
+    counts.assign(grid.size(), 0);
+    if (grid.rank()) counts[0] = n;
+    require(writeback_peak(grid, counts) == (grid.size()-1)*n, "receive skew ignored");
+    // About 54% of 39B ordinals, balanced across the workers.
+    constexpr uint64_t assigned = 21'060'000'000ull;
+    require(writeback_waves(assigned/256, 256) == 20 &&
+            writeback_waves(assigned/1024, 1024) == 5, "writeback waves did not scale with workers");
+}
+
+template<class IdT>
 void check_cascade(const MpiGrid& grid, const DistSeqStore& input) {
     using Ids = std::vector<IdT>;
     using Op = CascadeOp;
@@ -191,6 +260,25 @@ int main(int argc, char** argv) {
     require(grid.size() == 4, "expected four ranks");
     DistSeqStore input;
     fixture(grid, input);
+    check_writeback_plan(grid);
+    check_writeback<uint32_t>(grid, input);
+    check_writeback<uint64_t>(grid, input);
+    {
+        MpiGrid two_dimensional(MPI_COMM_WORLD, 2, 1);
+        check_writeback_plan(two_dimensional);
+        check_writeback<uint64_t>(two_dimensional, input);
+    }
+    MPI_Comm subset = MPI_COMM_NULL;
+    MPI_Comm_split(grid.comm(), grid.rank() < 3 ? 0 : MPI_UNDEFINED, grid.rank(), &subset);
+    if (subset != MPI_COMM_NULL) {
+        // The first of two groups has a tail lane at rank 1. A sender in
+        // each group targets this group, with the second targeting its tail.
+        MpiGrid ragged(subset, 2, 1);
+        std::vector<uint64_t> counts(3);
+        if (ragged.rank()) counts[ragged.rank()-1] = 7;
+        require(cascade_detail::writeback_peak(ragged, counts) == 14, "tail lane ignored");
+        MPI_Comm_free(&subset);
+    }
     check_cascade<uint32_t>(grid, input);
     check_cascade<uint64_t>(grid, input);
     check_stats<uint32_t>(grid, input);
