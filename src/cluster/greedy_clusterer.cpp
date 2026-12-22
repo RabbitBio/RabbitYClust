@@ -15,6 +15,56 @@ namespace yclust {
 
 namespace {
 
+// After canopy selection, index lists are immutable and in increasing hub
+// order. Each (key, tier, hub) appears at most once. Keep that order while
+// intersecting a whole word with the query's length gate. Positions remain
+// in list order so rank within the word gives the original diagonal.
+struct PackedHubLists {
+    static constexpr uint32_t tag = uint32_t(1) << 31;
+    static constexpr size_t max_hubs = 1024;
+    static constexpr size_t min_list_length = 8;
+    static constexpr size_t word_limit = 1u << 18;
+    static constexpr size_t position_limit = 1u << 21;
+    struct Word {
+        uint64_t bits;
+        uint32_t offset;
+        uint16_t block, last;
+    };
+    std::vector<Word> words;
+    std::vector<uint16_t> positions;
+    using Node = GreedyClusterWorkspace::PostingNode;
+    void compact(uint32_t& head, const std::vector<Node>& nodes) {
+        // Short lists keep their original representation. Limit the extra
+        // storage per currently executing group even on very long proteins.
+        if (head == UINT32_MAX || words.size() > word_limit - max_hubs / 64 ||
+            positions.size() > position_limit - max_hubs)
+            return;
+        auto j = head;
+        for (size_t i = 1; i < min_list_length; ++i) {
+            j = nodes[j].next;
+            if (j == UINT32_MAX) return;
+        }
+        const auto begin = words.size(), pos = positions.size();
+        uint32_t prev = 0;
+        for (j = head; j != UINT32_MAX; j = nodes[j].next) {
+            const auto& node = nodes[j];
+            const uint32_t h = node.rep_idx;
+            if (h >= max_hubs || (j != head && h <= prev)) {
+                words.resize(begin);
+                positions.resize(pos);
+                return;
+            }
+            if (j == head || h / 64 != prev / 64)
+                words.push_back({0, static_cast<uint32_t>(positions.size()), uint16_t(h / 64), 0});
+            words.back().bits |= uint64_t(1) << (h % 64);
+            positions.push_back(node.pos16);
+            prev = h;
+        }
+        words.back().last = 1;
+        head = tag | uint32_t(begin);
+    }
+};
+
 inline AlignPairResult eval_gapped_or_fast(std::string_view seq_q,
                                            std::string_view seq_t,
                                            int32_t diag,
@@ -1539,11 +1589,12 @@ void LocalGreedyClustererT<IdT>::prepare_basin_graph_from_predecoded_state(
         }
     };
 
+    const auto hub_stride = [](size_t len) -> uint16_t { return (len > 4096) ? 4u : ((len > 1024) ? 2u : 1u); };
     auto insert_hub_into_index = [&](uint32_t h_idx, uint32_t hs, uint8_t tier) {
         const uint8_t eff_tier = enable_hub_tiers_ ? tier : 0;
         ws.rep_tier[h_idx] = eff_tier;
         const std::string_view seq = state.views[hs];
-        const uint16_t rep_stride = (seq.size() > 4096) ? 4u : ((seq.size() > 1024) ? 2u : 1u);
+        const uint16_t rep_stride = hub_stride(seq.size());
         const uint32_t sample_mask = rep_stride - 1u;
         uint64_t raw_win = 0;
         uint32_t run = 0;
@@ -1658,6 +1709,8 @@ void LocalGreedyClustererT<IdT>::prepare_basin_graph_from_predecoded_state(
     auto& ctw = ws.par_threads[0];
     const size_t canopy_scan_limit = (count <= 4096) ? count : 4096;
     const size_t tail_stride = (count > 4096) ? std::max<size_t>(1, (count - 4096) / 1024) : 1;
+    const bool gate_cache = distributed_worker_ && max_hubs <= PackedHubLists::max_hubs;
+    std::array<uint8_t, PackedHubLists::max_hubs> canopy_allowed;
 
     for (size_t i = 0; i < count && hub_slots.size() < max_hubs;) {
         if (canopy_covered[i]) {
@@ -1681,6 +1734,13 @@ void LocalGreedyClustererT<IdT>::prepare_basin_graph_from_predecoded_state(
             uint64_t raw_win = 0;
             uint32_t run = 0;
 
+            if (gate_cache) {
+                for (size_t h = 0; h < hub_slots.size(); ++h) {
+                    canopy_allowed[h] =
+                        pass_length_gate(len_i, static_cast<uint32_t>(state.views[hub_slots[h]].size()),
+                                         profile_.coverage, profile_.cov_mode);
+                }
+            }
             auto accum_canopy = [&](uint32_t head_idx, uint8_t expected_tier, int max_steps, int32_t q_pos) {
                 uint32_t node_idx = head_idx;
                 int steps = 0;
@@ -1688,9 +1748,10 @@ void LocalGreedyClustererT<IdT>::prepare_basin_graph_from_predecoded_state(
                     const auto& nd = ws.posting_nodes[node_idx];
                     const uint32_t h_idx = nd.rep_idx;
                     if (ws.rep_tier[h_idx] == expected_tier) {
-                        const uint32_t r_slot = hub_slots[h_idx];
-                        const uint32_t len_r = static_cast<uint32_t>(state.views[r_slot].size());
-                        if (pass_length_gate(len_i, len_r, profile_.coverage, profile_.cov_mode)) {
+                        if (gate_cache
+                                ? bool(canopy_allowed[h_idx])
+                                : pass_length_gate(len_i, static_cast<uint32_t>(state.views[hub_slots[h_idx]].size()),
+                                                   profile_.coverage, profile_.cov_mode)) {
                             const uint16_t eff_w = std::max<uint16_t>(nd.weight, q_stride);
                             const int32_t d = q_pos - static_cast<int32_t>(nd.pos16);
                             if (ctw.hit_counts[h_idx] == 0) {
@@ -1814,6 +1875,20 @@ void LocalGreedyClustererT<IdT>::prepare_basin_graph_from_predecoded_state(
         const uint8_t tier = (h_idx < 32u) ? 2 : ((h_idx < 256u) ? 1 : 0);
         insert_hub_into_index(h_idx, hs, tier);
     }
+    // The index was just rebuilt in one tier per hub. A tagged head
+    // refers to packed.words only during the read-only scan. The next
+    // basin resets every dirty slot before using the workspace again.
+    const bool pack_lists = gate_cache && ws.posting_nodes.size() < PackedHubLists::tag &&
+                            hub_slots.size() >= PackedHubLists::min_list_length && count >= 64;
+    PackedHubLists packed;
+    if (pack_lists) {
+        for (uint32_t slot : ws.dirty_slots) {
+            auto& b = ws.index_table[slot];
+            packed.compact(b.mega_head, ws.posting_nodes);
+            packed.compact(b.hub_head, ws.posting_nodes);
+            packed.compact(b.recent_head, ws.posting_nodes);
+        }
+    }
     canonicalize_and_dedup_edges(state.slot_edges, nthreads);
     seen_pairs.build(state.slot_edges, count * 2);
 
@@ -1876,42 +1951,79 @@ void LocalGreedyClustererT<IdT>::prepare_basin_graph_from_predecoded_state(
         uint64_t raw_win = 0;
         uint32_t run = 0;
 
+        // Apply both directions of the scan gate once per (query, hub).
+        // A zero weight marks a skipped hit, so it does not consume a step.
+        std::array<uint64_t, PackedHubLists::max_hubs / 64> permitted;
+        std::array<uint8_t, PackedHubLists::max_hubs> weights;
+        if (gate_cache) {
+            for (size_t first = 0; first < hub_slots.size(); first += 64) {
+                uint64_t mask = 0;
+                const auto last = std::min(first + 64, hub_slots.size());
+                for (size_t h = first; h < last; ++h) {
+                    const uint32_t slot = hub_slots[h];
+                    const auto length = state.views[slot].size();
+                    const auto len_r = static_cast<uint32_t>(length);
+                    const bool eligible =
+                        slot != i && (pass_length_gate(len_i, len_r, profile_.coverage, profile_.cov_mode) ||
+                                      pass_length_gate(len_r, len_i, profile_.coverage, profile_.cov_mode));
+                    mask |= uint64_t(eligible) << (h - first);
+                    weights[h] = eligible ? uint8_t(std::max(hub_stride(length), q_stride)) : 0;
+                }
+                permitted[first / 64] = mask;
+            }
+        }
+        const auto vote = [&](uint32_t h_idx, uint16_t eff_w, int32_t d) {
+            if (tw.hit_counts[h_idx] == 0) {
+                tw.touched.push_back(h_idx);
+                tw.anchor_diag[h_idx] = d;
+                tw.diag_votes[h_idx] = 1;
+                tw.hit_counts[h_idx] = eff_w;
+            } else if (std::abs(d - tw.anchor_diag[h_idx]) <= colinear_tol) {
+                if (tw.diag_votes[h_idx] < 65535) ++tw.diag_votes[h_idx];
+                tw.hit_counts[h_idx] = static_cast<uint16_t>(
+                    std::min<uint32_t>(65535u, static_cast<uint32_t>(tw.hit_counts[h_idx]) + eff_w));
+            } else if (tw.diag_votes[h_idx] <= 1) {
+                tw.anchor_diag[h_idx] = d;
+                tw.diag_votes[h_idx] = 1;
+            } else {
+                --tw.diag_votes[h_idx];
+            }
+        };
         auto accum_list = [&](uint32_t head_idx, uint8_t expected_tier, int max_steps, int32_t q_pos) {
-            uint32_t node_idx = head_idx;
-            int steps = 0;
-            while (node_idx != UINT32_MAX && steps < max_steps) {
+            if (head_idx == UINT32_MAX || max_steps <= 0) return;
+            if (pack_lists && (head_idx & PackedHubLists::tag)) {
+                auto k = head_idx ^ PackedHubLists::tag;
+                for (;;) {
+                    const auto word = packed.words[k++];
+                    auto hits = permitted[word.block] & word.bits;
+                    while (hits) {
+                        const auto bit = __builtin_ctzll(hits);
+                        const auto h = uint32_t(word.block) * 64 + bit;
+                        const auto before = __builtin_popcountll(word.bits & ((uint64_t(1) << bit) - 1));
+                        vote(h, weights[h], q_pos - int32_t(packed.positions[word.offset + before]));
+                        if (!--max_steps) return;
+                        hits &= hits - 1;
+                    }
+                    if (word.last) return;
+                }
+            }
+            for (uint32_t node_idx = head_idx; node_idx != UINT32_MAX && max_steps;) {
                 const auto& nd = ws.posting_nodes[node_idx];
-                const uint32_t h_idx = nd.rep_idx;
-                const uint32_t r_slot = hub_slots[h_idx];
-                if (r_slot == i || ws.rep_tier[h_idx] != expected_tier) {
-                    node_idx = nd.next;
-                    continue;
-                }
-                const uint32_t len_r = static_cast<uint32_t>(state.views[r_slot].size());
-                if (!pass_length_gate(len_i, len_r, profile_.coverage, profile_.cov_mode) &&
-                    !pass_length_gate(len_r, len_i, profile_.coverage, profile_.cov_mode)) {
-                    node_idx = nd.next;
-                    continue;
-                }
-                const uint16_t eff_w = std::max<uint16_t>(nd.weight, q_stride);
-                const int32_t d = q_pos - static_cast<int32_t>(nd.pos16);
-                if (tw.hit_counts[h_idx] == 0) {
-                    tw.touched.push_back(h_idx);
-                    tw.anchor_diag[h_idx] = d;
-                    tw.diag_votes[h_idx] = 1;
-                    tw.hit_counts[h_idx] = eff_w;
-                } else if (std::abs(d - tw.anchor_diag[h_idx]) <= colinear_tol) {
-                    if (tw.diag_votes[h_idx] < 65535) ++tw.diag_votes[h_idx];
-                    tw.hit_counts[h_idx] = static_cast<uint16_t>(
-                        std::min<uint32_t>(65535u, static_cast<uint32_t>(tw.hit_counts[h_idx]) + eff_w));
-                } else if (tw.diag_votes[h_idx] <= 1) {
-                    tw.anchor_diag[h_idx] = d;
-                    tw.diag_votes[h_idx] = 1;
-                } else {
-                    --tw.diag_votes[h_idx];
-                }
                 node_idx = nd.next;
-                ++steps;
+                const uint32_t h_idx = nd.rep_idx;
+                if (gate_cache) {
+                    if (!weights[h_idx]) continue;
+                    vote(h_idx, weights[h_idx], q_pos - int32_t(nd.pos16));
+                } else {
+                    const uint32_t r_slot = hub_slots[h_idx];
+                    if (r_slot == i || ws.rep_tier[h_idx] != expected_tier) continue;
+                    const uint32_t len_r = static_cast<uint32_t>(state.views[r_slot].size());
+                    if (!pass_length_gate(len_i, len_r, profile_.coverage, profile_.cov_mode) &&
+                        !pass_length_gate(len_r, len_i, profile_.coverage, profile_.cov_mode))
+                        continue;
+                    vote(h_idx, std::max<uint16_t>(nd.weight, q_stride), q_pos - int32_t(nd.pos16));
+                }
+                --max_steps;
             }
         };
 
