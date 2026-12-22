@@ -1,0 +1,1 @@
+srun --exact --exclusive --kill-on-bad-exit=1 --cpu-bind=none --distribution=block:block -N 1 --mpi=none -n1 --ntasks-per-node=1 -c48 bash $PWD/bind.sh omp $PWD/omp/yclust easy-cluster -i $PWD/100.aastore -o $PWD/runs/omp/out.tsv --rep-fasta $PWD/runs/omp/reps.fa --tmp-dir $PWD/runs/omp/tmp -s 0.90 --cov 0.80 --cov-mode 0 --cluster-mode 0 --memory-limit 128 -t 48 --no-progress

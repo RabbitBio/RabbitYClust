@@ -1,0 +1,133 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="864" viewBox="0 0 1280 864" role="img" aria-labelledby="title desc">
+<title id="title">YClust P16.3 strong scaling on NC-E</title>
+<desc id="desc">Speedup and parallel efficiency relative to one MPI node. The table gives exact plotted values for all four timing scopes.</desc>
+<rect width="1280" height="864" fill="white"/>
+<g font-family="Inter, Arial, DejaVu Sans, sans-serif" style="font-variant-numeric:tabular-nums">
+<text x="54" y="59" font-size="36" font-weight="700" fill="#142C44" text-anchor="start">YClust strong scaling</text>
+<text x="1226" y="56" font-size="21" font-weight="700" fill="#486077" text-anchor="end">P16.3   /   NC-E</text>
+<text x="55" y="96" font-size="20" font-weight="400" fill="#486077" text-anchor="start">100M sequences   ·   2 MPI ranks × 24 threads per node   ·   s = 0.90   ·   Sharded output</text>
+<path d="M56 139 H100" stroke="#165BC1" stroke-width="3" stroke-dasharray="none"/>
+<g transform="translate(78 139)" fill="#165BC1" stroke="white" stroke-width="1.6"><circle r="6"/></g>
+<text x="113" y="146" font-size="20" font-weight="600" fill="#142C44" text-anchor="start">End to end</text>
+<path d="M358 139 H402" stroke="#007868" stroke-width="3" stroke-dasharray="none"/>
+<g transform="translate(380 139)" fill="#007868" stroke="white" stroke-width="1.6"><rect x="-6" y="-6" width="12" height="12"/></g>
+<text x="415" y="146" font-size="20" font-weight="600" fill="#142C44" text-anchor="start">Core clustering</text>
+<path d="M660 139 H704" stroke="#C14B14" stroke-width="3" stroke-dasharray="none"/>
+<g transform="translate(682 139)" fill="#C14B14" stroke="white" stroke-width="1.6"><path d="M0 -8 L7 6 H-7 Z"/></g>
+<text x="717" y="146" font-size="20" font-weight="600" fill="#142C44" text-anchor="start">LSH grouping</text>
+<path d="M962 139 H1006" stroke="#8042AB" stroke-width="3" stroke-dasharray="none"/>
+<g transform="translate(984 139)" fill="#8042AB" stroke="white" stroke-width="1.6"><path d="M0 -8 L8 0 L0 8 L-8 0 Z"/></g>
+<text x="1019" y="146" font-size="20" font-weight="600" fill="#142C44" text-anchor="start">Final clustering</text>
+<path d="M54 169 H1226" stroke="#DCE5EE" stroke-width="1" stroke-dasharray="none"/>
+<text x="54" y="211" font-size="24" font-weight="700" fill="#142C44" text-anchor="start">Speedup</text>
+<path d="M419 204 H459" stroke="#486077" stroke-width="2" stroke-dasharray="7 5"/>
+<text x="472" y="210" font-size="17" font-weight="400" fill="#486077" text-anchor="start">Ideal scaling</text>
+<path d="M114 492.0 H594" stroke="#DCE5EE" stroke-width="1" stroke-dasharray="none"/>
+<text x="100" y="498.0" font-size="17" font-weight="400" fill="#486077" text-anchor="end">0×</text>
+<path d="M114 430.5 H594" stroke="#DCE5EE" stroke-width="1" stroke-dasharray="none"/>
+<text x="100" y="436.5" font-size="17" font-weight="400" fill="#486077" text-anchor="end">2×</text>
+<path d="M114 369.0 H594" stroke="#DCE5EE" stroke-width="1" stroke-dasharray="none"/>
+<text x="100" y="375.0" font-size="17" font-weight="400" fill="#486077" text-anchor="end">4×</text>
+<path d="M114 307.5 H594" stroke="#DCE5EE" stroke-width="1" stroke-dasharray="none"/>
+<text x="100" y="313.5" font-size="17" font-weight="400" fill="#486077" text-anchor="end">6×</text>
+<path d="M114 246.0 H594" stroke="#DCE5EE" stroke-width="1" stroke-dasharray="none"/>
+<text x="100" y="252.0" font-size="17" font-weight="400" fill="#486077" text-anchor="end">8×</text>
+<text x="114.0" y="520" font-size="18" font-weight="400" fill="#486077" text-anchor="middle">1</text>
+<text x="182.57" y="520" font-size="18" font-weight="400" fill="#486077" text-anchor="middle">2</text>
+<text x="319.71" y="520" font-size="18" font-weight="400" fill="#486077" text-anchor="middle">4</text>
+<text x="594.0" y="520" font-size="18" font-weight="400" fill="#486077" text-anchor="middle">8</text>
+<text x="354.0" y="545" font-size="17" font-weight="400" fill="#486077" text-anchor="middle">Nodes</text>
+<path d="M114 461.25 L594 246.0" stroke="#486077" stroke-width="2" stroke-dasharray="7 5"/>
+<polyline points="114.0,461.25 182.57,433.95 319.71,377.79 594.0,281.11" fill="none" stroke="#8042AB" stroke-width="3.2" stroke-linejoin="round"/>
+<g transform="translate(182.57 433.95)" fill="#8042AB" stroke="white" stroke-width="1.6"><path d="M0 -8 L8 0 L0 8 L-8 0 Z"/></g>
+<g transform="translate(319.71 377.79)" fill="#8042AB" stroke="white" stroke-width="1.6"><path d="M0 -8 L8 0 L0 8 L-8 0 Z"/></g>
+<g transform="translate(594.0 281.11)" fill="#8042AB" stroke="white" stroke-width="1.6"><path d="M0 -8 L8 0 L0 8 L-8 0 Z"/></g>
+<polyline points="114.0,461.25 182.57,437.09 319.71,390.49 594.0,313.68" fill="none" stroke="#C14B14" stroke-width="3.2" stroke-linejoin="round"/>
+<g transform="translate(182.57 437.09)" fill="#C14B14" stroke="white" stroke-width="1.6"><path d="M0 -8 L7 6 H-7 Z"/></g>
+<g transform="translate(319.71 390.49)" fill="#C14B14" stroke="white" stroke-width="1.6"><path d="M0 -8 L7 6 H-7 Z"/></g>
+<g transform="translate(594.0 313.68)" fill="#C14B14" stroke="white" stroke-width="1.6"><path d="M0 -8 L7 6 H-7 Z"/></g>
+<polyline points="114.0,461.25 182.57,435.38 319.71,383.76 594.0,296.81" fill="none" stroke="#007868" stroke-width="3.2" stroke-linejoin="round"/>
+<g transform="translate(182.57 435.38)" fill="#007868" stroke="white" stroke-width="1.6"><rect x="-6" y="-6" width="12" height="12"/></g>
+<g transform="translate(319.71 383.76)" fill="#007868" stroke="white" stroke-width="1.6"><rect x="-6" y="-6" width="12" height="12"/></g>
+<g transform="translate(594.0 296.81)" fill="#007868" stroke="white" stroke-width="1.6"><rect x="-6" y="-6" width="12" height="12"/></g>
+<polyline points="114.0,461.25 182.57,435.36 319.71,383.55 594.0,300.67" fill="none" stroke="#165BC1" stroke-width="3.2" stroke-linejoin="round"/>
+<g transform="translate(182.57 435.36)" fill="#165BC1" stroke="white" stroke-width="1.6"><circle r="6"/></g>
+<g transform="translate(319.71 383.55)" fill="#165BC1" stroke="white" stroke-width="1.6"><circle r="6"/></g>
+<g transform="translate(594.0 300.67)" fill="#165BC1" stroke="white" stroke-width="1.6"><circle r="6"/></g>
+<g transform="translate(114 461.25)" fill="#142C44" stroke="white" stroke-width="1.6"><circle r="6"/></g>
+<text x="668" y="211" font-size="24" font-weight="700" fill="#142C44" text-anchor="start">Parallel efficiency</text>
+<path d="M1033 204 H1073" stroke="#486077" stroke-width="2" stroke-dasharray="7 5"/>
+<text x="1086" y="210" font-size="17" font-weight="400" fill="#486077" text-anchor="start">80% target</text>
+<path d="M728 492.0 H1208" stroke="#DCE5EE" stroke-width="1" stroke-dasharray="none"/>
+<text x="714" y="498.0" font-size="17" font-weight="400" fill="#486077" text-anchor="end">0%</text>
+<path d="M728 442.8 H1208" stroke="#DCE5EE" stroke-width="1" stroke-dasharray="none"/>
+<text x="714" y="448.8" font-size="17" font-weight="400" fill="#486077" text-anchor="end">20%</text>
+<path d="M728 393.6 H1208" stroke="#DCE5EE" stroke-width="1" stroke-dasharray="none"/>
+<text x="714" y="399.6" font-size="17" font-weight="400" fill="#486077" text-anchor="end">40%</text>
+<path d="M728 344.4 H1208" stroke="#DCE5EE" stroke-width="1" stroke-dasharray="none"/>
+<text x="714" y="350.4" font-size="17" font-weight="400" fill="#486077" text-anchor="end">60%</text>
+<path d="M728 295.2 H1208" stroke="#DCE5EE" stroke-width="1" stroke-dasharray="none"/>
+<text x="714" y="301.2" font-size="17" font-weight="400" fill="#486077" text-anchor="end">80%</text>
+<path d="M728 246.0 H1208" stroke="#DCE5EE" stroke-width="1" stroke-dasharray="none"/>
+<text x="714" y="252.0" font-size="17" font-weight="400" fill="#486077" text-anchor="end">100%</text>
+<text x="728.0" y="520" font-size="18" font-weight="400" fill="#486077" text-anchor="middle">1</text>
+<text x="796.57" y="520" font-size="18" font-weight="400" fill="#486077" text-anchor="middle">2</text>
+<text x="933.71" y="520" font-size="18" font-weight="400" fill="#486077" text-anchor="middle">4</text>
+<text x="1208.0" y="520" font-size="18" font-weight="400" fill="#486077" text-anchor="middle">8</text>
+<text x="968.0" y="545" font-size="17" font-weight="400" fill="#486077" text-anchor="middle">Nodes</text>
+<path d="M728 295.2 L1208 295.2" stroke="#486077" stroke-width="2" stroke-dasharray="7 5"/>
+<polyline points="728.0,246.0 796.57,259.8 933.71,263.59 1208.0,281.11" fill="none" stroke="#8042AB" stroke-width="3.2" stroke-linejoin="round"/>
+<g transform="translate(796.57 259.8)" fill="#8042AB" stroke="white" stroke-width="1.6"><path d="M0 -8 L8 0 L0 8 L-8 0 Z"/></g>
+<g transform="translate(933.71 263.59)" fill="#8042AB" stroke="white" stroke-width="1.6"><path d="M0 -8 L8 0 L0 8 L-8 0 Z"/></g>
+<g transform="translate(1208.0 281.11)" fill="#8042AB" stroke="white" stroke-width="1.6"><path d="M0 -8 L8 0 L0 8 L-8 0 Z"/></g>
+<polyline points="728.0,246.0 796.57,272.35 933.71,288.99 1208.0,313.68" fill="none" stroke="#C14B14" stroke-width="3.2" stroke-linejoin="round"/>
+<g transform="translate(796.57 272.35)" fill="#C14B14" stroke="white" stroke-width="1.6"><path d="M0 -8 L7 6 H-7 Z"/></g>
+<g transform="translate(933.71 288.99)" fill="#C14B14" stroke="white" stroke-width="1.6"><path d="M0 -8 L7 6 H-7 Z"/></g>
+<g transform="translate(1208.0 313.68)" fill="#C14B14" stroke="white" stroke-width="1.6"><path d="M0 -8 L7 6 H-7 Z"/></g>
+<polyline points="728.0,246.0 796.57,265.51 933.71,275.52 1208.0,296.81" fill="none" stroke="#007868" stroke-width="3.2" stroke-linejoin="round"/>
+<g transform="translate(796.57 265.51)" fill="#007868" stroke="white" stroke-width="1.6"><rect x="-6" y="-6" width="12" height="12"/></g>
+<g transform="translate(933.71 275.52)" fill="#007868" stroke="white" stroke-width="1.6"><rect x="-6" y="-6" width="12" height="12"/></g>
+<g transform="translate(1208.0 296.81)" fill="#007868" stroke="white" stroke-width="1.6"><rect x="-6" y="-6" width="12" height="12"/></g>
+<polyline points="728.0,246.0 796.57,265.44 933.71,275.1 1208.0,300.67" fill="none" stroke="#165BC1" stroke-width="3.2" stroke-linejoin="round"/>
+<g transform="translate(796.57 265.44)" fill="#165BC1" stroke="white" stroke-width="1.6"><circle r="6"/></g>
+<g transform="translate(933.71 275.1)" fill="#165BC1" stroke="white" stroke-width="1.6"><circle r="6"/></g>
+<g transform="translate(1208.0 300.67)" fill="#165BC1" stroke="white" stroke-width="1.6"><circle r="6"/></g>
+<g transform="translate(728 246.0)" fill="#142C44" stroke="white" stroke-width="1.6"><circle r="6"/></g>
+<rect x="54" y="569" width="1172" height="42" fill="#ECF2F8" rx="5"/>
+<text x="70" y="597" font-size="18" font-weight="700" fill="#142C44" text-anchor="start">Speedup / efficiency</text>
+<text x="403" y="597" font-size="18" font-weight="700" fill="#142C44" text-anchor="middle">1 node</text>
+<text x="634" y="597" font-size="18" font-weight="700" fill="#142C44" text-anchor="middle">2 nodes</text>
+<text x="865" y="597" font-size="18" font-weight="700" fill="#142C44" text-anchor="middle">4 nodes</text>
+<text x="1096" y="597" font-size="18" font-weight="700" fill="#142C44" text-anchor="middle">8 nodes</text>
+<g transform="translate(78 634)" fill="#165BC1" stroke="white" stroke-width="1.6"><circle r="6"/></g>
+<text x="98" y="640" font-size="18" font-weight="600" fill="#142C44" text-anchor="start">End to end</text>
+<text x="403" y="640" font-size="18" font-weight="600" fill="#142C44" text-anchor="middle">1.00× / 100.0%</text>
+<text x="634" y="640" font-size="18" font-weight="600" fill="#142C44" text-anchor="middle">1.84× / 92.1%</text>
+<text x="865" y="640" font-size="18" font-weight="600" fill="#142C44" text-anchor="middle">3.53× / 88.2%</text>
+<text x="1096" y="640" font-size="18" font-weight="600" fill="#142C44" text-anchor="middle">6.22× / 77.8%</text>
+<path d="M54 654 H1226" stroke="#DCE5EE" stroke-width="1" stroke-dasharray="none"/>
+<g transform="translate(78 677)" fill="#007868" stroke="white" stroke-width="1.6"><rect x="-6" y="-6" width="12" height="12"/></g>
+<text x="98" y="683" font-size="18" font-weight="600" fill="#142C44" text-anchor="start">Core clustering</text>
+<text x="403" y="683" font-size="18" font-weight="400" fill="#142C44" text-anchor="middle">1.00× / 100.0%</text>
+<text x="634" y="683" font-size="18" font-weight="400" fill="#142C44" text-anchor="middle">1.84× / 92.1%</text>
+<text x="865" y="683" font-size="18" font-weight="400" fill="#142C44" text-anchor="middle">3.52× / 88.0%</text>
+<text x="1096" y="683" font-size="18" font-weight="400" fill="#142C44" text-anchor="middle">6.35× / 79.3%</text>
+<path d="M54 697 H1226" stroke="#DCE5EE" stroke-width="1" stroke-dasharray="none"/>
+<g transform="translate(78 720)" fill="#C14B14" stroke="white" stroke-width="1.6"><path d="M0 -8 L7 6 H-7 Z"/></g>
+<text x="98" y="726" font-size="18" font-weight="600" fill="#142C44" text-anchor="start">LSH grouping</text>
+<text x="403" y="726" font-size="18" font-weight="400" fill="#142C44" text-anchor="middle">1.00× / 100.0%</text>
+<text x="634" y="726" font-size="18" font-weight="400" fill="#142C44" text-anchor="middle">1.79× / 89.3%</text>
+<text x="865" y="726" font-size="18" font-weight="400" fill="#142C44" text-anchor="middle">3.30× / 82.5%</text>
+<text x="1096" y="726" font-size="18" font-weight="400" fill="#142C44" text-anchor="middle">5.80× / 72.5%</text>
+<path d="M54 740 H1226" stroke="#DCE5EE" stroke-width="1" stroke-dasharray="none"/>
+<g transform="translate(78 763)" fill="#8042AB" stroke="white" stroke-width="1.6"><path d="M0 -8 L8 0 L0 8 L-8 0 Z"/></g>
+<text x="98" y="769" font-size="18" font-weight="600" fill="#142C44" text-anchor="start">Final clustering</text>
+<text x="403" y="769" font-size="18" font-weight="400" fill="#142C44" text-anchor="middle">1.00× / 100.0%</text>
+<text x="634" y="769" font-size="18" font-weight="400" fill="#142C44" text-anchor="middle">1.89× / 94.4%</text>
+<text x="865" y="769" font-size="18" font-weight="400" fill="#142C44" text-anchor="middle">3.71× / 92.9%</text>
+<text x="1096" y="769" font-size="18" font-weight="400" fill="#142C44" text-anchor="middle">6.86× / 85.7%</text>
+<path d="M54 783 H1226" stroke="#DCE5EE" stroke-width="1" stroke-dasharray="none"/>
+<text x="54" y="814" font-size="17" font-weight="400" fill="#486077" text-anchor="start">Speedup uses the one-node MPI time for each stage. Efficiency is speedup divided by node count.</text>
+<text x="54" y="840" font-size="17" font-weight="400" fill="#486077" text-anchor="start">Core clustering combines LSH grouping and final clustering. End-to-end time includes input and output.</text>
+</g>
+</svg>

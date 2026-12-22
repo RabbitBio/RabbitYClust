@@ -1,0 +1,9 @@
+magic YCLUST_SHARDED_OUTPUT_V1
+kind cluster_tsv
+num_parts 4
+total_records 100000000
+total_bytes 2690509789
+part 0 25000000 672664778 group_0000/part_000000.tsv
+part 1 25000000 672616447 group_0000/part_000001.tsv
+part 2 25000000 672607585 group_0000/part_000002.tsv
+part 3 25000000 672620979 group_0000/part_000003.tsv

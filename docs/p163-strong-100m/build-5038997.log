@@ -1,0 +1,11 @@
+2026-12-22T16:22:07+0800
+ib0604.para.bscc
+g++ (GCC) 12.2.0
+Copyright (C) 2022 Free Software Foundation, Inc.
+This is free software; see the source for copying conditions.  There is NO
+warranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+
+g++ -I"/public1/soft/oneAPI/2022.1/mpi/2021.5.0/include" -L"/public1/soft/oneAPI/2022.1/mpi/2021.5.0/lib/release" -L"/public1/soft/oneAPI/2022.1/mpi/2021.5.0/lib" -Xlinker --enable-new-dtags -Xlinker -rpath -Xlinker "/public1/soft/oneAPI/2022.1/mpi/2021.5.0/lib/release" -Xlinker -rpath -Xlinker "/public1/soft/oneAPI/2022.1/mpi/2021.5.0/lib" -lmpicxx -lmpifort -lmpi -lrt -lpthread -Wl,-z,now -Wl,-z,relro -Wl,-z,noexecstack -Xlinker --enable-new-dtags -ldl
+fc25add18603187160f220057bf776aae461602d1d93c20e112bfefe462fcdf7  mpi/yclust
+9012c0ab603c4aa17f70b2413f966ea0d757052826238cd754df3575d0dbae3a  omp/yclust
+2026-12-22T16:25:48+0800

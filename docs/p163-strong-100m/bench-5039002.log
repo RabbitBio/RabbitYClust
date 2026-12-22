@@ -1,0 +1,13 @@
+job=5039002 run=omp hosts=ib0701 cpus=48
+2026-12-22T16:26:00+0800
+mpi/yclust: OK
+omp/yclust: OK
+Node ready ib0701 2026-12-22T16:27:08+0800
+START omp 2026-12-22T16:27:08+0800
+STOP omp 2026-12-22T16:37:53+0800
+Total Clusters       : 56924601 (singletons: 46565538, max_size: 65529)
+LSH Grouping Time    : 200.421 s (31.1%) [Sort/Scan=41.62s, FalseEdgeFilter=26.12s, BandedSW=132.38s]
+Final Cluster Time   : 376.595 s (58.4%) [IntraBasinGreedy=376.59s, BoundaryFalseEdgeCheck=0.00s]
+Output Write Time    : 53.596 s (8.3%)
+Total Wall Time      : 644.918 s
+FINISHED omp 2026-12-22T16:37:53+0800

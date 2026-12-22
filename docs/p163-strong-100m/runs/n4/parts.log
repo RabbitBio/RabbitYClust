@@ -1,0 +1,8 @@
+group_0000/part_000000.tsv  offset=0  records=25000000  bytes=672664778  identical
+group_0000/part_000001.tsv  offset=672664778  records=25000000  bytes=672616447  identical
+group_0000/part_000002.tsv  offset=1345281225  records=25000000  bytes=672607585  identical
+group_0000/part_000003.tsv  offset=2017888810  records=25000000  bytes=672620979  identical
+group_0000/rep_part_000000.fasta  offset=0  records=15621049  bytes=5437453949  identical
+group_0000/rep_part_000001.fasta  offset=5437453949  records=14443707  bytes=4996848914  identical
+group_0000/rep_part_000002.fasta  offset=10434302863  records=13709182  bytes=4736024555  identical
+group_0000/rep_part_000003.fasta  offset=15170327418  records=13150663  bytes=4535708972  identical

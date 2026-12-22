@@ -1,0 +1,17 @@
+job=5039001 run=n2 hosts=ia[0210,0706] cpus=48(x2)
+2026-12-22T16:27:30+0800
+mpi/yclust: OK
+omp/yclust: OK
+Node ready ia0706 2026-12-22T16:28:37+0800
+Node ready ia0210 2026-12-22T16:28:37+0800
+START n2 2026-12-22T16:28:37+0800
+STOP n2 2026-12-22T16:33:44+0800
+[MPI easy-cluster] Ingested 100000000 sequences (35989776510 aa) across 4 MPI ranks on 2 SMP node(s) (1x4 grid) in 13.689 s
+[MPI] Bucket options: parallel=1 on_demand=1 window_batches=1 rotate=1 prune=1 sync=1
+============= RabbitYClust v2 MPI Summary (4 ranks x 24 threads) =============
+Total Clusters       : 56924601 (singletons: 46565538, max_size: 65529)
+LSH Grouping Time    : 125.653 s [Sort/Route=27.828s, Pull/Filter=25.588s, BandedSW=72.226s]
+Final Cluster Time   : 150.986 s [BasinGreedy=150.986s, BoundaryCheck=0.000s]
+POSIX Write Time     : 11.542 s
+Total Wall Time      : 302.816 s
+FINISHED n2 2026-12-22T16:33:44+0800
