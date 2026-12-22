@@ -149,6 +149,7 @@ public:
     }
 
     bool all_shards_local_or_shm() const noexcept { return all_shards_local_or_shm_; }
+    bool has_shared_window() const noexcept { return shm_win_ != MPI_WIN_NULL; }
 
     // Immutable after ingest. These also point at the published storage
     // when the original vectors have moved into a shared-memory window.
@@ -233,8 +234,17 @@ private:
     void read_disk_headers(bool need_descriptions);
     void load_headers_from_fasta_slice(size_t threads, bool need_descriptions);
 
+    // Scratch pointers are valid only while filling the store. Once published,
+    // all readers use the same immutable views for heap and shared storage.
+    struct ShardBuffers {
+        uint64_t* offsets = nullptr;
+        uint16_t* lengths = nullptr;
+        uint8_t* packed = nullptr;
+    };
+    ShardBuffers allocate_shm_window(const MpiGrid& grid);
+    void copy_to_shm(const MpiGrid& grid, size_t threads);
     void bind_local_vector_views() noexcept;
-    void publish_shm_window(const MpiGrid& grid, size_t threads);
+    void publish_shm_window(const MpiGrid& grid);
     void free_shm_window() noexcept;
 
     ShardId shard_id_ = 0;

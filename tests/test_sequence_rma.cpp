@@ -1,5 +1,7 @@
+#include "aastore/builder.hpp"
 #include "yclust/mpi/sequence_rma.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -139,6 +141,81 @@ int main(int argc, char** argv) {
             }
         }
         require(seen == 2 * rows);
+    }
+    // A single AAStore shard can span multiple decoder batches. Reopen the
+    // same object with and without publication, then with an empty shard.
+    // Check peer overflow lookups and the exact packed bytes after each change.
+    {
+        MpiGrid shared(MPI_COMM_WORLD);
+        const auto db = path.string() + ".aastore";
+        const auto protein = [](uint64_t i) {
+            const size_t n = i == 0 ? 65535 : i == 1 ? 65539 : i == 65536 ? 65534 : 7 + i % 9;
+            std::string seq(n, 'A');
+            for (size_t k = 0; k < n; ++k) seq[k] = "ACDEFGHIKLMNPQRSTVWY"[(i + k) % 20];
+            return seq;
+        };
+        for (uint64_t count : {uint64_t(shared.size()) * 65537, uint64_t{2}}) {
+            if (!grid.rank()) {
+                std::ofstream out(path);
+                for (uint64_t i = 0; i < count; ++i) out << '>' << i << '\n' << protein(i) << '\n';
+                out.close();
+                require(out.good());
+                aastore::BuildOptions build{};
+                build.overwrite = true;
+                require(aastore::build_fasta(path, db, build).sequences == count);
+            }
+            shared.barrier();
+            for (bool publish : {false, true, false}) {
+                DistIngestOptions opts;
+                opts.publish_shm = publish;
+                opts.threads = 2;
+                const auto stats = store.open_or_ingest(shared, db, opts);
+                require(stats.global_sequences == count);
+                const bool direct_shm = store.has_shared_window();
+                require(!direct_shm || (publish && shared.shm_size() > 1));
+                if (shared.num_nodes() == 1 && shared.size() > 1)
+                    require(direct_shm == store.all_shards_local_or_shm());
+                if (publish && !shared.rank())
+                    std::cout << "AAStore sequences=" << count << " direct_shm=" << direct_shm << '\n';
+                require(!store.all_shards_local_or_shm() || publish);
+                const auto* offsets = store.local_byte_offsets();
+                const auto* packed = store.local_packed_data();
+                require(offsets[0] == 0 && offsets[stats.local_sequences] == stats.local_packed_bytes);
+                for (size_t i = 0; i < 16; ++i) require(packed[stats.local_packed_bytes + i] == 0);
+                uint64_t bytes = 0, residues = 0;
+                std::vector<uint8_t> expected;
+                for (uint64_t i = 0; i < stats.local_sequences; ++i) {
+                    const auto seq = protein(store.global_id_offset() + i);
+                    require(store.length(i) == seq.size() && offsets[i] == bytes);
+                    expected.resize(DistSeqStore::packed_byte_length(static_cast<uint32_t>(seq.size())));
+                    DistSeqStore::pack_5bit_sequence(seq, expected.data());
+                    bytes += expected.size();
+                    residues += seq.size();
+                    require(offsets[i + 1] == bytes &&
+                            std::equal(expected.begin(), expected.end(), packed + offsets[i]));
+                }
+                require(bytes == stats.local_packed_bytes && residues == stats.local_residues);
+                for (int peer = 0; peer < grid.size(); ++peer) {
+                    const auto start = store.shard_offsets()[peer];
+                    const auto end = store.shard_offsets()[peer + 1];
+                    for (uint64_t i = start; i < std::min(start + 2, end); ++i) {
+                        uint32_t len = 0;
+                        const uint8_t* data = nullptr;
+                        size_t n = 0;
+                        const bool found = store.try_local_or_shm_packed_slice(
+                            make_global_id(peer, i - start), len, data, n);
+                        require(found == (peer == grid.rank() ||
+                                          (direct_shm && shared.is_same_shm_node(peer))));
+                        if (!found) continue;
+                        std::string decoded(len, ' ');
+                        DistSeqStore::unpack_5bit_sequence(data, len, decoded.data());
+                        require(decoded == protein(i) && n == DistSeqStore::packed_byte_length(len));
+                    }
+                }
+                shared.barrier();
+            }
+        }
+        if (!grid.rank()) std::filesystem::remove_all(db);
     }
     if (!grid.rank()) std::filesystem::remove(path);
 }

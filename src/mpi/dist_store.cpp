@@ -242,7 +242,7 @@ void DistSeqStore::unpack_5bit_sequence(const uint8_t* packed_ptr,
                                         char* out_ascii) noexcept {
     uint32_t i = 0;
     size_t o = 0;
-    while (i + 8u <= residue_len) {
+    while (residue_len - i >= 8u) {
         uint32_t lo32 = 0;
         std::memcpy(&lo32, packed_ptr + o, 4);
         const uint64_t w = static_cast<uint64_t>(lo32) | (static_cast<uint64_t>(packed_ptr[o + 4]) << 32);
@@ -294,144 +294,138 @@ void DistSeqStore::free_shm_window() noexcept {
     }
 }
 
-void DistSeqStore::publish_shm_window(const MpiGrid& grid, size_t threads) {
-    shm_peers_.assign(static_cast<size_t>(grid.size()), ShmPeerView{});
-    if (grid.size() <= 1) {
-        all_shards_local_or_shm_ = true;
-        return;
+DistSeqStore::ShardBuffers DistSeqStore::allocate_shm_window(const MpiGrid& grid) {
+    if (grid.shm_size() <= 1) return {};
+    const auto comm = grid.shm_comm();
+    const uint64_t ov_cnt = overflow_lengths_.size();
+    const uint64_t packed_alloc = local_packed_bytes_ + 16;
+    const uint64_t off_boff = align_up_64(sizeof(ShmShardHeader));
+    const uint64_t clen_boff = align_up_64(off_boff + (local_n_ + 1) * sizeof(uint64_t));
+    const uint64_t ov_boff = align_up_64(clen_boff + local_n_ * sizeof(uint16_t));
+    const uint64_t pack_boff = align_up_64(ov_boff + ov_cnt * sizeof(ShmOverflowEntry));
+    const uint64_t seg_bytes = align_up_64(pack_boff + packed_alloc);
+
+    // Decide on the whole node before anybody starts writing. Keep the
+    // existing 2 GiB /dev/shm headroom, including for the direct path.
+    uint64_t node_bytes = 0;
+    MPI_Allreduce(&seg_bytes, &node_bytes, 1, MPI_UINT64_T, MPI_SUM, comm);
+    int usable = node_bytes <= uint64_t(std::numeric_limits<MPI_Aint>::max());
+    if (grid.shm_rank() == 0) {
+        struct statvfs sv{};
+        if (::statvfs("/dev/shm", &sv) == 0)
+            usable &= node_bytes + (2ULL << 30) <= uint64_t(sv.f_bavail) * sv.f_frsize;
+    }
+    MPI_Bcast(&usable, 1, MPI_INT, 0, comm);
+    if (!usable) return {};
+
+    // Avoid changing the error handler on the grid's borrowed communicator.
+    MPI_Comm allocation = MPI_COMM_NULL;
+    MPI_Comm_dup(comm, &allocation);
+    MPI_Comm_set_errhandler(allocation, MPI_ERRORS_RETURN);
+    MPI_Info info = MPI_INFO_NULL;
+    MPI_Info_create(&info);
+    MPI_Info_set(info, "alloc_shared_noncontig", "true");
+    MPI_Win candidate = MPI_WIN_NULL;
+    void* ptr = nullptr;
+    const int rc = MPI_Win_allocate_shared(static_cast<MPI_Aint>(seg_bytes), 64, info,
+                                           allocation, &ptr, &candidate);
+    MPI_Info_free(&info);
+    MPI_Comm_free(&allocation);
+    int allocated = rc == MPI_SUCCESS && candidate != MPI_WIN_NULL;
+    MPI_Allreduce(MPI_IN_PLACE, &allocated, 1, MPI_INT, MPI_SUM, comm);
+    if (!allocated) return {};
+    if (allocated != grid.shm_size()) {
+        // A partial window cannot be freed collectively or safely reused.
+        if (!grid.shm_rank()) std::fprintf(stderr, "Inconsistent MPI shared sequence window allocation\n");
+        MPI_Abort(grid.comm(), 1);
+        std::abort();
     }
 
-    int local_shm_ready = 1;
-    if (grid.shm_size() > 1) {
-        const uint64_t ov_cnt = overflow_lengths_.size();
-        const uint64_t packed_alloc = packed_data_.size();
-        const uint64_t off_boff = align_up_64(sizeof(ShmShardHeader));
-        const uint64_t clen_boff = align_up_64(off_boff + (local_n_ + 1ULL) * sizeof(uint64_t));
-        const uint64_t ov_boff = align_up_64(clen_boff + local_n_ * sizeof(uint16_t));
-        const uint64_t pack_boff = align_up_64(ov_boff + ov_cnt * sizeof(ShmOverflowEntry));
-        const uint64_t seg_bytes = align_up_64(pack_boff + packed_alloc);
-
-        uint64_t node_seg_sum = 0;
-        MPI_Allreduce(&seg_bytes, &node_seg_sum, 1, MPI_UINT64_T, MPI_SUM, grid.shm_comm());
-
-        int node_shm_ok = 1;
-        if (grid.shm_rank() == 0) {
-            struct statvfs sv{};
-            if (::statvfs("/dev/shm", &sv) == 0) {
-                const uint64_t avail_bytes =
-                    static_cast<uint64_t>(sv.f_bavail) * static_cast<uint64_t>(sv.f_frsize);
-                // Leave at least 2 GiB safety headroom in `/dev/shm`; otherwise gracefully keep heap vectors.
-                if (node_seg_sum + (2ULL << 30) > avail_bytes) {
-                    node_shm_ok = 0;
-                }
-            }
-        }
-        MPI_Bcast(&node_shm_ok, 1, MPI_INT, 0, grid.shm_comm());
-
-        if (!node_shm_ok) {
-            local_shm_ready = 0;
-        } else {
-            MPI_Info info = MPI_INFO_NULL;
-            MPI_Info_create(&info);
-            MPI_Info_set(info, "alloc_shared_noncontig", "true");
-
-            void* my_base_void = nullptr;
-            const int rc = MPI_Win_allocate_shared(
-                static_cast<MPI_Aint>(seg_bytes), 64, info, grid.shm_comm(), &my_base_void, &shm_win_);
-            MPI_Info_free(&info);
-            if (rc != MPI_SUCCESS || my_base_void == nullptr) {
-                shm_win_ = MPI_WIN_NULL;
-                local_shm_ready = 0;
-            } else {
-                auto* my_base = static_cast<uint8_t*>(my_base_void);
-                auto* hdr = reinterpret_cast<ShmShardHeader*>(my_base);
-                hdr->magic = kShmWindowMagic;
-                hdr->local_n = local_n_;
-                hdr->overflow_count = ov_cnt;
-                hdr->packed_alloc_size = packed_alloc;
-                hdr->offsets_byte_off = off_boff;
-                hdr->clens_byte_off = clen_boff;
-                hdr->ov_byte_off = ov_boff;
-                hdr->packed_byte_off = pack_boff;
-
-                auto* dst_offs = reinterpret_cast<uint64_t*>(my_base + off_boff);
-                auto* dst_clens = reinterpret_cast<uint16_t*>(my_base + clen_boff);
-                auto* dst_ov = reinterpret_cast<ShmOverflowEntry*>(my_base + ov_boff);
-                auto* dst_pack = reinterpret_cast<uint8_t*>(my_base + pack_boff);
-
-                const int nt = static_cast<int>(std::max<size_t>(1, threads));
-                // Parallel first-touch copy faults every 4 KiB page onto THIS rank's local NUMA memory controller!
-                #pragma omp parallel for schedule(static) num_threads(nt) if(local_n_ >= 16384u && nt > 1)
-                for (size_t i = 0; i <= static_cast<size_t>(local_n_); ++i) {
-                    dst_offs[i] = seq_byte_offsets_[i];
-                }
-                #pragma omp parallel for schedule(static) num_threads(nt) if(local_n_ >= 16384u && nt > 1)
-                for (size_t i = 0; i < static_cast<size_t>(local_n_); ++i) {
-                    dst_clens[i] = compact_lengths_[i];
-                }
-                if (ov_cnt > 0) {
-                    std::vector<ShmOverflowEntry> sorted_ov;
-                    sorted_ov.reserve(static_cast<size_t>(ov_cnt));
-                    for (const auto& [lid, fl] : overflow_lengths_) {
-                        sorted_ov.push_back(ShmOverflowEntry{lid, fl, 0u});
-                    }
-                    std::sort(sorted_ov.begin(), sorted_ov.end(),
-                              [](const ShmOverflowEntry& a, const ShmOverflowEntry& b) noexcept {
-                                  return a.local_id < b.local_id;
-                              });
-                    std::memcpy(dst_ov, sorted_ov.data(), sorted_ov.size() * sizeof(ShmOverflowEntry));
-                }
-                constexpr size_t kCopyBlk = 65536u;
-                const size_t n_blks = (static_cast<size_t>(packed_alloc) + kCopyBlk - 1u) / kCopyBlk;
-                #pragma omp parallel for schedule(static) num_threads(nt) if(n_blks >= 8u && nt > 1)
-                for (size_t b = 0; b < n_blks; ++b) {
-                    const size_t b0 = b * kCopyBlk;
-                    const size_t len = std::min<size_t>(kCopyBlk, static_cast<size_t>(packed_alloc) - b0);
-                    std::memcpy(dst_pack + b0, packed_data_.data() + b0, len);
-                }
-
-                // Redirect local views to the NUMA-local SHM window and immediately release heap vectors (0 extra RAM!)
-                offsets_ptr_ = dst_offs;
-                clens_ptr_ = dst_clens;
-                packed_ptr_ = dst_pack;
-                local_packed_bytes_ = packed_alloc > 16u ? (packed_alloc - 16u) : 0ULL;
-                std::vector<uint64_t>().swap(seq_byte_offsets_);
-                std::vector<uint16_t>().swap(compact_lengths_);
-                std::vector<uint8_t>().swap(packed_data_);
-
-                MPI_Win_lock_all(MPI_MODE_NOCHECK, shm_win_);
-                MPI_Win_sync(shm_win_);
-                MPI_Barrier(grid.shm_comm());
-                MPI_Win_sync(shm_win_);
-                MPI_Win_unlock_all(shm_win_);
-
-                for (int sr = 0; sr < grid.shm_size(); ++sr) {
-                    MPI_Aint peer_sz = 0;
-                    int disp_unit = 0;
-                    void* peer_void = nullptr;
-                    MPI_Win_shared_query(shm_win_, sr, &peer_sz, &disp_unit, &peer_void);
-                    if (peer_void == nullptr || peer_sz < static_cast<MPI_Aint>(sizeof(ShmShardHeader))) continue;
-                    const auto* pb = static_cast<const uint8_t*>(peer_void);
-                    const auto* ph = reinterpret_cast<const ShmShardHeader*>(pb);
-                    if (ph->magic != kShmWindowMagic) continue;
-                    const int wr = grid.shm_to_world_rank(sr);
-                    ShmPeerView pv{};
-                    pv.valid = true;
-                    pv.local_n = ph->local_n;
-                    pv.ov_count = ph->overflow_count;
-                    pv.offsets_ptr = reinterpret_cast<const uint64_t*>(pb + ph->offsets_byte_off);
-                    pv.clens_ptr = reinterpret_cast<const uint16_t*>(pb + ph->clens_byte_off);
-                    pv.ov_ptr = reinterpret_cast<const ShmOverflowEntry*>(pb + ph->ov_byte_off);
-                    pv.packed_ptr = reinterpret_cast<const uint8_t*>(pb + ph->packed_byte_off);
-                    shm_peers_[static_cast<size_t>(wr)] = pv;
-                }
-            }
-        }
+    int *model = nullptr, found = 0;
+    usable = ptr && reinterpret_cast<uintptr_t>(ptr) % alignof(uint64_t) == 0 &&
+             MPI_Win_get_attr(candidate, MPI_WIN_MODEL, &model, &found) == MPI_SUCCESS &&
+             found && model && *model == MPI_WIN_UNIFIED;
+    MPI_Allreduce(MPI_IN_PLACE, &usable, 1, MPI_INT, MPI_MIN, comm);
+    if (!usable) {
+        MPI_Win_free(&candidate);
+        return {};
     }
+    shm_win_ = candidate;
+    auto* base = static_cast<uint8_t*>(ptr);
+    const ShmShardHeader header{kShmWindowMagic, local_n_, ov_cnt, packed_alloc,
+                                off_boff, clen_boff, ov_boff, pack_boff};
+    std::memcpy(base, &header, sizeof(header));
+    auto* ov = reinterpret_cast<ShmOverflowEntry*>(base + ov_boff);
+    size_t index = 0;
+    for (const auto& item : overflow_lengths_) ov[index++] = {item.first, item.second, 0};
+    std::sort(ov, ov + ov_cnt, [](const auto& a, const auto& b) { return a.local_id < b.local_id; });
 
-    int global_all_shm_ok = 0;
-    MPI_Allreduce(&local_shm_ready, &global_all_shm_ok, 1, MPI_INT, MPI_MIN, grid.comm());
-    all_shards_local_or_shm_ = (global_all_shm_ok == 1 && grid.num_nodes() == 1);
+    ShardBuffers dest{reinterpret_cast<uint64_t*>(base + off_boff),
+                      reinterpret_cast<uint16_t*>(base + clen_boff), base + pack_boff};
+    offsets_ptr_ = dest.offsets;
+    clens_ptr_ = dest.lengths;
+    packed_ptr_ = dest.packed;
+    return dest;
+}
+
+// Formats with unknown packed sizes are already resident when we can
+// allocate their window. AAStore fills the same layout directly.
+void DistSeqStore::copy_to_shm(const MpiGrid& grid, size_t threads) {
+    const auto dest = allocate_shm_window(grid);
+    if (!dest.packed) return;
+    const int nt = static_cast<int>(std::max<size_t>(1, threads));
+    #pragma omp parallel for schedule(static) num_threads(nt) if(local_n_ >= 16384 && nt > 1)
+    for (size_t i = 0; i < local_n_; ++i) {
+        dest.offsets[i] = seq_byte_offsets_[i];
+        dest.lengths[i] = compact_lengths_[i];
+    }
+    dest.offsets[local_n_] = local_packed_bytes_;
+    constexpr size_t block = 65536;
+    const size_t bytes = packed_data_.size();
+    #pragma omp parallel for schedule(static) num_threads(nt) if(bytes >= block * 8 && nt > 1)
+    for (size_t i = 0; i < bytes; i += block)
+        std::memcpy(dest.packed + i, packed_data_.data() + i, std::min(block, bytes - i));
+    std::vector<uint64_t>().swap(seq_byte_offsets_);
+    std::vector<uint16_t>().swap(compact_lengths_);
+    std::vector<uint8_t>().swap(packed_data_);
+}
+
+void DistSeqStore::publish_shm_window(const MpiGrid& grid) {
+    if (shm_win_ != MPI_WIN_NULL) {
+        MPI_Win_lock_all(MPI_MODE_NOCHECK, shm_win_);
+        MPI_Win_sync(shm_win_);
+        MPI_Barrier(grid.shm_comm());
+        MPI_Win_sync(shm_win_);
+        MPI_Win_unlock_all(shm_win_);
+    }
+    // Every world rank participates, including nodes that fell back to heap.
+    checked_io(grid.comm(), [&] {
+        if (shm_win_ == MPI_WIN_NULL) return;
+        shm_peers_.resize(grid.size());
+        for (int sr = 0; sr < grid.shm_size(); ++sr) {
+            MPI_Aint size = 0;
+            int unit = 0;
+            void* ptr = nullptr;
+            MPI_Win_shared_query(shm_win_, sr, &size, &unit, &ptr);
+            if (!ptr || size < static_cast<MPI_Aint>(sizeof(ShmShardHeader)))
+                throw std::runtime_error("Missing shared sequence shard");
+            const auto* base = static_cast<const uint8_t*>(ptr);
+            ShmShardHeader hdr;
+            std::memcpy(&hdr, base, sizeof(hdr));
+            if (hdr.magic != kShmWindowMagic || hdr.packed_byte_off > uint64_t(size) ||
+                hdr.packed_alloc_size > uint64_t(size) - hdr.packed_byte_off)
+                throw std::runtime_error("Invalid shared sequence shard");
+            auto& view = shm_peers_[grid.shm_to_world_rank(sr)];
+            view.valid = true;
+            view.local_n = hdr.local_n;
+            view.ov_count = hdr.overflow_count;
+            view.offsets_ptr = reinterpret_cast<const uint64_t*>(base + hdr.offsets_byte_off);
+            view.clens_ptr = reinterpret_cast<const uint16_t*>(base + hdr.clens_byte_off);
+            view.ov_ptr = reinterpret_cast<const ShmOverflowEntry*>(base + hdr.ov_byte_off);
+            view.packed_ptr = base + hdr.packed_byte_off;
+        }
+    });
+    all_shards_local_or_shm_ = grid.size() == 1 || (grid.num_nodes() == 1 && shm_win_ != MPI_WIN_NULL);
 }
 
 void DistSeqStore::replicate_input(const MpiGrid& grid, size_t threads, uint64_t budget_bytes) {
@@ -698,7 +692,7 @@ uint32_t DistSeqStore::lookup_overflow_length(uint64_t local_id) const noexcept 
 
 DistStoreStats DistSeqStore::open_or_ingest(const MpiGrid& grid,
                                             const std::filesystem::path& input_path,
-                                            const DistIngestOptions& opts) {
+                                            const DistIngestOptions& opts) try {
     const auto t0 = std::chrono::steady_clock::now();
     free_shm_window();
     shard_id_ = static_cast<ShardId>(grid.rank());
@@ -744,7 +738,7 @@ DistStoreStats DistSeqStore::open_or_ingest(const MpiGrid& grid,
     if (input_kind == 1) {
         ingest_from_dist_aastore(grid, input_path, opts);
     } else if (input_kind == 2) {
-        checked_io(grid.comm(), [&] { ingest_from_aastore_slice(grid, input_path, opts); });
+        ingest_from_aastore_slice(grid, input_path, opts);
     } else if (input_kind == 3) {
         // A compressed stream cannot be revisited by a rank-local header seek.
         auto stream_opts = opts;
@@ -754,21 +748,21 @@ DistStoreStats DistSeqStore::open_or_ingest(const MpiGrid& grid,
         MPI_Bcast(&file_size, 1, MPI_UINT64_T, 0, grid.comm());
         checked_io(grid.comm(), [&] { ingest_from_fasta_parallel(grid, input_path, file_size, opts); });
     }
-    bind_local_vector_views();
-    if (opts.publish_shm) publish_shm_window(grid, opts.threads);
+    if (input_kind != 2) {
+        bind_local_vector_views();
+        if (opts.publish_shm) copy_to_shm(grid, opts.threads);
+    }
+    if (opts.publish_shm) publish_shm_window(grid);
 
     global_n_ = grid.allreduce_sum_u64(local_n_);
     global_id_offset_ = grid.exscan_sum_u64(local_n_);
     global_residues_ = grid.allreduce_sum_u64(local_residues_);
 
-    std::vector<uint64_t> shard_counts(static_cast<size_t>(grid.size()), 0ULL);
+    checked_io(grid.comm(), [&] { shard_global_offsets_.assign(grid.size() + 1, 0); });
     MPI_Allgather(&local_n_, 1, MPI_UINT64_T,
-                  shard_counts.data(), 1, MPI_UINT64_T, grid.comm());
-    shard_global_offsets_.assign(static_cast<size_t>(grid.size()) + 1u, 0ULL);
-    for (int r = 0; r < grid.size(); ++r) {
-        shard_global_offsets_[static_cast<size_t>(r + 1)] =
-            shard_global_offsets_[static_cast<size_t>(r)] + shard_counts[static_cast<size_t>(r)];
-    }
+                  shard_global_offsets_.data() + 1, 1, MPI_UINT64_T, grid.comm());
+    for (int r = 0; r < grid.size(); ++r)
+        shard_global_offsets_[r + 1] += shard_global_offsets_[r];
 
     DistStoreStats st{};
     st.local_sequences = local_n_;
@@ -778,62 +772,96 @@ DistStoreStats DistSeqStore::open_or_ingest(const MpiGrid& grid,
     st.local_packed_bytes = local_packed_bytes();
     st.ingest_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return st;
+} catch (...) {
+    // Local I/O failures are propagated before any peer enters publication.
+    // Release the collective window even if the caller retains this object.
+    free_shm_window();
+    offsets_ptr_ = nullptr;
+    packed_ptr_ = nullptr;
+    clens_ptr_ = nullptr;
+    throw;
 }
 
 void DistSeqStore::ingest_from_aastore_slice(const MpiGrid& grid,
                                              const std::filesystem::path& aastore_dir,
                                              const DistIngestOptions& opts) {
-    aastore::Store store(aastore_dir);
+    std::unique_ptr<aastore::Store> input;
+    checked_io(grid.comm(), [&] { input = std::make_unique<aastore::Store>(aastore_dir); });
+    const auto& store = *input;
     const uint64_t tot = store.size();
     const uint64_t r = static_cast<uint64_t>(grid.rank());
     const uint64_t p = static_cast<uint64_t>(grid.size());
     const uint64_t s0 = (r * tot) / p;
     const uint64_t s1 = ((r + 1ULL) * tot) / p;
 
-    backing_aastore_path_ = aastore_dir;
-    backing_slice_begin_ = s0;
-    backing_slice_end_ = s1;
-    local_n_ = s1 - s0;
-
-    seq_byte_offsets_.assign(static_cast<size_t>(local_n_) + 1u, 0ULL);
-    compact_lengths_.assign(static_cast<size_t>(local_n_), 0u);
-    overflow_lengths_.clear();
-    local_residues_ = 0;
-
-    // Pass 1: Read lengths from AAStore compact index to allocate exact 5-bit byte buffer once!
-    uint64_t total_packed = 0;
-    for (uint64_t i = 0; i < local_n_; ++i) {
-        const uint32_t len = static_cast<uint32_t>(store.sequence_length(s0 + i));
-        local_residues_ += len;
-        if (len >= kLengthOverflowSentinel) {
-            compact_lengths_[static_cast<size_t>(i)] = kLengthOverflowSentinel;
-            overflow_lengths_[i] = len;
-        } else {
-            compact_lengths_[static_cast<size_t>(i)] = static_cast<uint16_t>(len);
+    // Read only the index before deciding where the final shard will live.
+    // No rank enters the node-local window collective until all inputs pass.
+    checked_io(grid.comm(), [&] {
+        backing_aastore_path_ = aastore_dir;
+        backing_slice_begin_ = s0;
+        backing_slice_end_ = s1;
+        local_n_ = s1 - s0;
+        if (local_n_ > kGlobalLocalMask + 1)
+            throw std::length_error("AAStore slice exceeds local ID capacity");
+        overflow_lengths_.clear();
+        local_residues_ = 0;
+        local_packed_bytes_ = 0;
+        for (uint64_t i = 0; i < local_n_; ++i) {
+            const auto len = store.sequence_length(s0 + i);
+            if (len > UINT32_MAX || len > UINT64_MAX - local_residues_)
+                throw std::length_error("AAStore sequence length exceeds MPI store capacity");
+            local_residues_ += len;
+            local_packed_bytes_ += packed_byte_length(static_cast<uint32_t>(len));
+            if (len >= kLengthOverflowSentinel) overflow_lengths_[i] = static_cast<uint32_t>(len);
         }
-        seq_byte_offsets_[static_cast<size_t>(i)] = total_packed;
-        total_packed += packed_byte_length(len);
-    }
-    seq_byte_offsets_[static_cast<size_t>(local_n_)] = total_packed;
-    packed_data_.assign(static_cast<size_t>(total_packed) + 16u, 0u);
+        // Reopening a heap-backed store must not retain its old image.
+        std::vector<uint64_t>().swap(seq_byte_offsets_);
+        std::vector<uint16_t>().swap(compact_lengths_);
+        std::vector<uint8_t>().swap(packed_data_);
+    });
 
-    // Pass 2: Sequential chunked decode + 5-bit pack across OpenMP threads (0 random I/O!)
-    constexpr uint64_t kSliceStep = 65536;
-    const int nthreads = static_cast<int>(std::max<size_t>(1, opts.threads));
-    aastore::ReadOptions ro{};
-    ro.threads = std::max<size_t>(1, opts.threads);
-    ro.input_sorted = true;
-
-    for (uint64_t off = 0; off < local_n_; off += kSliceStep) {
-        const uint64_t end = std::min<uint64_t>(local_n_, off + kSliceStep);
-        const aastore::Batch batch = store.sequential_get(s0 + off, s0 + end, ro);
-        const size_t cnt = batch.size();
-        #pragma omp parallel for schedule(static) num_threads(nthreads)
-        for (size_t k = 0; k < cnt; ++k) {
-            const uint64_t lid = off + k;
-            pack_5bit_sequence(batch.view(k), packed_data_.data() + seq_byte_offsets_[static_cast<size_t>(lid)]);
+    auto dest = opts.publish_shm ? allocate_shm_window(grid) : ShardBuffers{};
+    checked_io(grid.comm(), [&] {
+        if (!dest.packed) {
+            seq_byte_offsets_.resize(local_n_ + 1);
+            compact_lengths_.resize(local_n_);
+            packed_data_.resize(local_packed_bytes_ + 16);
+            bind_local_vector_views();
+            dest = {seq_byte_offsets_.data(), compact_lengths_.data(), packed_data_.data()};
         }
-    }
+        // Decode one AAStore batch at a time. Its lengths give the next
+        // offsets directly, without staging a second copy of either column.
+        constexpr uint64_t step = 65536;
+        aastore::ReadOptions ro{};
+        ro.threads = std::max<size_t>(1, opts.threads);
+        ro.input_sorted = true;
+        const int nt = static_cast<int>(ro.threads);
+        std::vector<std::string_view> views(std::min(step, local_n_));
+        uint64_t pos = 0;
+        for (uint64_t off = 0; off < local_n_; off += step) {
+            const uint64_t end = std::min(local_n_, off + step);
+            const auto batch = store.sequential_get(s0 + off, s0 + end, ro);
+            if (batch.size() != end - off) throw std::runtime_error("Incomplete AAStore batch");
+            for (size_t k = 0; k < batch.size(); ++k) {
+                views[k] = batch.view(k);
+                const auto len = views[k].size();
+                if (len > UINT32_MAX)
+                    throw std::length_error("AAStore sequence length exceeds MPI store capacity");
+                const auto bytes = packed_byte_length(static_cast<uint32_t>(len));
+                if (bytes > local_packed_bytes_ - pos)
+                    throw std::runtime_error("AAStore batch exceeds packed shard size");
+                dest.offsets[off + k] = pos;
+                dest.lengths[off + k] = static_cast<uint16_t>(std::min<size_t>(len, kLengthOverflowSentinel));
+                pos += bytes;
+            }
+            #pragma omp parallel for schedule(static) num_threads(nt)
+            for (size_t k = 0; k < batch.size(); ++k)
+                pack_5bit_sequence(views[k], dest.packed + dest.offsets[off + k]);
+        }
+        if (pos != local_packed_bytes_) throw std::runtime_error("AAStore packed shard size mismatch");
+        dest.offsets[local_n_] = pos;
+        std::fill_n(dest.packed + pos, 16, uint8_t{0});
+    });
 }
 
 void DistSeqStore::ingest_from_fasta_parallel(const MpiGrid& grid,
