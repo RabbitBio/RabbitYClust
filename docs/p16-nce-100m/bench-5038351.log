@@ -1,0 +1,56 @@
+job=5038351 hosts=ia[0305,0413,0509,0516,1715-1716,1802-1803] cpus=48(x8)
+2026-12-22T12:41:13+0800
+mpi/yclust: OK
+omp/yclust: OK
+Node ready ia1802 2026-12-22T12:42:21+0800
+Node ready ia1803 2026-12-22T12:42:21+0800
+Node ready ia0305 2026-12-22T12:42:21+0800
+Node ready ia1715 2026-12-22T12:42:21+0800
+Node ready ia0516 2026-12-22T12:42:22+0800
+Node ready ia0509 2026-12-22T12:42:22+0800
+Node ready ia0413 2026-12-22T12:42:22+0800
+Node ready ia1716 2026-12-22T12:42:22+0800
+START base 2026-12-22T12:42:22+0800
+[MPI easy-cluster] Ingested 100000000 sequences (35989776510 aa) across 16 MPI ranks on 8 SMP node(s) (1x16 grid) in 3.685 s
+[MPI] Bucket options: parallel=1 on_demand=1 window_batches=8 rotate=0
+[MPI metrics] stage=Commit work=49495187 max_work=3132626 max_batch_work=2008915 work_max_mean=1.012664 max_s=12.668153 median_s=6.303248 max_mpi_s=12.554398 sent_bytes=556770744 recv_bytes=556770744 max_sent_bytes=35233668 max_recv_bytes=34870404 rank0_work=3100694 rank0_sent_bytes=34900716 rank0_recv_bytes=34859904
+============= RabbitYClust v2 MPI Summary (16 ranks x 24 threads) =============
+Total Clusters       : 56924601 (singletons: 46565538, max_size: 65529)
+LSH Grouping Time    : 45.307 s [Sort/Route=7.826s, Pull/Filter=20.423s, BandedSW=17.054s]
+Final Cluster Time   : 41.553 s [BasinGreedy=41.553s, BoundaryCheck=0.000s]
+POSIX Write Time     : 4.199 s
+Total Wall Time      : 95.141 s
+FINISHED base 2026-12-22T12:43:59+0800
+START small 2026-12-22T12:43:59+0800
+[MPI easy-cluster] Ingested 100000000 sequences (35989776510 aa) across 16 MPI ranks on 8 SMP node(s) (1x16 grid) in 5.147 s
+[MPI] Bucket options: parallel=1 on_demand=1 window_batches=1 rotate=0
+[MPI metrics] stage=Commit work=49495187 max_work=3132626 max_batch_work=2008915 work_max_mean=1.012664 max_s=8.384976 median_s=5.603465 max_mpi_s=8.260031 sent_bytes=556770744 recv_bytes=556770744 max_sent_bytes=35233668 max_recv_bytes=34870404 rank0_work=3100694 rank0_sent_bytes=34900716 rank0_recv_bytes=34859904
+============= RabbitYClust v2 MPI Summary (16 ranks x 24 threads) =============
+Total Clusters       : 56924601 (singletons: 46565538, max_size: 65529)
+LSH Grouping Time    : 38.996 s [Sort/Route=7.643s, Pull/Filter=13.878s, BandedSW=17.472s]
+Final Cluster Time   : 41.197 s [BasinGreedy=41.197s, BoundaryCheck=0.000s]
+POSIX Write Time     : 3.613 s
+Total Wall Time      : 89.335 s
+FINISHED small 2026-12-22T12:45:31+0800
+START rotate 2026-12-22T12:45:31+0800
+[MPI easy-cluster] Ingested 100000000 sequences (35989776510 aa) across 16 MPI ranks on 8 SMP node(s) (1x16 grid) in 7.025 s
+[MPI] Bucket options: parallel=1 on_demand=1 window_batches=8 rotate=1
+[MPI metrics] stage=Commit work=49495187 max_work=3132626 max_batch_work=2008915 work_max_mean=1.012664 max_s=7.397067 median_s=5.688667 max_mpi_s=7.257692 sent_bytes=556770744 recv_bytes=556770744 max_sent_bytes=35233668 max_recv_bytes=34870404 rank0_work=3100694 rank0_sent_bytes=34900716 rank0_recv_bytes=34859904
+============= RabbitYClust v2 MPI Summary (16 ranks x 24 threads) =============
+Total Clusters       : 56924601 (singletons: 46565538, max_size: 65529)
+LSH Grouping Time    : 40.822 s [Sort/Route=7.810s, Pull/Filter=16.300s, BandedSW=16.708s]
+Final Cluster Time   : 41.895 s [BasinGreedy=41.895s, BoundaryCheck=0.000s]
+POSIX Write Time     : 3.614 s
+Total Wall Time      : 93.754 s
+FINISHED rotate 2026-12-22T12:47:06+0800
+START both 2026-12-22T12:47:06+0800
+[MPI easy-cluster] Ingested 100000000 sequences (35989776510 aa) across 16 MPI ranks on 8 SMP node(s) (1x16 grid) in 6.644 s
+[MPI] Bucket options: parallel=1 on_demand=1 window_batches=1 rotate=1
+[MPI metrics] stage=Commit work=49495187 max_work=3132626 max_batch_work=2008915 work_max_mean=1.012664 max_s=7.653914 median_s=5.983302 max_mpi_s=7.538860 sent_bytes=556770744 recv_bytes=556770744 max_sent_bytes=35233668 max_recv_bytes=34870404 rank0_work=3100694 rank0_sent_bytes=34900716 rank0_recv_bytes=34859904
+============= RabbitYClust v2 MPI Summary (16 ranks x 24 threads) =============
+Total Clusters       : 56924601 (singletons: 46565538, max_size: 65529)
+LSH Grouping Time    : 38.696 s [Sort/Route=7.858s, Pull/Filter=13.432s, BandedSW=17.404s]
+Final Cluster Time   : 41.573 s [BasinGreedy=41.573s, BoundaryCheck=0.000s]
+POSIX Write Time     : 3.679 s
+Total Wall Time      : 91.222 s
+FINISHED both 2026-12-22T12:48:39+0800
