@@ -468,9 +468,9 @@ public:
                 io_size_ = grid.my_group_size();
                 io_group_id_ = grid.my_group();
                 num_io_groups_ = grid.num_groups();
-            } else if (grid.size() > grid.num_nodes() && grid.num_nodes() > 1 && grid.shm_ranks_contiguous()) {
-                // Multi-node 1-hop cluster (`2 .. 100+` physical nodes): aggregate intra-node NUMA ranks over
-                // `shm_comm` onto 1 sequential POSIX writer per physical server (0 cross-node network I/O!).
+            } else if (grid.size() > grid.num_nodes() && grid.shm_ranks_contiguous()) {
+                // Use one writer per shared-memory node on a flat grid.
+                // This includes the single-node case with multiple NUMA ranks.
                 io_comm_ = grid.shm_comm();
                 owns_comm_ = false;
                 io_rank_ = grid.shm_rank();

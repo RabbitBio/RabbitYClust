@@ -680,8 +680,8 @@ void test_end_to_end_modes_cascade_megabasin_shortfrag_and_ckpt(const yclust::mp
             {"aastore", aastore_dir},
             {"dist", dist_db_dir},
         };
-        const int expected_io_groups =
-            (grid.num_groups() > 1) ? grid.num_groups() : grid.size();
+        const int expected_io_groups = grid.num_groups() > 1 ? grid.num_groups()
+            : (grid.shm_ranks_contiguous() ? grid.num_nodes() : grid.size());
 
         for (const auto& [tag, src_path] : lazy_sources) {
             yclust::mpi::DistSeqStore store_lazy;
@@ -811,7 +811,6 @@ void test_end_to_end_modes_cascade_megabasin_shortfrag_and_ckpt(const yclust::mp
 
                 const int exp_node_writers =
                     (cluster_grid.size() > cluster_grid.num_nodes() &&
-                     cluster_grid.num_nodes() > 1 &&
                      cluster_grid.shm_ranks_contiguous())
                         ? cluster_grid.num_nodes()
                         : cluster_grid.size();
