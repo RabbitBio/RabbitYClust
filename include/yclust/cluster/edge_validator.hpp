@@ -198,6 +198,13 @@ public:
         return slots_ ? slots_[slot].load(std::memory_order_relaxed) : view_.read(slot);
     }
 
+#ifdef YCLUST_HAS_MPI
+    // Publish a slot already reduced by its owner, including its saturation count.
+    void store_entry(size_t slot, uint64_t packed) noexcept {
+        slots_[slot].store(packed, std::memory_order_relaxed);
+    }
+#endif
+
     bool is_saturated(uint64_t root_a,
                       uint64_t root_b,
                       int32_t diag_a_to_b,

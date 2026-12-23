@@ -235,7 +235,7 @@ BucketEdgeCommit commit_bucket_edges(const MpiGrid& grid, ComponentShards<IdT>& 
                                      BasinShards<IdT>& basins, const SeqProvider& provider,
                                      const DistSeqStore& input, const std::vector<IdT>* active,
                                      std::vector<VerifiedEdgeT<IdT>>& edges, uint64_t remaining,
-                                     int threads, BucketEdgeIndex<IdT>& index,
+                                     int threads, BucketEdgeIndex<IdT>& index, bool large_pass,
                                      BucketCommitMode mode = BucketCommitMode::CoordinatorPrefix,
                                      CommitTiming* timing = nullptr) try {
     const uint64_t local[] = {edges.size(), !grid.rank() && active, grid.rank() ? 0 : remaining};
@@ -255,7 +255,7 @@ BucketEdgeCommit commit_bucket_edges(const MpiGrid& grid, ComponentShards<IdT>& 
     const bool coordinator = mode == BucketCommitMode::CoordinatorPrefix;
     // Full passes need no index outside the potential cutoff wave.
     if (!edges.empty() && (subset || (possible_cut && !coordinator))) index.prepare(threads);
-    const bool binned = !coordinator && possible_cut && global[0] >= 16777216ULL;
+    const bool binned = large_pass && !coordinator && possible_cut && global[0] >= 16777216ULL;
     edge_detail::RawBins bins{};
     if (binned) {
         bins = edge_detail::raw_bins(index, edges, threads);

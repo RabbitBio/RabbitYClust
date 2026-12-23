@@ -157,7 +157,7 @@ def check_rounds(reference, distributed, require_rounds=True):
 
 
 def check_dp_metrics(text, rounds, log):
-    """Account separately for local raw tasks and waves replayed on rank zero."""
+    """Reconcile logical DP calls with local work and coordinator replay."""
     match = re.search(r"Bucket DP: local_waves=(\d+) local_tasks=(\d+) local_passed=(\d+) replay_tasks=(\d+)", text)
     if not match:
         raise RuntimeError("Missing bucket DP accounting in {}".format(log))
@@ -179,6 +179,14 @@ def check_dp_metrics(text, rounds, log):
             raise RuntimeError("Unbalanced MPI traffic in {}: {}".format(log, line))
     if int(stages.get("LocalDP", {}).get("work", 0)) != local:
         raise RuntimeError("Mismatched local DP work in {}".format(log))
+    # The replay counter counts candidates before deduplication. Without
+    # replay every logical DP call must be charged to its bucket owner once.
+    if not replay:
+        alignments = re.findall(r"\[MPI\] LSH alignments on workers: (\d+) of (\d+)", text)
+        rank0 = int(stages.get("LocalDP", {}).get("rank0_work", 0))
+        if (local != total or "CoordinatorDP" in stages or
+                alignments != [(str(total - rank0), str(total))]):
+            raise RuntimeError("Owner-local DP differs from the CPU work in {}".format(log))
     return waves, local, passed, replay
 
 
@@ -188,9 +196,11 @@ def check_lsh(reference, distributed, require_buckets=True):
     text = log.read_text(errors="replace")
     passes = list(map(int, re.findall(r"Parent shard on rank 0: \d+ of (\d+)", text)))
     rows = sum(passes)
-    waves, _, _, _ = check_dp_metrics(text, rounds, log)
-    if waves and max(passes) < 50000000:
-        raise RuntimeError("Raw DP used on a small pass in {}".format(log))
+    _, _, _, replay = check_dp_metrics(text, rounds, log)
+    # Below 5M active rows there is no root cache whose updates could
+    # depend on the CPU's SIMD packet boundaries.
+    if passes and max(passes) < 5000000 and replay:
+        raise RuntimeError("Unexpected coordinator replay on a small pass in {}".format(log))
     assignments = re.findall(r"Assignment shard on rank 0: (\d+) of (\d+)", text)
     active = re.findall(r"Active shard on rank 0: (\d+) of (\d+)", text)
     if (not passes or len(assignments) != 1 or int(assignments[0][1]) != passes[0]
@@ -1039,7 +1049,7 @@ def check_shared_roots(args, root, database):
                      common + mpi_flags + ["--mpi-local-cc"], timing_parts=parts)
         if actual != expected:
             raise RuntimeError("Local CC output differs in {}".format(mpi))
-        check_rounds(cpu, mpi)
+        check_lsh(cpu, mpi)
         text = (mpi / "run.log").read_text()
         # The 700-record input is uneven over three ranks. Its full pass
         # must still carry labels. Reduced active sets need their own lookup.
@@ -1108,7 +1118,7 @@ def check_shared_roots(args, root, database):
 
 
 def check_multi_wave(args, root):
-    """Run two rounds with four waves each and observable negative-cache hits."""
+    """Exercise both final-pass policies at the 5M-row root cache threshold."""
     fasta = wave_input(root, 5000000)
     flags = ["--no-cascade", "--no-final-cluster", "-m", "2", "-k", "8", "--alphabet-size", "20"]
     cpu, mpi = root / "cpu", root / "mpi"
@@ -1123,10 +1133,28 @@ def check_multi_wave(args, root):
     if (len(rounds) != 2 or any(int(re.search(r"buckets=(\d+)", r)[1]) < 32768 for r in rounds)
             or not re.search(r"neg_hit=[1-9]", rounds[1])):
         raise RuntimeError("Multi-wave cache path not exercised in {}".format(root))
+    log = mpi / "run.log"
+    _, tasks, _, replay = check_dp_metrics(log.read_text(), rounds, log)
+    if tasks or not replay:
+        raise RuntimeError("Expected layout-sensitive replay at 70% identity in {}".format(log))
     local = root / "multi-wave-local"
     if reference != run(args, local, fasta, 0.70, 3, False, flags + ["--mpi-local-cc"]):
         raise RuntimeError("Multi-wave local CC output mismatch in {}".format(root))
     check_rounds(cpu, local)
+
+    # At 50% the root cache can consume distributed DP failures. Exercise
+    # the same cached waves with empty input owners for most active pairs.
+    cpu, mpi = root / "cpu-50", root / "mpi-50"
+    reference = run(args, cpu, fasta, 0.50, 0, False, flags)
+    if reference != run(args, mpi, fasta, 0.50, 3, False,
+                        flags + ["--mpi-local-cc", "--mpi-shm-size", "1"]):
+        raise RuntimeError("Owner-local multi-wave output mismatch in {}".format(mpi))
+    rounds = check_lsh(cpu, mpi)
+    log = mpi / "run.log"
+    waves, tasks, _, replay = check_dp_metrics(log.read_text(), rounds, log)
+    if (len(rounds) != 2 or waves != 8 or not tasks or replay or
+            not re.search(r"neg_hit=[1-9]", rounds[1])):
+        raise RuntimeError("Missing owner-local waves or cache hits at 50% identity in {}".format(log))
     print("Multi-wave counts, TSV and representative FASTA match the CPU reference.")
 
 

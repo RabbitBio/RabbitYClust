@@ -5,7 +5,7 @@
 #include "yclust/align/simd_banded_sw.hpp"
 #include "yclust/engine/bucket_executor.hpp"
 #include "yclust/engine/bucket_slices.hpp"
-#include "yclust/mpi/edge_shards.hpp"
+#include "yclust/mpi/bucket_wave.hpp"
 #include "yclust/mpi/neg_shards.hpp"
 #include "yclust/mpi/sketch_shards.hpp"
 
@@ -35,6 +35,7 @@ class BucketShards {
     ComponentShards<IdT>& components_;
     BasinShards<IdT>& basins_;
     int threads_;
+    float target_similarity_;
     BucketPlan plan_{};
     const std::vector<IdT>* active_ = nullptr;
     bool subset_ = false;
@@ -43,8 +44,13 @@ class BucketShards {
     std::vector<IdT> parent_active_;
     SketchShards<IdT> sketch_;
     NegShards<IdT> cache_;
+    WaveCache wave_cache_;
+    enum class CacheMode { Unknown, Disabled, Distributed, LayoutSensitive };
+    CacheMode cache_mode_ = CacheMode::Unknown;
     std::vector<Entry> entries_;
     std::vector<RangeSpan> spans_;
+    // Waves in a partition share the same immutable ordinal map.
+    BucketEdgeIndex<IdT> index_{entries_, spans_};
     std::vector<uint64_t> ordinals_;
     std::vector<EdgeValidatorWorkspaceT<IdT>> work_;
     double initial_time_ = 0;
@@ -567,7 +573,8 @@ class BucketShards {
         auto meter = grid_.metrics().scope(MetricStage::Commit);
         const double start = MPI_Wtime();
         auto result = commit_bucket_edges(grid_, components_, basins_, provider_, source_.input_shards(),
-                                          active_, edges, remaining, threads_, index, mode, timing);
+                                          active_, edges, remaining, threads_, index,
+                                          plan_.active >= 50000000ULL, mode, timing);
         connected += result.local_count;
         meter.add_work(result.local_count);
         merge_seconds += MPI_Wtime() - start;
@@ -576,17 +583,20 @@ class BucketShards {
 
     // Each pair belongs to one complete bucket. Keep the original direction,
     // diagonal and multiplicity for DP. collect() already prepared all ordinals.
-    // DP returns only accepted edges. Both CC commits wait until the entire
-    // wave has been evaluated against the same component snapshot.
+    // Raw waves keep accepted edges. Other waves stage decisions for
+    // selection while the same component and cache snapshots stay live.
     void align_local(std::vector<std::vector<Task>>& lists, std::vector<Edge>& passed,
-                     EdgeValidationStats& stats, int team) {
+                     EdgeValidationStats& stats, int team, BucketWave<IdT>* wave) {
         const auto& p = plan_.profile;
         const auto before = passed.size();
         const auto pending = std::accumulate(lists.begin(), lists.end(), size_t{0},
             [](size_t n, const auto& v) { return n + v.size(); });
         if (!pending) return;
-        local_dp += pending;
-        stats.pairs_banded_dp += pending;
+        if (!wave) {
+            local_dp += pending;
+            stats.pairs_banded_dp += pending;
+        }
+        const bool root_spans = wave && wave_cache_.roots();
         constexpr size_t tile = 1u << 18;
         std::vector<Task> batch;
         std::vector<AlignPairResult> results;
@@ -596,8 +606,10 @@ class BucketShards {
             if (!n) return;
             results.resize(n);
             align::align_banded_batch_provider_simd(provider_, batch.data(), results.data(), n,
-                p.similarity, p.coverage, lsh_alignment_coverage(p), FailSpanMode::None, team, threads_);
-            for (size_t i = 0; i < n; ++i) {
+                p.similarity, p.coverage, lsh_alignment_coverage(p),
+                root_spans ? FailSpanMode::RootNegOnly : FailSpanMode::None, team, threads_);
+            if (wave) wave->capture(batch, results, p, provider_, root_spans, team);
+            else for (size_t i = 0; i < n; ++i) {
                 if (!results[i].passed) continue;
                 const auto& t = batch[i];
                 passed.push_back({t.query_id, t.target_id, pack_identity_q15(results[i].identity), 0});
@@ -623,6 +635,7 @@ class BucketShards {
 public:
     uint64_t rows = 0, filtered = 0, connected = 0;
     uint64_t local_waves = 0, local_dp = 0, local_passed = 0, gathered_dp = 0;
+    uint64_t selected_waves = 0, discarded_dp = 0;
     double merge_seconds = 0;
 
     BucketShards(const MpiGrid& grid, const SeqProvider& provider, const OrdinalSource& source,
@@ -630,7 +643,7 @@ public:
                  ComponentShards<IdT>& components, BasinShards<IdT>& basins)
         : grid_(grid), provider_(provider), source_(source), parents_(parents),
           components_(components), basins_(basins), threads_(static_cast<int>(opts.threads)),
-          sketch_(grid, source, opts), cache_(grid) {}
+          target_similarity_(opts.similarity), sketch_(grid, source, opts), cache_(grid) {}
 
     // Retain the mapping across finish() for basin grouping or CC emission.
     // An empty parent shard in a subset still returns a non-null pointer.
@@ -649,6 +662,8 @@ public:
         if (plan) plan_ = *plan;
         MPI_Bcast(&plan_, sizeof(plan_), MPI_BYTE, 0, grid_.comm());
         release_parent_active();
+        cache_mode_ = CacheMode::Unknown;
+        wave_cache_.reset();
         active_ = active;
         sketch_.begin(plan_.profile, active, plan_.active, plan_.columns, plan_.band,
                       plan_.radix_bits, plan_.streamed, plan_.blacklist, local_active);
@@ -683,6 +698,7 @@ public:
         const double start = trace ? MPI_Wtime() : 0;
         const double mpi = trace ? grid_.metrics().mpi_seconds() : 0;
         carried_labels_ = aligned_labels_ && (round || part);
+        index_.release();
         sketch_.partition(round, part, entries_, carried_labels_,
                           carried_labels_ ? parents_.local_data() : nullptr, timing);
         meter.add_work(entries_.size());
@@ -730,23 +746,38 @@ public:
         }
         filtered += ranges.size();
         meter.add_work(ranges.size());
-        cache_.prepare(items, ranges, plan_.profile, provider_, neg, root_neg);
+        // Preserve the original packet layout when a failed SIMD tail can
+        // change the root cache. Only rank zero receives the CPU pointers.
+        if (cache_mode_ == CacheMode::Unknown) {
+            const float s = plan_.profile.similarity;
+            // Intermediate passes use RootNegOnly. The final profile is
+            // the requested similarity in this interval (no clamping).
+            const bool sensitive = root_neg && s == target_similarity_ && s >= 0.62f && s < 0.80f;
+            cache_mode_ = !neg ? CacheMode::Disabled :
+                sensitive ? CacheMode::LayoutSensitive : CacheMode::Distributed;
+            MPI_Bcast(&cache_mode_, sizeof(cache_mode_), MPI_BYTE, 0, grid_.comm());
+        }
+        const bool direct = cache_mode_ != CacheMode::LayoutSensitive;
+        const bool select = direct && !raw_lsh_wave(plan_.active, plan_.band, waves);
+        if (!direct) cache_.prepare(items, ranges, plan_.profile, provider_, neg, root_neg);
+        if (cache_mode_ == CacheMode::Distributed) wave_cache_.prepare(grid_, neg, root_neg);
+        auto* pairs = direct ? wave_cache_.pairs() : cache_.pairs();
+        auto* roots = direct ? wave_cache_.roots() : cache_.roots();
+        BucketWave<IdT> selected;
         const bool prune = source_.bucket_prune();
         if (trace) {
             trace->collect_s = MPI_Wtime() - start_filter;
             trace->rows = items.size();
             trace->reps = prune ? 0 : items.size();
         }
-        AnchorEdgeValidatorT<IdT> validator(plan_.profile, provider_, cache_.pairs(), cache_.roots());
+        AnchorEdgeValidatorT<IdT> validator(plan_.profile, provider_, pairs, roots);
         std::vector<std::vector<Edge>> edges(threads_);
         std::vector<std::vector<Task>> tasks(threads_);
         EdgeValidationStats local{};
         for (auto& ws : work_) {
-            ws.defer_neg_cache_writes = cache_.pairs() != nullptr;
+            ws.defer_neg_cache_writes = pairs != nullptr;
             ws.deferred_neg_updates.clear();
         }
-        const bool direct = raw_lsh_wave(plan_.active, plan_.band, waves) &&
-                            !cache_.pairs() && !cache_.roots();
         std::vector<Edge> aligned;
         // Keep complete spans together. A bucket wave may contain
         // much more data than can be reserved for one owner pull. In this
@@ -828,12 +859,12 @@ public:
                     if (async) {
                         // This host and its OpenMP workers cannot enter MPI,
                         // including MPI_Wtime and the ordinary stage scopes.
-                        align_local(tasks, aligned, local, team);
+                        align_local(tasks, aligned, local, team, select ? &selected : nullptr);
                         dp_work += local_dp - before;
                         largest = std::max(largest, local_dp - before);
                     } else {
                         auto timer = grid_.metrics().scope(MetricStage::LocalDP);
-                        align_local(tasks, aligned, local, team);
+                        align_local(tasks, aligned, local, team, select ? &selected : nullptr);
                         timer.add_work(local_dp - before);
                     }
                     const double elapsed = std::chrono::duration<double>(Clock::now() - start).count();
@@ -978,7 +1009,21 @@ public:
         std::vector<Edge> accepted;
         join(accepted, [&](int t) -> auto& { return edges[t]; });
         const auto remaining = out ? out->remaining : 0;
-        BucketEdgeIndex<IdT> index(entries_, spans_);
+        auto& index = index_;
+        if (select) {
+            const double start = MPI_Wtime();
+            const size_t n = selected.select(grid_, threads_, aligned);
+            // Charge time at the window and logical work only after dedup.
+            grid_.metrics().worker_dp(0., n, n);
+            ++selected_waves;
+            discarded_dp += selected.size() - n;
+            local_dp += n;
+            local_passed += aligned.size();
+            local.pairs_banded_dp += n;
+            local.pairs_banded_accepted += aligned.size();
+            local.validated_edges += aligned.size();
+            if (trace) trace->select_s = MPI_Wtime() - start;
+        }
         if (trace && profile) {
             trace->windows = profile->windows - previous.windows;
             trace->fetch_s = profile->fetch - previous.fetch;
@@ -1018,7 +1063,6 @@ public:
                     (result.budget_left && count > result.budget_left)))
                 replay_cutoff_lengths(index, accepted, pending, result.fallback);
         }
-        index.release();
         if (components_.local_enabled()) {
             const double stamp = MPI_Wtime();
             components_.finish_wave(subset_ ? nullptr : &items,
@@ -1028,12 +1072,19 @@ public:
             merge_seconds += MPI_Wtime() - stamp;
             if (release_wave) data = {};
         }
+        if (cache_mode_ == CacheMode::Distributed) {
+            const double start = MPI_Wtime();
+            selected.publish(grid_, wave_cache_, parents_, index, subset_,
+                             components_.local_enabled(), threads_, work_);
+            if (trace) trace->cache_s = MPI_Wtime() - start;
+        }
+        if (wave + 1 == waves) index.release();
         std::vector<EdgeValidationStats> stats(out ? grid_.size() : 0);
         const double gather_start = trace ? MPI_Wtime() : 0;
         MPI_Gather(&local, sizeof(local), MPI_BYTE, stats.data(), sizeof(local), MPI_BYTE, 0, grid_.comm());
         if (trace) trace->gather_s = MPI_Wtime() - gather_start;
         if (out) for (const auto& s : stats) out->stats += s;
-        if (cache_.pairs()) {
+        if (!direct && pairs) {
             uint64_t n = 0;
             for (const auto& ws : work_) n += ws.deferred_neg_updates.size();
             // Match the CPU's all-or-nothing cap before allocating any
@@ -1063,6 +1114,8 @@ public:
         source_.clear_replay_lengths();
         const auto seconds = grid_.allreduce_max_f64(sketch_.seconds()) - initial_time_;
         sketch_.clear();
+        index_.release();
+        wave_cache_.reset();
         active_ = nullptr;
         std::vector<Entry>().swap(entries_);
         std::vector<RangeSpan>().swap(spans_);

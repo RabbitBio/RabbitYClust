@@ -21,6 +21,7 @@ struct BucketTrace {
     double partition_s = 0, partition_mpi_s = 0, collect_s = 0, plan_s = 0, fetch_s = 0;
     double first_s = 0, overlap_s = 0, compute_s = 0, dp_s = 0, ready_s = 0;
     double first_commit_s = 0, second_commit_s = 0, cc_s = 0, gather_s = 0, filter_s = 0;
+    double select_s = 0, cache_s = 0;
     CommitTiming u, d;
     CcTiming cc;
 };
@@ -42,6 +43,7 @@ class BucketTraces {
             << " first_s=" << t.first_s << " overlap_s=" << t.overlap_s << " compute_s=" << t.compute_s
             << " dp_s=" << t.dp_s << " ready_s=" << t.ready_s << " first_commit_s=" << t.first_commit_s
             << " second_commit_s=" << t.second_commit_s << " cc_s=" << t.cc_s
+            << " select_s=" << t.select_s << " cache_s=" << t.cache_s
             << " gather_s=" << t.gather_s << " filter_s=" << t.filter_s;
         const auto commit = [&](const char* prefix, const CommitTiming& c) {
             out << prefix << "enter_s=" << c.enter_s << prefix << "dedup_s=" << c.dedup_s

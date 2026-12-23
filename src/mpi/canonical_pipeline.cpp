@@ -673,11 +673,12 @@ public:
                                           "MegaHub alignments", "Ordered union edges", "FinalCluster basins",
                                           "Inherited edges", "Sketch rows", "LSH buckets"};
         constexpr size_t extra = stages + 5;
-        std::array<uint64_t, extra + 3> local{}, total{};
+        std::array<uint64_t, extra + 4> local{}, total{};
         std::copy(evaluations_.begin(), evaluations_.end(), local.begin());
         local[extra] = front32_.local_dp + front64_.local_dp;
         local[extra+1] = front32_.local_passed + front64_.local_passed;
         local[extra+2] = front32_.gathered_dp + front64_.gathered_dp;
+        local[extra+3] = front32_.discarded_dp + front64_.discarded_dp;
         local[static_cast<size_t>(BatchStage::Lsh)] += local[extra];
         local[stages] = union_edges_ + front32_.connected + front64_.connected;
         local[stages + 1] = narrow_.assigned + wide_.assigned;
@@ -697,7 +698,9 @@ public:
             if (partitioned_) {
                 std::cerr << "[MPI] Bucket DP: local_waves=" << front32_.local_waves + front64_.local_waves
                           << " local_tasks=" << total[extra] << " local_passed=" << total[extra+1]
-                          << " replay_tasks=" << total[extra+2] << '\n';
+                          << " replay_tasks=" << total[extra+2]
+                          << " selected_waves=" << front32_.selected_waves + front64_.selected_waves
+                          << " redundant_dp=" << total[extra+3] << '\n';
             }
             for (size_t i = 0; i < extra; ++i) {
                 if (!total[i] && i) continue;

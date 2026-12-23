@@ -1,6 +1,8 @@
 #include "yclust/engine/basin_executor.hpp"
 #include "yclust/mpi/component_shards.hpp"
 #include "yclust/mpi/edge_shards.hpp"
+#include "yclust/mpi/wave_cache.hpp"
+#include "yclust/mpi/wave_dedup.hpp"
 
 #include <algorithm>
 #include <array>
@@ -21,6 +23,119 @@ void require(bool ok, const char* message) {
     std::cerr << "Component shard test failed: " << message << '\n';
     MPI_Abort(MPI_COMM_WORLD, 1);
     std::abort();
+}
+
+template<class Id>
+void check_wave_dedup(const yclust::mpi::MpiGrid& grid) {
+    using Task = yclust::AlignPairTaskT<Id>;
+    std::vector<Task> tasks;
+    std::vector<uint8_t> expected, keep;
+    uint64_t unique = 0;
+    auto add = [&](int rank, Task task, bool winner) {
+        unique += winner;
+        if (rank != grid.rank()) return;
+        tasks.push_back(task);
+        expected.push_back(winner);
+    };
+    auto check = [&] {
+        require(yclust::mpi::select_wave_tasks(grid, tasks, keep, 2) == unique,
+                "wrong global number of unique wave tasks");
+        require(keep == expected, "wrong canonical task or source for a wave key");
+        tasks.clear();
+        expected.clear();
+        unique = 0;
+    };
+    check();  // Empty on every rank.
+    const int last = grid.size() - 1;
+    // A reversed pair flips the diagonal. The bin for zero spans [-4, 3].
+    // Only one rank has input and no cross-rank comparisons are necessary.
+    add(last, {7, 9, -5, 32}, true);
+    add(last, {7, 9, -4, 32}, true);
+    add(last, {9, 7, -3, 32}, false);
+    add(last, {7, 9, 4, 32}, true);
+    check();
+    // Cache replay depends on the CPU's full unsigned sort key, including
+    // its 16-bit negative diagonal bin and the ID width for small ordinals.
+    const auto pair = sizeof(Id) == 4 ? (7ULL << 32) | 9 : yclust::mix_seq_pair64(7, 9);
+    const auto key = yclust::simd::murmur3_fmix64(pair, 0xffffULL * 0x9E3779B97F4A7C15ULL);
+    require(yclust::mpi::wave_task_key(Task{7, 9, -5, 32}) == key, "incorrect DP replay sort key");
+
+    // Cover all routed key ranges, including ties within and across ranks.
+    // The canonical minimum is chosen by directed pair, diagonal and band.
+    const Id high = sizeof(Id) == 8 ? static_cast<Id>(1ULL << 35) : 0;
+    for (int i = 0; i < 8192; ++i) {
+        const Id a = high + 2*i, b = a + 1;
+        const int rank = i % grid.size();
+        add(rank, {b, a, 4, 8}, false);
+        add(rank, {a, b, 3, 8}, false);
+        add(rank, {a, b, -4, 32}, false);
+        add(last, {a, b, -4, 16}, true);
+        add(last, {a, b, -4, 16}, false);
+        add(0, {a, b, -5, 16}, true);
+        add(last, {a, b, -5, 16}, false);
+    }
+    if (high) add(0, {0, 1, -4, 16}, true);  // Same low bits as the first pair.
+    check();
+}
+
+void check_wave_cache(const yclust::mpi::MpiGrid& grid) {
+    yclust::NegativePairCache pairs(3);
+    yclust::RootPairNegCache roots(2);
+    yclust::mpi::WaveCache cache;
+    const int me = grid.rank(), last = grid.size() - 1;
+    constexpr uint64_t hi = 1ULL << 40;
+    if (!me) {
+        pairs.store_entry(1, 17);
+        roots.store_entry(3, (91ULL << 8) | 12);
+    }
+    cache.prepare(grid, me ? nullptr : &pairs, me ? nullptr : &roots);
+    require(cache.pairs()->load_entry(1) == 17 && cache.roots()->load_entry(3) == (91ULL << 8) + 12,
+            "missing initial cache replica");
+
+    // Diagonal rejects precede DP failures even if their keys are larger.
+    // A -> B -> A -> A must leave count 2, independent of arrival order.
+    std::vector<yclust::mpi::WaveCacheUpdate> updates;
+    if (!me) {
+        updates.push_back({9, 31, 7, 0, 1});
+        updates.push_back({UINT64_MAX, 33, 7, 0, 0});
+        updates.push_back({hi + 2, 91, 3, 1, 1});
+        updates.push_back({UINT64_MAX, 91, 3, 1, 0});
+    }
+    if (me == last) {
+        updates.push_back({hi + 1, 35, 7, 0, 1});
+        updates.push_back({hi + 1, 91, 3, 1, 1});
+        updates.push_back({5, 63, 3, 1, 1});
+        // Force a parallel replay slice to cut through one hot slot.
+        for (uint64_t key = 0; key < 16385; ++key)
+            updates.push_back({key, 71, 0, 1, 1});
+    }
+    cache.commit(grid, updates, 2);
+    require(cache.pairs()->load_entry(7) == 35 && cache.pairs()->load_entry(1) == 17,
+            "pair cache lost the last DP writer or changed an untouched slot");
+    require(cache.roots()->load_entry(3) == (91ULL << 8) + 2 &&
+            cache.roots()->load_entry(0) == (71ULL << 8) + 255,
+            "root cache lost a tag transition or failed to saturate");
+    if (!me) require(pairs.load_entry(7) == 35 && roots.load_entry(3) == (91ULL << 8) + 2,
+                     "coordinator cache diverged from replicas");
+    updates.clear();
+    cache.commit(grid, updates, 2);
+    require(cache.roots()->load_entry(3) == (91ULL << 8) + 2, "empty wave changed root counts");
+
+    // The next pass has no root cache. Ignore root updates and retain pair
+    // updates even when the publishing rank has no tasks of its own.
+    cache.reset();
+    cache.prepare(grid, me ? nullptr : &pairs, nullptr);
+    if (me == last) updates = {{1, 41, 0, 0, 1}, {2, 51, 0, 1, 1}};
+    cache.commit(grid, updates, 2);
+    require(!cache.roots() && cache.pairs()->load_entry(0) == 41 && cache.pairs()->load_entry(7) == 35,
+            "pair-only wave lost cache state");
+}
+
+void check_wave_routes(MPI_Comm comm) {
+    yclust::mpi::MpiGrid grid(comm, 2, 1);
+    check_wave_dedup<uint32_t>(grid);
+    check_wave_dedup<uint64_t>(grid);
+    check_wave_cache(grid);
 }
 
 // Traverse the undirected graph independently of either production forest.
@@ -367,7 +482,7 @@ void check_bucket_commits(const yclust::mpi::MpiGrid& grid) {
     std::vector<Edge> edges;
     auto commit = [&](uint64_t remaining) {
         return yclust::mpi::commit_bucket_edges<IdT>(grid, cc, basins, provider, unused,
-            root ? &active : nullptr, edges, root ? remaining : 0, 2, index);
+            root ? &active : nullptr, edges, root ? remaining : 0, 2, index, false);
     };
     require(!commit(1).fallback, "empty distributed window");
 
@@ -393,7 +508,7 @@ void check_bucket_commits(const yclust::mpi::MpiGrid& grid) {
     auto direct = edges;
     const auto capped = yclust::mpi::commit_bucket_edges<IdT>(
         grid, cc, basins, provider, unused, root ? &active : nullptr, direct,
-        root ? n-3 : 0, 2, index, Mode::Aligned);
+        root ? n-3 : 0, 2, index, false, Mode::Aligned);
     require(!capped.fallback && capped.retained == n-3 && capped.local_count == mine,
             "distributed cap changed the number of connected edges");
     require(parents.flatten_and_count() == 2, "capped commit omitted a CC edge");
@@ -438,7 +553,7 @@ void check_bucket_commits(const yclust::mpi::MpiGrid& grid) {
         }
         const auto result = yclust::mpi::commit_bucket_edges<IdT>(
             grid, cc, basins, provider, unused, root ? &active : nullptr, edges,
-            root ? 1 : 0, 2, index, mode);
+            root ? 1 : 0, 2, index, false, mode);
         require(!result.fallback && result.retained == 1, "distributed prefix fallback");
         if (!edges.empty()) {
             const auto expected = real(mode == Mode::Aligned ? 32768 : 1);
@@ -495,7 +610,7 @@ void check_bucket_cap_lengths(const yclust::mpi::MpiGrid& grid) {
             index.release();
         }
         const auto result = yclust::mpi::commit_bucket_edges<IdT>(
-            grid, cc, basins, provider, unused, nullptr, edges, grid.rank() ? 0 : 2, 2, index, mode);
+            grid, cc, basins, provider, unused, nullptr, edges, grid.rank() ? 0 : 2, 2, index, true, mode);
         require(!result.fallback && result.retained == 2, "missing full-pass inheritance cutoff");
         if (!edges.empty()) {
             require(edges.size() == 4, "duplicate sliced edge survived");
@@ -587,6 +702,17 @@ int main(int argc, char** argv) {
     require(argc == 1 || shared, "usage: test_component_shards [--auto-shm]");
     yclust::mpi::MpiGrid grid(MPI_COMM_WORLD, 0, shared ? 0 : 1);
     omp_set_num_threads(1);
+    if (!shared) {
+        check_wave_routes(grid.comm());  // Ragged 2D routing on three ranks.
+        if (grid.size() > 2) {
+            MPI_Comm pair;
+            MPI_Comm_split(grid.comm(), grid.rank() < 2 ? 0 : MPI_UNDEFINED, grid.rank(), &pair);
+            if (pair != MPI_COMM_NULL) {
+                check_wave_routes(pair);  // Two-stream merge and in-place cache exchange.
+                MPI_Comm_free(&pair);
+            }
+        }
+    }
     if (!check<uint32_t>(grid, shared) || !check<uint64_t>(grid, shared)) {
         if (!grid.rank()) std::cout << "Shared windows unavailable, skipping shared CC test.\n";
         return 77;
