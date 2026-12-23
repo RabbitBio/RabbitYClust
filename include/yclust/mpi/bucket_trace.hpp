@@ -26,6 +26,8 @@ struct BucketTrace {
     double select_mpi_s = 0, cache_mpi_s = 0, pull_mpi_s = 0;
     PipelineMetrics::SyncSamples sync;
     NodeDpStats node;
+    StaticBucketStats allocation;
+    double allocation_s = 0, allocation_mpi_s = 0;
     size_t select_end = 0, cache_begin = 0;
     CommitTiming u, d;
     CcTiming cc;
@@ -106,6 +108,10 @@ class BucketTraces {
             << " first_sync_s=" << t.sync.seconds[0]
             << " first_wait_s=" << (matched ? t.sync.seconds[0] - fastest.seconds[0] : 0.)
             << " select_wait_s=" << select_wait << " cache_wait_s=" << cache_wait
+            << " static_before=" << t.allocation.before << " static_after=" << t.allocation.after
+            << " static_sent=" << t.allocation.sent << " static_received=" << t.allocation.received
+            << " static_bytes=" << t.allocation.bytes << " static_s=" << t.allocation_s
+            << " static_mpi_s=" << t.allocation_mpi_s
             << " node_tasks=" << t.node.tasks << " node_helped=" << t.node.helped
             << " node_bytes=" << t.node.bytes << " node_fallback=" << t.node.fallback
             << " node_prepare_s=" << t.node.prepare_s << " node_start_s=" << t.node.begin_s

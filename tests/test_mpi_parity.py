@@ -1293,6 +1293,23 @@ def check_multi_wave(args, root):
         raise RuntimeError("Missing owner-local waves or cache hits at 50% identity in {}".format(log))
     print("Multi-wave counts, TSV and representative FASTA match the CPU reference.")
 
+    balanced = root / "mpi-50-static"
+    static = ["--mpi-local-cc", "--mpi-shm-size", "1", "--mpi-static-buckets",
+              "--mpi-sequence-packed", "--mpi-bucket-profile", "--mpi-bucket-sync-profile"]
+    if reference != run(args, balanced, fasta, 0.50, 3, False, flags + static):
+        raise RuntimeError("Static multi-wave output mismatch in {}".format(balanced))
+    check_lsh(cpu, balanced)
+    records = [dict(re.findall(r"(\w+)=(\S+)", line))
+               for line in (balanced / "run.log").read_text().splitlines() if "[P16 sync]" in line]
+    if len(records) != 24 or not any(int(x["static_before"]) for x in records):
+        raise RuntimeError("Expected eight static wave plans on three ranks")
+    for step in range(8):
+        wave = [x for x in records if int(x["step"]) == step]
+        if (len(wave) != 3 or any(int(x["static_bytes"]) > 1 << 20 for x in wave)
+                or any(sum(int(x[a]) - int(x[b]) for x in wave) for a, b in
+                       (("static_sent", "static_received"), ("static_before", "static_after")))):
+            raise RuntimeError("Static wave accounting mismatch at step {}".format(step))
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

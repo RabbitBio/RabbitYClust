@@ -157,6 +157,11 @@ class BucketShards {
         if (failure) std::rethrow_exception(failure);
     }
 
+    size_t spare_spans() const noexcept {
+        return source_.static_buckets() && StaticBuckets::eligible(plan_.profile.similarity)
+            ? StaticBuckets::spare_spans : 0;
+    }
+
     // Range ownership makes (descending length, increasing rank, local
     // offset) identical to the CPU's (descending length, absolute offset).
     // Use prefix sums of span counts, including head-expanded super buckets.
@@ -194,6 +199,10 @@ class BucketShards {
         for (size_t i = bins; i-- > 0;) {
             next[i] += off;
             off += totals[i];
+        }
+        if (spare_spans()) {
+            ordinals_.clear();
+            ordinals_.reserve(lengths.size() + spare_spans());
         }
         ordinals_.resize(lengths.size());
         for (size_t i = 0; i < lengths.size(); ++i) ordinals_[i] = next[bin(lengths[i])]++;
@@ -317,6 +326,10 @@ class BucketShards {
             local.large += b.counts.large;
             local.largest = std::max(local.largest, b.counts.largest);
         }
+        if (spare_spans()) {
+            spans_.clear();
+            spans_.reserve(local.spans + spare_spans());
+        }
         spans_.resize(local.spans);
         lengths_.resize(local.spans);
         for_blocks([&](size_t, const RunBlock& b) {
@@ -381,7 +394,7 @@ class BucketShards {
         std::vector<IdT>().swap(labels);
         std::vector<RangeSpan> raw;
         raw.swap(spans_);
-        spans_.reserve(raw.size());
+        spans_.reserve(raw.size() + spare_spans());
         std::vector<uint32_t> lengths;
         lengths.reserve(raw.size());
         BucketCounts local{};
@@ -750,6 +763,19 @@ public:
             // Only the first wave of this partition pays for grouping.
             trace->partition_s = std::exchange(partition_s_, 0.);
             trace->partition_mpi_s = std::exchange(partition_mpi_s_, 0.);
+        }
+        // Before collecting any wave, the full partition and its original
+        // ordinals are still available. Low-similarity passes always use
+        // direct validation (the layout-sensitive interval starts at 0.62).
+        if (auto* planner = source_.static_buckets(); planner && StaticBuckets::eligible(plan_.profile.similarity)) {
+            if (!wave) {
+                planner->rebalance(entries_, spans_, ordinals_, waves, threads_);
+                if (trace) {
+                    trace->allocation_s = MPI_Wtime() - start_filter;
+                    trace->allocation_mpi_s = mpi_time() - start_mpi;
+                }
+            }
+            if (trace) trace->allocation = planner->stats(wave);
         }
         WaveBuffer temporary;
         const bool parallel = source_.parallel_buckets() && threads_ > 1 && spans_.size() >= 16384;

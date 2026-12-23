@@ -40,7 +40,8 @@ public:
     };
 
     SketchShards(const MpiGrid& grid, const OrdinalSource& source, const PipelineOptions& opts)
-        : grid_(grid), input_(source.input_shards()), push_(source.bucket_push()), opts_(opts),
+        : grid_(grid), input_(source.input_shards()), push_(source.bucket_push()),
+          static_buckets_(source.static_buckets() != nullptr), opts_(opts),
           threads_(static_cast<int>(std::max<size_t>(1, opts.threads))) {}
     SketchShards(const SketchShards&) = delete;
     SketchShards& operator=(const SketchShards&) = delete;
@@ -171,6 +172,7 @@ private:
     const MpiGrid& grid_;
     const DistSeqStore& input_;
     BucketPush* const push_;
+    const bool static_buckets_;
     const PipelineOptions& opts_;
     const int threads_;
     SimilarityProfile profile_;
@@ -553,6 +555,13 @@ private:
                 grid_.route_2d_pods(ptr, stop-begin, owner, recv, threads_);
                 begin = stop;
                 const size_t old = out.size();
+                // Leave room for bounded imports while building the partition.
+                // Receiving a small bucket must not copy a full shard later.
+                if (static_buckets_ && StaticBuckets::eligible(profile_.similarity)) {
+                    constexpr auto spare = StaticBuckets::spare_bytes / sizeof(Entry);
+                    if (old + recv.size() + spare > out.capacity())
+                        out.reserve(old + std::max(old, recv.size()) + spare);
+                }
                 out.resize(old + recv.size());
                 #pragma omp parallel for schedule(static) num_threads(threads_) if(recv.size() >= 65536)
                 for (size_t i = 0; i < recv.size(); ++i) {

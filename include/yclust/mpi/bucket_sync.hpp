@@ -6,6 +6,10 @@
 
 namespace yclust::mpi {
 
+struct StaticBucketStats {
+    uint64_t before = 0, after = 0, sent = 0, received = 0, bytes = 0;
+};
+
 struct NodeDpStats {
     uint64_t tasks = 0, helped = 0, bytes = 0, fallback = 0;
     double prepare_s = 0, begin_s = 0, end_s = 0, mpi_s = 0;

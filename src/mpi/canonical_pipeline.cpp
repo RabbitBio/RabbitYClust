@@ -819,18 +819,21 @@ PipelineStats DistClusteringPipeline::run_end_to_end(
     const bool distributed = !round_teams && grid.size() > 1 && !opts.coordinator && opts.base.enable_edge_validation &&
                              opts.base.component_mode == ComponentMode::ConnectedComponents;
     opts.node_dp = opts.node_dp && distributed && !opts.base.use_gpu;
+    opts.static_buckets = opts.static_buckets && distributed && !opts.base.use_gpu && !opts.push_sequences;
     const OrdinalSource source(grid, store, opts.sequence_cache_bytes, opts.base.verbose,
                                opts.prefetch_sequences, opts.push_sequences, opts.base.threads,
                                opts.parallel_buckets, opts.bucket_on_demand, opts.bucket_window_batches,
                                opts.bucket_overlap, opts.bucket_profile, opts.sequence_rma, opts.sequence_packed,
-                               opts.bucket_rotate, opts.bucket_prune, opts.bucket_sync_profile, opts.node_dp);
-    if (!grid.rank() && opts.base.verbose && (opts.parallel_buckets || opts.bucket_on_demand || opts.node_dp))
+                               opts.bucket_rotate, opts.bucket_prune, opts.bucket_sync_profile, opts.node_dp,
+                               opts.static_buckets);
+    if (!grid.rank() && opts.base.verbose && (opts.parallel_buckets || opts.bucket_on_demand || opts.node_dp || opts.static_buckets))
         std::cerr << "[MPI] Bucket options: parallel=" << source.parallel_buckets()
                   << " on_demand=" << source.bucket_on_demand()
                   << " window_batches=" << source.bucket_window_batches()
                   << " rotate=" << opts.bucket_rotate << " prune=" << opts.bucket_prune
                   << " sync=" << opts.bucket_sync_profile << " node_dp=" << opts.node_dp
-                  << " node_dp_rank0_active=" << (source.node_dp() != nullptr) << '\n';
+                  << " node_dp_rank0_active=" << (source.node_dp() != nullptr)
+                  << " static_buckets=" << opts.static_buckets << '\n';
     // The distributed frontend carries exact lengths on the input and
     // bucket shards. Avoid a second, global compact-length table on rank 0.
     // Finish local allocations collectively before any workers wait for

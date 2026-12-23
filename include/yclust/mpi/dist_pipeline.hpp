@@ -47,6 +47,7 @@ struct DistPipelineOptions {
     bool bucket_rotate = false;              // Interleave owner-packed LSH payload requests
     bool bucket_prune = false;               // Select representatives before owner requests
     bool bucket_sync_profile = false;        // Report rank-local wave and collective timings
+    bool static_buckets = false;             // Plan low-similarity bucket placement before pulling sequences
     bool node_dp = false;                    // Balance LSH alignments within each shared-memory group
 };
 

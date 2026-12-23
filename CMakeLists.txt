@@ -241,6 +241,12 @@ if(YCLUST_BUILD_TESTS)
             COMMAND ${MPIEXEC_EXECUTABLE} --oversubscribe --bind-to none -np 2 $<TARGET_FILE:test_node_dp>)
         set_tests_properties(NodeDpParity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 
+        add_executable(test_static_buckets tests/test_static_buckets.cpp)
+        target_link_libraries(test_static_buckets PRIVATE yclust_core)
+        add_test(NAME StaticBucketParity
+            COMMAND ${MPIEXEC_EXECUTABLE} --oversubscribe --bind-to none -np 4 $<TARGET_FILE:test_static_buckets>)
+        set_tests_properties(StaticBucketParity PROPERTIES TIMEOUT 60)
+
         add_executable(test_sequence_cache tests/test_sequence_cache.cpp)
         target_link_libraries(test_sequence_cache PRIVATE yclust_core)
         add_test(NAME SequenceCacheLargeOffsets COMMAND test_sequence_cache)
