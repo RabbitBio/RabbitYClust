@@ -1,0 +1,4 @@
+part_000000.tsv  offset=0  records=50000000  bytes=1342285800  identical
+part_000001.tsv  offset=1342285800  records=50000000  bytes=1342240479  identical
+rep_part_000000.fasta  offset=0  records=12578582  bytes=3817424549  identical
+rep_part_000001.fasta  offset=3817424549  records=11562466  bytes=3501237873  identical

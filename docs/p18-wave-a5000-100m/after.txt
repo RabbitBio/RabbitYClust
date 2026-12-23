@@ -1,0 +1,15 @@
+[Cascade Pass 1/3] Condensing >= 0.92 across 100000000 sequences (k/w=10, alpha=20)...
+[Cascade Pass 2/3] Condensed -> 62452681 centroids (62.5%); s=0.68, H2=3.506 -> k/w=9 (alpha=15, M=18)...
+[Cascade Pass 3/3] Condensed -> 38416561 centroids (38.4%); s=0.50, H2=3.516 -> k/w=9 (alpha=15, M=48)...
+[MPI] Bucket DP: local_waves=217 local_tasks=816116187 local_passed=64762243 replay_tasks=0 selected_waves=192 redundant_dp=9
+[MPI] LSH alignments on workers: 407452231 of 816116187
+[P13] RMA records=469232767 packed_bytes=106184099897 bucket_records=408084987 bucket_bytes=91810492388 batch_gets=0 metadata_bytes=244591120 skipped=0 miss_length=26871164 miss_decode=8953556 miss_bytes=1525701539 miss_metadata_bytes=214927328 peak_cache_bytes=428801925 packed_requests=57882 length_requests=2668 request_bytes=4243507432 owner_pack_ns=58092280820
+[MPI metrics] peak_rss_kib_by_rank=20333344,20468860
+[MPI metrics] stage=Filter work=333600230 max_work=166820964 max_batch_work=5015812 work_max_mean=1.000125 max_s=134.288738 median_s=128.881049 max_mpi_s=21.362214 sent_bytes=22003140532 recv_bytes=22003140532 max_sent_bytes=11015045956 max_recv_bytes=11015045956 rank0_work=166820964 rank0_sent_bytes=11015045956 rank0_recv_bytes=10988094576
+[MPI metrics] stage=LocalDP work=816116187 max_work=408663956 max_batch_work=1261350 work_max_mean=1.001485 max_s=516.601312 median_s=507.207218 max_mpi_s=0.000000 sent_bytes=0 recv_bytes=0 max_sent_bytes=0 max_recv_bytes=0 rank0_work=408663956 rank0_sent_bytes=0 rank0_recv_bytes=0
+[MPI metrics] stage=CommandWait work=0 max_work=0 max_batch_work=0 work_max_mean=0.000000 max_s=68.560316 median_s=34.280158 max_mpi_s=68.560198 sent_bytes=0 recv_bytes=0 max_sent_bytes=0 max_recv_bytes=0 rank0_work=0 rank0_sent_bytes=0 rank0_recv_bytes=0
+Total Clusters       : 24141048 (singletons: 17885119, max_size: 294893)
+LSH Grouping Time    : 782.779 s [Sort/Route=134.510s, Pull/Filter=147.970s, BandedSW=499.980s]
+Final Cluster Time   : 1002.804 s [BasinGreedy=762.250s, BoundaryCheck=240.554s]
+Total Wall Time      : 1812.965 s
+Alignment Telemetry  : Rounds=73 (early_stop) | LSH_diag_ok=47542140, LSH_diag_rej=890067226, LSH_SW=816116187, Greedy_SW=384788662
