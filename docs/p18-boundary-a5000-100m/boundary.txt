@@ -1,0 +1,4 @@
+[MPI boundary] checked=48766458 length_reject=225235 ungapped=4393095 initial_sw=44148128 retries=3242631 drifted=3429536 splices=0 remote_records=11155939 miss_bytes=0
+[MPI boundary timing] max_prepare_s=8.082524 max_gate_s=0.863569 max_kernel_s=132.563285 max_rehome_s=99.397389
+  [BoundaryCheck] Verified 48766458 multi-hop cascade members; re-homed 3429536 (7.03%) boundary-drifted sequences in 240.907 s
+[MPI] Boundary alignments on workers: 24411627 of 47390759
