@@ -113,7 +113,7 @@ public:
     struct SyncSamples {
         int ranks = 0;
         size_t count = 0;
-        std::array<double, 64> seconds{};
+        std::array<double, 128> seconds{};
     };
 
 private:

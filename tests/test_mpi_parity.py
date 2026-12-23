@@ -60,23 +60,26 @@ def check_sync_profile(text, ranks, log):
     tol = 5e-6
     timers = ("filter_s dp_s second_commit_s select_s cache_s pull_s pull_mpi_s pull_comm_s "
               "pull_wait_s pull_local_s fetch_mpi_s fetch_hidden_mpi_s select_mpi_s cache_mpi_s "
-              "first_sync_s first_wait_s").split()
+              "first_sync_s first_wait_s select_wait_s cache_wait_s").split()
     steps = {}
     for line in re.findall(r"\[P16 sync\] (.*)", text):
         row = dict(re.findall(r"(\w+)=(\S+)", line))
         try:
             step, rank = int(row["step"]), int(row["rank"])
             wave = tuple(int(row[k]) for k in ("round", "part", "wave"))
-            calls = int(row["sync_calls"])
+            calls, matched = int(row["sync_calls"]), int(row["sync_matched"])
             s = {k: float(row[k]) for k in timers}
         except (KeyError, ValueError) as exc:
             raise RuntimeError("Invalid synchronization profile in {}: {}".format(log, line)) from exc
-        if (calls < 0 or not all(math.isfinite(v) and v >= 0 for v in s.values())
+        if (calls < 0 or matched != min(calls, 128)
+                or not all(math.isfinite(v) and v >= 0 for v in s.values())
                 or abs(s["pull_s"] + s["dp_s"] + s["second_commit_s"] - s["filter_s"]) > tol
                 or abs(s["pull_local_s"] + s["pull_comm_s"] + s["pull_wait_s"] - s["pull_s"]) > tol
                 or abs(s["pull_comm_s"] + s["pull_wait_s"] - s["pull_mpi_s"]) > tol
                 or s["fetch_hidden_mpi_s"] > s["fetch_mpi_s"] + tol
                 or s["select_mpi_s"] > s["select_s"] + tol or s["cache_mpi_s"] > s["cache_s"] + tol
+                or s["select_wait_s"] > s["select_mpi_s"] + tol
+                or s["cache_wait_s"] > s["cache_mpi_s"] + tol
                 or s["first_wait_s"] > s["pull_wait_s"] + tol):
             raise RuntimeError("Inconsistent pull timing in {}: {}".format(log, line))
         steps.setdefault(step, []).append((rank, wave, s["first_sync_s"], s["first_wait_s"]))
