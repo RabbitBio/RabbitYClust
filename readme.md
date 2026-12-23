@@ -321,7 +321,10 @@ Default CPU-only MPI uses the same sketch schedule, bucket validation rules, det
 | FinalCluster | Grouping, whole-basin scheduling, cascade subtree metadata, seed edges and refinement | Local root descriptors, a compressed size distribution and one worker queue |
 | Cascade and output | Direct assignments, stable active IDs, path compression and final cluster counts | One local shard, schedule samples and bounded assignment windows |
 | Boundary check | Input owners verify members and exchange failed pairs for whole-group reclustering | One input shard, assigned groups and global counters |
-| Slide and MegaHub | Batched alignments and retries on the in-memory path | Candidate scans, priority resolution and cross-basin updates |
+| MegaHubRehome | Count memberships on representative owners, merge the top 4,096 hubs, scan and score local queries, resolve moves and update local assignments | One input shard and the same hub index as every other rank |
+| Slide | Batched alignments and retries on the in-memory path | Candidate scans, priority resolution and cross-basin updates |
+
+**MegaHubRehome.** The distributed cascade keeps queries on their input owners through filtering, alignment and retry. Each rank fetches the selected hub sequences once for indexing. For inputs up to 20 million sequences, owners count departures and exchange incoming flags and proposed destinations for the selected hubs so a representative can move only after its dependents leave. Above 20 million, only singleton representatives can move. The existing eligibility checks, including the 200 million sequence upper bound, still apply. The `[MPI MegaHub]` line reports proposed and committed moves and remote fetches for this stage. The separate phase maxima can come from different ranks.
 
 **Bucket ownership.** The global active count determines the sketch layout, length and position phases, partition count and validation waves. Each partition routes records by contiguous ranges of the full band key. Each bucket owner sorts by active ID and selects the common pivots before splitting very large buckets. A prefix sum of counts by original bucket length reconstructs the OpenMP work order without gathering the bucket contents. The `Sketch rows on workers` and `LSH buckets on workers` lines count active rows per pass and validation spans after splitting.
 

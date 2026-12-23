@@ -355,6 +355,36 @@ void check_mega_hub_moves(const MpiGrid& grid, const DistSeqStore& input) {
     }
 }
 
+// Exercise the >20M policy without materializing millions of records. Each
+// shard starts at a different bit offset, and the last query of a shard may
+// be a member of a remote two-element cluster excluded by this policy.
+template<class IdT>
+void check_mega_hub_singletons(const MpiGrid& grid, const DistSeqStore& input) {
+    const OrdinalSource source(grid, input, 256, false);
+    const yclust::SeqProvider provider(source, 2, true, input.global_residues());
+    ParentShards<IdT> parents(grid);
+    CascadeShards<IdT> state(grid, input, parents, 2, false, [](CascadeOp, size_t, uint64_t) {});
+    const auto first = input.global_id_offset();
+    std::vector<IdT> ids, reps;
+    constexpr IdT hub = 170;
+    for (size_t j = 0; j < input.local_num_sequences(); ++j) {
+        const auto id = static_cast<IdT>(first+j);
+        ids.push_back(id);
+        if (id >= hub && id < hub+16) reps.push_back(hub);
+        else if (id == 84 || id == 255) reps.push_back(255);
+        else reps.push_back(id);
+    }
+    state.collect(ids, reps);
+    uint64_t dp = 0;
+    auto profile = yclust::SimilarityProfile::from_similarity(0.50f);
+    const auto calls = rehome_mega_hub_shards(grid, provider, source, state, profile, true, dp, false);
+    require(calls == 340-16-2 && dp > 0, "singleton queries did not execute on input owners");
+    for (size_t j = 0; j < ids.size(); ++j) {
+        const IdT expected = (ids[j] == 84 || ids[j] == 255) ? 255 : hub;
+        require(state.local()[j] == expected, "incorrect owner-local singleton assignment");
+    }
+}
+
 template<class IdT>
 void check_stats(const MpiGrid& grid, const DistSeqStore& input) {
     // Both senders contribute to every large basin. All counters belong to
@@ -422,6 +452,8 @@ int main(int argc, char** argv) {
     fixture(grid, uniform, true);
     check_mega_hub_moves<uint32_t>(grid, uniform);
     check_mega_hub_moves<uint64_t>(grid, uniform);
+    check_mega_hub_singletons<uint32_t>(grid, uniform);
+    check_mega_hub_singletons<uint64_t>(grid, uniform);
     check_stats<uint32_t>(grid, input);
     check_stats<uint64_t>(grid, input);
     if (!grid.rank()) std::cout << "Distributed cascade state and statistics match.\n";
