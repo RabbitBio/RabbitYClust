@@ -820,7 +820,7 @@ public:
         using Clock = BucketInterval::Clock;
         BucketInterval work;
         double dp_time = 0;
-        uint64_t dp_work = 0, largest = 0;
+        uint64_t dp_work = 0, largest = 0, selected_peak = 0;
         const auto compute = [&](const Window& w, bool async) {
             if (!w.count) return;
             if (profile) work.begin = Clock::now();
@@ -856,17 +856,19 @@ public:
                 if (direct) {
                     const auto start = Clock::now();
                     const auto before = local_dp;
+                    const auto staged = selected.size();
                     if (async) {
                         // This host and its OpenMP workers cannot enter MPI,
                         // including MPI_Wtime and the ordinary stage scopes.
                         align_local(tasks, aligned, local, team, select ? &selected : nullptr);
-                        dp_work += local_dp - before;
+                        dp_work += select ? selected.size() - staged : local_dp - before;
                         largest = std::max(largest, local_dp - before);
                     } else {
                         auto timer = grid_.metrics().scope(MetricStage::LocalDP);
                         align_local(tasks, aligned, local, team, select ? &selected : nullptr);
                         timer.add_work(local_dp - before);
                     }
+                    if (select) selected_peak = std::max<uint64_t>(selected_peak, selected.size() - staged);
                     const double elapsed = std::chrono::duration<double>(Clock::now() - start).count();
                     if (trace) trace->dp_s += elapsed;
                     if (async) dp_time += elapsed;
@@ -952,7 +954,7 @@ public:
                         ++profile->launched;
                         profile->worker_dp_tasks += dp_work;
                     }
-                    grid_.metrics().worker_dp(dp_time, dp_work, largest);
+                    grid_.metrics().worker_dp(dp_time, select ? 0 : dp_work, largest);
                     dp_time = 0;
                     dp_work = largest = 0;
                 } else if (pipeline) {
@@ -1014,7 +1016,7 @@ public:
             const double start = MPI_Wtime();
             const size_t n = selected.select(grid_, threads_, aligned);
             // Charge time at the window and logical work only after dedup.
-            grid_.metrics().worker_dp(0., n, n);
+            grid_.metrics().worker_dp(0., n, selected_peak);
             ++selected_waves;
             discarded_dp += selected.size() - n;
             local_dp += n;

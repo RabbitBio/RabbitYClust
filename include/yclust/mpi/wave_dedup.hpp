@@ -70,7 +70,7 @@ uint64_t select_wave_tasks(const MpiGrid& grid, const std::vector<AlignPairTaskT
     struct Slot { uint64_t ordinal; int rank; };
     const auto target = [](const Slot& s) { return s.rank; };
     std::vector<Slot> conflicts;
-    uint64_t totals[2];
+    uint64_t totals[3];
     {
         std::vector<uint64_t> bytes(grid.size()), payload;
         payload.reserve(n + 3 * size_t(grid.size()));
@@ -99,9 +99,12 @@ uint64_t select_wave_tasks(const MpiGrid& grid, const std::vector<AlignPairTaskT
             std::memcpy(&value, raw.data() + pos * sizeof(value), sizeof(value));
             return value;
         };
+        bool invalid = raw.size() % sizeof(uint64_t) != 0;
         for (size_t i = 0; i < words;) {
-            if (words - i < 3 || read(i) >= uint64_t(grid.size()) || read(i+2) > words - i - 3)
-                throw std::logic_error("Invalid wave key stream");
+            if (words - i < 3 || read(i) >= uint64_t(grid.size()) || read(i+2) > words - i - 3) {
+                invalid = true;
+                break;
+            }
             const auto end = i + 3 + read(i+2);
             streams.push_back({i+3, end, {read(i+1), int(read(i))}});
             i = end;
@@ -146,8 +149,9 @@ uint64_t select_wave_tasks(const MpiGrid& grid, const std::vector<AlignPairTaskT
                 i = end;
             }
         }
-        const uint64_t counts[] = {unique, conflicts.size()};
-        grid.allreduce_sum_u64_array(counts, totals, 2);
+        const uint64_t counts[] = {unique, conflicts.size(), invalid};
+        grid.allreduce_sum_u64_array(counts, totals, 3);
+        if (totals[2]) throw CollectiveValidationError("Invalid wave key stream");
     }
     if (!totals[1]) return totals[0];
 
