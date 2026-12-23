@@ -9,6 +9,9 @@
 #include "yclust/mpi/cache_profile.hpp"
 #include "yclust/mpi/dist_store.hpp"
 #include "yclust/mpi/sequence_rma.hpp"
+#include "yclust/mpi/node_dp_arena.hpp"
+
+#include <optional>
 #include "yclust/store/seq_provider.hpp"
 #include "ips2ra.hpp"
 
@@ -45,6 +48,7 @@ class OrdinalSource final : public SequenceSource {
     mutable std::vector<ReplayLength> replay_lengths_;
     std::unique_ptr<BucketProfile> bucket_profile_;
     std::unique_ptr<BucketTraces> traces_;
+    std::optional<NodeDpArena> node_dp_;
     const bool prune_;
     std::unique_ptr<BucketWorker> worker_;
     std::unique_ptr<CacheProfile> profile_;
@@ -144,7 +148,7 @@ public:
                   int threads = 1, bool parallel_buckets = false, bool /*bucket_on_demand*/ = false,
                   int window_batches = 8, bool bucket_overlap = false, bool bucket_profile = false,
                   bool sequence_rma = false, bool sequence_packed = false, bool bucket_rotate = false,
-                  bool bucket_prune = false, bool bucket_sync_profile = false)
+                  bool bucket_prune = false, bool bucket_sync_profile = false, bool node_dp = false)
         : grid_(grid), store_(store), offsets_(store.shard_offsets()),
           prune_(bucket_prune),
           push_requested_(push_sequences),
@@ -160,6 +164,7 @@ public:
             if (grid.metrics().profiling()) profile_ = std::make_unique<CacheProfile>(grid.metrics());
         });
 
+        if (node_dp && grid.shm_size() > 1) node_dp_.emplace(grid);
         // Creating (and freeing) the windows is collective. Even a rank that
         // can see every shard may have to serve a peer without shared access.
         if (!grid.allreduce_max_u64(!store.all_shards_local_or_shm())) {
@@ -203,6 +208,9 @@ public:
     }
     SequenceRma::Traffic bucket_traffic() const noexcept {
         return rma_ ? rma_->traffic() : SequenceRma::Traffic{};
+    }
+    const NodeDpArena* node_dp() const noexcept {
+        return node_dp_ && node_dp_->enabled() ? &*node_dp_ : nullptr;
     }
     BucketWorker* bucket_worker() const { return worker_.get(); }
     // Reserve at most one in sixteen cores for progress and packing on

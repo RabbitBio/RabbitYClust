@@ -183,6 +183,7 @@ MpiGrid::MpiGrid(MPI_Comm comm, int group_size_hint, int max_shm_group_size) {
         int raw_rank = 0, raw_size = 1;
         MPI_Comm_rank(raw_shm, &raw_rank);
         MPI_Comm_size(raw_shm, &raw_size);
+        host_size_ = raw_size;
         if (max_shm_group_size > 0 && raw_size > max_shm_group_size) {
             MPI_Comm_split(raw_shm, raw_rank / max_shm_group_size, raw_rank, &shm_comm_);
             MPI_Comm_free(&raw_shm);

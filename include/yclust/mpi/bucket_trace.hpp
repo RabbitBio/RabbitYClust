@@ -25,6 +25,7 @@ struct BucketTrace {
     double fetch_mpi_s = 0, fetch_hidden_mpi_s = 0;
     double select_mpi_s = 0, cache_mpi_s = 0, pull_mpi_s = 0;
     PipelineMetrics::SyncSamples sync;
+    NodeDpStats node;
     size_t select_end = 0, cache_begin = 0;
     CommitTiming u, d;
     CcTiming cc;
@@ -46,11 +47,15 @@ class BucketTraces {
     };
 
     static void print(int rank, size_t step, const BucketTrace& t, const Samples& fastest,
-                      Totals& root, Totals& all) {
+                      const NodeDpStats& peer, Totals& root, Totals& all) {
         // A small collective includes both service time and waiting for late
         // arrivals. Compare durations, never clocks on different hosts.
         const size_t matched = std::min(fastest.count, fastest.seconds.size());
-        double wait = 0, select_wait = 0, cache_wait = 0;
+        // Pair-local arrival and completion fences are additional to the
+        // existing full-grid calls. Count their skew against their own peer.
+        const double node_wait = std::max(0., t.node.begin_s - peer.begin_s)
+                               + std::max(0., t.node.end_s - peer.end_s);
+        double wait = node_wait, select_wait = 0, cache_wait = 0;
         for (size_t j = 0; j < matched; ++j) {
             const double excess = t.sync.seconds[j] - fastest.seconds[j];
             wait += excess;
@@ -101,6 +106,11 @@ class BucketTraces {
             << " first_sync_s=" << t.sync.seconds[0]
             << " first_wait_s=" << (matched ? t.sync.seconds[0] - fastest.seconds[0] : 0.)
             << " select_wait_s=" << select_wait << " cache_wait_s=" << cache_wait
+            << " node_tasks=" << t.node.tasks << " node_helped=" << t.node.helped
+            << " node_bytes=" << t.node.bytes << " node_fallback=" << t.node.fallback
+            << " node_prepare_s=" << t.node.prepare_s << " node_start_s=" << t.node.begin_s
+            << " node_end_s=" << t.node.end_s << " node_mpi_s=" << t.node.mpi_s
+            << " node_wait_s=" << node_wait
             << " pull_s=" << pull << " pull_mpi_s=" << t.pull_mpi_s
             << " pull_comm_s=" << comm << " pull_local_s=" << local << " pull_wait_s=" << wait << '\n';
         std::fputs(out.str().c_str(), stderr);
@@ -138,8 +148,11 @@ public:
                     for (size_t j = 0; j < std::min(fastest.count, fastest.seconds.size()); ++j)
                         fastest.seconds[j] = std::min(fastest.seconds[j], peer.seconds[j]);
                 }
-                for (int rank = 0; rank < grid.size(); ++rank)
-                    print(rank, start + i, rows[rank * n + i], fastest, root, all);
+                for (int rank = 0; rank < grid.size(); ++rank) {
+                    const auto& t = rows[rank * n + i];
+                    const int peer = t.node.peer < 0 ? rank : t.node.peer;
+                    print(rank, start + i, t, fastest, rows[peer * n + i].node, root, all);
+                }
             }
         }
         if (!grid.rank() && verbose) {

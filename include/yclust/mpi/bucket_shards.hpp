@@ -7,6 +7,7 @@
 #include "yclust/engine/bucket_slices.hpp"
 #include "yclust/mpi/bucket_wave.hpp"
 #include "yclust/mpi/neg_shards.hpp"
+#include "yclust/mpi/node_dp.hpp"
 #include "yclust/mpi/sketch_shards.hpp"
 
 #include <omp.h>
@@ -589,28 +590,39 @@ class BucketShards {
     // Raw waves keep accepted edges. Other waves stage decisions for
     // selection while the same component and cache snapshots stay live.
     void align_local(std::vector<std::vector<Task>>& lists, std::vector<Edge>& passed,
-                     EdgeValidationStats& stats, int team, BucketWave<IdT>* wave) {
+                     EdgeValidationStats& stats, int team, BucketWave<IdT>* wave,
+                     NodeDpStats* share = nullptr) {
         const auto& p = plan_.profile;
         const auto before = passed.size();
         const auto pending = std::accumulate(lists.begin(), lists.end(), size_t{0},
             [](size_t n, const auto& v) { return n + v.size(); });
-        if (!pending) return;
+        if (!pending && !share) return;
         if (!wave) {
             local_dp += pending;
             stats.pairs_banded_dp += pending;
         }
         const bool root_spans = wave && wave_cache_.roots();
-        constexpr size_t tile = 1u << 18;
+        constexpr size_t tile = node_dp_detail::tile;
         std::vector<Task> batch;
         std::vector<AlignPairResult> results;
         batch.reserve(std::min(tile, pending));
         const auto run = [&] {
             const auto n = batch.size();
+            if (!n && !share) return;
+            const auto mode = lsh_alignment_coverage(p);
+            const auto fail = root_spans ? FailSpanMode::RootNegOnly : FailSpanMode::None;
+            bool done = false;
+            if (share) {
+                done = align_node_batch(*source_.node_dp(), source_, batch, results,
+                                        p.similarity, p.coverage, mode, fail, team, *share);
+                share = nullptr;  // The peer may have a different number of tiles.
+            }
             if (!n) return;
-            results.resize(n);
-            align::align_banded_batch_provider_simd(provider_, batch.data(), results.data(), n,
-                p.similarity, p.coverage, lsh_alignment_coverage(p),
-                root_spans ? FailSpanMode::RootNegOnly : FailSpanMode::None, team, threads_);
+            if (!done) {
+                results.resize(n);
+                align::align_banded_batch_provider_simd(provider_, batch.data(), results.data(), n,
+                    p.similarity, p.coverage, mode, fail, team, threads_);
+            }
             if (wave) wave->capture(batch, results, p, provider_, root_spans, team);
             else for (size_t i = 0; i < n; ++i) {
                 if (!results[i].passed) continue;
@@ -766,6 +778,7 @@ public:
         }
         const bool direct = cache_mode_ != CacheMode::LayoutSensitive;
         const bool select = direct && !raw_lsh_wave(plan_.active, plan_.band, waves);
+        const bool share_dp = direct && source_.node_dp();
         if (!direct) cache_.prepare(items, ranges, plan_.profile, provider_, neg, root_neg);
         if (cache_mode_ == CacheMode::Distributed) wave_cache_.prepare(grid_, neg, root_neg);
         auto* pairs = direct ? wave_cache_.pairs() : cache_.pairs();
@@ -861,7 +874,9 @@ public:
                     #pragma omp critical
                     local += stats;
                 }
-                if (direct) {
+                // Defer the last main-thread batch. Workers cannot call MPI
+                // and a rank without a window still has to meet its partner.
+                if (direct && !(share_dp && !async && end == ranges.size())) {
                     const auto start = Clock::now();
                     const auto before = local_dp;
                     const auto staged = selected.size();
@@ -1002,6 +1017,27 @@ public:
             work = {};
             compute(current, false);
             if (profile) profile->record({}, work, false, true);
+        }
+        if (share_dp) {
+            NodeDpStats node;
+            node.peer = grid_.shm_to_world_rank(grid_.shm_rank() ^ 1);
+            const auto start = Clock::now();
+            const double mpi = grid_.metrics().mpi_seconds();
+            const auto before = local_dp;
+            const auto staged = selected.size();
+            align_local(tasks, aligned, local, threads_, select ? &selected : nullptr, &node);
+            node.mpi_s = grid_.metrics().mpi_seconds() - mpi;
+            // Keep the two node fences in Pull/Filter. Charge local packing,
+            // dispatch and execution once, just like provider-backed DP.
+            const double elapsed = std::chrono::duration<double>(Clock::now() - start).count() - node.mpi_s;
+            grid_.metrics().worker_dp(elapsed, local_dp - before, local_dp - before);
+            if (select) selected_peak = std::max<uint64_t>(selected_peak, selected.size() - staged);
+            if (profile) profile->compute += elapsed;
+            if (out) out->alignment_seconds += elapsed;
+            if (trace) {
+                trace->dp_s += elapsed;
+                trace->node = node;
+            }
         }
         std::vector<PulledPackedSeqBatch>().swap(standby);
         if (prune) {

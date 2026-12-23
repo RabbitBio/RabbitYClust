@@ -112,6 +112,7 @@ public:
 
     int shm_rank() const noexcept { return shm_rank_; }
     int shm_size() const noexcept { return shm_size_; }
+    int host_size() const noexcept { return host_size_; }
     int num_nodes() const noexcept { return num_nodes_; }
     int shm_node_id() const noexcept { return shm_node_id_; }
     bool shm_ranks_contiguous() const noexcept { return shm_ranks_contiguous_; }
@@ -310,7 +311,7 @@ private:
     int my_grp_size_ = 1;
 
     int shm_rank_ = 0;
-    int shm_size_ = 1;
+    int shm_size_ = 1, host_size_ = 1;
     int num_nodes_ = 1;
     int shm_node_id_ = 0;
     bool shm_ranks_contiguous_ = true;

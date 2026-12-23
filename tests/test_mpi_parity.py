@@ -1016,6 +1016,25 @@ def check_resident_boundary(args, root):
     if not re.search(r"\[MPI boundary\].*? remote_records=[1-9]\d* ", (mpi / "run.log").read_text()):
         raise RuntimeError("Partitioned boundary check did not report remote fetches")
 
+    # Reuse the 50% cascade for direct DP with both ranks on one node.
+    flags = ["--mpi-shm-size", "2", "--mpi-sequence-packed", "--mpi-local-cc",
+             "--mpi-bucket-profile", "--mpi-bucket-sync-profile"]
+    for enabled in (False, True):
+        path = root / ("node-dp-on" if enabled else "node-dp-off")
+        extra = flags + (["--mpi-node-dp"] if enabled else [])
+        if run(args, path, fasta, 0.50, 2, False, extra) != expected:
+            raise RuntimeError("Node DP output differs from CPU in {}".format(path))
+        check_lsh(cpu, path)
+        text = (path / "run.log").read_text()
+        # The MPI implementation may lack unified windows, or /dev/shm
+        # may be smaller than the required two bounded arenas.
+        active = "node_dp_rank0_active=1" in text
+        staged = re.search(r"\[P16 sync\].*?\bnode_tasks=[1-9]\d*\b", text)
+        if (bool(staged) != active or (active and not enabled)
+                or "across 2 MPI ranks on 1 SMP node(s)" not in text
+                or "sync=1 node_dp={} node_dp_rank0_active=".format(int(enabled)) not in text):
+            raise RuntimeError("Unexpected node DP activity in {}".format(path))
+
 
 def check_boundary_drift(args, root):
     """Split sibling groups across three input owners, including the 16/17 cutoff."""

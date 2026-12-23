@@ -2,7 +2,15 @@
 
 #ifdef YCLUST_HAS_MPI
 
+#include <cstdint>
+
 namespace yclust::mpi {
+
+struct NodeDpStats {
+    uint64_t tasks = 0, helped = 0, bytes = 0, fallback = 0;
+    double prepare_s = 0, begin_s = 0, end_s = 0, mpi_s = 0;
+    int peer = -1;
+};
 
 // Rank-local elapsed seconds, accumulated across calls in one wave. Entry
 // and count are reductions. The *_mpi_s values are subsets of their phase,

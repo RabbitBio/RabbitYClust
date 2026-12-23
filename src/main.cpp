@@ -457,6 +457,11 @@ int main(int argc, char* argv[]) {
         "Requires --mpi-sequence-packed.");
     sub_easy->add_flag("--mpi-bucket-sync-profile", ez_bucket_sync_profile,
         "Report per-rank LSH wave traffic and synchronization timings. Requires --mpi-bucket-profile.");
+#ifdef YCLUST_HAS_MPI
+    bool ez_node_dp = false;
+    sub_easy->add_flag("--mpi-node-dp", ez_node_dp,
+        "Balance LSH alignments among MPI ranks in the same shared-memory group during distributed CPU clustering.");
+#endif
     auto* cache_option = sub_easy->add_option("--mpi-cache-mib", ez_mpi_cache_mib,
         "Remote sequence cache per canonical MPI rank in MiB (default 4096, minimum 1). "
         "Remote blocks are fetched from resident sequence shards.")->check(CLI::PositiveNumber);
@@ -957,6 +962,7 @@ int main(int argc, char* argv[]) {
             dopts.bucket_rotate = ez_bucket_rotate;
             dopts.bucket_prune = ez_bucket_prune;
             dopts.bucket_sync_profile = ez_bucket_sync_profile;
+            dopts.node_dp = ez_node_dp;
             dopts.sequence_cache_bytes = static_cast<uint64_t>(ez_mpi_cache_mib) << 20;
             dopts.prefetch_sequences = ez_mpi_prefetch;
             dopts.push_sequences = ez_mpi_push;

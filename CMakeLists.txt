@@ -235,6 +235,12 @@ if(YCLUST_BUILD_TESTS)
         target_link_libraries(test_mpi_memory_plan PRIVATE yclust_core)
         add_test(NAME MpiMemoryPlan COMMAND test_mpi_memory_plan)
 
+        add_executable(test_node_dp tests/test_node_dp.cpp)
+        target_link_libraries(test_node_dp PRIVATE yclust_core)
+        add_test(NAME NodeDpParity
+            COMMAND ${MPIEXEC_EXECUTABLE} --oversubscribe --bind-to none -np 2 $<TARGET_FILE:test_node_dp>)
+        set_tests_properties(NodeDpParity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+
         add_executable(test_sequence_cache tests/test_sequence_cache.cpp)
         target_link_libraries(test_sequence_cache PRIVATE yclust_core)
         add_test(NAME SequenceCacheLargeOffsets COMMAND test_sequence_cache)
