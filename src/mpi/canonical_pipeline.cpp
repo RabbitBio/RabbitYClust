@@ -6,6 +6,7 @@
 #include "yclust/mpi/component_shards.hpp"
 #include "yclust/mpi/basin_shards.hpp"
 #include "yclust/mpi/boundary_shards.hpp"
+#include "yclust/mpi/mega_hub_shards.hpp"
 #include "yclust/mpi/bucket_shards.hpp"
 #include "yclust/mpi/ordered_unions.hpp"
 #include "yclust/mpi/parent_shards.hpp"
@@ -37,7 +38,7 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor, 
                                  public CascadeExecutor, public RoundExecutor {
     enum class Op : uint8_t {
         Align, Retain, Unite, Connect, Refine, Stop, Fail, Reset, Read, Write, Range, Flatten, Group,
-        BeginBuckets, Partition, Filter, FinishBuckets, Cascade, Rounds, Boundary
+        BeginBuckets, Partition, Filter, FinishBuckets, Cascade, Rounds, Boundary, MegaHub
     };
     struct Header {
         int count;
@@ -389,6 +390,22 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor, 
     }
 
     template<class IdT>
+    uint64_t mega_hubs(const SimilarityProfile* requested, bool singletons_only) {
+        if (requested) graph_command<IdT>(Op::MegaHub, singletons_only);
+        SimilarityProfile profile{};
+        if (requested) profile = *requested;
+        MPI_Bcast(&profile, sizeof(profile), MPI_BYTE, 0, grid_.comm());
+        try {
+            return rehome_mega_hub_shards(grid_, provider_, source_, cascade(IdT{}), profile,
+                singletons_only, evaluations_[static_cast<size_t>(BatchStage::MegaHub)], opts_.verbose);
+        } catch (const std::exception& err) {
+            abort_pipeline(grid_, err.what());
+        } catch (...) {
+            abort_pipeline(grid_, "unhandled exception during mega-hub refinement");
+        }
+    }
+
+    template<class IdT>
     void handle_graph(const Header& h) {
         if (h.op == Op::Rounds) {
             try {
@@ -403,6 +420,7 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor, 
             h.op == Op::Filter || h.op == Op::FinishBuckets)
             bucket_command<IdT>(h);
         else if (h.op == Op::Boundary) boundary<IdT>(nullptr);
+        else if (h.op == Op::MegaHub) mega_hubs<IdT>(nullptr, h.count != 0);
         else if (h.op == Op::Cascade) cascade(IdT{}).serve(h.action, h.count, h.offset);
         else if (h.op == Op::Retain) shards<IdT>().retain(nullptr, h.count);
         else if (h.op == Op::Connect)
@@ -541,6 +559,12 @@ public:
     }
     uint64_t verify_boundary(uint64_t, const SimilarityProfile& profile) override {
         return boundary<uint64_t>(&profile);
+    }
+    uint64_t rehome_mega_hubs(uint32_t, const SimilarityProfile& profile, bool singletons) override {
+        return mega_hubs<uint32_t>(&profile, singletons);
+    }
+    uint64_t rehome_mega_hubs(uint64_t, const SimilarityProfile& profile, bool singletons) override {
+        return mega_hubs<uint64_t>(&profile, singletons);
     }
     CascadeShards<uint32_t>& cascade(uint32_t) override { return state32_; }
     CascadeShards<uint64_t>& cascade(uint64_t) override { return state64_; }

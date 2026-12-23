@@ -312,6 +312,23 @@ public:
 
     const std::vector<IdT>* active() const override { return subset_ ? &active_ : nullptr; }
     const std::vector<IdT>& local() const { return direct_; }
+    // Only the small-input MegaHub policy needs a size for non-root queries.
+    // Keep the returned table local and bound requests to any single owner.
+    std::vector<uint8_t> member_sizes(const std::vector<uint32_t>& counts) const {
+        std::vector<uint8_t> sizes(direct_.size());
+        const size_t step = batch();
+        const auto peak = grid_.allreduce_max_u64(direct_.size());
+        std::vector<IdT> buffer(std::min(step, direct_.size()));
+        for (size_t base = 0; base < peak; base += step) {
+            const size_t n = base < direct_.size() ? std::min(step, direct_.size()-base) : 0;
+            lookup(n ? direct_.data()+base : nullptr, buffer.data(), n,
+                   [&](IdT id) { return owner(id); },
+                   [&](IdT id) { return static_cast<IdT>(counts[id-start_]); });
+            for (size_t j = 0; j < n; ++j)
+                sizes[base+j] = static_cast<uint8_t>(std::clamp<IdT>(buffer[j], 1, 255));
+        }
+        return sizes;
+    }
     int threads() const override { return threads_; }
     size_t total_size() const override { return input_.global_num_sequences(); }
     uint64_t active_count() const override { return active_count_; }

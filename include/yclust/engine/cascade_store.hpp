@@ -34,6 +34,10 @@ struct CascadeExecutor {
     // input owners. Only the global number of failures returns to the driver.
     virtual uint64_t verify_boundary(uint32_t, const SimilarityProfile&) = 0;
     virtual uint64_t verify_boundary(uint64_t, const SimilarityProfile&) = 0;
+#ifdef YCLUST_HAS_MPI
+    virtual uint64_t rehome_mega_hubs(uint32_t, const SimilarityProfile&, bool singletons_only) = 0;
+    virtual uint64_t rehome_mega_hubs(uint64_t, const SimilarityProfile&, bool singletons_only) = 0;
+#endif
     virtual CascadeStore<uint32_t>& cascade(uint32_t) = 0;
     virtual CascadeStore<uint64_t>& cascade(uint64_t) = 0;
 };

@@ -3,6 +3,7 @@
 #include "yclust/engine/boundary.hpp"
 #include "yclust/engine/bucket_executor.hpp"
 #include "yclust/engine/cascade_store.hpp"
+#include "yclust/engine/mega_hub.hpp"
 #include "yclust/engine/bucket_slices.hpp"
 #include "yclust/engine/minhash_sort.hpp"
 #include "yclust/engine/sketch_round.hpp"
@@ -5087,133 +5088,24 @@ BasinStats refine_basin_tiers(const SeqProvider& provider, const SimilarityProfi
             giant_end, giant_members, giant_dp, giant_seconds};
 }
 
-namespace {
-
-// Scale-Invariant L3-Resident Mega-Hub Re-Homing Pass:
-// Indexes only the top M <= 4096 largest cluster representatives (|C_h| >= 16) in a 2 MiB L2
-// presence bitset + 16 MiB 22-bit k-mer table over the 15-class BLOSUM62 spaced 6-of-8 template
-// (`11010111`), then streams candidate sequences from smaller clusters in bounded 4,096-sequence
-// sorted chunks. Every re-homed edge is directly verified by 1-hop AVX-512 Gotoh Banded SW, and
-// multi-member representatives move ONLY when 0 dependents remain (100% 1-hop partition idempotency).
-template <typename IdT>
-void rehome_small_clusters_to_mega_hubs(const SeqProvider& provider,
-                                        const SimilarityProfile& prof,
-                                        std::vector<IdT>& inout_rep_of,
-                                        const PipelineOptions& opts,
-                                        uint64_t& out_dp_calls,
-                                        CascadeStore<IdT>* cascade = nullptr) {
-    auto* executor = opts.refinement_executor;
-    const auto threads = opts.threads;
-    const bool verbose = opts.verbose, show_progress = opts.show_progress;
-    out_dp_calls = 0;
-    if (prof.cluster_mode != ClusterMode::SetCover ||
-        prof.cov_mode == CoverageMode::TargetShort ||
-        prof.fast_mode ||
-        prof.similarity >= 0.82f) {
-        return;
-    }
-    const size_t total_n = cascade ? provider.num_sequences() : inout_rep_of.size();
-    if (total_n < 1024 || total_n > 200000000ULL) return;
-    // Disk-backed OpenMP must run the same final refinement as resident input.
-    const bool centroids_only_mode = (total_n > 20000000ULL);
-    if (centroids_only_mode && !opts.supports_disk_schedule() &&
-        provider.storage_mode() != aastore::StorageMode::FullMemory) {
-        return;
-    }
-
-    const auto t0 = std::chrono::steady_clock::now();
+template<bool Owner, class IdT>
+void scan_mega_hubs(const SeqProvider& provider, const SimilarityProfile& prof,
+                    const MegaHubQueries<IdT>& queries, MegaHubScan<IdT>& result,
+                    size_t threads, bool progress, CascadeStore<IdT>* cascade,
+                    LshBatchExecutor* executor) {
+    const auto& mega_hubs = queries.hubs;
+    const auto& inout_rep_of = queries.assignments;
+    const auto& rep_sz = queries.sizes;
+    const auto& singleton_rep_bits = queries.singleton_bits;
+    const size_t total_n = queries.count, num_hubs = mega_hubs.size();
+    const bool centroids_only_mode = queries.singletons_only;
     const int nthreads = static_cast<int>(std::max<size_t>(1, threads));
-
-    const uint32_t min_hub_sz = 16u;
     const uint32_t size_ratio = (prof.similarity >= 0.62f) ? 4u : 6u;
-    constexpr size_t kMaxMegaHubs = 4096;
-    constexpr uint32_t kMaxSourceClusterSize = 96;
 
     auto calc_req_hub_sz = [&](uint32_t csz) noexcept -> uint32_t {
-        if (csz == 1u) return min_hub_sz;
+        if (csz == 1u) return kMinMegaHubSize;
         return std::max<uint32_t>(24u, csz * size_ratio);
     };
-
-    struct MegaHubInfo {
-        IdT rep_id;
-        uint32_t sz;
-        uint32_t len;
-    };
-    std::vector<MegaHubInfo> mega_hubs;
-    std::vector<uint8_t> rep_sz;
-    std::vector<uint64_t> singleton_rep_bits;
-    mega_hubs.reserve(kMaxMegaHubs);
-
-    // Count memberships in place. The smaller runs use full counts for hub
-    // ranking. The centroid-only path keeps the original saturating counts.
-    const auto collect_hubs = [&](auto& rep_cnt) {
-        constexpr bool saturate = sizeof(rep_cnt[0]) == sizeof(uint16_t);
-        scan_assignments(inout_rep_of, cascade, [&](size_t, const IdT* block, size_t n) {
-            #pragma omp parallel for schedule(static) num_threads(nthreads)
-            for (size_t i = 0; i < n; ++i) {
-                auto& count = rep_cnt[block[i]];
-                if constexpr (saturate) {
-                    uint16_t cur = __atomic_load_n(&count, __ATOMIC_RELAXED);
-                    while (cur < UINT16_MAX &&
-                           !__atomic_compare_exchange_n(&count, &cur, static_cast<uint16_t>(cur+1),
-                                                        true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
-                } else {
-                    __atomic_fetch_add(&count, 1u, __ATOMIC_RELAXED);
-                }
-            }
-        });
-        if constexpr (saturate) singleton_rep_bits.assign((total_n+63)/64, 0ULL);
-        else rep_sz.resize(total_n);
-        scan_assignments(inout_rep_of, cascade, [&](size_t base, const IdT* block, size_t n) {
-            // Assign whole bitset words to threads even at a window boundary.
-            #pragma omp parallel num_threads(nthreads)
-            {
-                std::vector<MegaHubInfo> local_hubs;
-                #pragma omp for schedule(static)
-                for (size_t w = base/64; w < (base+n+63)/64; ++w) {
-                    const size_t stop = std::min(base+n, (w+1)*64);
-                    uint64_t mask = 0;
-                    for (size_t u = std::max(base, w*64); u < stop; ++u) {
-                        const uint32_t count = rep_cnt[u];
-                        if constexpr (!saturate)
-                            rep_sz[u] = static_cast<uint8_t>(std::clamp(count, 1u, 255u));
-                        if (block[u-base] != u) continue;
-                        if (count == 1) mask |= uint64_t{1} << (u & 63u);
-                        else if (count >= min_hub_sz)
-                            local_hubs.push_back({static_cast<IdT>(u), count, 0u});
-                    }
-                    if constexpr (saturate) singleton_rep_bits[w] |= mask;
-                }
-                if (!local_hubs.empty()) {
-                    #pragma omp critical
-                    {
-                        mega_hubs.insert(mega_hubs.end(), local_hubs.begin(), local_hubs.end());
-                    }
-                }
-            }
-        });
-    };
-    if (centroids_only_mode) {
-        std::vector<uint16_t> counts(total_n);
-        collect_hubs(counts);
-    } else {
-        std::vector<uint32_t> counts(total_n);
-        collect_hubs(counts);
-    }
-    if (mega_hubs.empty()) return;
-
-    // Sort mega-hubs by descending cluster size (tie-broken by ascending rep_id).
-    std::sort(mega_hubs.begin(), mega_hubs.end(),
-              [](const MegaHubInfo& a, const MegaHubInfo& b) noexcept {
-                  return (a.sz != b.sz) ? (a.sz > b.sz) : (a.rep_id < b.rep_id);
-              });
-    if (mega_hubs.size() > kMaxMegaHubs) {
-        mega_hubs.resize(kMaxMegaHubs);
-    }
-    const size_t num_hubs = mega_hubs.size();
-    for (size_t h = 0; h < num_hubs; ++h) {
-        mega_hubs[h].len = provider.length(mega_hubs[h].rep_id);
-    }
 
     // Precompute exact prefix count `end_hi_for_csz[csz]` of mega-hubs large enough for `csz in [1..96]`
     std::array<uint16_t, kMaxSourceClusterSize + 1> end_hi_for_csz{};
@@ -5402,11 +5294,8 @@ void rehome_small_clusters_to_mega_hubs(const SeqProvider& provider,
     }
     if (pool.empty()) return;
 
-    struct RehomeWinner {
-        IdT seq_id;
-        IdT new_rep;
-    };
-    std::vector<RehomeWinner> rehome_winners;
+    using RehomeWinner = MegaHubWinner<IdT>;
+    auto& rehome_winners = result.winners;
 
     constexpr size_t kScanChunk = 4096;
     const size_t num_chunks = (total_n + kScanChunk - 1) / kScanChunk;
@@ -5414,9 +5303,9 @@ void rehome_small_clusters_to_mega_hubs(const SeqProvider& provider,
     std::exception_ptr read_error;
     const int32_t diag_tol = static_cast<int32_t>(prof.band_width);
     const uint64_t* present_ptr = present24.data();
-    uint64_t total_dp = 0;
+    uint64_t total_dp = 0, candidates = 0;
 
-    ProgressBar mh_bar("MegaHubRehome", total_n, verbose && show_progress);
+    ProgressBar mh_bar("MegaHubRehome", total_n, progress);
 
     struct QueryBest {
         double score = -1.0;
@@ -5449,7 +5338,7 @@ void rehome_small_clusters_to_mega_hubs(const SeqProvider& provider,
             assignments = window.data();
         } else assignments = inout_rep_of.data() + base;
     }
-    #pragma omp parallel num_threads(nthreads) reduction(+:total_dp)
+    #pragma omp parallel num_threads(nthreads) reduction(+:total_dp,candidates)
     {
         struct HubHitSlot {
             int16_t d0 = 0, min0 = 0, max0 = 0;
@@ -5552,13 +5441,13 @@ void rehome_small_clusters_to_mega_hubs(const SeqProvider& provider,
             size_t total_chars = 0;
 
             for (size_t u = c0; u < c1; ++u) {
-                const IdT uid = static_cast<IdT>(u);
+                const IdT uid = static_cast<IdT>(Owner ? queries.first + u : u);
                 uint8_t csz = 1u;
                 if (centroids_only_mode) {
                     if (((singleton_rep_bits[u >> 6] >> (u & 63u)) & 1ULL) == 0ULL) continue;
                 } else {
                     const IdT orig_r = assignments[u-base];
-                    csz = rep_sz[static_cast<size_t>(orig_r)];
+                    csz = rep_sz[Owner ? u : static_cast<size_t>(orig_r)];
                     if (csz == 0 || csz > kMaxSourceClusterSize) continue;
                 }
                 const uint16_t end_hi = end_hi_for_csz[csz];
@@ -5575,6 +5464,7 @@ void rehome_small_clusters_to_mega_hubs(const SeqProvider& provider,
             }
 
             const size_t n_cand = cand_ids.size();
+            if constexpr (Owner) candidates += n_cand;
             if (n_cand == 0) {
                 mh_bar.add(c1 - c0);
                 continue;
@@ -5604,7 +5494,7 @@ void rehome_small_clusters_to_mega_hubs(const SeqProvider& provider,
                 if (lu < 8) continue;
 
                 const IdT uid = cand_ids[qi];
-                const IdT orig_r = centroids_only_mode ? uid : assignments[uid-base];
+                const IdT orig_r = centroids_only_mode ? uid : assignments[uid - (Owner ? queries.first : 0) - base];
                 const uint16_t end_hi = cand_end_hi[qi];
 
                 uint32_t rw15 = 0;
@@ -5799,6 +5689,147 @@ void rehome_small_clusters_to_mega_hubs(const SeqProvider& provider,
         scan_chunks(0, num_chunks, nullptr);
     }
     mh_bar.finish();
+    result.dp = total_dp;
+    result.candidates = candidates;
+}
+
+#ifdef YCLUST_HAS_MPI
+template void scan_mega_hubs<true>(const SeqProvider&, const SimilarityProfile&,
+    const MegaHubQueries<uint32_t>&, MegaHubScan<uint32_t>&, size_t, bool,
+    CascadeStore<uint32_t>*, LshBatchExecutor*);
+template void scan_mega_hubs<true>(const SeqProvider&, const SimilarityProfile&,
+    const MegaHubQueries<uint64_t>&, MegaHubScan<uint64_t>&, size_t, bool,
+    CascadeStore<uint64_t>*, LshBatchExecutor*);
+#endif
+
+namespace {
+
+// Scale-Invariant L3-Resident Mega-Hub Re-Homing Pass:
+// Indexes only the top M <= 4096 largest cluster representatives (|C_h| >= 16) in a 2 MiB L2
+// presence bitset + 16 MiB 22-bit k-mer table over the 15-class BLOSUM62 spaced 6-of-8 template
+// (`11010111`), then streams candidate sequences from smaller clusters in bounded 4,096-sequence
+// sorted chunks. Every re-homed edge is directly verified by 1-hop AVX-512 Gotoh Banded SW, and
+// multi-member representatives move ONLY when 0 dependents remain (100% 1-hop partition idempotency).
+template <typename IdT>
+void rehome_small_clusters_to_mega_hubs(const SeqProvider& provider,
+                                        const SimilarityProfile& prof,
+                                        std::vector<IdT>& inout_rep_of,
+                                        const PipelineOptions& opts,
+                                        uint64_t& out_dp_calls,
+                                        CascadeStore<IdT>* cascade = nullptr) {
+    const auto threads = opts.threads;
+    const bool verbose = opts.verbose, show_progress = opts.show_progress;
+    out_dp_calls = 0;
+    if (prof.cluster_mode != ClusterMode::SetCover ||
+        prof.cov_mode == CoverageMode::TargetShort ||
+        prof.fast_mode ||
+        prof.similarity >= 0.82f) {
+        return;
+    }
+    const size_t total_n = cascade ? provider.num_sequences() : inout_rep_of.size();
+    if (total_n < 1024 || total_n > 200000000ULL) return;
+    // Disk-backed OpenMP must run the same final refinement as resident input.
+    const bool centroids_only_mode = (total_n > 20000000ULL);
+    if (centroids_only_mode && !opts.supports_disk_schedule() &&
+        provider.storage_mode() != aastore::StorageMode::FullMemory) {
+        return;
+    }
+
+#ifdef YCLUST_HAS_MPI
+    if (cascade && opts.cascade_executor) {
+        out_dp_calls = opts.cascade_executor->rehome_mega_hubs(IdT{}, prof, centroids_only_mode);
+        return;
+    }
+#endif
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const int nthreads = static_cast<int>(std::max<size_t>(1, threads));
+
+    using Hub = MegaHubInfo<IdT>;
+    using RehomeWinner = MegaHubWinner<IdT>;
+    std::vector<Hub> mega_hubs;
+    std::vector<uint8_t> rep_sz;
+    std::vector<uint64_t> singleton_rep_bits;
+    mega_hubs.reserve(kMaxMegaHubs);
+
+    // Count memberships in place. The smaller runs use full counts for hub
+    // ranking. The centroid-only path keeps the original saturating counts.
+    const auto collect_hubs = [&](auto& rep_cnt) {
+        constexpr bool saturate = sizeof(rep_cnt[0]) == sizeof(uint16_t);
+        scan_assignments(inout_rep_of, cascade, [&](size_t, const IdT* block, size_t n) {
+            #pragma omp parallel for schedule(static) num_threads(nthreads)
+            for (size_t i = 0; i < n; ++i) {
+                auto& count = rep_cnt[block[i]];
+                if constexpr (saturate) {
+                    uint16_t cur = __atomic_load_n(&count, __ATOMIC_RELAXED);
+                    while (cur < UINT16_MAX &&
+                           !__atomic_compare_exchange_n(&count, &cur, static_cast<uint16_t>(cur+1),
+                                                        true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+                } else {
+                    __atomic_fetch_add(&count, 1u, __ATOMIC_RELAXED);
+                }
+            }
+        });
+        if constexpr (saturate) singleton_rep_bits.assign((total_n+63)/64, 0ULL);
+        else rep_sz.resize(total_n);
+        scan_assignments(inout_rep_of, cascade, [&](size_t base, const IdT* block, size_t n) {
+            // Assign whole bitset words to threads even at a window boundary.
+            #pragma omp parallel num_threads(nthreads)
+            {
+                std::vector<Hub> local_hubs;
+                #pragma omp for schedule(static)
+                for (size_t w = base/64; w < (base+n+63)/64; ++w) {
+                    const size_t stop = std::min(base+n, (w+1)*64);
+                    uint64_t mask = 0;
+                    for (size_t u = std::max(base, w*64); u < stop; ++u) {
+                        const uint32_t count = rep_cnt[u];
+                        if constexpr (!saturate)
+                            rep_sz[u] = static_cast<uint8_t>(std::clamp(count, 1u, 255u));
+                        if (block[u-base] != u) continue;
+                        if (count == 1) mask |= uint64_t{1} << (u & 63u);
+                        else if (count >= kMinMegaHubSize)
+                            local_hubs.push_back({static_cast<IdT>(u), count, 0u});
+                    }
+                    if constexpr (saturate) singleton_rep_bits[w] |= mask;
+                }
+                if (!local_hubs.empty()) {
+                    #pragma omp critical
+                    {
+                        mega_hubs.insert(mega_hubs.end(), local_hubs.begin(), local_hubs.end());
+                    }
+                }
+            }
+        });
+    };
+    if (centroids_only_mode) {
+        std::vector<uint16_t> counts(total_n);
+        collect_hubs(counts);
+    } else {
+        std::vector<uint32_t> counts(total_n);
+        collect_hubs(counts);
+    }
+    if (mega_hubs.empty()) return;
+
+    // Sort mega-hubs by descending cluster size (tie-broken by ascending rep_id).
+    std::sort(mega_hubs.begin(), mega_hubs.end(),
+              [](const Hub& a, const Hub& b) noexcept {
+                  return (a.sz != b.sz) ? (a.sz > b.sz) : (a.rep_id < b.rep_id);
+              });
+    if (mega_hubs.size() > kMaxMegaHubs) {
+        mega_hubs.resize(kMaxMegaHubs);
+    }
+    const size_t num_hubs = mega_hubs.size();
+    for (size_t h = 0; h < num_hubs; ++h) {
+        mega_hubs[h].len = provider.length(mega_hubs[h].rep_id);
+    }
+
+    MegaHubScan<IdT> result;
+    const MegaHubQueries<IdT> queries{mega_hubs, inout_rep_of, rep_sz, singleton_rep_bits,
+                                      0, total_n, centroids_only_mode};
+    scan_mega_hubs<false>(provider, prof, queries, result, threads, verbose && show_progress,
+                          cascade, opts.refinement_executor);
+    auto& rehome_winners = result.winners;
+    const uint64_t total_dp = result.dp;
     out_dp_calls = total_dp;
 
     if (rehome_winners.empty()) return;
