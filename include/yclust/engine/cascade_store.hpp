@@ -21,7 +21,6 @@ struct CascadeStore {
     virtual void translate(IdT* ids, size_t n) = 0;
     virtual void advance(bool weighted) = 0;
     virtual uint64_t flatten(bool boundary) = 0;
-    virtual void boundary_range(uint64_t first, IdT* members, IdT* roots, size_t n) = 0;
     virtual void read(const IdT* ids, IdT* out, size_t n) = 0;
     virtual void read_range(uint64_t first, IdT* out, size_t n) = 0;
     virtual void write(const IdT* ids, const IdT* reps, size_t n) = 0;
@@ -31,6 +30,10 @@ struct CascadeStore {
 
 struct CascadeExecutor {
     virtual ~CascadeExecutor() = default;
+    // Check local multi-hop members and commit regrouped failures to their
+    // input owners. Only the global number of failures returns to the driver.
+    virtual uint64_t verify_boundary(uint32_t, const SimilarityProfile&) = 0;
+    virtual uint64_t verify_boundary(uint64_t, const SimilarityProfile&) = 0;
     virtual CascadeStore<uint32_t>& cascade(uint32_t) = 0;
     virtual CascadeStore<uint64_t>& cascade(uint64_t) = 0;
 };

@@ -1,5 +1,6 @@
 #include "yclust/engine/pipeline.hpp"
 #include "yclust/engine/basin_executor.hpp"
+#include "yclust/engine/boundary.hpp"
 #include "yclust/engine/bucket_executor.hpp"
 #include "yclust/engine/cascade_store.hpp"
 #include "yclust/engine/bucket_slices.hpp"
@@ -7173,9 +7174,13 @@ PipelineStats run_end_to_end_impl(
         }
 
         // ---- End-to-End Multi-Hop Cascade Boundary Re-Verification ----
-        if (opts.enable_final_clustering && cluster_mode_runs_final(target_prof.cluster_mode) &&
-            opts.enable_boundary_check && multi_count != 0) {
-            const auto t_bv0 = std::chrono::steady_clock::now();
+        const bool check_boundary = opts.enable_final_clustering && cluster_mode_runs_final(target_prof.cluster_mode) &&
+                                    opts.enable_boundary_check && multi_count != 0;
+        const auto t_bv0 = std::chrono::steady_clock::now();
+        uint64_t drift_count = 0;
+        if (check_boundary && cascade) {
+            drift_count = opts.cascade_executor->verify_boundary(IdT{}, target_prof);
+        } else if (check_boundary) {
             struct BoundaryTriple {
                 uint64_t sort_key;  // For 32-bit: (uint64_t(fr) << 32) | m_id; for 64-bit: fr
                 IdT fr;
@@ -7184,17 +7189,9 @@ PipelineStats run_end_to_end_impl(
 
             std::vector<std::pair<IdT, IdT>> drifted;  // (fr, member_i)
             std::vector<BoundaryTriple> verify_pairs;
-            if (!cascade) verify_pairs.reserve(multi_count);
-            std::vector<IdT> boundary_roots;
-            // Stage only the current interval of multi-hop members on the coordinator.
-            const size_t step = cascade ? CascadeStore<IdT>::window : multi_count;
-            for (size_t base = 0; base < multi_count; base += step) {
-                const size_t n = std::min(step, multi_count-base);
-                if (cascade) {
-                    multi_hop_members.resize(n);
-                    boundary_roots.resize(n);
-                    cascade->boundary_range(base, multi_hop_members.data(), boundary_roots.data(), n);
-                }
+            verify_pairs.reserve(multi_count);
+            {
+                const size_t n = multi_count;
                 // Step 1: Zero-I/O length gate pre-filter in parallel across `nthreads`
                 #pragma omp parallel num_threads(nthreads)
                 {
@@ -7204,7 +7201,7 @@ PipelineStats run_end_to_end_impl(
                     #pragma omp for schedule(static)
                     for (size_t k = 0; k < n; ++k) {
                         const IdT m_id = multi_hop_members[k];
-                        const IdT fr = cascade ? boundary_roots[k] : out_rep_of[static_cast<size_t>(m_id)];
+                        const IdT fr = out_rep_of[static_cast<size_t>(m_id)];
                         const uint32_t lm = provider.length(m_id);
                         const uint32_t lfr = provider.length(fr);
                         if (!pass_length_gate(lm, lfr, target_prof.coverage, target_prof.cov_mode)) {
@@ -7231,7 +7228,6 @@ PipelineStats run_end_to_end_impl(
                 }
             }
             std::vector<IdT>().swap(multi_hop_members);
-            std::vector<IdT>().swap(boundary_roots);
 
             // Sort surviving pairs by `(fr, m_id)` so every final representative `fr` is decoded ONCE!
             if (verify_pairs.size() > 1) {
@@ -7312,7 +7308,7 @@ PipelineStats run_end_to_end_impl(
 
             // Step 3: Batched zero-malloc CPU verification (sorted-ID bulk waves when out-of-core on 707M..30B!)
             if (!verify_pairs.empty()) {
-                constexpr size_t kBvChunk = 256;
+                constexpr size_t kBvChunk = kBoundaryChunk;
                 if (provider.storage_mode() != aastore::StorageMode::FullMemory && verify_pairs.size() >= 16384) {
                     // Keep the reference 256-pair SIMD groups intact. Sort
                     // their I/O requests together to reuse shared disk pages.
@@ -7484,159 +7480,9 @@ PipelineStats run_end_to_end_impl(
                     }
                 } else {
                     const size_t num_chunks = (verify_pairs.size() + kBvChunk - 1) / kBvChunk;
-                    // A non-null buffer defers the two SW passes to the main
-                    // thread. Ungapped hits retain their invalid query sentinel.
                     auto verify_chunks = [&](size_t first, size_t last, AlignPairTaskT<IdT>* pending) {
-
-                #pragma omp parallel num_threads(nthreads)
-                {
-                    ScratchArena arena(4ULL * 1024 * 1024);
-                    std::vector<IdT> fetch_ids;
-                    fetch_ids.reserve(kBvChunk * 2);
-                    std::vector<uint32_t> pair_fr_slot(kBvChunk);
-                    std::vector<aastore::SequenceId> id_sc;
-                    std::vector<std::pair<IdT, IdT>> local_drifted;
-
-                    #pragma omp for schedule(dynamic, 1)
-                    for (size_t ci = first; ci < last; ++ci) {
-                        const size_t c0 = ci * kBvChunk;
-                        const size_t c1 = std::min<size_t>(verify_pairs.size(), c0 + kBvChunk);
-                        const size_t cnt = c1 - c0;
-
-                        fetch_ids.clear();
-                        size_t total_chars = 0;
-                        // Deduplicate `fr` across sorted `[c0 .. c1)` so shared reps decode ONCE!
-                        IdT prev_fr = invalid_seq_id<IdT>();
-                        uint32_t cur_fr_slot = 0;
-                        for (size_t k = 0; k < cnt; ++k) {
-                            const IdT fr = verify_pairs[c0 + k].fr;
-                            if (fr != prev_fr) {
-                                cur_fr_slot = static_cast<uint32_t>(fetch_ids.size());
-                                fetch_ids.push_back(fr);
-                                total_chars += provider.length(fr);
-                                prev_fr = fr;
-                            }
-                            pair_fr_slot[k] = cur_fr_slot;
-                        }
-                        const size_t m_base = fetch_ids.size();
-                        for (size_t k = 0; k < cnt; ++k) {
-                            const IdT mid = verify_pairs[c0 + k].m_id;
-                            fetch_ids.push_back(mid);
-                            total_chars += provider.length(mid);
-                        }
-
-                        const size_t n_fetch = fetch_ids.size();
-                        arena.reset();
-                        arena.ensure_capacity(
-                            total_chars + n_fetch * (sizeof(char*) + sizeof(std::string_view)) +
-                            (2ULL * 1024 * 1024));
-                        std::string_view* views = arena.allocate<std::string_view>(n_fetch);
-                        provider.fetch_into_arena(
-                            fetch_ids.data(), n_fetch, arena, views, id_sc, /*input_sorted=*/false);
-
-                        const size_t sw_cp = arena.checkpoint();
-                        if (target_prof.fast_mode) {
-                            for (size_t k = 0; k < cnt; ++k) {
-                                arena.rewind(sw_cp);
-                                const std::string_view v_m = views[m_base + k];
-                                const std::string_view v_fr = views[pair_fr_slot[k]];
-                                const int32_t diag = align::estimate_best_diagonal(
-                                    v_m, v_fr, arena, target_prof.alphabet_lut);
-                                const auto de = align::evaluate_anchor_diagonal(v_m, v_fr, diag, target_prof);
-                                if (de.decision == align::DiagDecision::AcceptUngapped) continue;
-                                const auto fs = align::evaluate_fast_single_shift_splice(
-                                    v_m, v_fr, diag, target_prof, arena);
-                                if (!fs.passed) {
-                                    local_drifted.emplace_back(verify_pairs[c0 + k].fr, verify_pairs[c0 + k].m_id);
-                                }
-                            }
-                        } else {
-                            AlignPairTask sub_tasks[kBvChunk];
-                            AlignPairResult sub_res[kBvChunk];
-                            uint16_t sub_orig[kBvChunk];
-                            size_t n_sub = 0;
-
-                            for (size_t k = 0; k < cnt; ++k) {
-                                arena.rewind(sw_cp);
-                                const std::string_view v_m = views[m_base + k];
-                                const std::string_view v_fr = views[pair_fr_slot[k]];
-                                const int32_t diag = align::estimate_best_diagonal(
-                                    v_m, v_fr, arena, target_prof.alphabet_lut);
-                                const auto de = align::evaluate_anchor_diagonal(v_m, v_fr, diag, target_prof);
-                                if (de.decision == align::DiagDecision::AcceptUngapped) continue;
-                                if (pending) {
-                                    const auto& pair = verify_pairs[c0 + k];
-                                    pending[c0 + k - first * kBvChunk] = AlignPairTaskT<IdT>{
-                                        pair.m_id, pair.fr, static_cast<int16_t>(std::clamp(diag, -32767, 32767)),
-                                        target_prof.band_width};
-                                    continue;
-                                }
-                                sub_orig[n_sub] = static_cast<uint16_t>(k);
-                                sub_tasks[n_sub] = AlignPairTask{
-                                    0, 0, static_cast<int16_t>(std::clamp(diag, -32767, 32767)), target_prof.band_width};
-                                ++n_sub;
-                            }
-
-                            if (n_sub > 0) {
-                                align::align_banded_batch_views_simd(
-                                    sub_tasks, sub_res, n_sub,
-                                    [&](size_t si) noexcept {
-                                        const uint16_t k = sub_orig[si];
-                                        return std::pair<std::string_view, std::string_view>{
-                                            views[m_base + k], views[pair_fr_slot[k]]};
-                                    },
-                                    target_prof.similarity, target_prof.coverage, target_prof.cov_mode,
-                                    FailSpanMode::None, 1);
-
-                                if (!gpu_screened) {
-                                    AlignPairTask wide_tasks[kBvChunk];
-                                    AlignPairResult wide_res[kBvChunk];
-                                    uint16_t wide_si[kBvChunk];
-                                    size_t n_wide = 0;
-                                    for (size_t si = 0; si < n_sub; ++si) {
-                                        if (sub_res[si].passed) continue;
-                                        const uint16_t k = sub_orig[si];
-                                        const int32_t lm = static_cast<int32_t>(views[m_base + k].size());
-                                        const int32_t lfr = static_cast<int32_t>(views[pair_fr_slot[k]].size());
-                                        wide_si[n_wide] = static_cast<uint16_t>(si);
-                                        wide_tasks[n_wide] = AlignPairTask{
-                                            0, 0, static_cast<int16_t>(std::clamp((lm - lfr) / 2, -32767, 32767)), 64};
-                                        ++n_wide;
-                                    }
-                                    if (n_wide > 0) {
-                                        align::align_banded_batch_views_simd(
-                                            wide_tasks, wide_res, n_wide,
-                                            [&](size_t wi) noexcept {
-                                                const uint16_t k = sub_orig[wide_si[wi]];
-                                                return std::pair<std::string_view, std::string_view>{
-                                                    views[m_base + k], views[pair_fr_slot[k]]};
-                                            },
-                                            target_prof.similarity, target_prof.coverage, target_prof.cov_mode,
-                                            FailSpanMode::None, 1);
-                                        for (size_t wi = 0; wi < n_wide; ++wi) {
-                                            if (wide_res[wi].passed) sub_res[wide_si[wi]].passed = true;
-                                        }
-                                    }
-                                }
-
-                                for (size_t si = 0; si < n_sub; ++si) {
-                                    if (!sub_res[si].passed) {
-                                        const uint16_t k = sub_orig[si];
-                                        local_drifted.emplace_back(verify_pairs[c0 + k].fr, verify_pairs[c0 + k].m_id);
-                                    }
-                                }
-                            }
-                        }
-                        bv_bar.add(cnt);
-                    }
-
-                    if (!local_drifted.empty()) {
-                        #pragma omp critical
-                        {
-                            drifted.insert(drifted.end(), local_drifted.begin(), local_drifted.end());
-                        }
-                    }
-                }
+                        verify_boundary_chunks<false>(provider, target_prof, nthreads, verify_pairs,
+                                                      first, last, pending, gpu_screened, &bv_bar, drifted);
                     };
                     if (opts.refinement_executor && !gpu_screened && !target_prof.fast_mode) {
                         constexpr size_t chunks_per_wave = 262144 / kBvChunk;
@@ -7811,19 +7657,22 @@ PipelineStats run_end_to_end_impl(
                 changes.flush();
             }
 
+            drift_count = drifted.size();
+        }
+        if (check_boundary) {
             const double bv_sec = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - t_bv0).count();
             stats.boundary_check_seconds += bv_sec;
             stats.final_cluster_seconds += bv_sec;
             stats.boundary_checked_members = multi_count;
-            stats.boundary_drifted_members = drifted.size();
+            stats.boundary_drifted_members = drift_count;
             if (opts.verbose) {
                 const double drift_pct = multi_count == 0
                                              ? 0.0
-                                             : (100.0 * static_cast<double>(drifted.size()) /
+                                             : (100.0 * static_cast<double>(drift_count) /
                                                 static_cast<double>(multi_count));
                 std::cerr << "  [BoundaryCheck] Verified " << multi_count
-                          << " multi-hop cascade members; re-homed " << drifted.size()
+                          << " multi-hop cascade members; re-homed " << drift_count
                           << " (" << std::fixed << std::setprecision(2) << drift_pct
                           << "%) boundary-drifted sequences in " << std::setprecision(3)
                           << bv_sec << " s\n";

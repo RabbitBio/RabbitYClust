@@ -38,7 +38,7 @@ public:
     };
     // Requester-side logical bytes. Snapshot only at wave boundaries,
     // when the prefetch and verification threads have joined.
-    Traffic traffic() const noexcept;
+    Traffic traffic(bool buckets_only = true) const noexcept;
     int service_threads() const noexcept;
 
 private:

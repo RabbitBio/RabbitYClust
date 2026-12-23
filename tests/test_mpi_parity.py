@@ -5,6 +5,7 @@ Run outside mpirun, e.g.
       --mpirun-args='--oversubscribe --bind-to none'
 """
 import argparse
+from collections import Counter
 import csv
 import gzip
 import hashlib
@@ -924,6 +925,27 @@ def check_resident_sketch(args, root, database):
         raise RuntimeError("No inherited edges reached workers in {}".format(mpi))
 
 
+def check_boundary_work(path, min_checked=1):
+    """Count multi-hop members once, including pairs resolved before SW."""
+    text = (path / "run.log").read_text()
+    summary = re.findall(r"\[BoundaryCheck\] Verified (\d+).*?re-homed (\d+)", text)
+    work = re.findall(r"\[MPI boundary\] checked=(\d+) length_reject=(\d+) ungapped=(\d+) "
+                      r"initial_sw=(\d+) retries=(\d+) drifted=(\d+)", text)
+    alignments = re.findall(r"Boundary alignments on workers: (\d+) of (\d+)", text)
+    if len(summary) != 1 or len(work) != 1 or len(alignments) != 1:
+        raise RuntimeError("Missing or duplicate boundary counters in {}".format(path))
+    verified, rehomed = map(int, summary[0])
+    checked, rejected, ungapped, initial, retries, drifted = map(int, work[0])
+    workers, total = map(int, alignments[0])
+    if (verified < min_checked or (verified, rehomed) != (checked, drifted)
+            or checked != rejected + ungapped + initial or retries > initial
+            or not rejected <= drifted <= rejected + retries
+            or not 0 < workers < total or total != initial + retries):
+        raise RuntimeError("Inconsistent boundary counters in {}: {} {} {}".format(
+            path, summary, work, alignments))
+    return rejected, ungapped, retries, drifted
+
+
 def check_resident_boundary(args, root):
     """Produce more than 16,384 multi-hop pairs, crossing the former local SW cutoff."""
     rng = random.Random(913895)
@@ -943,14 +965,65 @@ def check_resident_boundary(args, root):
     fasta.write_text("".join(rows))
     cpu, mpi = root / "boundary-cpu", root / "boundary-mpi"
     expected = run(args, cpu, fasta, 0.50, 0, False, ["--memory-limit", "32"])
-    flags = ["--mpi-shm-size", "1", "--mpi-sequence-packed", "--mpi-local-cc", "--mpi-cache-mib", "8"]
+    flags = ["--mpi-shm-size", "1", "--mpi-sequence-packed", "--mpi-local-cc", "--mpi-cache-mib", "1"]
     if run(args, mpi, fasta, 0.50, 2, False, flags) != expected:
         raise RuntimeError("Resident boundary output differs from CPU in {}".format(mpi))
     check_lsh(cpu, mpi)
-    text = (mpi / "run.log").read_text()
-    counts = re.search(r"Boundary alignments on workers: (\d+) of (\d+)", text)
-    if not counts or not 0 < int(counts[1]) < int(counts[2]) or int(counts[2]) < 16384:
-        raise RuntimeError("Expected distributed boundary alignments in {}".format(mpi))
+    check_boundary_work(mpi, min_checked=16384)
+    if not re.search(r"\[MPI boundary\].*? remote_records=[1-9]\d* ", (mpi / "run.log").read_text()):
+        raise RuntimeError("Partitioned boundary check did not report remote fetches")
+
+
+def check_boundary_drift(args, root):
+    """Split sibling groups across three input owners, including the 16/17 cutoff."""
+    rng = random.Random(913895)
+    alphabet = "ACDEFGHIKLMNPQRSTVWY"
+    rows = []
+    for family in range(36):
+        kind = family % 4
+        ancestor = "".join(rng.choices(alphabet, k=160 if kind == 3 else 128))
+        middle = list(ancestor[:128])
+        if kind == 3:
+            # The middle sequence covers exactly 80% of the root. Its children fall short.
+            leaf = middle[:-1]
+        else:
+            # Vary the middle sequence from 50% identity to well above it.
+            # Two more substitutions move the borderline children below the cutoff.
+            for pos in rng.sample(range(12, 116), (64, 50, 12)[kind]):
+                middle[pos] = rng.choice(alphabet.replace(middle[pos], ""))
+            leaf = middle.copy()
+            for pos in (6, 7):
+                leaf[pos] = rng.choice(alphabet.replace(leaf[pos], ""))
+        copies = (16, 17, 1)[family % 3]
+        for part, sequence in enumerate((ancestor, "".join(middle), "".join(leaf))):
+            for copy in range((copies + 2, 1, copies)[part]):
+                record = ">x{}_{}_{}\n{}\n".format(family, part, copy, sequence)
+                rows.append((family % 24 + copy, record))
+    fasta = root / "boundary-drift.fa"
+    # Stagger families while keeping the first copy of each root ahead of its children.
+    rows.sort(key=lambda row: row[0])
+    fasta.write_text("".join(record for _, record in rows))
+    common = ["--force-64bit"]
+    flags = common + ["--mpi-shm-size", "1", "--mpi-group-size", "2", "--mpi-sequence-packed",
+                      "--mpi-local-cc", "--mpi-cache-mib", "1"]
+    for mode in (0, 2):
+        cpu, mpi, off = (root / "drift-{}-{}".format(mode, name) for name in ("cpu", "mpi", "off"))
+        expected = run(args, cpu, fasta, 0.50, 0, False, common, mode)
+        if run(args, mpi, fasta, 0.50, 3, False, flags, mode) != expected:
+            raise RuntimeError("Boundary reassignment differs from CPU in {}".format(mpi))
+        check_lsh(cpu, mpi)
+        rejected, ungapped, retries, drifted = check_boundary_work(mpi)
+        if not ungapped or not retries or drifted <= rejected or (mode == 2 and not rejected):
+            raise RuntimeError("Missing boundary filtering or retry coverage in {}".format(mpi))
+
+        # At 924 records MegaHub is inactive. Disabling the check exposes the
+        # original final roots and lets us count exactly which siblings moved.
+        run(args, off, fasta, 0.50, 0, False, common + ["--no-boundary-check"], mode)
+        before, after = (dict(line.split("\t") for line in (path / "clusters.tsv").read_text().splitlines())
+                         for path in (off, mpi))
+        moved = Counter(rep for member, rep in before.items() if after[member] != rep)
+        if sum(moved.values()) != drifted or not {1, 16, 17}.issubset(moved.values()):
+            raise RuntimeError("Expected singleton, micro and larger drift groups in {}".format(mpi))
 
 
 def check_shared_roots(args, root, database):
@@ -1129,6 +1202,7 @@ def main():
         check_shared_roots(args, root, root / "input.aastore")
         check_basin_execution(args, root, fasta)
         if 3 in args.ranks:
+            check_boundary_drift(args, root)
             check_push_cascade(args, root, fasta)
         if 2 in args.ranks:
             check_resident_boundary(args, root)

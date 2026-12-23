@@ -280,8 +280,9 @@ uint32_t SequenceRma::decode(GlobalSeqId gid, char* dst) const {
     return len;
 }
 
-SequenceRma::Traffic SequenceRma::traffic() const noexcept {
-    return {bucket_records_, bucket_bytes_, service_ ? service_->request_bytes() : 0, metadata_,
+SequenceRma::Traffic SequenceRma::traffic(bool buckets_only) const noexcept {
+    return {buckets_only ? bucket_records_ : records_, buckets_only ? bucket_bytes_ : bytes_,
+            service_ ? service_->request_bytes() : 0, metadata_,
             miss_bytes_.load() + 4 * miss_lengths_.load() + 12 * miss_decodes_.load()};
 }
 

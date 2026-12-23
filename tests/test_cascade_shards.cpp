@@ -1,4 +1,5 @@
 #include "yclust/mpi/cascade_shards.hpp"
+#include "yclust/mpi/boundary_rehome.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -189,13 +190,15 @@ void check_cascade(const MpiGrid& grid, const DistSeqStore& input) {
     command(Op::Flatten, 0, 1, [&] {
         require(state.flatten(true) == 5, "multi-hop count");
     });
-    Ids multi(5), roots(5);
-    command(Op::Boundary, 3, 0, [&] { state.boundary_range(0, multi.data(), roots.data(), 3); });
-    command(Op::Boundary, 2, 3, [&] {
-        state.boundary_range(3, multi.data()+3, roots.data()+3, 2);
-        std::sort(multi.begin(), multi.end());
-        require(multi == Ids{0, 1, 3, 4, 7} && roots == Ids(5, 2), "multi-hop boundary pairs");
-    });
+    auto multi = state.take_boundary_members();
+    std::sort(multi.begin(), multi.end());
+    Ids expected;
+    for (IdT member : Ids{0, 1, 3, 4, 7}) {
+        if (member < input.shard_offsets()[rank] || member >= input.shard_offsets()[rank+1]) continue;
+        expected.push_back(member);
+        require(state.local()[member-input.shard_offsets()[rank]] == 2, "wrong boundary root");
+    }
+    require(multi == expected && state.take_boundary_members().empty(), "multi-hop boundary ownership");
     if (!rank) {
         IdT invalid = 9, rep;
         try { state.read(&invalid, &rep, 1); require(false, "invalid lookup accepted"); }
@@ -220,6 +223,44 @@ void check_cascade(const MpiGrid& grid, const DistSeqStore& input) {
                 stats.singleton_clusters == 1 && stats.largest_cluster_size == 8 &&
                 stats.basin_max == 2, "final statistics or pass statistics overwritten");
     });
+}
+
+template<class IdT>
+void check_boundary_rehome(const MpiGrid& grid, const DistSeqStore& input) {
+    using Ids = std::vector<IdT>;
+    const OrdinalSource source(grid, input, 256, false);
+    const yclust::SeqProvider provider(source, 2, true, input.global_residues());
+    const auto profile = yclust::SimilarityProfile::from_similarity(0.50f);
+    ParentShards<IdT> parents(grid);
+    CascadeShards<IdT> state(grid, input, parents, 2, false, [](CascadeOp, size_t, uint64_t) {});
+
+    // Two cross-shard sibling groups, one singleton and an empty input owner.
+    // Submit local members in reverse order. The first group exceeds the
+    // two-row prefetch window and must still be clustered as a whole.
+    Ids expected{0, 1, 0, 1, 4, 4, 0, 1, 0};
+    const size_t lo = input.global_id_offset(), hi = lo + input.local_num_sequences();
+    Ids ids, reps;
+    std::vector<std::pair<IdT, IdT>> drifted, assignments;
+    for (size_t i = lo; i < hi; ++i) {
+        ids.push_back(i);
+        reps.push_back(expected[i]);
+        if (expected[i] != i) drifted.emplace_back(expected[i], i);
+    }
+    state.collect(ids, reps);
+    std::reverse(drifted.begin(), drifted.end());
+    rehome_boundary(grid, provider, source, state, profile, drifted, 2);
+
+    yclust::LocalGreedyClustererT<IdT> greedy(profile, provider);
+    yclust::GreedyClusterWorkspaceT<IdT> workspace;
+    for (const auto& group : {Ids{2, 6, 8}, Ids{3, 7}, Ids{5}})
+        greedy.cluster_group(group.data(), group.size(), workspace, assignments);
+    for (const auto& [member, rep] : assignments) expected[member] = rep;
+    require(expected[2] == expected[6] && expected[5] == 5, "expected cross-shard merge and singleton");
+    const Ids local(expected.begin() + lo, expected.begin() + hi);
+    require(state.local() == local, "boundary rehoming differs from whole-group greedy");
+    drifted.clear();
+    rehome_boundary(grid, provider, source, state, profile, drifted, 2);
+    require(state.local() == local, "empty boundary rehoming changed assignments");
 }
 
 template<class IdT>
@@ -255,7 +296,7 @@ void check_stats(const MpiGrid& grid, const DistSeqStore& input) {
 
 int main(int argc, char** argv) {
     using namespace yclust::mpi;
-    MpiSession session(&argc, &argv);
+    MpiSession session(&argc, &argv, MPI_THREAD_MULTIPLE);
     MpiGrid grid(MPI_COMM_WORLD, 0, 1);
     require(grid.size() == 4, "expected four ranks");
     DistSeqStore input;
@@ -281,6 +322,8 @@ int main(int argc, char** argv) {
     }
     check_cascade<uint32_t>(grid, input);
     check_cascade<uint64_t>(grid, input);
+    check_boundary_rehome<uint32_t>(grid, input);
+    check_boundary_rehome<uint64_t>(grid, input);
     check_stats<uint32_t>(grid, input);
     check_stats<uint64_t>(grid, input);
     if (!grid.rank()) std::cout << "Distributed cascade state and statistics match.\n";

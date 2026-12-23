@@ -5,6 +5,7 @@
 #include "yclust/mpi/checked_io.hpp"
 #include "yclust/mpi/component_shards.hpp"
 #include "yclust/mpi/basin_shards.hpp"
+#include "yclust/mpi/boundary_shards.hpp"
 #include "yclust/mpi/bucket_shards.hpp"
 #include "yclust/mpi/ordered_unions.hpp"
 #include "yclust/mpi/parent_shards.hpp"
@@ -36,7 +37,7 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor, 
                                  public CascadeExecutor, public RoundExecutor {
     enum class Op : uint8_t {
         Align, Retain, Unite, Connect, Refine, Stop, Fail, Reset, Read, Write, Range, Flatten, Group,
-        BeginBuckets, Partition, Filter, FinishBuckets, Cascade, Rounds
+        BeginBuckets, Partition, Filter, FinishBuckets, Cascade, Rounds, Boundary
     };
     struct Header {
         int count;
@@ -370,6 +371,24 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor, 
     }
 
     template<class IdT>
+    uint64_t boundary(const SimilarityProfile* requested) {
+        if (requested) graph_command<IdT>(Op::Boundary);
+        SimilarityProfile profile{};
+        static_assert(std::is_trivially_copyable_v<SimilarityProfile>);
+        if (requested) profile = *requested;
+        MPI_Bcast(&profile, sizeof(profile), MPI_BYTE, 0, grid_.comm());
+        try {
+            return check_boundary_shards(grid_, provider_, source_, cascade(IdT{}), profile,
+                evaluations_[static_cast<size_t>(BatchStage::Boundary)], opts_.verbose);
+        } catch (const std::exception& err) {
+            // Other owners may still be computing or routing a sibling group.
+            abort_pipeline(grid_, err.what());
+        } catch (...) {
+            abort_pipeline(grid_, "unhandled exception during boundary verification");
+        }
+    }
+
+    template<class IdT>
     void handle_graph(const Header& h) {
         if (h.op == Op::Rounds) {
             try {
@@ -383,6 +402,7 @@ class DistributedBatches final : public LshBatchExecutor, public BasinExecutor, 
         } else if (h.op == Op::BeginBuckets || h.op == Op::Partition ||
             h.op == Op::Filter || h.op == Op::FinishBuckets)
             bucket_command<IdT>(h);
+        else if (h.op == Op::Boundary) boundary<IdT>(nullptr);
         else if (h.op == Op::Cascade) cascade(IdT{}).serve(h.action, h.count, h.offset);
         else if (h.op == Op::Retain) shards<IdT>().retain(nullptr, h.count);
         else if (h.op == Op::Connect)
@@ -516,6 +536,12 @@ public:
     Channel<uint64_t>& channel(uint64_t) override { return rounds64_; }
     void finish_rounds() override { in_rounds_ = false; }
     bool in_rounds() const { return in_rounds_; }
+    uint64_t verify_boundary(uint32_t, const SimilarityProfile& profile) override {
+        return boundary<uint32_t>(&profile);
+    }
+    uint64_t verify_boundary(uint64_t, const SimilarityProfile& profile) override {
+        return boundary<uint64_t>(&profile);
+    }
     CascadeShards<uint32_t>& cascade(uint32_t) override { return state32_; }
     CascadeShards<uint64_t>& cascade(uint64_t) override { return state64_; }
 

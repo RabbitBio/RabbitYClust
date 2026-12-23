@@ -13,10 +13,11 @@
 #include <iostream>
 #include <numeric>
 #include <optional>
+#include <utility>
 
 namespace yclust::mpi {
 
-enum class CascadeOp : uint8_t { Sample, Translate, Advance, Flatten, Boundary, Read, Range, Write, Emit, Summary };
+enum class CascadeOp : uint8_t { Sample, Translate, Advance, Flatten, Read, Range, Write, Emit, Summary };
 
 namespace cascade_detail {
 
@@ -78,7 +79,6 @@ class CascadeShards final : public CascadeStore<IdT> {
     size_t passes_ = 1;
     std::vector<IdT> direct_, active_;
     std::vector<IdT> multi_;
-    std::vector<uint64_t> multi_offsets_;
     // Local rank/select directory. Never keep a global inverse on rank 0.
     std::vector<uint64_t> bits_;
     std::vector<IdT> prefix_;
@@ -155,9 +155,9 @@ class CascadeShards final : public CascadeStore<IdT> {
         });
     }
 
-    void range(uint64_t base, IdT* out, size_t n, bool boundary = false, IdT* roots = nullptr) {
+    void range(uint64_t base, IdT* out, size_t n) {
         auto meter = grid_.metrics().scope(MetricStage::Cascade);
-        const auto& offsets = boundary ? multi_offsets_ : input_.shard_offsets();
+        const auto& offsets = input_.shard_offsets();
         if (offsets.empty() || base > offsets.back() || n > offsets.back() - base)
             throw CollectiveValidationError("Invalid cascade range");
         std::vector<int> lens(grid_.size()), pos(grid_.size());
@@ -168,23 +168,12 @@ class CascadeShards final : public CascadeStore<IdT> {
         }
         const int m = lens[grid_.rank()];
         const auto first = offsets[grid_.rank()];
-        const auto* ptr = m ? (boundary ? multi_ : direct_).data() + (std::max(base, first)-first) : nullptr;
-        const auto remote = (grid_.rank() ? m : n-m) * sizeof(IdT) * (boundary ? 2 : 1);
+        const auto* ptr = m ? direct_.data() + (std::max(base, first)-first) : nullptr;
+        const auto remote = (grid_.rank() ? m : n-m) * sizeof(IdT);
         meter.add_bytes(grid_.rank() ? remote : 0, grid_.rank() ? 0 : remote);
         {
             auto call = grid_.metrics().mpi();
             MPI_Gatherv(ptr, m, type(), out, lens.data(), pos.data(), type(), 0, grid_.comm());
-        }
-        if (!boundary) return;
-        std::vector<IdT> local(m);
-        for (int i = 0; i < m; ++i) local[i] = direct_[ptr[i]-start_];
-        {
-            auto call = grid_.metrics().mpi();
-            MPI_Gatherv(local.data(), m, type(), roots, lens.data(), pos.data(), type(), 0, grid_.comm());
-        }
-        if (base+n == offsets.back()) {
-            std::vector<IdT>().swap(multi_);
-            multi_offsets_.clear();
         }
     }
 
@@ -279,14 +268,7 @@ class CascadeShards final : public CascadeStore<IdT> {
                 pos.resize(n);
             }
         }
-        if (!boundary) return 0;
-        // Keep member IDs with their original owner until the boundary
-        // length gate consumes them, one bounded interval at a time.
-        multi_offsets_.assign(grid_.size()+1, 0);
-        const uint64_t local = multi_.size();
-        MPI_Allgather(&local, 1, MPI_UINT64_T, multi_offsets_.data()+1, 1, MPI_UINT64_T, grid_.comm());
-        std::partial_sum(multi_offsets_.begin(), multi_offsets_.end(), multi_offsets_.begin());
-        return multi_offsets_.back();
+        return boundary ? grid_.allreduce_sum_u64(multi_.size()) : 0;
     }
 
     uint64_t components(PipelineStats& stats, bool last) {
@@ -428,13 +410,8 @@ public:
         notify_(CascadeOp::Flatten,0,boundary);
         return finish_chain(boundary);
     }
-    void boundary_range(uint64_t base, IdT* members, IdT* roots, size_t n) override {
-        for (size_t i = 0; i < n; i += window) {
-            const size_t m = std::min(window, n-i);
-            notify_(CascadeOp::Boundary, m, base+i);
-            range(base+i, members+i, m, true, roots+i);
-        }
-    }
+    // Each member is an original input ordinal owned by this rank.
+    std::vector<IdT> take_boundary_members() { return std::exchange(multi_, {}); }
     uint64_t emit_components(PipelineStats& stats, bool last) override {
         notify_(CascadeOp::Emit,0,last);
         return components(stats,last);
@@ -483,7 +460,6 @@ public:
         std::vector<IdT> ids;
         switch (op) {
         case CascadeOp::Sample: sample_ids(ids); break;
-        case CascadeOp::Boundary: range(arg, nullptr, n, true); break;
         case CascadeOp::Translate: query(nullptr,nullptr,0,true); break;
         case CascadeOp::Read: query(nullptr,nullptr,0,false); break;
         case CascadeOp::Write: patch(nullptr,nullptr,0); break;

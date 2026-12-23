@@ -198,6 +198,9 @@ public:
     BucketProfile* bucket_profile() const { return bucket_profile_.get(); }
     BucketTraces* bucket_traces() const noexcept { return traces_.get(); }
     bool bucket_prune() const noexcept { return prune_ && bucket_on_demand(); }
+    SequenceRma::Traffic sequence_traffic() const noexcept {
+        return rma_ ? rma_->traffic(false) : SequenceRma::Traffic{};
+    }
     SequenceRma::Traffic bucket_traffic() const noexcept {
         return rma_ ? rma_->traffic() : SequenceRma::Traffic{};
     }

@@ -320,7 +320,8 @@ Default CPU-only MPI uses the same sketch schedule, bucket validation rules, det
 | Components | Contiguous parent shards, accepted edges, distributed inheritance selection for locally aligned waves and round-end pointer jumping | One local shard, inheritance budget and fallback SW results |
 | FinalCluster | Grouping, whole-basin scheduling, cascade subtree metadata, seed edges and refinement | Local root descriptors, a compressed size distribution and one worker queue |
 | Cascade and output | Direct assignments, stable active IDs, path compression and final cluster counts | One local shard, schedule samples and bounded assignment windows |
-| Boundary, Slide and MegaHub | Batched alignments and retries on the in-memory path | Candidate scans, priority resolution and cross-basin updates |
+| Boundary check | Input owners verify members and exchange failed pairs for whole-group reclustering | One input shard, assigned groups and global counters |
+| Slide and MegaHub | Batched alignments and retries on the in-memory path | Candidate scans, priority resolution and cross-basin updates |
 
 **Bucket ownership.** The global active count determines the sketch layout, length and position phases, partition count and validation waves. Each partition routes records by contiguous ranges of the full band key. Each bucket owner sorts by active ID and selects the common pivots before splitting very large buckets. A prefix sum of counts by original bucket length reconstructs the OpenMP work order without gathering the bucket contents. The `Sketch rows on workers` and `LSH buckets on workers` lines count active rows per pass and validation spans after splitting.
 
@@ -348,7 +349,26 @@ The next validation wave sees completed components. Later radix partitions read 
 
 **Cascade order.** In multi-rank validated CC, each input owner stores the direct representative of its original ordinals, including links from earlier passes. Owners retain self links in input order. An exclusive prefix sum gives each survivor its exact OpenMP pass ID even when a shard has no survivors. A local bitmap with prefix counts translates original ordinals to pass IDs. The adaptive schedule samples the same global positions as OpenMP. CC owners receive the corresponding original IDs and lengths in pass order.
 
-Each basin worker sends changed assignments to the input owners. A run without FinalCluster uses the canonical CC roots directly. At the end of the cascade, the owners follow the links to their terminal roots. Only members whose first link differs from their terminal root enter boundary verification. The coordinator reads these pairs in windows of at most 524,288 records. Refinements commit updates between dependent decisions. Input owners supply the final assignments to the ordered writers. The `Active shard on rank 0` and `Assignment shard on rank 0` lines show local and global record counts.
+Each basin worker sends changed assignments to the input owners. A run without FinalCluster uses the canonical CC roots directly. At the end of the cascade, the owners follow the links to their terminal roots. Only members whose first link differs from their terminal root enter boundary verification. Refinements commit updates between dependent decisions. Input owners supply the final assignments to the ordered writers. The `Active shard on rank 0` and `Assignment shard on rank 0` lines show local and global record counts.
+
+**Boundary verification.** Each input owner works in windows of up to
+524,288 local members. It fetches the distinct remote representatives for
+each window before the length check. The same decoded sequences serve the
+diagonal screen, the first banded alignment and any wide retry. The owners
+route failed pairs by a hash of the terminal root. This keeps siblings
+together across windows and input shards. Each group is clustered in
+deterministic order and its new assignments go back to the input owners.
+The largest sibling group must fit on one rank. Records exceeding the
+prefetch capacity remain readable through MPI RMA.
+
+The `[MPI boundary]` line separates checked members, length rejections,
+ungapped successes, initial SW calls, retries and failed members. Fast mode
+reports splice checks separately. `remote_records` counts prefetched
+records during verification and regrouping. `miss_bytes` measures the
+logical bytes of individual remote reads outside the prepared batches.
+The `[MPI boundary timing]` values are the largest per-rank times for
+preparation, length filtering, verification and regrouping. Different ranks
+may set these maxima. Use `[BoundaryCheck]` for total elapsed time.
 
 **Memory and scale.** For A active sequences on P ranks, a CC owner holds at most ceil(A/P) parents, one 32-bit priority per local vertex and, in a subset pass, one original ordinal per local vertex. Flattening temporarily uses a second local parent shard. The original-ordinal mapping is released with the parents. Each input owner stores one assignment ID per local input record and at most one active ID per record. Actual input cuts can be uneven. Shared pages may appear in the resident memory totals of multiple processes.
 
@@ -356,7 +376,7 @@ Each basin worker sends changed assignments to the input owners. A run without F
 
 The owners send member lists directly to the assigned ranks. Later SetCover passes aggregate weights and length bounds by original root ID across ranks, then fetch only the metadata for the assigned members. Bound MPI workers use their full OpenMP team on one large basin at a time for the ordinary 16,384-member tier. This avoids overlapping core bindings from several concurrent teams. Fast graph mode retains its lower tier threshold and concurrent batching. Each basin stays intact, and assignment updates go back to the input owners.
 
-Rank 0 still holds refinement work lists, including sorted boundary candidates and the surviving representative list during optional consolidation. On the replay path it also holds the wave's DP tasks and ordered cache updates and handles any inheritance cutoff. A single large bucket or basin must fit on its owner. The owner may receive a skewed share of children before scheduling. Individual basin lengths and optional consolidation slots are limited to 32 bits. Single-rank, coordinator, ordered UF and unvalidated paths retain the CPU cascade tables.
+Rank 0 still holds the surviving representative list during optional consolidation. On the replay path it also holds the wave's DP tasks and ordered cache updates and handles any inheritance cutoff. A single large bucket or basin must fit on its owner. The owner may receive a skewed share of children before scheduling. Individual basin lengths and optional consolidation slots are limited to 32 bits. Single-rank, coordinator, ordered UF and unvalidated paths retain the CPU cascade tables.
 
 **Reading MPI diagnostics.** `[MPI] Bucket DP` counts local waves, local raw tasks, local DP successes and raw tasks gathered for replay. Deduplication can reduce the number of alignments actually run on the replay path. `[MPI metrics]` reports per-stage work, largest single batch, maximum-to-mean work ratio, median and maximum rank time, and rank 0 and maximum per-rank payloads. For `LocalDP`, `max_batch_work` counts pending tasks in a generation group before SIMD batching. `CoordinatorDP` covers distributed alignment batches launched by rank 0.
 
