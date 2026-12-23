@@ -28,9 +28,9 @@ def check(actual, expected, key, tol=1e-6):
         raise ValueError((key, actual, expected))
 
 
-def read():
+def read(folder=HERE):
     waves = {}
-    with gzip.open(HERE / "sync.log.gz", "rt") as f:
+    with gzip.open(folder / "sync.log.gz", "rt") as f:
         for line in f:
             row = {k: float(v) for k, v in re.findall(r"(\w+)=(\S+)", line)}
             waves.setdefault(int(row["step"]), []).append(row)

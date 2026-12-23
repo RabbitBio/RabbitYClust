@@ -1,0 +1,8 @@
+nodes=8 job=5042512
+PASS 1 rounds=7 components=61670598 banded_dp=75494464 fast_stars=8089710 match
+PASS 2 rounds=18 components=37050526 banded_dp=170981409 fast_stars=4000053 match
+PASS 3 rounds=48 components=21926916 banded_dp=136720279 fast_stars=2247504 match
+LOGS match rounds=73 clusters=24141048 LSH_SW=816116187 Greedy_SW=384788662
+out.tsv parts=8 records=100000000 bytes=2684526279 sha256=656e0a491416d10ecb296385c88fcbcb5cbab58600aab7dad71af1dced067ae5 match
+reps.fa parts=8 records=24141048 bytes=7318662422 sha256=1f56a576060696c2abed099a4ace94fcb5a0daa9543e99638db93354ac301875 match
+VERIFIED NR100M s=0.50, round counters, final clustering and both output digests match.
