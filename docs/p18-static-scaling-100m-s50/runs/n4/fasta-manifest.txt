@@ -1,0 +1,9 @@
+magic YCLUST_SHARDED_OUTPUT_V1
+kind rep_fasta
+num_parts 4
+total_records 24141048
+total_bytes 7318662422
+part 0 6458280 1963606517 group_0000/rep_part_000000.fasta
+part 1 6120302 1853818032 group_0000/rep_part_000001.fasta
+part 2 5878521 1780199450 group_0000/rep_part_000002.fasta
+part 3 5683945 1721038423 group_0000/rep_part_000003.fasta

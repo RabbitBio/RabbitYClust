@@ -1,0 +1,16 @@
+run,host,model,stepping,sockets,cores_per_socket,threads_per_core,l3_cache,numa_domains,hca,active_ports,inactive_ports,link_layer,input_hashes
+n1,ib1116,Intel(R) Xeon(R) Platinum 8163 CPU @ 2.50GHz,4,2,24,1,33792K,2,mlx4_0,1,0,InfiniBand,OK
+n2,ib1613,Intel(R) Xeon(R) Platinum 8163 CPU @ 2.50GHz,4,2,24,1,33792K,2,mlx4_0,1,0,InfiniBand,OK
+n2,ib1614,Intel(R) Xeon(R) Platinum 8163 CPU @ 2.50GHz,4,2,24,1,33792K,2,mlx4_0,1,0,InfiniBand,OK
+n4,ib1611,Intel(R) Xeon(R) Platinum 8163 CPU @ 2.50GHz,4,2,24,1,33792K,2,mlx4_0,1,0,InfiniBand,OK
+n4,ib1612,Intel(R) Xeon(R) Platinum 8163 CPU @ 2.50GHz,4,2,24,1,33792K,2,mlx4_0,1,0,InfiniBand,OK
+n4,ib1615,Intel(R) Xeon(R) Platinum 8163 CPU @ 2.50GHz,4,2,24,1,33792K,2,mlx4_0,1,0,InfiniBand,OK
+n4,ib1616,Intel(R) Xeon(R) Platinum 8163 CPU @ 2.50GHz,4,2,24,1,33792K,2,mlx4_0,1,0,InfiniBand,OK
+n8,ib1611,Intel(R) Xeon(R) Platinum 8163 CPU @ 2.50GHz,4,2,24,1,33792K,2,mlx4_0,1,0,InfiniBand,OK
+n8,ib1612,Intel(R) Xeon(R) Platinum 8163 CPU @ 2.50GHz,4,2,24,1,33792K,2,mlx4_0,1,0,InfiniBand,OK
+n8,ib1613,Intel(R) Xeon(R) Platinum 8163 CPU @ 2.50GHz,4,2,24,1,33792K,2,mlx4_0,1,0,InfiniBand,OK
+n8,ib1614,Intel(R) Xeon(R) Platinum 8163 CPU @ 2.50GHz,4,2,24,1,33792K,2,mlx4_0,1,0,InfiniBand,OK
+n8,ib1615,Intel(R) Xeon(R) Platinum 8163 CPU @ 2.50GHz,4,2,24,1,33792K,2,mlx4_0,1,0,InfiniBand,OK
+n8,ib1616,Intel(R) Xeon(R) Platinum 8163 CPU @ 2.50GHz,4,2,24,1,33792K,2,mlx4_0,1,0,InfiniBand,OK
+n8,ib2016,Intel(R) Xeon(R) Platinum 8163 CPU @ 2.50GHz,4,2,24,1,33792K,2,mlx4_0,1,0,InfiniBand,OK
+n8,ib2101,Intel(R) Xeon(R) Platinum 8163 CPU @ 2.50GHz,4,2,24,1,33792K,2,mlx4_0,1,0,InfiniBand,OK
