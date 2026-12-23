@@ -68,6 +68,7 @@ class ComponentShards {
             const auto stop = std::min(end, offsets[r+1]);
             for (auto i = std::max(first, offsets[r]); i < stop; i += block) {
                 recv.emplace_back();
+                auto call = grid_.metrics().mpi();
                 MPI_Irecv(priority_.data() + (i - first), static_cast<int>(std::min(block, stop - i)),
                           MPI_UINT32_T, r, tag, grid_.comm(), &recv.back());
             }
@@ -79,9 +80,13 @@ class ComponentShards {
                 auto* dst = r == me ? priority_.data() + (i - first) : scratch.data();
                 for (uint64_t j = 0; j < n; ++j)
                     dst[j] = input.length(i + j - offsets[me]);
-                if (r != me) MPI_Send(dst, static_cast<int>(n), MPI_UINT32_T, r, tag, grid_.comm());
+                if (r != me) {
+                    auto call = grid_.metrics().mpi();
+                    MPI_Send(dst, static_cast<int>(n), MPI_UINT32_T, r, tag, grid_.comm());
+                }
             }
         }
+        auto call = grid_.metrics().mpi();
         MPI_Waitall(static_cast<int>(recv.size()), recv.data(), MPI_STATUSES_IGNORE);
     }
 
@@ -113,6 +118,7 @@ class ComponentShards {
             });
             const int count = counts[grid_.rank()];
             const uint64_t local = std::max(start, parents_.first_) - parents_.first_;
+            auto call = grid_.metrics().mpi();
             MPI_Scatterv(scratch.data(), counts.data(), offsets.data(), MPI_UINT32_T,
                          count ? priority_.data() + local : nullptr, count, MPI_UINT32_T,
                          0, grid_.comm());
@@ -131,13 +137,19 @@ class ComponentShards {
         std::vector<int> sends(ranks), starts(ranks), receives(ranks), offsets(ranks);
         for (const auto id : keys) ++sends[parents_.owner(id)];
         std::exclusive_scan(sends.begin(), sends.end(), starts.begin(), 0);
-        MPI_Alltoall(sends.data(), 1, MPI_INT, receives.data(), 1, MPI_INT, grid_.comm());
+        {
+            auto call = grid_.metrics().mpi(grid_.size());
+            MPI_Alltoall(sends.data(), 1, MPI_INT, receives.data(), 1, MPI_INT, grid_.comm());
+        }
         std::exclusive_scan(receives.begin(), receives.end(), offsets.begin(), 0);
         std::vector<IdT> packed(keys.size()), requests(offsets.back() + receives.back());
         auto cursor = starts;
         for (const auto id : keys) packed[cursor[parents_.owner(id)]++] = id;
-        MPI_Alltoallv(packed.data(), sends.data(), starts.data(), type,
-                      requests.data(), receives.data(), offsets.data(), type, grid_.comm());
+        {
+            auto call = grid_.metrics().mpi();
+            MPI_Alltoallv(packed.data(), sends.data(), starts.data(), type,
+                          requests.data(), receives.data(), offsets.data(), type, grid_.comm());
+        }
         std::vector<IdT> reply(2 * requests.size());
         for (size_t i = 0; i < requests.size(); ++i) {
             const size_t k = requests[i] - first;
@@ -150,8 +162,11 @@ class ComponentShards {
             receives[r] *= 2; offsets[r] *= 2;
         }
         packed.resize(2 * keys.size());
-        MPI_Alltoallv(reply.data(), receives.data(), offsets.data(), type,
-                      packed.data(), sends.data(), starts.data(), type, grid_.comm());
+        {
+            auto call = grid_.metrics().mpi();
+            MPI_Alltoallv(reply.data(), receives.data(), offsets.data(), type,
+                          packed.data(), sends.data(), starts.data(), type, grid_.comm());
+        }
         values.resize(packed.size());
         for (size_t i = 0; i < keys.size(); ++i) {
             const size_t j = cursor[parents_.owner(keys[i])]++;

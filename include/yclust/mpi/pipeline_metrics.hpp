@@ -108,18 +108,49 @@ public:
         }
     };
 
+    // Keep a bounded prefix of small full-grid collectives in call order.
+    // Overflow remains part of MPI time without an arrival-skew estimate.
+    struct SyncSamples {
+        int ranks = 0;
+        size_t count = 0;
+        std::array<double, 64> seconds{};
+    };
+
+private:
+    SyncSamples* sync_ = nullptr;
+
+public:
+    class SyncScope {
+        PipelineMetrics& owner_;
+        SyncSamples* previous_;
+    public:
+        SyncScope(PipelineMetrics& owner, SyncSamples* samples) noexcept
+            : owner_(owner), previous_(owner.sync_) { owner_.sync_ = samples; }
+        SyncScope(const SyncScope&) = delete;
+        ~SyncScope() { owner_.sync_ = previous_; }
+    };
+
     // Time spent in the instrumented MPI calls, including blocking and
     // transport. This is a subset of elapsed time, not an idle time estimate.
     class MpiCall {
         Sample* sample_;
+        SyncSamples* sync_;
         double start_;
     public:
-        explicit MpiCall(PipelineMetrics* owner) noexcept
-            : sample_(owner ? owner->active_ : nullptr), start_(sample_ ? MPI_Wtime() : 0) {}
+        explicit MpiCall(PipelineMetrics* owner, int control_ranks = 0) noexcept
+            : sample_(owner ? owner->active_ : nullptr),
+              sync_(owner && owner->sync_ && owner->sync_->ranks == control_ranks ? owner->sync_ : nullptr),
+              start_(sample_ ? MPI_Wtime() : 0) {}
         MpiCall(const MpiCall&) = delete;
         MpiCall& operator=(const MpiCall&) = delete;
         ~MpiCall() {
-            if (sample_) sample_->mpi += MPI_Wtime() - start_;
+            if (!sample_) return;
+            const double elapsed = MPI_Wtime() - start_;
+            sample_->mpi += elapsed;
+            if (sync_) {
+                const auto i = sync_->count++;
+                if (i < sync_->seconds.size()) sync_->seconds[i] = elapsed;
+            }
         }
     };
 
@@ -160,7 +191,7 @@ public:
     }
     bool profiling() const noexcept { return profiling_; }
     Scope scope(MetricStage stage) noexcept { return Scope(*this, stage); }
-    MpiCall mpi() noexcept { return MpiCall(this); }
+    MpiCall mpi(int control_ranks = 0) noexcept { return MpiCall(this, control_ranks); }
     void add_bytes(uint64_t sent, uint64_t received) noexcept {
         if (active_) {
             active_->sent += sent;

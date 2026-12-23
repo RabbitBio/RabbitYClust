@@ -1,10 +1,22 @@
 #pragma once
 #include "yclust/mpi/sequence_rma.hpp"
+#include "yclust/mpi/bucket_pipeline.hpp"
 
 #include <array>
 #include <thread>
 
 namespace yclust::mpi {
+
+// Only the requesting thread records intervals. Append before posting MPI
+// operations so allocation never delays the end timestamp.
+template<class F>
+inline void trace_request_mpi(std::vector<BucketInterval>* spans, F call) {
+    if (!spans) return call();
+    auto& span = spans->emplace_back();
+    span.begin = BucketInterval::Clock::now();
+    call();
+    span.end = BucketInterval::Clock::now();
+}
 
 // A client progresses its own transfers while a separate owner thread
 // answers peers, even when the main thread is waiting at a CC collective.
@@ -25,6 +37,7 @@ public:
     void submit_rotated(const std::vector<const SequenceRma::Request*>& blocks,
                         SequenceRma::Batches& batches, int first_peer);
     void finish();
+    void trace_bucket_mpi(std::vector<BucketInterval>* spans) noexcept { spans_ = spans; }
 
     uint64_t requests() const noexcept { return requests_; }
     uint64_t request_bytes() const noexcept { return request_bytes_; }
@@ -58,6 +71,7 @@ private:
     std::array<Slot, depth> slots_;
     // One contiguous array for MPI_Waitsome, ordered as (receive, send) pairs.
     std::array<MPI_Request, 2 * depth> pending_;
+    std::vector<BucketInterval>* spans_ = nullptr;
     size_t next_ = 0;
     uint64_t requests_ = 0, request_bytes_ = 0, length_requests_ = 0;
     std::atomic<uint64_t> pack_ns_{0};

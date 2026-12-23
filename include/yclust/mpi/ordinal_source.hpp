@@ -72,7 +72,7 @@ class OrdinalSource final : public SequenceSource {
     template<class T>
     void prepare_rma(const T* rows, size_t n, Batches* next = nullptr,
                      const std::function<bool()>& start_work = {},
-                     const uint8_t* selected = nullptr) const try {
+                     const uint8_t* selected = nullptr, std::vector<BucketInterval>* spans = nullptr) const try {
         constexpr bool bucket = !std::is_integral_v<T>;
         if (n && !rows) throw std::invalid_argument("Missing sequence requests");
         const auto live = next ? retained_bytes(batches_) : 0;
@@ -96,7 +96,7 @@ class OrdinalSource final : public SequenceSource {
             if (missing_[shard_of(gid)]) remote.push_back({gid, len});
         }
         const auto submitted = remote.size();
-        rma_->fetch(remote, dest, live, concurrent ? 1 : pull_threads_, bucket);
+        rma_->fetch(remote, dest, live, concurrent ? 1 : pull_threads_, bucket, spans);
         if (profile_) {
             uint64_t records = 0, bytes = 0;
             for (const auto& batch : dest) {
@@ -272,8 +272,8 @@ public:
     template<class Item>
     bool prepare_bucket(const Item* items, size_t n, Batches* next = nullptr,
                         const std::function<bool()>& start_work = {},
-                        const uint8_t* selected = nullptr) const {
-        if (rma_) prepare_rma(items, n, next, start_work, selected);
+                        const uint8_t* selected = nullptr, std::vector<BucketInterval>* spans = nullptr) const {
+        if (rma_) prepare_rma(items, n, next, start_work, selected, spans);
         return true;
     }
 

@@ -11,6 +11,7 @@
 namespace yclust::mpi {
 
 class PackedSequenceService;
+struct BucketInterval;
 
 // The offset and payload windows borrow the immutable *local* shard.
 // Full lengths are kept on the owner so overflow records need no global index.
@@ -29,7 +30,8 @@ public:
 
     // Called by the progress thread. The active batch stays immutable until
     // its workers join. No other rank has to submit a matching window.
-    void fetch(std::vector<Request>& requests, Batches& out, uint64_t live, int threads, bool bucket);
+    void fetch(std::vector<Request>& requests, Batches& out, uint64_t live, int threads, bool bucket,
+               std::vector<BucketInterval>* spans = nullptr);
     uint32_t length(GlobalSeqId gid) const;
     uint32_t decode(GlobalSeqId gid, char* dst) const;
     void report(bool verbose) const;

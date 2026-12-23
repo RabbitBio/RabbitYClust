@@ -47,9 +47,9 @@ static_assert(sizeof(PullOwnerReq) == 16, "PullOwnerReq must be 16 bytes");
 
 // Use this for a single communication call. Multi-call timing scopes below
 // count the posted sends, receives, waits and reductions separately.
-PipelineMetrics::MpiCall grid_call(PipelineMetrics* metrics) noexcept {
+PipelineMetrics::MpiCall grid_call(PipelineMetrics* metrics, int control_ranks = 0) noexcept {
     if (metrics) metrics->add_grid_calls(1);
-    return PipelineMetrics::MpiCall(metrics);
+    return PipelineMetrics::MpiCall(metrics, control_ranks);
 }
 
 void sendrecv_large_bytes(MPI_Comm comm,
@@ -357,21 +357,21 @@ void MpiGrid::barrier() const {
 
 uint64_t MpiGrid::allreduce_sum_u64(uint64_t val) const {
     uint64_t out = 0;
-    const auto clock = grid_call(&metrics_);
+    const auto clock = grid_call(&metrics_, size_);
     MPI_Allreduce(&val, &out, 1, MPI_UINT64_T, MPI_SUM, base_comm_);
     return out;
 }
 
 uint64_t MpiGrid::allreduce_max_u64(uint64_t val) const {
     uint64_t out = 0;
-    const auto clock = grid_call(&metrics_);
+    const auto clock = grid_call(&metrics_, size_);
     MPI_Allreduce(&val, &out, 1, MPI_UINT64_T, MPI_MAX, base_comm_);
     return out;
 }
 
 double MpiGrid::allreduce_max_f64(double val) const {
     double out = 0.0;
-    const auto clock = grid_call(&metrics_);
+    const auto clock = grid_call(&metrics_, size_);
     MPI_Allreduce(&val, &out, 1, MPI_DOUBLE, MPI_MAX, base_comm_);
     return out;
 }
@@ -380,7 +380,7 @@ void MpiGrid::allreduce_sum_u64_array(const uint64_t* send_vals,
                                       uint64_t* recv_vals,
                                       size_t count) const {
     if (count == 0) return;
-    const auto clock = grid_call(&metrics_);
+    const auto clock = grid_call(&metrics_, count <= 16 ? size_ : 0);
     MPI_Allreduce(send_vals, recv_vals, static_cast<int>(count), MPI_UINT64_T, MPI_SUM, base_comm_);
 }
 
@@ -405,7 +405,7 @@ void MpiGrid::exchange_comm_bytes(MPI_Comm sub_comm,
 
     out_recv_counts.assign(static_cast<size_t>(csize), 0ULL);
     {
-        const auto clock = grid_call(metrics);
+        const auto clock = grid_call(metrics, csize);
         MPI_Alltoall(send_counts.data(), 1, MPI_UINT64_T,
                      out_recv_counts.data(), 1, MPI_UINT64_T, sub_comm);
     }
@@ -423,7 +423,7 @@ void MpiGrid::exchange_comm_bytes(MPI_Comm sub_comm,
     if (metrics)
         metrics->add_route_bytes(total_send - send_counts[crank], total_recv - out_recv_counts[crank]);
     {
-        const auto clock = grid_call(metrics);
+        const auto clock = grid_call(metrics, csize);
         MPI_Allreduce(&local_max, &global_max, 1, MPI_UINT64_T, MPI_MAX, sub_comm);
     }
 

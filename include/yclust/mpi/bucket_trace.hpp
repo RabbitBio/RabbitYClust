@@ -22,6 +22,10 @@ struct BucketTrace {
     double first_s = 0, overlap_s = 0, compute_s = 0, dp_s = 0, ready_s = 0;
     double first_commit_s = 0, second_commit_s = 0, cc_s = 0, gather_s = 0, filter_s = 0;
     double select_s = 0, cache_s = 0;
+    double fetch_mpi_s = 0, fetch_hidden_mpi_s = 0;
+    double select_mpi_s = 0, cache_mpi_s = 0, pull_mpi_s = 0;
+    PipelineMetrics::SyncSamples sync;
+    size_t select_end = 0, cache_begin = 0;
     CommitTiming u, d;
     CcTiming cc;
 };
@@ -30,7 +34,39 @@ struct BucketTrace {
 class BucketTraces {
     std::vector<BucketTrace> traces_;
 
-    static void print(int rank, size_t step, const BucketTrace& t) {
+    using Samples = PipelineMetrics::SyncSamples;
+    struct Totals {
+        double local = 0, comm = 0, wait = 0;
+
+        void report(const char* scope, int divisor) const {
+            std::fprintf(stderr, "[MPI Pull/Filter] scope=%s pull_s=%.9f local_s=%.9f "
+                "comm_s=%.9f wait_est_s=%.9f\n", scope, (local+comm+wait)/divisor,
+                local/divisor, comm/divisor, wait/divisor);
+        }
+    };
+
+    static void print(int rank, size_t step, const BucketTrace& t, const Samples& fastest,
+                      Totals& root, Totals& all) {
+        // A small collective includes both service time and waiting for late
+        // arrivals. Compare durations, never clocks on different hosts.
+        const size_t matched = std::min(fastest.count, fastest.seconds.size());
+        double wait = 0, select_wait = 0, cache_wait = 0;
+        for (size_t j = 0; j < matched; ++j) {
+            const double excess = t.sync.seconds[j] - fastest.seconds[j];
+            wait += excess;
+            if (j < t.select_end) select_wait += excess;
+            if (j >= t.cache_begin) cache_wait += excess;
+        }
+        const double pull = t.filter_s - t.dp_s - t.second_commit_s;
+        const double comm = t.pull_mpi_s - wait;
+        const double local = pull - t.pull_mpi_s;
+        const auto add = [&](Totals& x) {
+            x.local += local;
+            x.comm += comm;
+            x.wait += wait;
+        };
+        if (!rank) add(root);
+        add(all);
         std::ostringstream out;
         out << std::fixed << std::setprecision(9)
             << "[P16 sync] rank=" << rank << " step=" << step << " round=" << t.round
@@ -58,7 +94,15 @@ class BucketTraces {
         out << " cc_enter_s=" << t.cc.enter_s << " cc_local_s=" << t.cc.local_s
             << " cc_global_s=" << t.cc.global_s << " cc_publish_s=" << t.cc.publish_s
             << " cc_local_mpi_s=" << t.cc.local_mpi_s << " cc_global_mpi_s=" << t.cc.global_mpi_s
-            << " cc_publish_mpi_s=" << t.cc.publish_mpi_s << '\n';
+            << " cc_publish_mpi_s=" << t.cc.publish_mpi_s
+            << " fetch_mpi_s=" << t.fetch_mpi_s << " fetch_hidden_mpi_s=" << t.fetch_hidden_mpi_s
+            << " select_mpi_s=" << t.select_mpi_s << " cache_mpi_s=" << t.cache_mpi_s
+            << " sync_calls=" << t.sync.count << " sync_matched=" << matched
+            << " first_sync_s=" << t.sync.seconds[0]
+            << " first_wait_s=" << (matched ? t.sync.seconds[0] - fastest.seconds[0] : 0.)
+            << " select_wait_s=" << select_wait << " cache_wait_s=" << cache_wait
+            << " pull_s=" << pull << " pull_mpi_s=" << t.pull_mpi_s
+            << " pull_comm_s=" << comm << " pull_local_s=" << local << " pull_wait_s=" << wait << '\n';
         std::fputs(out.str().c_str(), stderr);
     }
 
@@ -77,14 +121,30 @@ public:
         constexpr size_t capacity = (4u << 20) / sizeof(BucketTrace);
         const size_t batch = std::min(count, std::max<size_t>(1, capacity / grid.size()));
         std::vector<BucketTrace> rows(grid.rank() ? 0 : batch * grid.size());
+        Totals root, all;
         for (size_t start = 0; start < count; start += batch) {
             const size_t n = std::min(batch, count - start);
             const int bytes = static_cast<int>(n * sizeof(BucketTrace));
             MPI_Gather(traces_.data() + start, bytes, MPI_BYTE, rows.data(), bytes, MPI_BYTE, 0, grid.comm());
             if (grid.rank() || !verbose) continue;
-            for (size_t i = 0; i < n; ++i)
+            for (size_t i = 0; i < n; ++i) {
+                auto fastest = rows[i].sync;
+                for (int rank = 1; rank < grid.size(); ++rank) {
+                    const auto& peer = rows[rank * n + i].sync;
+                    if (peer.count != fastest.count) {
+                        fastest.count = 0;  // No reliable pairing for this wave.
+                        break;
+                    }
+                    for (size_t j = 0; j < std::min(fastest.count, fastest.seconds.size()); ++j)
+                        fastest.seconds[j] = std::min(fastest.seconds[j], peer.seconds[j]);
+                }
                 for (int rank = 0; rank < grid.size(); ++rank)
-                    print(rank, start + i, rows[rank * n + i]);
+                    print(rank, start + i, rows[rank * n + i], fastest, root, all);
+            }
+        }
+        if (!grid.rank() && verbose) {
+            root.report("rank0", 1);
+            all.report("rank_mean", grid.size());
         }
     }
 };

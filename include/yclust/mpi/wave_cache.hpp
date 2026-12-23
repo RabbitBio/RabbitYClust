@@ -169,7 +169,7 @@ class WaveCache {
         const uint64_t local = changes.size();
         std::vector<uint64_t> sizes(grid.size());
         {
-            auto call = grid.metrics().mpi();
+            auto call = grid.metrics().mpi(grid.size());
             MPI_Allgather(&local, 1, MPI_UINT64_T, sizes.data(), 1, MPI_UINT64_T, grid.comm());
         }
         const auto peak = *std::max_element(sizes.begin(), sizes.end());
@@ -222,7 +222,10 @@ public:
     void prepare(const MpiGrid& grid, NegativePairCache* neg, RootPairNegCache* roots) {
         if (pairs_) return;
         int bits[] = {neg ? int(neg->log2_slots()) : -1, roots ? int(roots->log2_slots()) : -1};
-        MPI_Bcast(bits, 2, MPI_INT, 0, grid.comm());
+        {
+            auto call = grid.metrics().mpi();
+            MPI_Bcast(bits, 2, MPI_INT, 0, grid.comm());
+        }
         if (bits[0] < 0 || bits[0] > 32 || bits[1] > 32)
             throw CollectiveValidationError("Invalid wave cache dimensions");
         if (grid.rank()) {

@@ -37,7 +37,7 @@ void get_bytes(MPI_Win window, int owner, MPI_Aint offset, void* dst, int bytes)
 // There are no per-sequence flushes and no all-to-all request lists.
 template<class Range>
 void gather(MPI_Win window, const SequenceRma::Request* requests, size_t n,
-            void* dst, Range range, uint64_t& blocks) {
+            void* dst, Range range, uint64_t& blocks, std::vector<BucketInterval>* spans) {
     constexpr int max_ranges = 512;
     std::array<int, max_ranges> sizes;
     std::array<MPI_Aint, max_ranges> at;
@@ -63,16 +63,18 @@ void gather(MPI_Win window, const SequenceRma::Request* requests, size_t n,
             ++i;
         }
         if (!count) continue;
-        if (count == 1) {
-            get_bytes(window, owner, base, out, total);
-        } else {
-            MPI_Datatype type = MPI_DATATYPE_NULL;
-            check(MPI_Type_create_hindexed(count, sizes.data(), at.data(), MPI_BYTE, &type));
-            check(MPI_Type_commit(&type));
-            check(MPI_Get(out, total, MPI_BYTE, owner, base, 1, type, window));
-            check(MPI_Win_flush_local(owner, window));
-            check(MPI_Type_free(&type));
-        }
+        trace_request_mpi(spans, [&] {
+            if (count == 1) {
+                get_bytes(window, owner, base, out, total);
+            } else {
+                MPI_Datatype type = MPI_DATATYPE_NULL;
+                check(MPI_Type_create_hindexed(count, sizes.data(), at.data(), MPI_BYTE, &type));
+                check(MPI_Type_commit(&type));
+                check(MPI_Get(out, total, MPI_BYTE, owner, base, 1, type, window));
+                check(MPI_Win_flush_local(owner, window));
+                check(MPI_Type_free(&type));
+            }
+        });
         out += total;
         ++blocks;
     }
@@ -129,7 +131,7 @@ SequenceRma::~SequenceRma() {
 }
 
 void SequenceRma::fetch(std::vector<Request>& requests, Batches& out, uint64_t live,
-                        int threads, bool bucket) {
+                        int threads, bool bucket, std::vector<BucketInterval>* spans) {
     Batches().swap(out);
     if (requests.empty()) return;
     if (threads > 1 && requests.size() >= 16384)
@@ -162,8 +164,14 @@ void SequenceRma::fetch(std::vector<Request>& requests, Batches& out, uint64_t l
     // receives even when allocating a later packet or batch fails.
     struct Drain {
         PackedSequenceService* service;
-        ~Drain() { if (service) service->finish(); }
+        ~Drain() {
+            if (!service) return;
+            // On unwinding, drain outstanding replies without allocating.
+            service->trace_bucket_mpi(nullptr);
+            service->finish();
+        }
     } drain{service_.get()};
+    if (service_) service_->trace_bucket_mpi(spans);
     for (size_t first = 0; first < requests.size(); first += chunk) {
         auto* r = requests.data() + first;
         const size_t n = std::min(chunk, requests.size() - first);
@@ -178,7 +186,7 @@ void SequenceRma::fetch(std::vector<Request>& requests, Batches& out, uint64_t l
             } else {
                 gather(sizes_, r, n, lengths.data(), [&](size_t i) {
                     return std::pair{local_of(r[i].gid) * sizeof(uint32_t), sizeof(uint32_t)};
-                }, blocks_);
+                }, blocks_, spans);
             }
             metadata_ += n * sizeof(uint32_t);
             for (size_t i = 0; i < n; ++i) r[i].length = lengths[i];
@@ -198,7 +206,7 @@ void SequenceRma::fetch(std::vector<Request>& requests, Batches& out, uint64_t l
             offsets.resize(count);
             gather(offsets_, r, count, offsets.data(), [&](size_t i) {
                 return std::pair{local_of(r[i].gid) * sizeof(uint64_t), sizeof(uint64_t)};
-            }, blocks_);
+            }, blocks_, spans);
             metadata_ += count * sizeof(uint64_t);
         }
         auto& batch = out.emplace_back();
@@ -224,7 +232,7 @@ void SequenceRma::fetch(std::vector<Request>& requests, Batches& out, uint64_t l
         } else {
             gather(data_, r, count, batch.packed_bytes.data(), [&](size_t i) {
                 return std::pair{offsets[i], batch.packed_size(i)};
-            }, blocks_);
+            }, blocks_, spans);
         }
         used += batch.gids.capacity() * sizeof(GlobalSeqId) + batch.residue_lengths.capacity() * sizeof(uint32_t)
               + batch.byte_offsets.capacity() * sizeof(uint64_t) + batch.packed_bytes.capacity();
@@ -237,6 +245,11 @@ void SequenceRma::fetch(std::vector<Request>& requests, Batches& out, uint64_t l
         // For contiguous ranks, the same NUMA lane on the next host goes first.
         const int stride = grid_.shm_ranks_contiguous() ? grid_.shm_size() : 1;
         service_->submit_rotated(blocks, out, (grid_.rank() + stride) % grid_.size());
+    }
+    if (service_ && spans) {
+        service_->finish();  // Include the final waits before detaching the trace.
+        service_->trace_bucket_mpi(nullptr);
+        drain.service = nullptr;
     }
     peak_ = std::max(peak_, used);
 }

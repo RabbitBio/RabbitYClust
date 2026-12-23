@@ -1,5 +1,4 @@
 #include "packed_sequence_service.hpp"
-#include "yclust/mpi/bucket_pipeline.hpp"
 #include "yclust/mpi/checked_io.hpp"
 
 #include <algorithm>
@@ -62,7 +61,7 @@ void PackedSequenceService::wait(size_t i) {
     const bool receiving = requests[0] != MPI_REQUEST_NULL;
     if (!receiving && requests[1] == MPI_REQUEST_NULL) return;
     MPI_Status status[2];
-    check(MPI_Waitall(2, requests, status));
+    trace_request_mpi(spans_, [&] { check(MPI_Waitall(2, requests, status)); });
     if (receiving && elements(status[0], slots_[i].type) != slots_[i].expected)
         fail("reply length mismatch");
 }
@@ -113,9 +112,11 @@ size_t PackedSequenceService::post(size_t i, const SequenceRma::Request* rows, s
                            : static_cast<void*>(static_cast<uint32_t*>(dst) + first);
     // Post the exact receive before making this request visible. Slots
     // keep all send buffers alive even for rendezvous-sized messages.
-    check(MPI_Irecv(target, slot.expected, slot.type, peer, reply_tag, comm_, &pending_[2*i]));
-    check(MPI_Isend(slot.ids.data(), int(slot.ids.size()), MPI_UINT64_T, peer,
-                    request_tag, comm_, &pending_[2*i+1]));
+    trace_request_mpi(spans_, [&] {
+        check(MPI_Irecv(target, slot.expected, slot.type, peer, reply_tag, comm_, &pending_[2*i]));
+        check(MPI_Isend(slot.ids.data(), int(slot.ids.size()), MPI_UINT64_T, peer,
+                        request_tag, comm_, &pending_[2*i+1]));
+    });
     ++requests_;
     request_bytes_ += slot.ids.size() * sizeof(uint64_t);
     if (!offsets) ++length_requests_;
@@ -177,7 +178,9 @@ void PackedSequenceService::submit_rotated(const std::vector<const SequenceRma::
         if (!remaining) break; // SequenceRma's drain owns the last replies.
         int completed = 0, indices[2*depth];
         MPI_Status statuses[2*depth];
-        check(MPI_Waitsome(int(pending_.size()), pending_.data(), &completed, indices, statuses));
+        trace_request_mpi(spans_, [&] {
+            check(MPI_Waitsome(int(pending_.size()), pending_.data(), &completed, indices, statuses));
+        });
         if (completed == MPI_UNDEFINED) fail("no outstanding rotated request");
         for (int j = 0; j < completed; ++j) {
             const size_t i = indices[j] / 2;

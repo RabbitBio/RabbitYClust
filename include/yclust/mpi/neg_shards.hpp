@@ -187,7 +187,10 @@ class NegShards {
             const auto total = grid_.allreduce_sum_u64(keys.size());
             if (!total) return;
             const auto n = static_cast<int>(keys.size());
-            MPI_Gather(&n, 1, MPI_INT, counts.data(), 1, MPI_INT, 0, grid_.comm());
+            {
+                auto call = grid_.metrics().mpi();
+                MPI_Gather(&n, 1, MPI_INT, counts.data(), 1, MPI_INT, 0, grid_.comm());
+            }
             checked_io(grid_.comm(), [&] {
                 if (grid_.rank()) return;
                 for (int r = 1; r < grid_.size(); ++r)
@@ -195,8 +198,11 @@ class NegShards {
                 incoming.resize(total);
                 answers.resize(total);
             });
-            MPI_Gatherv(keys.data(), n, MPI_UINT64_T, incoming.data(), counts.data(), offsets.data(),
-                        MPI_UINT64_T, 0, grid_.comm());
+            {
+                auto call = grid_.metrics().mpi();
+                MPI_Gatherv(keys.data(), n, MPI_UINT64_T, incoming.data(), counts.data(), offsets.data(),
+                            MPI_UINT64_T, 0, grid_.comm());
+            }
             if (!grid_.rank()) {
                 #pragma omp parallel for schedule(static) if(total >= 65536)
                 for (size_t first = 0; first < total; first += stride) {
@@ -212,8 +218,11 @@ class NegShards {
                     }
                 }
             }
-            MPI_Scatterv(answers.data(), counts.data(), offsets.data(), MPI_UINT8_T,
-                         reply.data(), n, MPI_UINT8_T, 0, grid_.comm());
+            {
+                auto call = grid_.metrics().mpi();
+                MPI_Scatterv(answers.data(), counts.data(), offsets.data(), MPI_UINT8_T,
+                             reply.data(), n, MPI_UINT8_T, 0, grid_.comm());
+            }
         }
     }
 
@@ -234,7 +243,10 @@ public:
         if (grid_.size() == 1) return;
         int logs[2] = {neg ? static_cast<int>(neg->log2_slots()) : -1,
                        root_neg ? static_cast<int>(root_neg->log2_slots()) : -1};
-        MPI_Bcast(logs, 2, MPI_INT, 0, grid_.comm());
+        {
+            auto call = grid_.metrics().mpi();
+            MPI_Bcast(logs, 2, MPI_INT, 0, grid_.comm());
+        }
         pair_view_.reset();
         root_view_.reset();
         pair_hits_.clear();

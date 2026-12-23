@@ -279,7 +279,7 @@ class ParentShards {
         std::vector<int> offsets(ranks), pending(ranks);
         std::exclusive_scan(send.begin(), send.end(), offsets.begin(), 0);
         {
-            auto call = grid_.metrics().mpi();
+            auto call = grid_.metrics().mpi(ranks);
             MPI_Alltoall(send.data(), 1, MPI_INT, pending.data(), 1, MPI_INT, grid_.comm());
         }
 
@@ -297,7 +297,7 @@ class ParentShards {
             }
             // In the usual single-round case all send counts are already known.
             if (peak > batch_limit) {
-                auto call = grid_.metrics().mpi();
+                auto call = grid_.metrics().mpi(ranks);
                 MPI_Alltoall(recv.data(), 1, MPI_INT, send.data(), 1, MPI_INT, grid_.comm());
             }
             incoming.resize(accepted);

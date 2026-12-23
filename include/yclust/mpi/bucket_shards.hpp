@@ -505,7 +505,10 @@ class BucketShards {
         static_assert(std::is_trivially_copyable_v<T>);
         const uint64_t count = mine.size();
         std::vector<uint64_t> offsets(grid_.size()+1);
-        MPI_Allgather(&count, 1, MPI_UINT64_T, offsets.data()+1, 1, MPI_UINT64_T, grid_.comm());
+        {
+            auto call = grid_.metrics().mpi(grid_.size());
+            MPI_Allgather(&count, 1, MPI_UINT64_T, offsets.data()+1, 1, MPI_UINT64_T, grid_.comm());
+        }
         std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
         if (!offsets.back()) {
             if (out) out->clear();
@@ -723,6 +726,9 @@ public:
         auto* traces = source_.bucket_traces();
         auto* trace = traces ? &traces->append() : nullptr;
         const double start_filter = trace ? MPI_Wtime() : 0;
+        const auto mpi_time = [&] { return trace ? grid_.metrics().mpi_seconds() : 0.; };
+        const double start_mpi = mpi_time();
+        double aligned_mpi = 0;
         const auto traffic = trace ? source_.bucket_traffic() : SequenceRma::Traffic{};
         const auto previous_dp = local_dp;
         if (trace) {
@@ -755,6 +761,7 @@ public:
             const bool sensitive = root_neg && s == target_similarity_ && s >= 0.62f && s < 0.80f;
             cache_mode_ = !neg ? CacheMode::Disabled :
                 sensitive ? CacheMode::LayoutSensitive : CacheMode::Distributed;
+            auto call = grid_.metrics().mpi();
             MPI_Bcast(&cache_mode_, sizeof(cache_mode_), MPI_BYTE, 0, grid_.comm());
         }
         const bool direct = cache_mode_ != CacheMode::LayoutSensitive;
@@ -819,6 +826,7 @@ public:
         };
         using Clock = BucketInterval::Clock;
         BucketInterval work;
+        std::vector<BucketInterval> request_calls;
         double dp_time = 0;
         uint64_t dp_work = 0, largest = 0, selected_peak = 0;
         const auto compute = [&](const Window& w, bool async) {
@@ -927,7 +935,7 @@ public:
                         const auto* input = next.count ? items.data() + first : items.data();
                         ready = source_.prepare_bucket(prune ? upcoming.reps.data() : input,
                             last - first, pipeline ? &standby : nullptr, start,
-                            prune ? upcoming.selected.data() : nullptr);
+                            prune ? upcoming.selected.data() : nullptr, trace ? &request_calls : nullptr);
                     } else {
                         fetch.clear();
                         fetch.reserve(last - first);
@@ -966,13 +974,23 @@ public:
                     std::vector<PulledPackedSeqBatch>().swap(standby);
                     const auto start = Clock::now();
                     auto timer = grid_.metrics().detail(MetricDetail::Fetch);
-                    source_.prepare_bucket(next.count ? items.data() + first : items.data(), last - first);
+                    source_.prepare_bucket(next.count ? items.data() + first : items.data(), last - first,
+                                           nullptr, {}, nullptr, trace ? &request_calls : nullptr);
                     if (profile) {
                         ++profile->drained;
                         // Both fetch intervals are disjoint from verification.
                         retry = std::chrono::duration<double>(Clock::now() - start).count();
                     }
                 } else if (pipeline) source_.advance_bucket(standby);
+                // The requester and worker have joined. Only time inside
+                // requester MPI calls outside the compute interval is exposed.
+                if (trace) {
+                    for (const auto& call : request_calls) {
+                        trace->fetch_mpi_s += call.seconds();
+                        trace->fetch_hidden_mpi_s += call.overlap(work);
+                    }
+                    request_calls.clear();
+                }
             }
             current = next;
             if (prune) std::swap(prepared, upcoming);
@@ -1012,8 +1030,11 @@ public:
         join(accepted, [&](int t) -> auto& { return edges[t]; });
         const auto remaining = out ? out->remaining : 0;
         auto& index = index_;
+        if (trace) trace->sync.ranks = grid_.size();
+        PipelineMetrics::SyncScope arrivals(grid_.metrics(), trace ? &trace->sync : nullptr);
         if (select) {
             const double start = MPI_Wtime();
+            const double mpi = mpi_time();
             const size_t n = selected.select(grid_, threads_, aligned);
             // Charge time at the window and logical work only after dedup.
             grid_.metrics().worker_dp(0., n, selected_peak);
@@ -1024,7 +1045,11 @@ public:
             local.pairs_banded_dp += n;
             local.pairs_banded_accepted += aligned.size();
             local.validated_edges += aligned.size();
-            if (trace) trace->select_s = MPI_Wtime() - start;
+            if (trace) {
+                trace->select_mpi_s = mpi_time() - mpi;
+                trace->select_end = trace->sync.count;
+                trace->select_s = MPI_Wtime() - start;
+            }
         }
         if (trace && profile) {
             trace->windows = profile->windows - previous.windows;
@@ -1045,13 +1070,19 @@ public:
         if (trace) trace->first_commit_s = MPI_Wtime() - first_commit;
         if (direct) {
             ++local_waves;
+            // The existing LSH summary charges this commit to BandedSW.
+            PipelineMetrics::SyncScope exclude_aligned(grid_.metrics(), nullptr);
+            const double mpi = mpi_time();
             const double start = MPI_Wtime();
             std::vector<Edge>().swap(accepted);
             // All ranks commit, including empty workers. Preserve priority of
             // the ungapped prefix over DP edges when the global budget binds.
             const auto dp = commit(aligned, out ? remaining - result.retained : 0,
                                    index, BucketCommitMode::Aligned, trace ? &trace->d : nullptr);
-            if (trace) trace->second_commit_s = MPI_Wtime() - start;
+            if (trace) {
+                trace->second_commit_s = MPI_Wtime() - start;
+                aligned_mpi = mpi_time() - mpi;
+            }
             if (out) {
                 out->retained += dp.retained;
                 out->alignment_seconds += MPI_Wtime() - start;
@@ -1074,16 +1105,24 @@ public:
             merge_seconds += MPI_Wtime() - stamp;
             if (release_wave) data = {};
         }
+        if (trace) trace->cache_begin = trace->sync.count;
         if (cache_mode_ == CacheMode::Distributed) {
             const double start = MPI_Wtime();
+            const double mpi = mpi_time();
             selected.publish(grid_, wave_cache_, parents_, index, subset_,
                              components_.local_enabled(), threads_, work_);
-            if (trace) trace->cache_s = MPI_Wtime() - start;
+            if (trace) {
+                trace->cache_mpi_s = mpi_time() - mpi;
+                trace->cache_s = MPI_Wtime() - start;
+            }
         }
         if (wave + 1 == waves) index.release();
         std::vector<EdgeValidationStats> stats(out ? grid_.size() : 0);
         const double gather_start = trace ? MPI_Wtime() : 0;
-        MPI_Gather(&local, sizeof(local), MPI_BYTE, stats.data(), sizeof(local), MPI_BYTE, 0, grid_.comm());
+        {
+            auto call = grid_.metrics().mpi();
+            MPI_Gather(&local, sizeof(local), MPI_BYTE, stats.data(), sizeof(local), MPI_BYTE, 0, grid_.comm());
+        }
         if (trace) trace->gather_s = MPI_Wtime() - gather_start;
         if (out) for (const auto& s : stats) out->stats += s;
         if (!direct && pairs) {
@@ -1098,6 +1137,8 @@ public:
             } else if (out) out->deferred.clear();
         }
         if (trace) {
+            trace->pull_mpi_s = mpi_time() - start_mpi - aligned_mpi
+                              + trace->fetch_mpi_s - trace->fetch_hidden_mpi_s;
             trace->filter_s = MPI_Wtime() - start_filter;
             const auto end = source_.bucket_traffic();
             trace->records = end.records - traffic.records;
