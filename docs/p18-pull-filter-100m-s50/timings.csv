@@ -1,0 +1,2 @@
+job,nodes,ranks,wall_s,core_s,lsh_s,final_s,ingest_s,write_s,other_s,sketch_s,sort_route_s,pull_filter_s,banded_sw_s,basins_s,boundary_s,megahub_s,rounds_p1_s,validate_cc_p1_s,basin_p1_s,rounds_p2_s,validate_cc_p2_s,basin_p2_s,rounds_p3_s,validate_cc_p3_s,basin_p3_s
+5042293,8,16,656.024,647.637,321.765,325.872,3.397,2.855,2.135,17.137,34.349,89.068,198.338,240.8,81.546,3.526,20.571713,15.907134,23.52,103.017315,90.550646,98.463,198.16629,180.949237,118.817

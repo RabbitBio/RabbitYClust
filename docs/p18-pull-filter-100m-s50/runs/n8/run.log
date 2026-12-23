@@ -1,0 +1,874 @@
+OPENMP DISPLAY ENVIRONMENT BEGIN
+  _OPENMP = '201511'
+  OMP_DYNAMIC = 'FALSE'
+  OMP_NESTED = 'FALSE'
+  OMP_NUM_THREADS = '24'
+  OMP_SCHEDULE = 'DYNAMIC'
+  OMP_PROC_BIND = 'CLOSE'
+  OMP_PLACES = '{0},{2},{4},{6},{8},{10},{12},{14},{16},{18},{20},{22},{24},{26},{28},{30},{32},{34},{36},{38},{40},{42},{44},{46}'
+  OMP_STACKSIZE = '0'
+  OMP_WAIT_POLICY = 'PASSIVE'
+  OMP_THREAD_LIMIT = '4294967295'
+  OMP_MAX_ACTIVE_LEVELS = '1'
+  OMP_NUM_TEAMS = '0'
+  OMP_TEAMS_THREAD_LIMIT = '0'
+  OMP_CANCELLATION = 'FALSE'
+  OMP_DEFAULT_DEVICE = '0'
+  OMP_MAX_TASK_PRIORITY = '0'
+  OMP_DISPLAY_AFFINITY = 'FALSE'
+  OMP_AFFINITY_FORMAT = 'level %L thread %i affinity %A'
+  OMP_ALLOCATOR = 'omp_default_mem_alloc'
+  OMP_TARGET_OFFLOAD = 'DEFAULT'
+OPENMP DISPLAY ENVIRONMENT END
+
+OPENMP DISPLAY ENVIRONMENT BEGIN
+  _OPENMP = '201511'
+  OMP_DYNAMIC = 'FALSE'
+  OMP_NESTED = 'FALSE'
+  OMP_NUM_THREADS = '24'
+  OMP_SCHEDULE = 'DYNAMIC'
+  OMP_PROC_BIND = 'CLOSE'
+  OMP_PLACES = '{1},{3},{5},{7},{9},{11},{13},{15},{17},{19},{21},{23},{25},{27},{29},{31},{33},{35},{37},{39},{41},{43},{45},{47}'
+  OMP_STACKSIZE = '0'
+  OMP_WAIT_POLICY = 'PASSIVE'
+  OMP_THREAD_LIMIT = '4294967295'
+  OMP_MAX_ACTIVE_LEVELS = '1'
+  OMP_NUM_TEAMS = '0'
+  OMP_TEAMS_THREAD_LIMIT = '0'
+  OMP_CANCELLATION = 'FALSE'
+  OMP_DEFAULT_DEVICE = '0'
+  OMP_MAX_TASK_PRIORITY = '0'
+  OMP_DISPLAY_AFFINITY = 'FALSE'
+  OMP_AFFINITY_FORMAT = 'level %L thread %i affinity %A'
+  OMP_ALLOCATOR = 'omp_default_mem_alloc'
+  OMP_TARGET_OFFLOAD = 'DEFAULT'
+OPENMP DISPLAY ENVIRONMENT END
+
+OPENMP DISPLAY ENVIRONMENT BEGIN
+  _OPENMP = '201511'
+  OMP_DYNAMIC = 'FALSE'
+  OMP_NESTED = 'FALSE'
+  OMP_NUM_THREADS = '24'
+  OMP_SCHEDULE = 'DYNAMIC'
+  OMP_PROC_BIND = 'CLOSE'
+
+OPENMP DISPLAY ENVIRONMENT BEGIN
+  _OPENMP = '201511'
+  OMP_DYNAMIC = 'FALSE'
+  OMP_NESTED = 'FALSE'
+  OMP_NUM_THREADS = '24'
+  OMP_SCHEDULE = 'DYNAMIC'
+  OMP_PROC_BIND = 'CLOSE'
+
+OPENMP DISPLAY ENVIRONMENT BEGIN
+  _OPENMP = '201511'
+  OMP_DYNAMIC = 'FALSE'
+  OMP_NESTED = 'FALSE'
+  OMP_NUM_THREADS = '24'
+  OMP_SCHEDULE = 'DYNAMIC'
+  OMP_PROC_BIND = 'CLOSE'
+
+OPENMP DISPLAY ENVIRONMENT BEGIN
+  _OPENMP = '201511'
+  OMP_DYNAMIC = 'FALSE'
+  OMP_NESTED = 'FALSE'
+  OMP_NUM_THREADS = '24'
+  OMP_SCHEDULE = 'DYNAMIC'
+  OMP_PROC_BIND = 'CLOSE'
+
+OPENMP DISPLAY ENVIRONMENT BEGIN
+  _OPENMP = '201511'
+  OMP_DYNAMIC = 'FALSE'
+  OMP_NESTED = 'FALSE'
+  OMP_NUM_THREADS = '24'
+  OMP_SCHEDULE = 'DYNAMIC'
+  OMP_PROC_BIND = 'CLOSE'
+
+OPENMP DISPLAY ENVIRONMENT BEGIN
+  _OPENMP = '201511'
+  OMP_DYNAMIC = 'FALSE'
+  OMP_NESTED = 'FALSE'
+  OMP_NUM_THREADS = '24'
+  OMP_SCHEDULE = 'DYNAMIC'
+  OMP_PROC_BIND = 'CLOSE'
+
+OPENMP DISPLAY ENVIRONMENT BEGIN
+  _OPENMP = '201511'
+  OMP_DYNAMIC = 'FALSE'
+  OMP_NESTED = 'FALSE'
+  OMP_NUM_THREADS = '24'
+  OMP_SCHEDULE = 'DYNAMIC'
+  OMP_PROC_BIND = 'CLOSE'
+
+OPENMP DISPLAY ENVIRONMENT BEGIN
+  _OPENMP = '201511'
+  OMP_DYNAMIC = 'FALSE'
+  OMP_NESTED = 'FALSE'
+  OMP_NUM_THREADS = '24'
+  OMP_SCHEDULE = 'DYNAMIC'
+  OMP_PROC_BIND = 'CLOSE'
+  OMP_PLACES = '{1},{3},{5},{7},{9},{11},{13},{15},{17},{19},{21},{23},{25},{27},{29},{31},{33},{35},{37},{39},{41},{43},{45},{47}'
+  OMP_PLACES = '{0},{2},{4},{6},{8},{10},{12},{14},{16},{18},{20},{22},{24},{26},{28},{30},{32},{34},{36},{38},{40},{42},{44},{46}'
+  OMP_STACKSIZE = '0'
+  OMP_WAIT_POLICY = 'PASSIVE'
+  OMP_THREAD_LIMIT = '4294967295'
+  OMP_MAX_ACTIVE_LEVELS = '1'
+  OMP_NUM_TEAMS = '0'
+  OMP_TEAMS_THREAD_LIMIT = '0'
+  OMP_CANCELLATION = 'FALSE'
+  OMP_DEFAULT_DEVICE = '0'
+  OMP_STACKSIZE = '0'
+  OMP_WAIT_POLICY = 'PASSIVE'
+  OMP_THREAD_LIMIT = '4294967295'
+  OMP_MAX_ACTIVE_LEVELS = '1'
+  OMP_NUM_TEAMS = '0'
+  OMP_TEAMS_THREAD_LIMIT = '0'
+  OMP_CANCELLATION = 'FALSE'
+  OMP_DEFAULT_DEVICE = '0'
+  OMP_MAX_TASK_PRIORITY = '0'
+  OMP_DISPLAY_AFFINITY = 'FALSE'
+  OMP_AFFINITY_FORMAT = 'level %L thread %i affinity %A'
+  OMP_ALLOCATOR = 'omp_default_mem_alloc'
+  OMP_TARGET_OFFLOAD = 'DEFAULT'
+OPENMP DISPLAY ENVIRONMENT END
+  OMP_MAX_TASK_PRIORITY = '0'
+  OMP_DISPLAY_AFFINITY = 'FALSE'
+  OMP_AFFINITY_FORMAT = 'level %L thread %i affinity %A'
+  OMP_ALLOCATOR = 'omp_default_mem_alloc'
+  OMP_TARGET_OFFLOAD = 'DEFAULT'
+OPENMP DISPLAY ENVIRONMENT END
+
+OPENMP DISPLAY ENVIRONMENT BEGIN
+  _OPENMP = '201511'
+  OMP_DYNAMIC = 'FALSE'
+  OMP_NESTED = 'FALSE'
+  OMP_NUM_THREADS = '24'
+  OMP_SCHEDULE = 'DYNAMIC'
+  OMP_PROC_BIND = 'CLOSE'
+  OMP_PLACES = '{0},{2},{4},{6},{8},{10},{12},{14},{16},{18},{20},{22},{24},{26},{28},{30},{32},{34},{36},{38},{40},{42},{44},{46}'
+  OMP_STACKSIZE = '0'
+  OMP_WAIT_POLICY = 'PASSIVE'
+  OMP_THREAD_LIMIT = '4294967295'
+  OMP_MAX_ACTIVE_LEVELS = '1'
+  OMP_NUM_TEAMS = '0'
+  OMP_TEAMS_THREAD_LIMIT = '0'
+  OMP_CANCELLATION = 'FALSE'
+  OMP_DEFAULT_DEVICE = '0'
+  OMP_MAX_TASK_PRIORITY = '0'
+  OMP_DISPLAY_AFFINITY = 'FALSE'
+  OMP_AFFINITY_FORMAT = 'level %L thread %i affinity %A'
+  OMP_ALLOCATOR = 'omp_default_mem_alloc'
+  OMP_TARGET_OFFLOAD = 'DEFAULT'
+OPENMP DISPLAY ENVIRONMENT END
+  OMP_PLACES = '{1},{3},{5},{7},{9},{11},{13},{15},{17},{19},{21},{23},{25},{27},{29},{31},{33},{35},{37},{39},{41},{43},{45},{47}'
+  OMP_STACKSIZE = '0'
+  OMP_WAIT_POLICY = 'PASSIVE'
+  OMP_THREAD_LIMIT = '4294967295'
+  OMP_MAX_ACTIVE_LEVELS = '1'
+  OMP_NUM_TEAMS = '0'
+  OMP_TEAMS_THREAD_LIMIT = '0'
+  OMP_CANCELLATION = 'FALSE'
+  OMP_DEFAULT_DEVICE = '0'
+  OMP_MAX_TASK_PRIORITY = '0'
+  OMP_DISPLAY_AFFINITY = 'FALSE'
+  OMP_AFFINITY_FORMAT = 'level %L thread %i affinity %A'
+  OMP_ALLOCATOR = 'omp_default_mem_alloc'
+  OMP_TARGET_OFFLOAD = 'DEFAULT'
+OPENMP DISPLAY ENVIRONMENT END
+
+OPENMP DISPLAY ENVIRONMENT BEGIN
+  _OPENMP = '201511'
+  OMP_DYNAMIC = 'FALSE'
+  OMP_NESTED = 'FALSE'
+  OMP_NUM_THREADS = '24'
+  OMP_SCHEDULE = 'DYNAMIC'
+  OMP_PROC_BIND = 'CLOSE'
+  OMP_PLACES = '{0},{2},{4},{6},{8},{10},{12},{14},{16},{18},{20},{22},{24},{26},{28},{30},{32},{34},{36},{38},{40},{42},{44},{46}'
+  OMP_STACKSIZE = '0'
+  OMP_WAIT_POLICY = 'PASSIVE'
+  OMP_THREAD_LIMIT = '4294967295'
+  OMP_MAX_ACTIVE_LEVELS = '1'
+  OMP_NUM_TEAMS = '0'
+  OMP_TEAMS_THREAD_LIMIT = '0'
+  OMP_CANCELLATION = 'FALSE'
+  OMP_DEFAULT_DEVICE = '0'
+  OMP_MAX_TASK_PRIORITY = '0'
+  OMP_DISPLAY_AFFINITY = 'FALSE'
+  OMP_AFFINITY_FORMAT = 'level %L thread %i affinity %A'
+  OMP_ALLOCATOR = 'omp_default_mem_alloc'
+  OMP_TARGET_OFFLOAD = 'DEFAULT'
+OPENMP DISPLAY ENVIRONMENT END
+  OMP_PLACES = '{1},{3},{5},{7},{9},{11},{13},{15},{17},{19},{21},{23},{25},{27},{29},{31},{33},{35},{37},{39},{41},{43},{45},{47}'
+  OMP_STACKSIZE = '0'
+  OMP_WAIT_POLICY = 'PASSIVE'
+  OMP_THREAD_LIMIT = '4294967295'
+  OMP_MAX_ACTIVE_LEVELS = '1'
+  OMP_NUM_TEAMS = '0'
+  OMP_TEAMS_THREAD_LIMIT = '0'
+  OMP_CANCELLATION = 'FALSE'
+  OMP_DEFAULT_DEVICE = '0'
+  OMP_MAX_TASK_PRIORITY = '0'
+  OMP_DISPLAY_AFFINITY = 'FALSE'
+  OMP_AFFINITY_FORMAT = 'level %L thread %i affinity %A'
+  OMP_ALLOCATOR = 'omp_default_mem_alloc'
+  OMP_TARGET_OFFLOAD = 'DEFAULT'
+OPENMP DISPLAY ENVIRONMENT END
+
+OPENMP DISPLAY ENVIRONMENT BEGIN
+  _OPENMP = '201511'
+  OMP_DYNAMIC = 'FALSE'
+  OMP_NESTED = 'FALSE'
+  OMP_NUM_THREADS = '24'
+  OMP_SCHEDULE = 'DYNAMIC'
+  OMP_PROC_BIND = 'CLOSE'
+  OMP_PLACES = '{1},{3},{5},{7},{9},{11},{13},{15},{17},{19},{21},{23},{25},{27},{29},{31},{33},{35},{37},{39},{41},{43},{45},{47}'
+  OMP_STACKSIZE = '0'
+  OMP_WAIT_POLICY = 'PASSIVE'
+  OMP_THREAD_LIMIT = '4294967295'
+  OMP_MAX_ACTIVE_LEVELS = '1'
+  OMP_NUM_TEAMS = '0'
+  OMP_TEAMS_THREAD_LIMIT = '0'
+  OMP_CANCELLATION = 'FALSE'
+  OMP_DEFAULT_DEVICE = '0'
+  OMP_MAX_TASK_PRIORITY = '0'
+  OMP_DISPLAY_AFFINITY = 'FALSE'
+  OMP_AFFINITY_FORMAT = 'level %L thread %i affinity %A'
+  OMP_ALLOCATOR = 'omp_default_mem_alloc'
+  OMP_TARGET_OFFLOAD = 'DEFAULT'
+OPENMP DISPLAY ENVIRONMENT END
+  OMP_PLACES = '{0},{2},{4},{6},{8},{10},{12},{14},{16},{18},{20},{22},{24},{26},{28},{30},{32},{34},{36},{38},{40},{42},{44},{46}'
+  OMP_STACKSIZE = '0'
+  OMP_WAIT_POLICY = 'PASSIVE'
+  OMP_THREAD_LIMIT = '4294967295'
+  OMP_MAX_ACTIVE_LEVELS = '1'
+  OMP_NUM_TEAMS = '0'
+  OMP_TEAMS_THREAD_LIMIT = '0'
+  OMP_CANCELLATION = 'FALSE'
+  OMP_DEFAULT_DEVICE = '0'
+  OMP_MAX_TASK_PRIORITY = '0'
+  OMP_DISPLAY_AFFINITY = 'FALSE'
+  OMP_AFFINITY_FORMAT = 'level %L thread %i affinity %A'
+  OMP_ALLOCATOR = 'omp_default_mem_alloc'
+  OMP_TARGET_OFFLOAD = 'DEFAULT'
+OPENMP DISPLAY ENVIRONMENT END
+[0] MPI startup(): Intel(R) MPI Library, Version 2021.5  Build 20211102 (id: 9279b7d62)
+[0] MPI startup(): Copyright (C) 2003-2021 Intel Corporation.  All rights reserved.
+[0] MPI startup(): library kind: release
+
+OPENMP DISPLAY ENVIRONMENT BEGIN
+  _OPENMP = '201511'
+  OMP_DYNAMIC = 'FALSE'
+  OMP_NESTED = 'FALSE'
+  OMP_NUM_THREADS = '24'
+  OMP_SCHEDULE = 'DYNAMIC'
+  OMP_PROC_BIND = 'CLOSE'
+  OMP_PLACES = '{1},{3},{5},{7},{9},{11},{13},{15},{17},{19},{21},{23},{25},{27},{29},{31},{33},{35},{37},{39},{41},{43},{45},{47}'
+  OMP_STACKSIZE = '0'
+  OMP_WAIT_POLICY = 'PASSIVE'
+  OMP_THREAD_LIMIT = '4294967295'
+  OMP_MAX_ACTIVE_LEVELS = '1'
+  OMP_NUM_TEAMS = '0'
+  OMP_TEAMS_THREAD_LIMIT = '0'
+  OMP_CANCELLATION = 'FALSE'
+  OMP_DEFAULT_DEVICE = '0'
+  OMP_MAX_TASK_PRIORITY = '0'
+  OMP_DISPLAY_AFFINITY = 'FALSE'
+  OMP_AFFINITY_FORMAT = 'level %L thread %i affinity %A'
+  OMP_ALLOCATOR = 'omp_default_mem_alloc'
+  OMP_TARGET_OFFLOAD = 'DEFAULT'
+OPENMP DISPLAY ENVIRONMENT END
+  OMP_PLACES = '{0},{2},{4},{6},{8},{10},{12},{14},{16},{18},{20},{22},{24},{26},{28},{30},{32},{34},{36},{38},{40},{42},{44},{46}'
+  OMP_STACKSIZE = '0'
+  OMP_WAIT_POLICY = 'PASSIVE'
+  OMP_THREAD_LIMIT = '4294967295'
+  OMP_MAX_ACTIVE_LEVELS = '1'
+  OMP_NUM_TEAMS = '0'
+  OMP_TEAMS_THREAD_LIMIT = '0'
+  OMP_CANCELLATION = 'FALSE'
+  OMP_DEFAULT_DEVICE = '0'
+  OMP_MAX_TASK_PRIORITY = '0'
+  OMP_DISPLAY_AFFINITY = 'FALSE'
+  OMP_AFFINITY_FORMAT = 'level %L thread %i affinity %A'
+  OMP_ALLOCATOR = 'omp_default_mem_alloc'
+  OMP_TARGET_OFFLOAD = 'DEFAULT'
+OPENMP DISPLAY ENVIRONMENT END
+
+OPENMP DISPLAY ENVIRONMENT BEGIN
+  _OPENMP = '201511'
+  OMP_DYNAMIC = 'FALSE'
+  OMP_NESTED = 'FALSE'
+  OMP_NUM_THREADS = '24'
+  OMP_SCHEDULE = 'DYNAMIC'
+  OMP_PROC_BIND = 'CLOSE'
+  OMP_PLACES = '{0},{2},{4},{6},{8},{10},{12},{14},{16},{18},{20},{22},{24},{26},{28},{30},{32},{34},{36},{38},{40},{42},{44},{46}'
+  OMP_STACKSIZE = '0'
+  OMP_WAIT_POLICY = 'PASSIVE'
+  OMP_THREAD_LIMIT = '4294967295'
+  OMP_MAX_ACTIVE_LEVELS = '1'
+  OMP_NUM_TEAMS = '0'
+  OMP_TEAMS_THREAD_LIMIT = '0'
+  OMP_CANCELLATION = 'FALSE'
+  OMP_DEFAULT_DEVICE = '0'
+  OMP_MAX_TASK_PRIORITY = '0'
+  OMP_DISPLAY_AFFINITY = 'FALSE'
+  OMP_AFFINITY_FORMAT = 'level %L thread %i affinity %A'
+  OMP_ALLOCATOR = 'omp_default_mem_alloc'
+  OMP_TARGET_OFFLOAD = 'DEFAULT'
+OPENMP DISPLAY ENVIRONMENT END
+  OMP_PLACES = '{1},{3},{5},{7},{9},{11},{13},{15},{17},{19},{21},{23},{25},{27},{29},{31},{33},{35},{37},{39},{41},{43},{45},{47}'
+  OMP_STACKSIZE = '0'
+  OMP_WAIT_POLICY = 'PASSIVE'
+  OMP_THREAD_LIMIT = '4294967295'
+  OMP_MAX_ACTIVE_LEVELS = '1'
+  OMP_NUM_TEAMS = '0'
+  OMP_TEAMS_THREAD_LIMIT = '0'
+  OMP_CANCELLATION = 'FALSE'
+  OMP_DEFAULT_DEVICE = '0'
+  OMP_MAX_TASK_PRIORITY = '0'
+  OMP_DISPLAY_AFFINITY = 'FALSE'
+  OMP_AFFINITY_FORMAT = 'level %L thread %i affinity %A'
+  OMP_ALLOCATOR = 'omp_default_mem_alloc'
+  OMP_TARGET_OFFLOAD = 'DEFAULT'
+OPENMP DISPLAY ENVIRONMENT END
+[0] MPI startup(): libfabric version: 1.13.2rc1-impi
+
+OPENMP DISPLAY ENVIRONMENT BEGIN
+  _OPENMP = '201511'
+  OMP_DYNAMIC = 'FALSE'
+  OMP_NESTED = 'FALSE'
+  OMP_NUM_THREADS = '24'
+  OMP_SCHEDULE = 'DYNAMIC'
+  OMP_PROC_BIND = 'CLOSE'
+  OMP_PLACES = '{1},{3},{5},{7},{9},{11},{13},{15},{17},{19},{21},{23},{25},{27},{29},{31},{33},{35},{37},{39},{41},{43},{45},{47}'
+  OMP_STACKSIZE = '0'
+  OMP_WAIT_POLICY = 'PASSIVE'
+  OMP_THREAD_LIMIT = '4294967295'
+  OMP_MAX_ACTIVE_LEVELS = '1'
+  OMP_NUM_TEAMS = '0'
+  OMP_TEAMS_THREAD_LIMIT = '0'
+  OMP_CANCELLATION = 'FALSE'
+  OMP_DEFAULT_DEVICE = '0'
+  OMP_MAX_TASK_PRIORITY = '0'
+  OMP_DISPLAY_AFFINITY = 'FALSE'
+  OMP_AFFINITY_FORMAT = 'level %L thread %i affinity %A'
+  OMP_ALLOCATOR = 'omp_default_mem_alloc'
+  OMP_TARGET_OFFLOAD = 'DEFAULT'
+OPENMP DISPLAY ENVIRONMENT END
+  OMP_PLACES = '{0},{2},{4},{6},{8},{10},{12},{14},{16},{18},{20},{22},{24},{26},{28},{30},{32},{34},{36},{38},{40},{42},{44},{46}'
+  OMP_STACKSIZE = '0'
+  OMP_WAIT_POLICY = 'PASSIVE'
+  OMP_THREAD_LIMIT = '4294967295'
+  OMP_MAX_ACTIVE_LEVELS = '1'
+  OMP_NUM_TEAMS = '0'
+  OMP_TEAMS_THREAD_LIMIT = '0'
+  OMP_CANCELLATION = 'FALSE'
+  OMP_DEFAULT_DEVICE = '0'
+  OMP_MAX_TASK_PRIORITY = '0'
+  OMP_DISPLAY_AFFINITY = 'FALSE'
+  OMP_AFFINITY_FORMAT = 'level %L thread %i affinity %A'
+  OMP_ALLOCATOR = 'omp_default_mem_alloc'
+  OMP_TARGET_OFFLOAD = 'DEFAULT'
+OPENMP DISPLAY ENVIRONMENT END
+[0] MPI startup(): libfabric provider: mlx
+[0] MPI startup(): File "/public1/soft/oneAPI/2022.1/mpi/2021.5.0/etc/tuning_skx_shm-ofi_mlx_56.dat" not found
+[0] MPI startup(): Load tuning file: "/public1/soft/oneAPI/2022.1/mpi/2021.5.0/etc/tuning_skx_shm-ofi.dat"
+[0] MPI startup(): Rank    Pid      Node name
+[0] MPI startup(): 0       23828    ib1111.para.bscc
+[0] MPI startup(): 1       23829    ib1111.para.bscc
+[0] MPI startup(): 2       131613   ib1112.para.bscc
+[0] MPI startup(): 3       131614   ib1112.para.bscc
+[0] MPI startup(): 4       217760   ib1515.para.bscc
+[0] MPI startup(): 5       217759   ib1515.para.bscc
+[0] MPI startup(): 6       270858   ib1516.para.bscc
+[0] MPI startup(): 7       270857   ib1516.para.bscc
+[0] MPI startup(): 8       2338     ib1613.para.bscc
+[0] MPI startup(): 9       2285     ib1613.para.bscc
+[0] MPI startup(): 10      83693    ib1614.para.bscc
+[0] MPI startup(): 11      83692    ib1614.para.bscc
+[0] MPI startup(): 12      118956   ib2016.para.bscc
+[0] MPI startup(): 13      118957   ib2016.para.bscc
+[0] MPI startup(): 14      61004    ib2101.para.bscc
+[0] MPI startup(): 15      61003    ib2101.para.bscc
+[0] MPI startup(): threading: mode: direct
+[0] MPI startup(): threading: vcis: 1
+[0] MPI startup(): threading: app_threads: 1
+[0] MPI startup(): threading: runtime: generic
+[0] MPI startup(): threading: is_threaded: 1
+[0] MPI startup(): threading: async_progress: 0
+[0] MPI startup(): threading: num_pools: 64
+[0] MPI startup(): threading: lock_level: global
+[0] MPI startup(): threading: enable_sep: 0
+[0] MPI startup(): threading: direct_recv: 0
+[0] MPI startup(): threading: zero_op_flags: 1
+[0] MPI startup(): threading: num_am_buffers: 1
+[0] MPI startup(): threading: library is built with per-vci thread granularity
+[MPI easy-cluster] Ingested 100000000 sequences (35989776510 aa) across 16 MPI ranks on 8 SMP node(s) (1x16 grid) in 3.397 s
+[MPI memory] max_host_shards_bytes=2942842940 max_host_replica_copy_bytes=0 max_host_workspace_min_bytes=1050000000
+[MPI] CPU decision order, sharded parents, edges and whole basins (partitioned input)
+[P13] sequence RMA max_local_packed=1409572520 max_length_index=25000000 cache_bytes_per_rank=1073741824 thread_multiple=1 transport=packed service_threads=1
+[MPI] Bucket options: parallel=1 on_demand=1 window_batches=1 rotate=1 prune=1 sync=1
+[Cascade Pass 1/3] Condensing >= 0.92 across 100000000 sequences (k/w=10, alpha=20)...
+[MPI] Parent shard on rank 0: 6250000 of 100000000 (4 bytes/ID) message exchange
+[P12] distributed sketch rows=100000000 labels=in-bucket
+[P12] epoch=1 E=33378370 U=39351656 I=39351656 S=0 H=0 J=0 B=0 T=0 merged=30088932 notify=0 subscribe=19136811 remote_bytes=1559294368 rank0_local_s=0.302835 rank0_global_s=0.061919 rank0_publish_s=0.123698
+[LSH timing] round=0 parts=1 prepare_s=2.133184131 sort_s=0.051584822 buckets_s=0.024698480 validate_cc_s=5.472900144 total_s=7.682367577
+  [Round  0] buckets=10028063 (max=17785, >128=22075), same_root_skip=0, meta_prune=310053, diag_ok=28464550, neg_hit=0, dp=69448990, merged=30088932 -> components=69911068 (7682.4 ms)
+[P12] epoch=2 E=6084435 U=8880998 I=9633486 S=570028 H=1322516 J=782931 B=539585 T=18 merged=5492161 notify=5166864 subscribe=6358707 remote_bytes=611679616 rank0_local_s=0.070838 rank0_global_s=0.108007 rank0_publish_s=0.138875
+[LSH timing] round=1 parts=1 prepare_s=0.365317432 sort_s=0.021742104 buckets_s=0.015300852 validate_cc_s=2.624967137 total_s=3.027327525
+  [Round  1] buckets=7232973 (max=20775, >128=7741), same_root_skip=532727, meta_prune=407147, diag_ok=5167228, neg_hit=0, dp=48677818, merged=5492161 -> components=64418907 (3027.3 ms)
+[P12] epoch=3 E=1441810 U=2582017 I=2686008 S=86959 H=190950 J=140296 B=50654 T=9 merged=1394850 notify=1097505 subscribe=1757069 remote_bytes=161231900 rank0_local_s=0.043078 rank0_global_s=0.022629 rank0_publish_s=0.077546
+[LSH timing] round=2 parts=1 prepare_s=0.363567081 sort_s=0.021890396 buckets_s=0.016455083 validate_cc_s=1.667610177 total_s=2.069522737
+  [Round  2] buckets=6266587 (max=28453, >128=9706), same_root_skip=1089005, meta_prune=419164, diag_ok=1211856, neg_hit=0, dp=40046732, merged=1394850 -> components=63024057 (2069.5 ms)
+[P12] epoch=4 E=693104 U=1292050 I=1331714 S=32972 H=72636 J=54353 B=18283 T=7 merged=676995 notify=606901 subscribe=897375 remote_bytes=80497620 rank0_local_s=0.016144 rank0_global_s=0.012189 rank0_publish_s=0.082620
+[LSH timing] round=3 parts=1 prepare_s=0.368071658 sort_s=0.021997895 buckets_s=0.015311695 validate_cc_s=1.534568720 total_s=1.939949968
+  [Round  3] buckets=6098178 (max=24027, >128=9791), same_root_skip=1243381, meta_prune=430738, diag_ok=572200, neg_hit=0, dp=37833379, merged=676995 -> components=62347062 (1939.9 ms)
+[P12] epoch=5 E=332254 U=633145 I=646243 S=11112 H=24210 J=18683 B=5527 T=4 merged=326512 notify=283195 subscribe=423605 remote_bytes=38667708 rank0_local_s=0.011872 rank0_global_s=0.008944 rank0_publish_s=0.066969
+[LSH timing] round=4 parts=1 prepare_s=0.376856414 sort_s=0.022058430 buckets_s=0.016051612 validate_cc_s=1.476592518 total_s=1.891558974
+  [Round  4] buckets=6020600 (max=34363, >128=9931), same_root_skip=1310134, meta_prune=470811, diag_ok=269248, neg_hit=0, dp=36884260, merged=326512 -> components=62020550 (1891.6 ms)
+[P12] epoch=6 E=223275 U=426658 I=435945 S=7768 H=17055 J=13145 B=3910 T=4 merged=219320 notify=230352 subscribe=297584 remote_bytes=26657408 rank0_local_s=0.074935 rank0_global_s=0.008178 rank0_publish_s=0.118736
+[LSH timing] round=5 parts=1 prepare_s=0.368589649 sort_s=0.021983294 buckets_s=0.015658328 validate_cc_s=1.570715088 total_s=1.976946359
+  [Round  5] buckets=5999151 (max=21183, >128=10068), same_root_skip=1344693, meta_prune=475808, diag_ok=177941, neg_hit=0, dp=36487707, merged=219320 -> components=61801230 (1976.9 ms)
+[P12] epoch=7 E=132812 U=255199 I=259854 S=3885 H=8540 J=6813 B=1727 T=3 merged=130632 notify=142779 subscribe=174189 remote_bytes=15887396 rank0_local_s=0.016978 rank0_global_s=0.065868 rank0_publish_s=0.057282
+[LSH timing] round=6 parts=1 prepare_s=0.364592897 sort_s=0.021884751 buckets_s=0.037781137 validate_cc_s=1.559780691 total_s=1.984039476
+  [Round  6] buckets=5936055 (max=20797, >128=9926), same_root_skip=1403784, meta_prune=426799, diag_ok=104266, neg_hit=0, dp=35910412, merged=130632 -> components=61670598 (1984.0 ms)
+  [EarlyStop] Convergence reached at round 6 after 2 consecutive low-yield rounds (merge_ratio=2.12e-03, dp_yield=0.36%)
+  [UF] min_root_ratio=0.000000, rejected_by_length=0, mode=cc
+  [FinalCluster] Refining 9594543 non-singleton homology basins (seqs=47923945, max_basin=147486, >1k=585, >10k=16, top5=[147486,101993,51057,30422,28542])...
+[MPI] Basin members on rank 0: 2995248 (max per rank 2995248)
+[MPI] Basin descriptors on rank 0: 1337485 (max per rank 1337485)
+[MPI] Giant basins: count=8 members=428791 dp=2901481 max_count=1 max_members=147486 max_dp=875358 max_s=8.74
+  [FinalCluster] Completed pass in 23.520 s (banded_dp=75494464, fast_stars=8089710, max_single_basin=8739.7 ms)
+[MPI] Active shard on rank 0: 4460670 of 62452681
+[Cascade Pass 2/3] Condensed -> 62452681 centroids (62.5%); s=0.68, H2=3.506 -> k/w=9 (alpha=15, M=18)...
+[MPI] Parent shard on rank 0: 3903293 of 62452681 (4 bytes/ID) message exchange
+[P12] distributed sketch rows=62452681 labels=collision-query
+[P12] epoch=1 E=19591169 U=12671617 I=12671617 S=0 H=0 J=0 B=0 T=0 merged=8935268 notify=0 subscribe=6716084 remote_bytes=500858256 rank0_local_s=0.108612 rank0_global_s=0.021123 rank0_publish_s=0.034932
+[LSH timing] round=0 parts=1 prepare_s=2.770347552 sort_s=0.013392832 buckets_s=0.010287092 validate_cc_s=21.395210288 total_s=24.189237764
+  [Round  0] buckets=6087971 (max=12629, >128=3257), same_root_skip=0, meta_prune=603821, diag_ok=4518301, neg_hit=0, dp=48862443, merged=8935268 -> components=53517413 (24189.2 ms)
+[P12] epoch=2 E=11255921 U=8014755 I=8894148 S=550175 H=1429568 J=821200 B=608368 T=13 merged=5654646 notify=2903945 subscribe=4668152 remote_bytes=544773204 rank0_local_s=0.110108 rank0_global_s=0.074031 rank0_publish_s=0.059119
+[LSH timing] round=1 parts=1 prepare_s=0.250390084 sort_s=0.013273266 buckets_s=0.053466717 validate_cc_s=13.120401214 total_s=13.437531281
+  [Round  1] buckets=5793580 (max=5308, >128=2450), same_root_skip=139075, meta_prune=636467, diag_ok=2608196, neg_hit=0, dp=36412297, merged=5654646 -> components=47862767 (13437.5 ms)
+[P12] epoch=3 E=4537273 U=4680672 I=5161563 S=300023 H=780914 J=592719 B=188195 T=10 merged=3079520 notify=1766866 subscribe=2938800 remote_bytes=311967800 rank0_local_s=0.038686 rank0_global_s=0.034202 rank0_publish_s=0.045133
+[LSH timing] round=2 parts=1 prepare_s=0.234319428 sort_s=0.013366999 buckets_s=0.026740535 validate_cc_s=7.204546334 total_s=7.478973296
+  [Round  2] buckets=5253880 (max=6272, >128=2516), same_root_skip=541576, meta_prune=582992, diag_ok=1121021, neg_hit=0, dp=23423464, merged=3079520 -> components=44783247 (7479.0 ms)
+[P12] epoch=4 E=2473251 U=3147436 I=3437402 S=188847 H=478813 J=392558 B=86255 T=10 merged=1940038 notify=1277126 subscribe=2080472 remote_bytes=208191992 rank0_local_s=0.024954 rank0_global_s=0.049000 rank0_publish_s=0.049981
+[LSH timing] round=3 parts=1 prepare_s=0.239411666 sort_s=0.013415276 buckets_s=0.025226932 validate_cc_s=5.164427777 total_s=5.442481651
+  [Round  3] buckets=5156624 (max=6090, >128=2271), same_root_skip=828476, meta_prune=601800, diag_ok=631908, neg_hit=0, dp=17509199, merged=1940038 -> components=42843209 (5442.5 ms)
+[P12] epoch=5 E=1534914 U=2198212 I=2360003 S=113022 H=274813 J=234484 B=40329 T=4 merged=1290837 notify=856781 subscribe=1439364 remote_bytes=141604700 rank0_local_s=0.049663 rank0_global_s=0.017412 rank0_publish_s=0.048317
+[LSH timing] round=4 parts=1 prepare_s=0.228273125 sort_s=0.013326188 buckets_s=0.024220965 validate_cc_s=4.214385399 total_s=4.480205677
+  [Round  4] buckets=5364975 (max=4471, >128=2333), same_root_skip=993946, meta_prune=677346, diag_ok=366763, neg_hit=0, dp=15334356, merged=1290837 -> components=41552372 (4480.2 ms)
+[P12] epoch=6 E=1089281 U=1671303 I=1772996 S=74305 H=175998 J=151834 B=24164 T=7 merged=950092 notify=681050 subscribe=1117742 remote_bytes=106544928 rank0_local_s=0.015470 rank0_global_s=0.026210 rank0_publish_s=0.042113
+[LSH timing] round=5 parts=1 prepare_s=0.243680966 sort_s=0.015175922 buckets_s=0.067229784 validate_cc_s=3.810804055 total_s=4.136890727
+  [Round  5] buckets=5338964 (max=10247, >128=2342), same_root_skip=1117663, meta_prune=689840, diag_ok=250643, neg_hit=0, dp=13587436, merged=950092 -> components=40602280 (4136.9 ms)
+[P12] epoch=7 E=779294 U=1255617 I=1316654 S=45972 H=107009 J=93799 B=13210 T=4 merged=696180 notify=489348 subscribe=821818 remote_bytes=78439472 rank0_local_s=0.010724 rank0_global_s=0.010666 rank0_publish_s=0.033080
+[LSH timing] round=6 parts=1 prepare_s=0.235794885 sort_s=0.013296809 buckets_s=0.025135718 validate_cc_s=3.330734703 total_s=3.604962115
+  [Round  6] buckets=5010623 (max=9286, >128=2414), same_root_skip=1238455, meta_prune=609057, diag_ok=159938, neg_hit=0, dp=12963989, merged=696180 -> components=39906100 (3605.0 ms)
+[P12] epoch=8 E=611327 U=1012909 I=1056242 S=32805 H=76138 J=66573 B=9565 T=4 merged=553264 notify=414666 subscribe=674564 remote_bytes=63120280 rank0_local_s=0.015816 rank0_global_s=0.011320 rank0_publish_s=0.104662
+[LSH timing] round=7 parts=1 prepare_s=0.249400229 sort_s=0.013278821 buckets_s=0.023197226 validate_cc_s=3.650608157 total_s=3.936484433
+  [Round  7] buckets=4992540 (max=8960, >128=2327), same_root_skip=1305046, meta_prune=617076, diag_ok=120490, neg_hit=0, dp=12027931, merged=553264 -> components=39352836 (3936.5 ms)
+[P12] epoch=9 E=479474 U=816615 I=844906 S=22131 H=50422 J=44928 B=5494 T=3 merged=440168 notify=326890 subscribe=539463 remote_bytes=50269392 rank0_local_s=0.009631 rank0_global_s=0.009251 rank0_publish_s=0.031760
+[LSH timing] round=8 parts=1 prepare_s=2.623292180 sort_s=0.013449961 buckets_s=0.025114359 validate_cc_s=3.211591865 total_s=5.873448365
+  [Round  8] buckets=5290419 (max=6901, >128=2431), same_root_skip=1313155, meta_prune=694928, diag_ok=82234, neg_hit=0, dp=11976875, merged=440168 -> components=38912668 (5873.4 ms)
+[P12] epoch=10 E=391648 U=678796 I=699966 S=16741 H=37911 J=33877 B=4034 T=3 merged=362547 notify=278322 subscribe=450944 remote_bytes=41689248 rank0_local_s=0.008295 rank0_global_s=0.008112 rank0_publish_s=0.030851
+[LSH timing] round=9 parts=1 prepare_s=0.232293293 sort_s=0.013312706 buckets_s=0.023990068 validate_cc_s=3.016883238 total_s=3.286479305
+  [Round  9] buckets=4982769 (max=7368, >128=2364), same_root_skip=1391673, meta_prune=612266, diag_ok=64314, neg_hit=0, dp=11348497, merged=362547 -> components=38550121 (3286.5 ms)
+[P12] epoch=11 E=319120 U=561332 I=576799 S=12230 H=27697 J=24879 B=2818 T=3 merged=297749 notify=226236 subscribe=367203 remote_bytes=34240648 rank0_local_s=0.099721 rank0_global_s=0.019317 rank0_publish_s=0.029332
+[LSH timing] round=10 parts=1 prepare_s=0.253261879 sort_s=0.013375225 buckets_s=0.064551384 validate_cc_s=3.225821481 total_s=3.557009969
+  [Round 10] buckets=4990042 (max=8303, >128=2406), same_root_skip=1419811, meta_prune=621278, diag_ok=47058, neg_hit=0, dp=11158749, merged=297749 -> components=38252372 (3557.0 ms)
+[P12] epoch=12 E=270424 U=480998 I=493101 S=9560 H=21663 J=19446 B=2217 T=3 merged=253887 notify=199537 subscribe=318756 remote_bytes=29349140 rank0_local_s=0.009832 rank0_global_s=0.006838 rank0_publish_s=0.031343
+[LSH timing] round=11 parts=1 prepare_s=0.235556078 sort_s=0.013339190 buckets_s=0.024017306 validate_cc_s=2.786528693 total_s=3.059441267
+  [Round 11] buckets=5255336 (max=4476, >128=2286), same_root_skip=1424343, meta_prune=688079, diag_ok=39086, neg_hit=0, dp=10613822, merged=253887 -> components=37998485 (3059.4 ms)
+[P12] epoch=13 E=226276 U=406434 I=415666 S=7299 H=16531 J=14972 B=1559 T=3 merged=213249 notify=168776 subscribe=267157 remote_bytes=24715720 rank0_local_s=0.006356 rank0_global_s=0.006031 rank0_publish_s=0.027852
+[LSH timing] round=12 parts=1 prepare_s=0.234205748 sort_s=0.013366996 buckets_s=0.030694673 validate_cc_s=2.990013863 total_s=3.268281280
+  [Round 12] buckets=5244252 (max=7304, >128=2357), same_root_skip=1436641, meta_prune=692736, diag_ok=29074, neg_hit=0, dp=10651675, merged=213249 -> components=37785236 (3268.3 ms)
+[P12] epoch=14 E=196208 U=354666 I=362337 S=6067 H=13738 J=12446 B=1292 T=3 merged=185574 notify=149567 subscribe=233385 remote_bytes=21536612 rank0_local_s=0.015225 rank0_global_s=0.005864 rank0_publish_s=0.028487
+[LSH timing] round=13 parts=1 prepare_s=0.231235777 sort_s=0.013456799 buckets_s=0.027678967 validate_cc_s=2.791735604 total_s=3.064107147
+  [Round 13] buckets=4940149 (max=5069, >128=2213), same_root_skip=1502798, meta_prune=609094, diag_ok=24695, neg_hit=0, dp=10035351, merged=185574 -> components=37599662 (3064.1 ms)
+[P12] epoch=15 E=171725 U=312314 I=318577 S=4909 H=11172 J=10193 B=979 T=2 merged=162944 notify=132807 subscribe=205024 remote_bytes=18946908 rank0_local_s=0.005317 rank0_global_s=0.005633 rank0_publish_s=0.028269
+[LSH timing] round=14 parts=1 prepare_s=0.229682748 sort_s=0.013418686 buckets_s=0.023143877 validate_cc_s=2.641081340 total_s=2.907326651
+  [Round 14] buckets=4954114 (max=9547, >128=2383), same_root_skip=1503532, meta_prune=614858, diag_ok=19116, neg_hit=0, dp=10473871, merged=162944 -> components=37436718 (2907.3 ms)
+[P12] epoch=16 E=152792 U=279617 I=284826 S=4154 H=9363 J=8560 B=803 T=3 merged=145419 notify=120299 subscribe=184597 remote_bytes=16965172 rank0_local_s=0.005651 rank0_global_s=0.005548 rank0_publish_s=0.027572
+[LSH timing] round=15 parts=1 prepare_s=0.241597871 sort_s=0.013988839 buckets_s=0.024082867 validate_cc_s=2.718592980 total_s=2.998262557
+  [Round 15] buckets=5236045 (max=10144, >128=2423), same_root_skip=1483648, meta_prune=685432, diag_ok=16965, neg_hit=0, dp=10245892, merged=145419 -> components=37291299 (2998.3 ms)
+[P12] epoch=17 E=132127 U=243205 I=247346 S=3301 H=7442 J=6839 B=603 T=2 merged=126153 notify=104472 subscribe=158659 remote_bytes=14707504 rank0_local_s=0.005816 rank0_global_s=0.004249 rank0_publish_s=0.046947
+[LSH timing] round=16 parts=1 prepare_s=2.721250702 sort_s=0.013349665 buckets_s=0.024514220 validate_cc_s=2.650995268 total_s=5.410109855
+  [Round 16] buckets=4955593 (max=12160, >128=2368), same_root_skip=1530885, meta_prune=610235, diag_ok=13143, neg_hit=0, dp=10138298, merged=126153 -> components=37165146 (5410.1 ms)
+[P12] epoch=18 E=119906 U=221547 I=225171 S=2886 H=6510 J=5981 B=529 T=2 merged=114620 notify=99053 subscribe=146753 remote_bytes=13449412 rank0_local_s=0.004992 rank0_global_s=0.004218 rank0_publish_s=0.027610
+[LSH timing] round=17 parts=1 prepare_s=0.222927023 sort_s=0.013366259 buckets_s=0.023505059 validate_cc_s=2.626283778 total_s=2.886082119
+  [Round 17] buckets=4955475 (max=4272, >128=2412), same_root_skip=1537504, meta_prune=614350, diag_ok=11837, neg_hit=0, dp=10057543, merged=114620 -> components=37050526 (2886.1 ms)
+  [UF] min_root_ratio=0.000000, rejected_by_length=0, mode=cc
+  [FinalCluster] Refining 5326912 non-singleton homology basins (seqs=30729067, max_basin=64805, >1k=441, >10k=6, top5=[64805,45098,26090,25487,25122])...
+[MPI] Basin members on rank 0: 1920568 (max per rank 1920568)
+[MPI] Basin descriptors on rank 0: 491710 (max per rank 491710)
+[MPI] Giant basins: count=5 members=186602 dp=1220484 max_count=1 max_members=64805 max_dp=376407 max_s=7.7
+  [FinalCluster] Completed pass in 98.463 s (banded_dp=170981409, fast_stars=4000053, max_single_basin=7733.7 ms)
+[MPI] Active shard on rank 0: 2702201 of 38416561
+[Cascade Pass 3/3] Condensed -> 38416561 centroids (38.4%); s=0.50, H2=3.516 -> k/w=9 (alpha=15, M=48)...
+[MPI] Parent shard on rank 0: 2401036 of 38416561 (4 bytes/ID) message exchange
+[P12] distributed sketch rows=38416561 labels=collision-query
+[P12] epoch=1 E=1097721 U=807039 I=807039 S=0 H=0 J=0 B=0 T=0 merged=508495 notify=0 subscribe=420743 remote_bytes=31361680 rank0_local_s=0.008496 rank0_global_s=0.003460 rank0_publish_s=0.005455
+[P12] epoch=2 E=1104006 U=804415 I=804415 S=0 H=0 J=0 B=0 T=1 merged=507074 notify=0 subscribe=419358 remote_bytes=43353872 rank0_local_s=0.011036 rank0_global_s=0.008166 rank0_publish_s=0.006589
+[P12] epoch=3 E=1086897 U=806579 I=806579 S=0 H=0 J=0 B=0 T=1 merged=508225 notify=0 subscribe=421264 remote_bytes=43460816 rank0_local_s=0.010843 rank0_global_s=0.008362 rank0_publish_s=0.006883
+[P12] epoch=4 E=1083527 U=806957 I=806957 S=0 H=0 J=0 B=0 T=1 merged=508002 notify=0 subscribe=421960 remote_bytes=43486712 rank0_local_s=0.011234 rank0_global_s=0.008465 rank0_publish_s=0.007562
+[LSH timing] round=0 parts=1 prepare_s=1.553646793 sort_s=0.007749349 buckets_s=0.015649144 validate_cc_s=8.288657500 total_s=9.865702786
+  [Round  0] buckets=3126857 (max=5917, >128=371), same_root_skip=0, meta_prune=440492, diag_ok=477895, neg_hit=49, dp=12405931, merged=2031796 -> components=36384765 (9865.7 ms)
+[P12] epoch=5 E=1165877 U=829176 I=840937 S=9120 H=20881 J=16541 B=4340 T=7 merged=537521 notify=147271 subscribe=472056 remote_bytes=47769148 rank0_local_s=0.011505 rank0_global_s=0.010632 rank0_publish_s=0.013072
+[P12] epoch=6 E=1186617 U=826163 I=838602 S=9018 H=21457 J=17518 B=3939 T=6 merged=537314 notify=139548 subscribe=459232 remote_bytes=47438888 rank0_local_s=0.058382 rank0_global_s=0.115436 rank0_publish_s=0.015493
+[P12] epoch=7 E=1145298 U=822126 I=834538 S=8484 H=20896 J=17774 B=3122 T=5 merged=533730 notify=130831 subscribe=453694 remote_bytes=47070932 rank0_local_s=0.011016 rank0_global_s=0.009222 rank0_publish_s=0.010754
+[P12] epoch=8 E=1163321 U=820872 I=833888 S=8524 H=21540 J=18600 B=2940 T=4 merged=533362 notify=127412 subscribe=446566 remote_bytes=46932656 rank0_local_s=0.018825 rank0_global_s=0.009447 rank0_publish_s=0.011056
+[LSH timing] round=1 parts=1 prepare_s=0.169577961 sort_s=0.007537950 buckets_s=0.035888622 validate_cc_s=10.646473446 total_s=10.859477979
+  [Round  1] buckets=5531910 (max=6745, >128=675), same_root_skip=7680, meta_prune=708342, diag_ok=349354, neg_hit=11420, dp=16696785, merged=2141927 -> components=34242838 (10859.5 ms)
+[P12] epoch=9 E=642381 U=515990 I=531416 S=9332 H=24758 J=21386 B=3372 T=5 merged=332442 notify=152402 subscribe=297610 remote_bytes=30966784 rank0_local_s=0.008259 rank0_global_s=0.019495 rank0_publish_s=0.010517
+[P12] epoch=10 E=629701 U=511918 I=527420 S=9156 H=24658 J=21683 B=2975 T=5 merged=329679 notify=142517 subscribe=289968 remote_bytes=30594580 rank0_local_s=0.008164 rank0_global_s=0.007406 rank0_publish_s=0.010419
+[P12] epoch=11 E=604489 U=509332 I=524788 S=8923 H=24379 J=21877 B=2502 T=4 merged=326983 notify=135905 subscribe=286628 remote_bytes=30329180 rank0_local_s=0.008000 rank0_global_s=0.006996 rank0_publish_s=0.010474
+[P12] epoch=12 E=610858 U=505333 I=521224 S=8982 H=24873 J=22516 B=2357 T=5 merged=325075 notify=132819 subscribe=280095 remote_bytes=30092860 rank0_local_s=0.007873 rank0_global_s=0.007245 rank0_publish_s=0.010665
+[LSH timing] round=2 parts=1 prepare_s=0.162353814 sort_s=0.007599178 buckets_s=0.010648167 validate_cc_s=6.068915697 total_s=6.249516856
+  [Round  2] buckets=2636269 (max=1225, >128=327), same_root_skip=70341, meta_prune=398860, diag_ok=132838, neg_hit=6217, dp=8886935, merged=1314179 -> components=32928659 (6249.5 ms)
+[P12] epoch=13 E=579271 U=525221 I=546054 S=11936 H=32769 J=29226 B=3543 T=4 merged=337519 notify=175159 subscribe=305351 remote_bytes=32112604 rank0_local_s=0.008061 rank0_global_s=0.007322 rank0_publish_s=0.012503
+[P12] epoch=14 E=574700 U=521640 I=542492 S=11752 H=32604 J=29451 B=3153 T=4 merged=335067 notify=169272 subscribe=301283 remote_bytes=31857472 rank0_local_s=0.008314 rank0_global_s=0.007689 rank0_publish_s=0.011958
+[P12] epoch=15 E=562603 U=518620 I=539819 S=11754 H=32953 J=30089 B=2864 T=4 merged=332827 notify=160999 subscribe=294293 remote_bytes=31539916 rank0_local_s=0.008920 rank0_global_s=0.008203 rank0_publish_s=0.012951
+[P12] epoch=16 E=554569 U=513628 I=534633 S=11576 H=32581 J=29777 B=2804 T=3 merged=329255 notify=155532 subscribe=288453 remote_bytes=31177280 rank0_local_s=0.007949 rank0_global_s=0.007236 rank0_publish_s=0.011824
+[LSH timing] round=3 parts=1 prepare_s=0.151481562 sort_s=0.007607825 buckets_s=0.020620036 validate_cc_s=7.506302153 total_s=7.686011576
+  [Round  3] buckets=5154695 (max=2576, >128=448), same_root_skip=76826, meta_prune=695399, diag_ok=117051, neg_hit=7562, dp=10749054, merged=1334668 -> components=31593991 (7686.0 ms)
+[P12] epoch=17 E=362688 U=377944 I=394558 S=9376 H=25990 J=24051 B=1939 T=4 merged=237111 notify=137596 subscribe=219896 remote_bytes=23303568 rank0_local_s=0.006542 rank0_global_s=0.006132 rank0_publish_s=0.011187
+[P12] epoch=18 E=362859 U=375405 I=392004 S=9345 H=25944 J=24205 B=1739 T=3 merged=235606 notify=133070 subscribe=216335 remote_bytes=23112096 rank0_local_s=0.006330 rank0_global_s=0.006034 rank0_publish_s=0.011586
+[P12] epoch=19 E=354786 U=372662 I=389463 S=9414 H=26215 J=24438 B=1777 T=4 merged=233619 notify=130161 subscribe=213801 remote_bytes=22927788 rank0_local_s=0.006148 rank0_global_s=0.006361 rank0_publish_s=0.011511
+[P12] epoch=20 E=352651 U=369326 I=385980 S=9231 H=25885 J=24238 B=1647 T=3 merged=231167 notify=124811 subscribe=209031 remote_bytes=22641532 rank0_local_s=0.006271 rank0_global_s=0.005848 rank0_publish_s=0.012070
+[LSH timing] round=4 parts=1 prepare_s=0.149802165 sort_s=0.007624442 buckets_s=0.011155886 validate_cc_s=5.337544947 total_s=5.506127440
+  [Round  4] buckets=2886192 (max=7082, >128=348), same_root_skip=170018, meta_prune=457008, diag_ok=70000, neg_hit=6147, dp=6874544, merged=937503 -> components=30656488 (5506.1 ms)
+[P12] epoch=21 E=354219 U=393297 I=412329 S=10930 H=29962 J=27766 B=2196 T=3 merged=245292 notify=148366 subscribe=229954 remote_bytes=24447624 rank0_local_s=0.006533 rank0_global_s=0.005972 rank0_publish_s=0.014681
+[P12] epoch=22 E=350146 U=388281 I=406730 S=10580 H=29029 J=27094 B=1935 T=3 merged=241995 notify=142169 subscribe=225201 remote_bytes=24030140 rank0_local_s=0.006546 rank0_global_s=0.006171 rank0_publish_s=0.012131
+[P12] epoch=23 E=347251 U=387659 I=406222 S=10634 H=29197 J=27332 B=1865 T=3 merged=241280 notify=138967 subscribe=222513 remote_bytes=23946924 rank0_local_s=0.006666 rank0_global_s=0.006102 rank0_publish_s=0.012161
+[P12] epoch=24 E=343794 U=384800 I=403562 S=10666 H=29428 J=27666 B=1762 T=3 merged=239472 notify=136199 subscribe=219230 remote_bytes=23791348 rank0_local_s=0.006445 rank0_global_s=0.006158 rank0_publish_s=0.012249
+[LSH timing] round=5 parts=1 prepare_s=0.148004380 sort_s=0.007687578 buckets_s=0.025701044 validate_cc_s=6.418532633 total_s=6.599925635
+  [Round  5] buckets=5432591 (max=3672, >128=600), same_root_skip=133472, meta_prune=725440, diag_ok=64160, neg_hit=8281, dp=9037970, merged=968039 -> components=29688449 (6599.9 ms)
+[P12] epoch=25 E=213203 U=263647 I=276547 S=7660 H=20560 J=19357 B=1203 T=3 merged=159263 notify=105386 subscribe=153880 remote_bytes=16435704 rank0_local_s=0.005574 rank0_global_s=0.005222 rank0_publish_s=0.011852
+[P12] epoch=26 E=209601 U=260953 I=273608 S=7461 H=20116 J=19127 B=989 T=4 merged=157566 notify=101421 subscribe=150610 remote_bytes=16210028 rank0_local_s=0.005209 rank0_global_s=0.005375 rank0_publish_s=0.012057
+[P12] epoch=27 E=209798 U=260415 I=272998 S=7276 H=19859 J=18870 B=989 T=2 merged=157288 notify=97989 subscribe=148050 remote_bytes=16112572 rank0_local_s=0.005166 rank0_global_s=0.004899 rank0_publish_s=0.012034
+[P12] epoch=28 E=205575 U=256844 I=269341 S=7254 H=19751 J=18819 B=932 T=3 merged=154796 notify=95754 subscribe=145370 remote_bytes=15888912 rank0_local_s=0.005484 rank0_global_s=0.005059 rank0_publish_s=0.012356
+[LSH timing] round=6 parts=1 prepare_s=0.153529631 sort_s=0.007636430 buckets_s=0.010147824 validate_cc_s=4.509928884 total_s=4.681242769
+  [Round  6] buckets=2555312 (max=1778, >128=313), same_root_skip=265557, meta_prune=397566, diag_ok=34221, neg_hit=7025, dp=5087966, merged=628913 -> components=29059536 (4681.2 ms)
+[P12] epoch=29 E=228874 U=289185 I=303314 S=8356 H=22485 J=21274 B=1211 T=3 merged=174415 notify=114126 subscribe=167639 remote_bytes=17985872 rank0_local_s=0.005718 rank0_global_s=0.005288 rank0_publish_s=0.011971
+[P12] epoch=30 E=225954 U=287064 I=301430 S=8479 H=22845 J=21642 B=1203 T=3 merged=173029 notify=111083 subscribe=164625 remote_bytes=17832180 rank0_local_s=0.005511 rank0_global_s=0.005358 rank0_publish_s=0.012830
+[P12] epoch=31 E=222028 U=283712 I=297628 S=8286 H=22202 J=21065 B=1137 T=3 merged=170507 notify=107551 subscribe=162174 remote_bytes=17576964 rank0_local_s=0.005721 rank0_global_s=0.005447 rank0_publish_s=0.012675
+[P12] epoch=32 E=220466 U=282558 I=296543 S=8235 H=22220 J=21073 B=1147 T=2 merged=169688 notify=104988 subscribe=160919 remote_bytes=17484592 rank0_local_s=0.005500 rank0_global_s=0.005206 rank0_publish_s=0.012984
+[LSH timing] round=7 parts=1 prepare_s=0.152500760 sort_s=0.007588982 buckets_s=0.021524413 validate_cc_s=4.863715314 total_s=5.045329469
+  [Round  7] buckets=5128420 (max=2708, >128=484), same_root_skip=200313, meta_prune=701522, diag_ok=33136, neg_hit=8199, dp=7051927, merged=687639 -> components=28371897 (5045.3 ms)
+[P12] epoch=33 E=151161 U=204882 I=214185 S=5695 H=14998 J=14301 B=697 T=2 merged=120706 notify=84016 subscribe=118901 remote_bytes=12708504 rank0_local_s=0.004611 rank0_global_s=0.003461 rank0_publish_s=0.011950
+[P12] epoch=34 E=150135 U=205410 I=214725 S=5720 H=15035 J=14406 B=629 T=2 merged=120543 notify=81855 subscribe=118997 remote_bytes=12712364 rank0_local_s=0.005694 rank0_global_s=0.003546 rank0_publish_s=0.012204
+[P12] epoch=35 E=149221 U=203050 I=212005 S=5449 H=14404 J=13851 B=553 T=2 merged=119286 notify=79766 subscribe=116346 remote_bytes=12517304 rank0_local_s=0.004840 rank0_global_s=0.003454 rank0_publish_s=0.012161
+[P12] epoch=36 E=147468 U=201356 I=210433 S=5575 H=14652 J=14110 B=542 T=2 merged=118158 notify=78493 subscribe=115297 remote_bytes=12431132 rank0_local_s=0.004531 rank0_global_s=0.003418 rank0_publish_s=0.012203
+[LSH timing] round=8 parts=1 prepare_s=1.500879476 sort_s=0.007638260 buckets_s=0.012507684 validate_cc_s=4.020760090 total_s=5.541785510
+  [Round  8] buckets=2846136 (max=2506, >128=300), same_root_skip=330040, meta_prune=455485, diag_ok=21358, neg_hit=8794, dp=4444561, merged=478693 -> components=27893204 (5541.8 ms)
+[P12] epoch=37 E=176918 U=241828 I=252847 S=6851 H=17870 J=17053 B=817 T=3 merged=142181 notify=95885 subscribe=140656 remote_bytes=14974540 rank0_local_s=0.005252 rank0_global_s=0.003884 rank0_publish_s=0.012537
+[P12] epoch=38 E=175151 U=239422 I=250338 S=6701 H=17617 J=16823 B=794 T=2 merged=140907 notify=95298 subscribe=139985 remote_bytes=14841912 rank0_local_s=0.005035 rank0_global_s=0.003804 rank0_publish_s=0.012855
+[P12] epoch=39 E=174171 U=238581 I=249437 S=6681 H=17537 J=16767 B=770 T=2 merged=140219 notify=93382 subscribe=137338 remote_bytes=14760192 rank0_local_s=0.005368 rank0_global_s=0.003753 rank0_publish_s=0.012838
+[P12] epoch=40 E=173330 U=237017 I=247754 S=6626 H=17363 J=16556 B=807 T=2 merged=139391 notify=90720 subscribe=135833 remote_bytes=14613168 rank0_local_s=0.005287 rank0_global_s=0.004150 rank0_publish_s=0.013018
+[LSH timing] round=9 parts=1 prepare_s=0.156917766 sort_s=0.007661182 buckets_s=0.021449044 validate_cc_s=4.902133902 total_s=5.088161894
+  [Round  9] buckets=5117618 (max=2202, >128=546), same_root_skip=243961, meta_prune=697592, diag_ok=22552, neg_hit=8399, dp=6723162, merged=562698 -> components=27330506 (5088.2 ms)
+[P12] epoch=41 E=113672 U=165186 I=171840 S=4191 H=10845 J=10486 B=359 T=2 merged=94484 notify=66725 subscribe=95369 remote_bytes=10177684 rank0_local_s=0.004305 rank0_global_s=0.003408 rank0_publish_s=0.012037
+[P12] epoch=42 E=113541 U=164994 I=171704 S=4322 H=11032 J=10611 B=421 T=2 merged=94452 notify=65667 subscribe=94132 remote_bytes=10138540 rank0_local_s=0.004474 rank0_global_s=0.003565 rank0_publish_s=0.012268
+[P12] epoch=43 E=112127 U=164069 I=170799 S=4273 H=11003 J=10611 B=392 T=2 merged=93857 notify=63760 subscribe=92975 remote_bytes=10060680 rank0_local_s=0.004235 rank0_global_s=0.003409 rank0_publish_s=0.012327
+[P12] epoch=44 E=112847 U=164529 I=171231 S=4262 H=10964 J=10556 B=408 T=2 merged=94125 notify=63828 subscribe=93325 remote_bytes=10083688 rank0_local_s=0.004286 rank0_global_s=0.003398 rank0_publish_s=0.012888
+[LSH timing] round=10 parts=1 prepare_s=0.150603957 sort_s=0.007542285 buckets_s=0.010496271 validate_cc_s=3.650073819 total_s=3.818716332
+  [Round 10] buckets=2571063 (max=2031, >128=308), same_root_skip=394975, meta_prune=394716, diag_ok=13876, neg_hit=7360, dp=3786908, merged=376918 -> components=26953588 (3818.7 ms)
+[P12] epoch=45 E=132211 U=193278 I=201269 S=5130 H=13121 J=12569 B=552 T=2 merged=110893 notify=78457 subscribe=113082 remote_bytes=11921140 rank0_local_s=0.004782 rank0_global_s=0.004304 rank0_publish_s=0.012468
+[P12] epoch=46 E=131051 U=192501 I=200395 S=5016 H=12910 J=12409 B=501 T=2 merged=110183 notify=74964 subscribe=110060 remote_bytes=11806904 rank0_local_s=0.013196 rank0_global_s=0.003679 rank0_publish_s=0.013580
+[P12] epoch=47 E=130372 U=191474 I=199173 S=4919 H=12618 J=12155 B=463 T=3 merged=109676 notify=74179 subscribe=109547 remote_bytes=11738452 rank0_local_s=0.005751 rank0_global_s=0.004036 rank0_publish_s=0.013529
+[P12] epoch=48 E=129319 U=190707 I=198628 S=5007 H=12928 J=12455 B=473 T=2 merged=109138 notify=73970 subscribe=109928 remote_bytes=11705920 rank0_local_s=0.012130 rank0_global_s=0.003283 rank0_publish_s=0.018802
+[LSH timing] round=11 parts=1 prepare_s=0.213777409 sort_s=0.007605890 buckets_s=0.233491550 validate_cc_s=4.462546771 total_s=4.917421620
+  [Round 11] buckets=5431147 (max=3486, >128=478), same_root_skip=259960, meta_prune=728676, diag_ok=16130, neg_hit=8355, dp=6030902, merged=439890 -> components=26513698 (4917.4 ms)
+[P12] epoch=49 E=91960 U=139959 I=145031 S=3291 H=8363 J=8088 B=275 T=2 merged=78792 notify=56031 subscribe=80503 remote_bytes=8557404 rank0_local_s=0.003800 rank0_global_s=0.003219 rank0_publish_s=0.013413
+[P12] epoch=50 E=91764 U=139613 I=144741 S=3324 H=8452 J=8195 B=257 T=2 merged=78520 notify=55035 subscribe=79900 remote_bytes=8528580 rank0_local_s=0.003740 rank0_global_s=0.005545 rank0_publish_s=0.012491
+[P12] epoch=51 E=91483 U=139705 I=144751 S=3250 H=8296 J=8036 B=260 T=2 merged=78582 notify=56709 subscribe=80572 remote_bytes=8554884 rank0_local_s=0.003890 rank0_global_s=0.003397 rank0_publish_s=0.012467
+[P12] epoch=52 E=90418 U=138409 I=143590 S=3320 H=8501 J=8217 B=284 T=2 merged=77807 notify=53148 subscribe=77786 remote_bytes=8414080 rank0_local_s=0.004173 rank0_global_s=0.002838 rank0_publish_s=0.012491
+[LSH timing] round=12 parts=1 prepare_s=0.148793722 sort_s=0.007680841 buckets_s=0.026530684 validate_cc_s=3.312389410 total_s=3.495394657
+  [Round 12] buckets=2859728 (max=3969, >128=320), same_root_skip=437568, meta_prune=451693, diag_ok=10718, neg_hit=7463, dp=3741801, merged=313701 -> components=26199997 (3495.4 ms)
+[P12] epoch=53 E=102002 U=155739 I=161598 S=3775 H=9634 J=9273 B=361 T=2 merged=87657 notify=62216 subscribe=89650 remote_bytes=9542264 rank0_local_s=0.004515 rank0_global_s=0.002739 rank0_publish_s=0.012512
+[P12] epoch=54 E=102359 U=155835 I=161618 S=3748 H=9531 J=9195 B=336 T=2 merged=87877 notify=62542 subscribe=89271 remote_bytes=9535608 rank0_local_s=0.004092 rank0_global_s=0.003307 rank0_publish_s=0.013144
+[P12] epoch=55 E=101650 U=155422 I=161374 S=3804 H=9756 J=9400 B=356 T=3 merged=87621 notify=61406 subscribe=88606 remote_bytes=9501728 rank0_local_s=0.003995 rank0_global_s=0.003492 rank0_publish_s=0.013012
+[P12] epoch=56 E=101985 U=156102 I=161981 S=3821 H=9700 J=9377 B=323 T=2 merged=87936 notify=61561 subscribe=89622 remote_bytes=9548052 rank0_local_s=0.004001 rank0_global_s=0.003339 rank0_publish_s=0.013293
+[LSH timing] round=13 parts=1 prepare_s=0.152723459 sort_s=0.007675668 buckets_s=0.049880649 validate_cc_s=4.186252352 total_s=4.396532128
+  [Round 13] buckets=5120411 (max=1686, >128=532), same_root_skip=308977, meta_prune=702534, diag_ok=10684, neg_hit=8836, dp=5400378, merged=351091 -> components=25848906 (4396.5 ms)
+[P12] epoch=57 E=68175 U=108552 I=112226 S=2404 H=6078 J=5919 B=159 T=2 merged=59946 notify=43963 subscribe=61433 remote_bytes=6610028 rank0_local_s=0.003146 rank0_global_s=0.003070 rank0_publish_s=0.012458
+[P12] epoch=58 E=67996 U=108407 I=112090 S=2455 H=6138 J=5939 B=199 T=2 merged=59803 notify=42853 subscribe=60732 remote_bytes=6581516 rank0_local_s=0.003146 rank0_global_s=0.002788 rank0_publish_s=0.013162
+[P12] epoch=59 E=67315 U=107533 I=111119 S=2374 H=5960 J=5783 B=177 T=2 merged=59327 notify=43029 subscribe=60193 remote_bytes=6532724 rank0_local_s=0.003576 rank0_global_s=0.002389 rank0_publish_s=0.015189
+[P12] epoch=60 E=67555 U=107629 I=111191 S=2360 H=5922 J=5712 B=210 T=2 merged=59385 notify=42023 subscribe=60532 remote_bytes=6527020 rank0_local_s=0.003104 rank0_global_s=0.002804 rank0_publish_s=0.012503
+[LSH timing] round=14 parts=1 prepare_s=0.150038678 sort_s=0.007636594 buckets_s=0.009991438 validate_cc_s=2.493086895 total_s=2.660753605
+  [Round 14] buckets=2546658 (max=1377, >128=282), same_root_skip=475797, meta_prune=391376, diag_ok=7305, neg_hit=7474, dp=2918795, merged=238461 -> components=25610445 (2660.8 ms)
+[P12] epoch=61 E=84029 U=133120 I=137644 S=2992 H=7516 J=7213 B=303 T=2 merged=73912 notify=54317 subscribe=77590 remote_bytes=8135068 rank0_local_s=0.003751 rank0_global_s=0.003220 rank0_publish_s=0.012468
+[P12] epoch=62 E=83697 U=132134 I=136617 S=2959 H=7442 J=7196 B=246 T=2 merged=73438 notify=52846 subscribe=76170 remote_bytes=8042272 rank0_local_s=0.003628 rank0_global_s=0.002659 rank0_publish_s=0.012789
+[P12] epoch=63 E=83791 U=132757 I=137393 S=2988 H=7624 J=7359 B=265 T=2 merged=73737 notify=52858 subscribe=76154 remote_bytes=8090168 rank0_local_s=0.003673 rank0_global_s=0.003181 rank0_publish_s=0.012926
+[P12] epoch=64 E=82829 U=131263 I=135820 S=2943 H=7500 J=7282 B=218 T=2 merged=72952 notify=52362 subscribe=75293 remote_bytes=7999368 rank0_local_s=0.004117 rank0_global_s=0.002723 rank0_publish_s=0.013004
+[LSH timing] round=15 parts=1 prepare_s=0.150327917 sort_s=0.007705638 buckets_s=0.022280246 validate_cc_s=3.689595861 total_s=3.869909662
+  [Round 15] buckets=5441051 (max=1742, >128=477), same_root_skip=309394, meta_prune=732721, diag_ok=8544, neg_hit=10234, dp=5142732, merged=294039 -> components=25316406 (3869.9 ms)
+[P12] epoch=65 E=56533 U=91911 I=94689 S=1846 H=4624 J=4477 B=147 T=2 merged=50335 notify=38280 subscribe=52800 remote_bytes=5589184 rank0_local_s=0.002608 rank0_global_s=0.003580 rank0_publish_s=0.013685
+[P12] epoch=66 E=56454 U=92123 I=95032 S=1948 H=4857 J=4728 B=129 T=2 merged=50410 notify=38019 subscribe=52383 remote_bytes=5594948 rank0_local_s=0.002496 rank0_global_s=0.003334 rank0_publish_s=0.013346
+[P12] epoch=67 E=55824 U=91212 I=94098 S=1918 H=4804 J=4669 B=135 T=2 merged=49880 notify=36646 subscribe=51686 remote_bytes=5535184 rank0_local_s=0.002154 rank0_global_s=0.002987 rank0_publish_s=0.013572
+[P12] epoch=68 E=56190 U=91566 I=94408 S=1857 H=4699 J=4586 B=113 T=2 merged=50128 notify=37211 subscribe=52468 remote_bytes=5554772 rank0_local_s=0.002078 rank0_global_s=0.003075 rank0_publish_s=0.013423
+[LSH timing] round=16 parts=1 prepare_s=1.494608501 sort_s=0.007632556 buckets_s=0.011409082 validate_cc_s=2.483568806 total_s=3.997218945
+  [Round 16] buckets=2565853 (max=1339, >128=311), same_root_skip=497105, meta_prune=392902, diag_ok=5101, neg_hit=8840, dp=2989435, merged=200753 -> components=25115653 (3997.2 ms)
+[P12] epoch=69 E=72923 U=117692 I=121447 S=2519 H=6274 J=6096 B=178 T=1 merged=64832 notify=47229 subscribe=67216 remote_bytes=7146684 rank0_local_s=0.003663 rank0_global_s=0.003105 rank0_publish_s=0.013272
+[P12] epoch=70 E=72237 U=116661 I=120198 S=2387 H=5924 J=5733 B=191 T=2 merged=64196 notify=46975 subscribe=67374 remote_bytes=7072532 rank0_local_s=0.005415 rank0_global_s=0.003735 rank0_publish_s=0.013700
+[P12] epoch=71 E=72327 U=116809 I=120449 S=2431 H=6071 J=5873 B=198 T=2 merged=64306 notify=46701 subscribe=66916 remote_bytes=7092508 rank0_local_s=0.004151 rank0_global_s=0.003434 rank0_publish_s=0.013954
+[P12] epoch=72 E=71641 U=115758 I=119354 S=2388 H=5984 J=5797 B=187 T=2 merged=63741 notify=45842 subscribe=65814 remote_bytes=7009440 rank0_local_s=0.003355 rank0_global_s=0.003270 rank0_publish_s=0.013681
+[LSH timing] round=17 parts=1 prepare_s=0.157177609 sort_s=0.007619326 buckets_s=0.024096079 validate_cc_s=3.796772232 total_s=3.985665246
+  [Round 17] buckets=5106867 (max=1373, >128=495), same_root_skip=352807, meta_prune=695877, diag_ok=6083, neg_hit=9563, dp=5161246, merged=257075 -> components=24858578 (3985.7 ms)
+[P12] epoch=73 E=50688 U=83862 I=86159 S=1535 H=3832 J=3715 B=117 T=1 merged=45467 notify=34611 subscribe=48564 remote_bytes=5079244 rank0_local_s=0.001745 rank0_global_s=0.002051 rank0_publish_s=0.012335
+[P12] epoch=74 E=50460 U=83921 I=86269 S=1583 H=3931 J=3819 B=112 T=2 merged=45488 notify=33925 subscribe=48199 remote_bytes=5082388 rank0_local_s=0.001814 rank0_global_s=0.002194 rank0_publish_s=0.012469
+[P12] epoch=75 E=50532 U=83929 I=86199 S=1539 H=3809 J=3722 B=87 T=2 merged=45515 notify=32738 subscribe=47445 remote_bytes=5042824 rank0_local_s=0.001711 rank0_global_s=0.002271 rank0_publish_s=0.025795
+[P12] epoch=76 E=49962 U=83186 I=85411 S=1506 H=3731 J=3641 B=90 T=2 merged=45031 notify=32744 subscribe=46972 remote_bytes=5007120 rank0_local_s=0.001771 rank0_global_s=0.002200 rank0_publish_s=0.012399
+[LSH timing] round=18 parts=1 prepare_s=0.159558626 sort_s=0.007628849 buckets_s=0.011777939 validate_cc_s=3.277706951 total_s=3.456672365
+  [Round 18] buckets=2855541 (max=1488, >128=338), same_root_skip=530180, meta_prune=449281, diag_ok=4610, neg_hit=7003, dp=3128427, merged=181501 -> components=24677077 (3456.7 ms)
+[P12] epoch=77 E=60028 U=99455 I=102269 S=1891 H=4705 J=4596 B=109 T=2 merged=54111 notify=40348 subscribe=57363 remote_bytes=6018976 rank0_local_s=0.001928 rank0_global_s=0.002344 rank0_publish_s=0.012098
+[P12] epoch=78 E=60624 U=99952 I=102860 S=1934 H=4842 J=4677 B=165 T=2 merged=54526 notify=40345 subscribe=57384 remote_bytes=6043388 rank0_local_s=0.002074 rank0_global_s=0.002437 rank0_publish_s=0.013092
+[P12] epoch=79 E=60075 U=99112 I=102098 S=1965 H=4951 J=4838 B=113 T=2 merged=54082 notify=39200 subscribe=56212 remote_bytes=5995792 rank0_local_s=0.002149 rank0_global_s=0.024424 rank0_publish_s=0.029203
+[P12] epoch=80 E=60052 U=98999 I=101856 S=1904 H=4761 J=4636 B=125 T=2 merged=53958 notify=38838 subscribe=56311 remote_bytes=5972152 rank0_local_s=0.002201 rank0_global_s=0.002748 rank0_publish_s=0.012938
+[LSH timing] round=19 parts=1 prepare_s=0.149280015 sort_s=0.007638101 buckets_s=0.022766636 validate_cc_s=4.090798609 total_s=4.270483361
+  [Round 19] buckets=5422364 (max=2296, >128=560), same_root_skip=343018, meta_prune=728152, diag_ok=5055, neg_hit=10057, dp=4923116, merged=216677 -> components=24460400 (4270.5 ms)
+[P12] epoch=81 E=42455 U=71484 I=73387 S=1285 H=3188 J=3090 B=98 T=1 merged=38514 notify=29664 subscribe=41142 remote_bytes=4326632 rank0_local_s=0.001518 rank0_global_s=0.001955 rank0_publish_s=0.012294
+[P12] epoch=82 E=42621 U=72046 I=73879 S=1256 H=3089 J=3015 B=74 T=1 merged=38698 notify=29079 subscribe=40534 remote_bytes=4332340 rank0_local_s=0.001610 rank0_global_s=0.001964 rank0_publish_s=0.016027
+[P12] epoch=83 E=41680 U=70543 I=72361 S=1246 H=3064 J=2975 B=89 T=1 merged=37940 notify=27127 subscribe=38896 remote_bytes=4221892 rank0_local_s=0.001500 rank0_global_s=0.001998 rank0_publish_s=0.012325
+[P12] epoch=84 E=41898 U=70989 I=72782 S=1219 H=3012 J=2944 B=68 T=2 merged=38131 notify=27942 subscribe=39708 remote_bytes=4259712 rank0_local_s=0.001711 rank0_global_s=0.002260 rank0_publish_s=0.012438
+[LSH timing] round=20 parts=1 prepare_s=0.149409388 sort_s=0.012436155 buckets_s=0.010173187 validate_cc_s=2.522251448 total_s=2.694270178
+  [Round 20] buckets=2584997 (max=1812, >128=349), same_root_skip=552700, meta_prune=390086, diag_ok=3401, neg_hit=7643, dp=2838714, merged=153283 -> components=24307117 (2694.3 ms)
+[P12] epoch=85 E=50426 U=84670 I=86906 S=1534 H=3770 J=3654 B=116 T=1 merged=45772 notify=33930 subscribe=48134 remote_bytes=5104832 rank0_local_s=0.001761 rank0_global_s=0.018979 rank0_publish_s=0.013643
+[P12] epoch=86 E=50573 U=84970 I=87266 S=1554 H=3850 J=3736 B=114 T=2 merged=45946 notify=34032 subscribe=48024 remote_bytes=5113176 rank0_local_s=0.001723 rank0_global_s=0.002376 rank0_publish_s=0.013012
+[P12] epoch=87 E=49810 U=83793 I=86099 S=1537 H=3843 J=3726 B=117 T=1 merged=45291 notify=33226 subscribe=47405 remote_bytes=5046184 rank0_local_s=0.001728 rank0_global_s=0.002114 rank0_publish_s=0.012789
+[P12] epoch=88 E=50147 U=84074 I=86509 S=1638 H=4073 J=3958 B=115 T=1 merged=45520 notify=33436 subscribe=47514 remote_bytes=5078800 rank0_local_s=0.001815 rank0_global_s=0.002127 rank0_publish_s=0.014057
+[LSH timing] round=21 parts=1 prepare_s=0.165613612 sort_s=0.007603501 buckets_s=0.021514094 validate_cc_s=3.859641333 total_s=4.054372540
+  [Round 21] buckets=5114887 (max=2089, >128=491), same_root_skip=383494, meta_prune=698603, diag_ok=3537, neg_hit=9310, dp=4594525, merged=182529 -> components=24124588 (4054.4 ms)
+[P12] epoch=89 E=35922 U=61633 I=63089 S=989 H=2445 J=2394 B=51 T=2 merged=32934 notify=25162 subscribe=35384 remote_bytes=3707192 rank0_local_s=0.001470 rank0_global_s=0.001998 rank0_publish_s=0.012151
+[P12] epoch=90 E=35085 U=60256 I=61694 S=968 H=2406 J=2350 B=56 T=1 merged=32187 notify=24218 subscribe=34101 remote_bytes=3615808 rank0_local_s=0.001378 rank0_global_s=0.001843 rank0_publish_s=0.012525
+[P12] epoch=91 E=35746 U=61122 I=62542 S=986 H=2406 J=2346 B=60 T=2 merged=32681 notify=24654 subscribe=34610 remote_bytes=3663048 rank0_local_s=0.001362 rank0_global_s=0.002040 rank0_publish_s=0.012632
+[P12] epoch=92 E=35563 U=61275 I=62705 S=977 H=2407 J=2344 B=63 T=1 merged=32678 notify=24911 subscribe=35492 remote_bytes=3687916 rank0_local_s=0.001325 rank0_global_s=0.001914 rank0_publish_s=0.012390
+[LSH timing] round=22 parts=1 prepare_s=0.149542382 sort_s=0.007593367 buckets_s=0.011864731 validate_cc_s=2.730871105 total_s=2.899871585
+  [Round 22] buckets=2835405 (max=1505, >128=299), same_root_skip=568973, meta_prune=446784, diag_ok=2829, neg_hit=7365, dp=2681511, merged=130480 -> components=23994108 (2899.9 ms)
+[P12] epoch=93 E=44035 U=74997 I=76928 S=1284 H=3215 J=3131 B=84 T=2 merged=40362 notify=30446 subscribe=43141 remote_bytes=4520696 rank0_local_s=0.001829 rank0_global_s=0.002260 rank0_publish_s=0.012206
+[P12] epoch=94 E=44351 U=75381 I=77246 S=1269 H=3134 J=3060 B=74 T=2 merged=40528 notify=30248 subscribe=43146 remote_bytes=4532152 rank0_local_s=0.001561 rank0_global_s=0.014246 rank0_publish_s=0.022003
+[P12] epoch=95 E=44329 U=75562 I=77460 S=1258 H=3156 J=3085 B=71 T=1 merged=40669 notify=29974 subscribe=42755 remote_bytes=4541944 rank0_local_s=0.001653 rank0_global_s=0.001952 rank0_publish_s=0.012778
+[P12] epoch=96 E=43690 U=74469 I=76419 S=1314 H=3264 J=3159 B=105 T=2 merged=40017 notify=29812 subscribe=41998 remote_bytes=4480920 rank0_local_s=0.001790 rank0_global_s=0.002042 rank0_publish_s=0.012735
+[LSH timing] round=23 parts=1 prepare_s=0.148218739 sort_s=0.007543235 buckets_s=0.024633641 validate_cc_s=3.691690742 total_s=3.872086357
+  [Round 23] buckets=5435550 (max=1665, >128=500), same_root_skip=368458, meta_prune=729175, diag_ok=3131, neg_hit=9763, dp=4475257, merged=161576 -> components=23832532 (3872.1 ms)
+[P12] epoch=97 E=30884 U=53566 I=54712 S=785 H=1931 J=1898 B=33 T=2 merged=28428 notify=21834 subscribe=30224 remote_bytes=3208224 rank0_local_s=0.001248 rank0_global_s=0.001888 rank0_publish_s=0.012358
+[P12] epoch=98 E=31216 U=54001 I=55276 S=865 H=2140 J=2101 B=39 T=1 merged=28733 notify=21754 subscribe=30213 remote_bytes=3234832 rank0_local_s=0.028652 rank0_global_s=0.001787 rank0_publish_s=0.018402
+[P12] epoch=99 E=30644 U=53356 I=54558 S=826 H=2028 J=1964 B=64 T=1 merged=28301 notify=21444 subscribe=29955 remote_bytes=3191624 rank0_local_s=0.001199 rank0_global_s=0.001809 rank0_publish_s=0.034274
+[P12] epoch=100 E=30564 U=53086 I=54332 S=869 H=2115 J=2062 B=53 T=1 merged=28235 notify=21147 subscribe=29676 remote_bytes=3176676 rank0_local_s=0.001217 rank0_global_s=0.001756 rank0_publish_s=0.012661
+[LSH timing] round=24 parts=1 prepare_s=1.488605095 sort_s=0.007637428 buckets_s=0.010999551 validate_cc_s=2.244904033 total_s=3.752146107
+  [Round 24] buckets=2575574 (max=1720, >128=279), same_root_skip=588015, meta_prune=386939, diag_ok=2122, neg_hit=9852, dp=2559649, merged=113697 -> components=23718835 (3752.1 ms)
+[P12] epoch=101 E=42162 U=71947 I=73658 S=1190 H=2901 J=2800 B=101 T=1 merged=38630 notify=29758 subscribe=41744 remote_bytes=4336496 rank0_local_s=0.001521 rank0_global_s=0.002066 rank0_publish_s=0.012256
+[P12] epoch=102 E=42055 U=72092 I=73757 S=1132 H=2797 J=2713 B=84 T=2 merged=38633 notify=29156 subscribe=41473 remote_bytes=4328552 rank0_local_s=0.001660 rank0_global_s=0.002308 rank0_publish_s=0.012834
+[P12] epoch=103 E=42202 U=72000 I=73750 S=1174 H=2924 J=2850 B=74 T=2 merged=38661 notify=28876 subscribe=41199 remote_bytes=4327008 rank0_local_s=0.001556 rank0_global_s=0.002101 rank0_publish_s=0.012929
+[P12] epoch=104 E=42161 U=72088 I=73866 S=1194 H=2972 J=2892 B=80 T=2 merged=38720 notify=28950 subscribe=41147 remote_bytes=4335112 rank0_local_s=0.001534 rank0_global_s=0.002103 rank0_publish_s=0.012928
+[LSH timing] round=25 parts=1 prepare_s=0.149477165 sort_s=0.007654151 buckets_s=0.023035716 validate_cc_s=3.558259426 total_s=3.738426458
+  [Round 25] buckets=5413471 (max=1461, >128=628), same_root_skip=378015, meta_prune=723880, diag_ok=2646, neg_hit=10330, dp=4893983, merged=154644 -> components=23564191 (3738.4 ms)
+[P12] epoch=105 E=27554 U=48352 I=49300 S=668 H=1616 J=1586 B=30 T=2 merged=25539 notify=19805 subscribe=27578 remote_bytes=2890868 rank0_local_s=0.001180 rank0_global_s=0.001835 rank0_publish_s=0.012030
+[P12] epoch=106 E=28039 U=49141 I=50225 S=716 H=1800 J=1764 B=36 T=1 merged=26034 notify=20385 subscribe=28299 remote_bytes=2954540 rank0_local_s=0.001136 rank0_global_s=0.001701 rank0_publish_s=0.025868
+[P12] epoch=107 E=27914 U=48960 I=49987 S=700 H=1727 J=1676 B=51 T=2 merged=25911 notify=19961 subscribe=27547 remote_bytes=2922388 rank0_local_s=0.001155 rank0_global_s=0.001934 rank0_publish_s=0.012663
+[P12] epoch=108 E=27914 U=49027 I=50079 S=704 H=1756 J=1716 B=40 T=1 merged=25927 notify=19510 subscribe=27290 remote_bytes=2930664 rank0_local_s=0.001229 rank0_global_s=0.001719 rank0_publish_s=0.012490
+[LSH timing] round=26 parts=1 prepare_s=0.164354088 sort_s=0.007459996 buckets_s=0.011644388 validate_cc_s=2.179624904 total_s=2.363083376
+  [Round 26] buckets=2858949 (max=2236, >128=340), same_root_skip=599008, meta_prune=443940, diag_ok=1792, neg_hit=8440, dp=2586971, merged=103411 -> components=23460780 (2363.1 ms)
+[P12] epoch=109 E=34315 U=59467 I=60811 S=916 H=2260 J=2211 B=49 T=1 merged=31707 notify=24166 subscribe=33738 remote_bytes=3569952 rank0_local_s=0.001426 rank0_global_s=0.001835 rank0_publish_s=0.012406
+[P12] epoch=110 E=34341 U=59716 I=61148 S=967 H=2399 J=2336 B=63 T=1 merged=31842 notify=24736 subscribe=33783 remote_bytes=3588880 rank0_local_s=0.001390 rank0_global_s=0.001989 rank0_publish_s=0.013085
+[P12] epoch=111 E=34068 U=59376 I=60706 S=902 H=2232 J=2191 B=41 T=1 merged=31608 notify=23820 subscribe=33529 remote_bytes=3556720 rank0_local_s=0.001396 rank0_global_s=0.002064 rank0_publish_s=0.012980
+[P12] epoch=112 E=33954 U=59297 I=60582 S=874 H=2159 J=2094 B=65 T=1 merged=31491 notify=23836 subscribe=33346 remote_bytes=3547096 rank0_local_s=0.001425 rank0_global_s=0.013277 rank0_publish_s=0.018328
+[LSH timing] round=27 parts=1 prepare_s=0.152982611 sort_s=0.007660121 buckets_s=0.051464643 validate_cc_s=4.065118410 total_s=4.277225785
+  [Round 27] buckets=5119186 (max=7652, >128=492), same_root_skip=415918, meta_prune=701156, diag_ok=2061, neg_hit=10246, dp=4311546, merged=126648 -> components=23334132 (4277.2 ms)
+[P12] epoch=113 E=24677 U=43538 I=44444 S=609 H=1515 J=1486 B=29 T=1 merged=23005 notify=18102 subscribe=24654 remote_bytes=2608704 rank0_local_s=0.001101 rank0_global_s=0.001717 rank0_publish_s=0.012233
+[P12] epoch=114 E=24797 U=43708 I=44585 S=591 H=1468 J=1433 B=35 T=1 merged=23068 notify=17530 subscribe=24346 remote_bytes=2605928 rank0_local_s=0.001280 rank0_global_s=0.001629 rank0_publish_s=0.012498
+[P12] epoch=115 E=24502 U=43353 I=44239 S=591 H=1477 J=1453 B=24 T=2 merged=22880 notify=17364 subscribe=24330 remote_bytes=2588200 rank0_local_s=0.001180 rank0_global_s=0.049188 rank0_publish_s=0.015464
+[P12] epoch=116 E=24272 U=43146 I=43978 S=572 H=1404 J=1369 B=35 T=1 merged=22689 notify=17252 subscribe=23807 remote_bytes=2572544 rank0_local_s=0.003861 rank0_global_s=0.001599 rank0_publish_s=0.012543
+[LSH timing] round=28 parts=1 prepare_s=0.155162444 sort_s=0.007799633 buckets_s=0.010578367 validate_cc_s=2.499215297 total_s=2.672755741
+  [Round 28] buckets=2586219 (max=2136, >128=342), same_root_skip=614022, meta_prune=386146, diag_ok=1415, neg_hit=7662, dp=2501959, merged=91642 -> components=23242490 (2672.8 ms)
+[P12] epoch=117 E=31450 U=55016 I=56156 S=781 H=1921 J=1888 B=33 T=2 merged=29219 notify=22124 subscribe=31308 remote_bytes=3293608 rank0_local_s=0.001273 rank0_global_s=0.001907 rank0_publish_s=0.013360
+[P12] epoch=118 E=30860 U=54214 I=55409 S=790 H=1985 J=1946 B=39 T=1 merged=28770 notify=22152 subscribe=30489 remote_bytes=3248320 rank0_local_s=0.001285 rank0_global_s=0.001831 rank0_publish_s=0.012727
+[P12] epoch=119 E=31180 U=54783 I=55949 S=786 H=1952 J=1915 B=37 T=2 merged=29070 notify=21964 subscribe=30877 remote_bytes=3275224 rank0_local_s=0.001247 rank0_global_s=0.002143 rank0_publish_s=0.013075
+[P12] epoch=120 E=31056 U=54394 I=55607 S=819 H=2032 J=1998 B=34 T=1 merged=28893 notify=22148 subscribe=30844 remote_bytes=3259976 rank0_local_s=0.001343 rank0_global_s=0.002857 rank0_publish_s=0.016167
+[LSH timing] round=29 parts=1 prepare_s=0.150142329 sort_s=0.007616499 buckets_s=0.022030885 validate_cc_s=3.350331102 total_s=3.530120815
+  [Round 29] buckets=5432746 (max=1432, >128=512), same_root_skip=395654, meta_prune=728203, diag_ok=1781, neg_hit=10357, dp=4278427, merged=115952 -> components=23126538 (3530.1 ms)
+[P12] epoch=121 E=21241 U=37924 I=38684 S=524 H=1284 J=1248 B=36 T=1 merged=19929 notify=15773 subscribe=21151 remote_bytes=2264564 rank0_local_s=0.001157 rank0_global_s=0.001638 rank0_publish_s=0.011920
+[P12] epoch=122 E=21497 U=38266 I=39030 S=531 H=1295 J=1277 B=18 T=1 merged=20139 notify=14902 subscribe=20713 remote_bytes=2271456 rank0_local_s=0.001065 rank0_global_s=0.001676 rank0_publish_s=0.012660
+[P12] epoch=123 E=21368 U=38103 I=38849 S=500 H=1246 J=1220 B=26 T=1 merged=19999 notify=15381 subscribe=21121 remote_bytes=2268996 rank0_local_s=0.001022 rank0_global_s=0.001710 rank0_publish_s=0.012596
+[P12] epoch=124 E=20827 U=36969 I=37712 S=497 H=1240 J=1222 B=18 T=1 merged=19442 notify=15136 subscribe=20711 remote_bytes=2203968 rank0_local_s=0.001176 rank0_global_s=0.001567 rank0_publish_s=0.021364
+[LSH timing] round=30 parts=1 prepare_s=0.148984290 sort_s=0.007538597 buckets_s=0.011436805 validate_cc_s=2.383444844 total_s=2.551404536
+  [Round 30] buckets=2833995 (max=1599, >128=324), same_root_skip=620100, meta_prune=442185, diag_ok=1411, neg_hit=8215, dp=2349935, merged=79509 -> components=23047029 (2551.4 ms)
+[P12] epoch=125 E=27415 U=48462 I=49484 S=689 H=1711 J=1669 B=42 T=1 merged=25665 notify=20238 subscribe=27525 remote_bytes=2906000 rank0_local_s=0.001123 rank0_global_s=0.001704 rank0_publish_s=0.012094
+[P12] epoch=126 E=27157 U=47799 I=48872 S=734 H=1807 J=1751 B=56 T=1 merged=25303 notify=19730 subscribe=27511 remote_bytes=2866864 rank0_local_s=0.001190 rank0_global_s=0.001706 rank0_publish_s=0.012740
+[P12] epoch=127 E=27263 U=48083 I=49115 S=692 H=1724 J=1687 B=37 T=1 merged=25476 notify=18727 subscribe=26492 remote_bytes=2866164 rank0_local_s=0.001157 rank0_global_s=0.013465 rank0_publish_s=0.012576
+[P12] epoch=128 E=27002 U=47666 I=48707 S=698 H=1739 J=1695 B=44 T=2 merged=25248 notify=19310 subscribe=26753 remote_bytes=2851880 rank0_local_s=0.001283 rank0_global_s=0.001909 rank0_publish_s=0.012697
+[LSH timing] round=31 parts=1 prepare_s=0.149468986 sort_s=0.007618731 buckets_s=0.022355896 validate_cc_s=3.125463139 total_s=3.304906752
+  [Round 31] buckets=5121785 (max=2607, >128=496), same_root_skip=427869, meta_prune=701205, diag_ok=1468, neg_hit=9967, dp=4017274, merged=101692 -> components=22945337 (3304.9 ms)
+[P12] epoch=129 E=20025 U=35821 I=36524 S=462 H=1165 J=1145 B=20 T=1 merged=18788 notify=14479 subscribe=20031 remote_bytes=2135348 rank0_local_s=0.000998 rank0_global_s=0.001597 rank0_publish_s=0.012000
+[P12] epoch=130 E=19758 U=35287 I=35916 S=432 H=1061 J=1044 B=17 T=1 merged=18504 notify=14787 subscribe=20038 remote_bytes=2107140 rank0_local_s=0.000977 rank0_global_s=0.001649 rank0_publish_s=0.012548
+[P12] epoch=131 E=19889 U=35586 I=36266 S=449 H=1129 J=1100 B=29 T=1 merged=18670 notify=14425 subscribe=19940 remote_bytes=2123612 rank0_local_s=0.001032 rank0_global_s=0.001667 rank0_publish_s=0.012388
+[P12] epoch=132 E=19998 U=35816 I=36508 S=475 H=1167 J=1153 B=14 T=2 merged=18790 notify=14796 subscribe=20015 remote_bytes=2140408 rank0_local_s=0.001119 rank0_global_s=0.001809 rank0_publish_s=0.012809
+[LSH timing] round=32 parts=1 prepare_s=1.489442768 sort_s=0.007617333 buckets_s=0.011700398 validate_cc_s=2.048178785 total_s=3.556939284
+  [Round 32] buckets=2863158 (max=2324, >128=309), same_root_skip=631435, meta_prune=443571, diag_ok=1097, neg_hit=10920, dp=2455782, merged=74752 -> components=22870585 (3556.9 ms)
+[P12] epoch=133 E=26492 U=46992 I=47914 S=618 H=1540 J=1512 B=28 T=1 merged=24838 notify=19123 subscribe=26896 remote_bytes=2809436 rank0_local_s=0.001281 rank0_global_s=0.001827 rank0_publish_s=0.012012
+[P12] epoch=134 E=26582 U=46958 I=47896 S=635 H=1573 J=1544 B=29 T=1 merged=24866 notify=19210 subscribe=26913 remote_bytes=2815288 rank0_local_s=0.001260 rank0_global_s=0.004138 rank0_publish_s=0.013495
+[P12] epoch=135 E=26985 U=47858 I=48873 S=697 H=1712 J=1681 B=31 T=2 merged=25314 notify=19528 subscribe=27136 remote_bytes=2863608 rank0_local_s=0.001477 rank0_global_s=0.002350 rank0_publish_s=0.015906
+[P12] epoch=136 E=26773 U=47281 I=48291 S=667 H=1677 J=1633 B=44 T=2 merged=25043 notify=18319 subscribe=26354 remote_bytes=2819428 rank0_local_s=0.001760 rank0_global_s=0.002230 rank0_publish_s=0.013565
+[LSH timing] round=33 parts=1 prepare_s=0.149199802 sort_s=0.007724597 buckets_s=0.034816265 validate_cc_s=3.321512452 total_s=3.513253116
+  [Round 33] buckets=5411609 (max=2290, >128=630), same_root_skip=408795, meta_prune=720744, diag_ok=1276, neg_hit=10659, dp=4440477, merged=100061 -> components=22770524 (3513.3 ms)
+[P12] epoch=137 E=17657 U=31827 I=32433 S=410 H=1016 J=1001 B=15 T=2 merged=16659 notify=12844 subscribe=17371 remote_bytes=1893800 rank0_local_s=0.001367 rank0_global_s=0.002440 rank0_publish_s=0.012928
+[P12] epoch=138 E=17545 U=31673 I=32243 S=378 H=948 J=938 B=10 T=1 merged=16556 notify=13301 subscribe=17778 remote_bytes=1888132 rank0_local_s=0.001084 rank0_global_s=0.001816 rank0_publish_s=0.013084
+[P12] epoch=139 E=17571 U=31618 I=32205 S=404 H=991 J=970 B=21 T=2 merged=16551 notify=12971 subscribe=17604 remote_bytes=1885972 rank0_local_s=0.000940 rank0_global_s=0.001738 rank0_publish_s=0.012642
+[P12] epoch=140 E=17706 U=31965 I=32540 S=400 H=975 J=957 B=18 T=2 merged=16698 notify=13171 subscribe=17854 remote_bytes=1905684 rank0_local_s=0.000973 rank0_global_s=0.001651 rank0_publish_s=0.012695
+[LSH timing] round=34 parts=1 prepare_s=0.156285685 sort_s=0.007578931 buckets_s=0.011872524 validate_cc_s=2.631424197 total_s=2.807161337
+  [Round 34] buckets=2582176 (max=4524, >128=336), same_root_skip=640515, meta_prune=385006, diag_ok=896, neg_hit=7708, dp=2416725, merged=66464 -> components=22704060 (2807.2 ms)
+[P12] epoch=141 E=22712 U=40570 I=41326 S=525 H=1281 J=1257 B=24 T=1 merged=21343 notify=16557 subscribe=22766 remote_bytes=2416316 rank0_local_s=0.001039 rank0_global_s=0.001667 rank0_publish_s=0.012097
+[P12] epoch=142 E=22214 U=39685 I=40412 S=506 H=1233 J=1200 B=33 T=2 merged=20872 notify=16880 subscribe=22450 remote_bytes=2375160 rank0_local_s=0.001016 rank0_global_s=0.001799 rank0_publish_s=0.012596
+[P12] epoch=143 E=22365 U=40111 I=40852 S=510 H=1251 J=1226 B=25 T=1 merged=21081 notify=16694 subscribe=22687 remote_bytes=2401000 rank0_local_s=0.001118 rank0_global_s=0.001606 rank0_publish_s=0.012685
+[P12] epoch=144 E=22457 U=40142 I=40938 S=524 H=1320 J=1281 B=39 T=1 merged=21132 notify=16578 subscribe=22579 remote_bytes=2400328 rank0_local_s=0.001051 rank0_global_s=0.001711 rank0_publish_s=0.012929
+[LSH timing] round=35 parts=1 prepare_s=0.148524001 sort_s=0.007680317 buckets_s=0.021558196 validate_cc_s=2.876454049 total_s=3.054216563
+  [Round 35] buckets=5124992 (max=971, >128=433), same_root_skip=444400, meta_prune=699528, diag_ok=1035, neg_hit=11125, dp=3822316, merged=84428 -> components=22619632 (3054.2 ms)
+[P12] epoch=145 E=16733 U=30246 I=30766 S=343 H=863 J=852 B=11 T=2 merged=15788 notify=12825 subscribe=17334 remote_bytes=1807116 rank0_local_s=0.000901 rank0_global_s=0.001732 rank0_publish_s=0.012066
+[P12] epoch=146 E=17058 U=30723 I=31318 S=407 H=1002 J=983 B=19 T=2 merged=16076 notify=13036 subscribe=17532 remote_bytes=1843832 rank0_local_s=0.000931 rank0_global_s=0.001782 rank0_publish_s=0.012637
+[P12] epoch=147 E=16526 U=29824 I=30369 S=363 H=908 J=888 B=20 T=1 merged=15585 notify=12257 subscribe=16890 remote_bytes=1781540 rank0_local_s=0.000911 rank0_global_s=0.001571 rank0_publish_s=0.012553
+[P12] epoch=148 E=16520 U=29926 I=30461 S=367 H=902 J=876 B=26 T=1 merged=15642 notify=12095 subscribe=16420 remote_bytes=1777020 rank0_local_s=0.000968 rank0_global_s=0.001644 rank0_publish_s=0.012441
+[LSH timing] round=36 parts=1 prepare_s=0.154152926 sort_s=0.007613042 buckets_s=0.011816685 validate_cc_s=2.029878947 total_s=2.203461600
+  [Round 36] buckets=2874316 (max=2187, >128=350), same_root_skip=649071, meta_prune=442861, diag_ok=825, neg_hit=7892, dp=2418717, merged=63091 -> components=22556541 (2203.5 ms)
+[P12] epoch=149 E=20848 U=37385 I=38141 S=498 H=1254 J=1233 B=21 T=1 merged=19672 notify=15826 subscribe=21365 remote_bytes=2244224 rank0_local_s=0.000992 rank0_global_s=0.001670 rank0_publish_s=0.014305
+[P12] epoch=150 E=20850 U=37555 I=38252 S=475 H=1172 J=1146 B=26 T=1 merged=19705 notify=14864 subscribe=20783 remote_bytes=2231048 rank0_local_s=0.000988 rank0_global_s=0.001681 rank0_publish_s=0.020335
+[P12] epoch=151 E=21233 U=38002 I=38707 S=483 H=1188 J=1178 B=10 T=1 merged=19996 notify=15496 subscribe=21579 remote_bytes=2268384 rank0_local_s=0.001065 rank0_global_s=0.001596 rank0_publish_s=0.012603
+[P12] epoch=152 E=21024 U=37749 I=38420 S=457 H=1128 J=1114 B=14 T=2 merged=19842 notify=15529 subscribe=21092 remote_bytes=2249868 rank0_local_s=0.001021 rank0_global_s=0.001882 rank0_publish_s=0.012710
+[LSH timing] round=37 parts=1 prepare_s=0.148584365 sort_s=0.007666472 buckets_s=0.022351687 validate_cc_s=3.268293532 total_s=3.446896056
+  [Round 37] buckets=5430461 (max=1439, >128=541), same_root_skip=419215, meta_prune=725805, diag_ok=946, neg_hit=10950, dp=4049488, merged=79215 -> components=22477326 (3446.9 ms)
+[P12] epoch=153 E=14022 U=25501 I=25956 S=310 H=765 J=735 B=30 T=1 merged=13290 notify=10428 subscribe=13999 remote_bytes=1514368 rank0_local_s=0.000851 rank0_global_s=0.001663 rank0_publish_s=0.012252
+[P12] epoch=154 E=13778 U=25078 I=25501 S=276 H=699 J=694 B=5 T=1 merged=13081 notify=10414 subscribe=13805 remote_bytes=1491768 rank0_local_s=0.000886 rank0_global_s=0.001459 rank0_publish_s=0.012350
+[P12] epoch=155 E=14206 U=25926 I=26405 S=320 H=799 J=777 B=22 T=1 merged=13509 notify=10352 subscribe=14404 remote_bytes=1542904 rank0_local_s=0.000875 rank0_global_s=0.001708 rank0_publish_s=0.026709
+[P12] epoch=156 E=13851 U=25259 I=25721 S=294 H=756 J=748 B=8 T=1 merged=13160 notify=10363 subscribe=14017 remote_bytes=1504460 rank0_local_s=0.001014 rank0_global_s=0.001526 rank0_publish_s=0.012411
+[LSH timing] round=38 parts=1 prepare_s=0.189373612 sort_s=0.007658258 buckets_s=0.166294779 validate_cc_s=2.490174478 total_s=2.853501127
+  [Round 38] buckets=2556564 (max=1460, >128=279), same_root_skip=653594, meta_prune=382461, diag_ok=663, neg_hit=8080, dp=2117595, merged=53040 -> components=22424286 (2853.5 ms)
+[P12] epoch=157 E=18608 U=33456 I=34068 S=397 H=1009 J=997 B=12 T=2 merged=17556 notify=13470 subscribe=18437 remote_bytes=1994344 rank0_local_s=0.000978 rank0_global_s=0.001744 rank0_publish_s=0.011894
+[P12] epoch=158 E=18715 U=33703 I=34339 S=434 H=1070 J=1049 B=21 T=1 merged=17709 notify=13788 subscribe=18729 remote_bytes=2012784 rank0_local_s=0.001008 rank0_global_s=0.001594 rank0_publish_s=0.012614
+[P12] epoch=159 E=18694 U=33795 I=34380 S=405 H=990 J=974 B=16 T=1 merged=17676 notify=13710 subscribe=18704 remote_bytes=2012168 rank0_local_s=0.001014 rank0_global_s=0.001606 rank0_publish_s=0.012595
+[P12] epoch=160 E=18371 U=33057 I=33694 S=421 H=1058 J=1035 B=23 T=2 merged=17383 notify=13755 subscribe=18219 remote_bytes=1977196 rank0_local_s=0.000965 rank0_global_s=0.001719 rank0_publish_s=0.014449
+[LSH timing] round=39 parts=1 prepare_s=0.150246104 sort_s=0.007598002 buckets_s=0.022288442 validate_cc_s=3.374602249 total_s=3.554734797
+  [Round 39] buckets=5124104 (max=2314, >128=490), same_root_skip=451990, meta_prune=698585, diag_ok=749, neg_hit=12125, dp=3803486, merged=70324 -> components=22353962 (3554.7 ms)
+[P12] epoch=161 E=13406 U=24549 I=24954 S=273 H=678 J=670 B=8 T=1 merged=12763 notify=10253 subscribe=13651 remote_bytes=1461580 rank0_local_s=0.000839 rank0_global_s=0.001489 rank0_publish_s=0.012115
+[P12] epoch=162 E=13797 U=25081 I=25506 S=284 H=709 J=693 B=16 T=1 merged=13079 notify=10316 subscribe=13818 remote_bytes=1489496 rank0_local_s=0.000846 rank0_global_s=0.001530 rank0_publish_s=0.012480
+[P12] epoch=163 E=13617 U=24978 I=25345 S=244 H=611 J=611 B=0 T=1 merged=12962 notify=10458 subscribe=14210 remote_bytes=1487360 rank0_local_s=0.000850 rank0_global_s=0.001508 rank0_publish_s=0.012379
+[P12] epoch=164 E=13427 U=24570 I=24970 S=264 H=664 J=656 B=8 T=1 merged=12766 notify=9817 subscribe=13518 remote_bytes=1454980 rank0_local_s=0.000880 rank0_global_s=0.001509 rank0_publish_s=0.012567
+[LSH timing] round=40 parts=1 prepare_s=1.498178267 sort_s=0.007518923 buckets_s=0.012308356 validate_cc_s=3.262384227 total_s=4.780389773
+  [Round 40] buckets=2862027 (max=3039, >128=363), same_root_skip=661917, meta_prune=439540, diag_ok=588, neg_hit=10746, dp=2462960, merged=51570 -> components=22302392 (4780.4 ms)
+[P12] epoch=165 E=18295 U=32835 I=33419 S=386 H=970 J=943 B=27 T=1 merged=17228 notify=13386 subscribe=18508 remote_bytes=1955808 rank0_local_s=0.000942 rank0_global_s=0.001589 rank0_publish_s=0.011895
+[P12] epoch=166 E=18338 U=33071 I=33671 S=411 H=1011 J=988 B=23 T=1 merged=17342 notify=13613 subscribe=18498 remote_bytes=1969732 rank0_local_s=0.000947 rank0_global_s=0.001637 rank0_publish_s=0.012882
+[P12] epoch=167 E=18309 U=33189 I=33742 S=379 H=932 J=907 B=25 T=1 merged=17350 notify=13647 subscribe=18762 remote_bytes=1977148 rank0_local_s=0.000968 rank0_global_s=0.001604 rank0_publish_s=0.012624
+[P12] epoch=168 E=18478 U=33314 I=33902 S=409 H=997 J=982 B=15 T=1 merged=17458 notify=13602 subscribe=18676 remote_bytes=1982832 rank0_local_s=0.000948 rank0_global_s=0.001659 rank0_publish_s=0.012779
+[LSH timing] round=41 parts=1 prepare_s=0.147863636 sort_s=0.007686187 buckets_s=0.034697235 validate_cc_s=3.123926814 total_s=3.314173872
+  [Round 41] buckets=5122288 (max=3841, >128=516), same_root_skip=459717, meta_prune=694199, diag_ok=657, neg_hit=10750, dp=4086486, merged=69378 -> components=22233014 (3314.2 ms)
+[P12] epoch=169 E=12144 U=22406 I=22716 S=203 H=513 J=507 B=6 T=1 merged=11588 notify=9015 subscribe=12255 remote_bytes=1322428 rank0_local_s=0.000783 rank0_global_s=0.001613 rank0_publish_s=0.012072
+[P12] epoch=170 E=12258 U=22493 I=22836 S=244 H=587 J=580 B=7 T=1 merged=11656 notify=9383 subscribe=12541 remote_bytes=1331700 rank0_local_s=0.000822 rank0_global_s=0.001503 rank0_publish_s=0.012417
+[P12] epoch=171 E=12148 U=22245 I=22605 S=245 H=605 J=588 B=17 T=1 merged=11535 notify=9283 subscribe=12605 remote_bytes=1323972 rank0_local_s=0.000771 rank0_global_s=0.001489 rank0_publish_s=0.012322
+[P12] epoch=172 E=12375 U=22775 I=23161 S=244 H=630 J=620 B=10 T=1 merged=11822 notify=9593 subscribe=12724 remote_bytes=1356340 rank0_local_s=0.000883 rank0_global_s=0.001731 rank0_publish_s=0.012437
+[LSH timing] round=42 parts=1 prepare_s=0.149024956 sort_s=0.007553278 buckets_s=0.011347698 validate_cc_s=2.594035448 total_s=2.761961380
+  [Round 42] buckets=2578381 (max=8040, >128=318), same_root_skip=668166, meta_prune=380746, diag_ok=518, neg_hit=8282, dp=2390031, merged=46601 -> components=22186413 (2762.0 ms)
+[P12] epoch=173 E=16729 U=30270 I=30825 S=366 H=921 J=904 B=17 T=2 merged=15890 notify=12877 subscribe=17061 remote_bytes=1811492 rank0_local_s=0.000889 rank0_global_s=0.001711 rank0_publish_s=0.012090
+[P12] epoch=174 E=16943 U=30668 I=31234 S=374 H=940 J=929 B=11 T=1 merged=16090 notify=12633 subscribe=17242 remote_bytes=1829948 rank0_local_s=0.000966 rank0_global_s=0.001728 rank0_publish_s=0.012794
+[P12] epoch=175 E=16668 U=30332 I=30875 S=364 H=907 J=898 B=9 T=1 merged=15862 notify=12769 subscribe=17000 remote_bytes=1813596 rank0_local_s=0.000905 rank0_global_s=0.001571 rank0_publish_s=0.012591
+[P12] epoch=176 E=16544 U=29918 I=30473 S=361 H=916 J=897 B=19 T=1 merged=15695 notify=12666 subscribe=16935 remote_bytes=1790648 rank0_local_s=0.000919 rank0_global_s=0.001589 rank0_publish_s=0.012707
+[LSH timing] round=43 parts=1 prepare_s=0.148869227 sort_s=0.007709713 buckets_s=0.031669878 validate_cc_s=3.019937961 total_s=3.208186779
+  [Round 43] buckets=5437934 (max=1411, >128=564), same_root_skip=432334, meta_prune=726347, diag_ok=609, neg_hit=9807, dp=3952093, merged=63537 -> components=22122876 (3208.2 ms)
+[P12] epoch=177 E=11758 U=21668 I=22021 S=219 H=572 J=563 B=9 T=1 merged=11232 notify=9231 subscribe=12266 remote_bytes=1291524 rank0_local_s=0.000802 rank0_global_s=0.001485 rank0_publish_s=0.011918
+[P12] epoch=178 E=11908 U=21771 I=22120 S=228 H=577 J=566 B=11 T=1 merged=11307 notify=9135 subscribe=12324 remote_bytes=1294372 rank0_local_s=0.000802 rank0_global_s=0.001465 rank0_publish_s=0.012283
+[P12] epoch=179 E=11808 U=21703 I=22020 S=206 H=523 J=515 B=8 T=1 merged=11243 notify=9110 subscribe=12186 remote_bytes=1294376 rank0_local_s=0.000827 rank0_global_s=0.001499 rank0_publish_s=0.012496
+[P12] epoch=180 E=11786 U=21705 I=22046 S=217 H=558 J=544 B=14 T=1 merged=11257 notify=8836 subscribe=11951 remote_bytes=1288888 rank0_local_s=0.000792 rank0_global_s=0.001500 rank0_publish_s=0.012377
+[LSH timing] round=44 parts=1 prepare_s=0.149928436 sort_s=0.007642232 buckets_s=0.012394694 validate_cc_s=2.646290179 total_s=2.816255541
+  [Round 44] buckets=2873282 (max=8815, >128=352), same_root_skip=673165, meta_prune=439170, diag_ok=464, neg_hit=8408, dp=2529576, merged=45039 -> components=22077837 (2816.3 ms)
+[P12] epoch=181 E=15235 U=27758 I=28232 S=308 H=782 J=766 B=16 T=1 merged=14511 notify=11435 subscribe=15450 remote_bytes=1647820 rank0_local_s=0.000898 rank0_global_s=0.001565 rank0_publish_s=0.011756
+[P12] epoch=182 E=15083 U=27546 I=27991 S=308 H=753 J=745 B=8 T=1 merged=14366 notify=11645 subscribe=15521 remote_bytes=1639428 rank0_local_s=0.000884 rank0_global_s=0.006362 rank0_publish_s=0.012592
+[P12] epoch=183 E=15119 U=27525 I=28005 S=321 H=801 J=784 B=17 T=1 merged=14372 notify=11483 subscribe=15521 remote_bytes=1640996 rank0_local_s=0.000924 rank0_global_s=0.001533 rank0_publish_s=0.012530
+[P12] epoch=184 E=15056 U=27515 I=27997 S=327 H=809 J=799 B=10 T=1 merged=14355 notify=11100 subscribe=15054 remote_bytes=1628552 rank0_local_s=0.000983 rank0_global_s=0.025615 rank0_publish_s=0.058776
+[LSH timing] round=45 parts=1 prepare_s=0.149514788 sort_s=0.007559008 buckets_s=0.035842623 validate_cc_s=3.893716629 total_s=4.086633048
+  [Round 45] buckets=5121911 (max=4090, >128=519), same_root_skip=466122, meta_prune=696745, diag_ok=534, neg_hit=13855, dp=3953870, merged=57604 -> components=22020233 (4086.6 ms)
+[P12] epoch=185 E=10087 U=18751 I=19054 S=192 H=495 J=486 B=9 T=1 merged=9709 notify=7813 subscribe=10285 remote_bytes=1114316 rank0_local_s=0.000767 rank0_global_s=0.001538 rank0_publish_s=0.012220
+[P12] epoch=186 E=10224 U=18843 I=19180 S=208 H=545 J=535 B=10 T=1 merged=9780 notify=8312 subscribe=10660 remote_bytes=1132064 rank0_local_s=0.000789 rank0_global_s=0.001514 rank0_publish_s=0.012555
+[P12] epoch=187 E=9986 U=18473 I=18787 S=203 H=517 J=510 B=7 T=1 merged=9578 notify=7813 subscribe=10160 remote_bytes=1098284 rank0_local_s=0.000972 rank0_global_s=0.015460 rank0_publish_s=0.016635
+[P12] epoch=188 E=10188 U=18807 I=19103 S=203 H=499 J=491 B=8 T=1 merged=9745 notify=7718 subscribe=10217 remote_bytes=1115728 rank0_local_s=0.000748 rank0_global_s=0.001463 rank0_publish_s=0.012571
+[LSH timing] round=46 parts=1 prepare_s=0.151741956 sort_s=0.007623040 buckets_s=0.010948325 validate_cc_s=2.266495589 total_s=2.436808910
+  [Round 46] buckets=2557947 (max=2224, >128=266), same_root_skip=676370, meta_prune=378348, diag_ok=420, neg_hit=8573, dp=2014773, merged=38812 -> components=21981421 (2436.8 ms)
+[P12] epoch=189 E=14397 U=26101 I=26547 S=269 H=715 J=709 B=6 T=1 merged=13652 notify=10759 subscribe=14447 remote_bytes=1553868 rank0_local_s=0.026526 rank0_global_s=0.001297 rank0_publish_s=0.022796
+[P12] epoch=190 E=14499 U=26438 I=26856 S=272 H=690 J=677 B=13 T=1 merged=13799 notify=10786 subscribe=14759 remote_bytes=1568896 rank0_local_s=0.000870 rank0_global_s=0.001571 rank0_publish_s=0.013998
+[P12] epoch=191 E=14128 U=25905 I=26332 S=288 H=715 J=693 B=22 T=1 merged=13528 notify=11004 subscribe=14454 remote_bytes=1546904 rank0_local_s=0.001021 rank0_global_s=0.001439 rank0_publish_s=0.012589
+[P12] epoch=192 E=14176 U=25905 I=26355 S=282 H=732 J=719 B=13 T=1 merged=13526 notify=10412 subscribe=14149 remote_bytes=1537336 rank0_local_s=0.000895 rank0_global_s=0.001526 rank0_publish_s=0.012563
+[LSH timing] round=47 parts=1 prepare_s=0.152501901 sort_s=0.007621412 buckets_s=0.023513357 validate_cc_s=3.885359766 total_s=4.068996436
+  [Round 47] buckets=5443937 (max=2442, >128=504), same_root_skip=438027, meta_prune=727815, diag_ok=527, neg_hit=10552, dp=3818500, merged=54505 -> components=21926916 (4069.0 ms)
+  [UF] min_root_ratio=0.000000, rejected_by_length=0, mode=cc
+  [FinalCluster] Refining 2973839 non-singleton homology basins (seqs=19463484, max_basin=133945, >1k=916, >10k=14, top5=[133945,82748,57669,53538,21143])...
+[MPI] Basin members on rank 0: 1216468 (max per rank 1216469)
+[MPI] Basin descriptors on rank 0: 210791 (max per rank 210791)
+[MPI] Giant basins: count=8 members=407557 dp=3215038 max_count=1 max_members=133945 max_dp=1169653 max_s=35.6
+  [FinalCluster] Completed pass in 118.817 s (banded_dp=136720279, fast_stars=2247504, max_single_basin=35553.3 ms)
+[MPI boundary] checked=48766458 length_reject=225235 ungapped=4393095 initial_sw=44148128 retries=3242631 drifted=3429536 splices=0 remote_records=19564680 miss_bytes=0
+[MPI boundary timing] max_prepare_s=0.251925 max_gate_s=0.189049 max_kernel_s=52.719050 max_rehome_s=28.393077
+  [BoundaryCheck] Verified 48766458 multi-hop cascade members; re-homed 3429536 (7.03%) boundary-drifted sequences in 81.546 s
+[MPI MegaHub] owners=16 queries=100000000 hubs=4096 candidates=17870321 winners=6002 committed=6002 dp=1592510 remote_records=57344 miss_bytes=0
+[MPI MegaHub timing] max_count_s=0.160155 max_fetch_s=0.002078 max_index_scan_s=3.367741 max_commit_s=0.129553
+  [MegaHubRehome] Indexed 4096 mega-hubs; re-homed 6002 small-cluster homologs (banded_dp=1592510) in 3.526 s
+[MPI] Assignment shard on rank 0: 6250000 of 100000000 (4 bytes/ID)
+[MPI] Parent operations: merge=14.152 s flatten=0.001 s exchanged IDs (read/range/write)=0/0/0
+[MPI] Bucket DP: local_waves=217 local_tasks=816116187 local_passed=64762243 replay_tasks=0 selected_waves=192 redundant_dp=9
+[MPI] LSH alignments on workers: 765059757 of 816116187
+[MPI] Boundary alignments on workers: 44651261 of 47390759
+[MPI] MegaHub alignments on workers: 1493961 of 1592510
+[MPI] CC edges on workers: 105246503 of 112303734
+[MPI] FinalCluster basins on workers: 16776987 of 17895294
+[MPI] Inherited edges on workers: 105387431 of 112303734
+[MPI] Sketch rows on workers: 187456371 of 200869242
+[MPI] LSH buckets on workers: 312749362 of 333600230
+[P13] RMA records=819604829 packed_bytes=185466534203 bucket_records=714131210 bucket_bytes=160669054804 batch_gets=0 metadata_bytes=421894476 skipped=0 miss_length=31893 miss_decode=10631 miss_bytes=2232428 miss_metadata_bytes=255144 peak_cache_bytes=557893747 packed_requests=134330 length_requests=5553 request_bytes=7401702224 owner_pack_ns=137740751410
+[MPI bucket profile] rank=0 enabled=1 windows=277 overlapped=60 launched=60 fetch_s=13.696967 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=213.671178 overlap_s=4.376653 exposed_s=9.320315 first_s=9.318863 tail_s=130.427069 max_fetch_s=0.214823 overlap_fraction=0.319534 gate_s=0.000000 worker_dp_tasks=32926432 drained=0
+[MPI bucket profile] rank=1 enabled=1 windows=277 overlapped=60 launched=60 fetch_s=13.560978 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=211.664657 overlap_s=4.306958 exposed_s=9.254020 first_s=9.252639 tail_s=128.901463 max_fetch_s=0.198151 overlap_fraction=0.317599 gate_s=0.000000 worker_dp_tasks=32938710 drained=0
+[MPI bucket profile] rank=2 enabled=1 windows=277 overlapped=60 launched=60 fetch_s=14.248305 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=211.380954 overlap_s=4.481148 exposed_s=9.767157 first_s=9.765891 tail_s=129.526313 max_fetch_s=0.211779 overlap_fraction=0.314504 gate_s=0.000000 worker_dp_tasks=33100693 drained=0
+[MPI bucket profile] rank=3 enabled=1 windows=277 overlapped=60 launched=60 fetch_s=14.200586 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=212.459486 overlap_s=4.511965 exposed_s=9.688621 first_s=9.687175 tail_s=129.828080 max_fetch_s=0.224395 overlap_fraction=0.317731 gate_s=0.000000 worker_dp_tasks=33131279 drained=0
+[MPI bucket profile] rank=4 enabled=1 windows=277 overlapped=60 launched=60 fetch_s=14.198886 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=212.004334 overlap_s=4.474751 exposed_s=9.724135 first_s=9.722840 tail_s=129.955855 max_fetch_s=0.216497 overlap_fraction=0.315148 gate_s=0.000000 worker_dp_tasks=33051480 drained=0
+[MPI bucket profile] rank=5 enabled=1 windows=277 overlapped=60 launched=60 fetch_s=13.829751 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=211.929800 overlap_s=4.426546 exposed_s=9.403205 first_s=9.401848 tail_s=128.167469 max_fetch_s=0.207936 overlap_fraction=0.320074 gate_s=0.000000 worker_dp_tasks=33119865 drained=0
+[MPI bucket profile] rank=6 enabled=1 windows=277 overlapped=60 launched=60 fetch_s=14.215621 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=212.004689 overlap_s=4.455683 exposed_s=9.759938 first_s=9.758691 tail_s=130.097211 max_fetch_s=0.212763 overlap_fraction=0.313436 gate_s=0.000000 worker_dp_tasks=33044600 drained=0
+[MPI bucket profile] rank=7 enabled=1 windows=277 overlapped=60 launched=60 fetch_s=13.715266 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=209.127837 overlap_s=4.407772 exposed_s=9.307494 first_s=9.306130 tail_s=127.059103 max_fetch_s=0.215961 overlap_fraction=0.321377 gate_s=0.000000 worker_dp_tasks=32774932 drained=0
+[MPI bucket profile] rank=8 enabled=1 windows=277 overlapped=60 launched=60 fetch_s=13.997123 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=213.249910 overlap_s=4.387344 exposed_s=9.609779 first_s=9.608459 tail_s=130.539072 max_fetch_s=0.198601 overlap_fraction=0.313446 gate_s=0.000000 worker_dp_tasks=32850877 drained=0
+[MPI bucket profile] rank=9 enabled=1 windows=277 overlapped=60 launched=60 fetch_s=14.091883 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=210.261314 overlap_s=4.505605 exposed_s=9.586278 first_s=9.584972 tail_s=127.767969 max_fetch_s=0.219353 overlap_fraction=0.319731 gate_s=0.000000 worker_dp_tasks=32975978 drained=0
+[MPI bucket profile] rank=10 enabled=1 windows=277 overlapped=60 launched=60 fetch_s=14.006644 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=208.292984 overlap_s=4.535521 exposed_s=9.471123 first_s=9.469860 tail_s=126.192599 max_fetch_s=0.195873 overlap_fraction=0.323812 gate_s=0.000000 worker_dp_tasks=32966754 drained=0
+[MPI bucket profile] rank=11 enabled=1 windows=277 overlapped=60 launched=60 fetch_s=13.906513 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=211.218255 overlap_s=4.506995 exposed_s=9.399517 first_s=9.398151 tail_s=129.350997 max_fetch_s=0.218856 overlap_fraction=0.324092 gate_s=0.000000 worker_dp_tasks=32829263 drained=0
+[MPI bucket profile] rank=12 enabled=1 windows=277 overlapped=60 launched=60 fetch_s=13.835961 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=209.803457 overlap_s=4.498665 exposed_s=9.337296 first_s=9.336000 tail_s=127.732378 max_fetch_s=0.217290 overlap_fraction=0.325143 gate_s=0.000000 worker_dp_tasks=32984856 drained=0
+[MPI bucket profile] rank=13 enabled=1 windows=277 overlapped=60 launched=60 fetch_s=13.557833 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=212.341975 overlap_s=4.463535 exposed_s=9.094298 first_s=9.092973 tail_s=129.572916 max_fetch_s=0.228201 overlap_fraction=0.329222 gate_s=0.000000 worker_dp_tasks=33020376 drained=0
+[MPI bucket profile] rank=14 enabled=1 windows=277 overlapped=60 launched=60 fetch_s=13.681715 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=213.145386 overlap_s=4.427143 exposed_s=9.254572 first_s=9.253318 tail_s=130.671963 max_fetch_s=0.199387 overlap_fraction=0.323581 gate_s=0.000000 worker_dp_tasks=33185238 drained=0
+[MPI bucket profile] rank=15 enabled=1 windows=277 overlapped=60 launched=60 fetch_s=14.363206 request_s=0.000000 pack_s=0.000000 reply_s=0.000000 wait_s=0.000000 compute_s=212.788959 overlap_s=4.499465 exposed_s=9.863741 first_s=9.862434 tail_s=128.896733 max_fetch_s=0.218148 overlap_fraction=0.313263 gate_s=0.000000 worker_dp_tasks=32840713 drained=0
+[MPI Pull/Filter] scope=rank0 pull_s=89.062961501 local_s=33.319054790 comm_s=13.764844344 wait_est_s=41.979062367
+[MPI Pull/Filter] scope=rank_mean pull_s=89.841647859 local_s=30.989968359 comm_s=13.956032599 wait_est_s=44.895646902
+[MPI metrics] peak_rss_kib_by_rank=5512716,5560840,5506688,5496264,5542608,5643372,5520080,5468760,5682664,5648376,5534228,5493256,5522900,5504000,5476072,5562124
+[MPI metrics] bytes count instrumented inter-rank payloads including relay hops. MPI seconds include transfer and blocking in timed calls. Stage times exclude nested stages.
+[MPI buckets] step=Index max_s=20.019438 median_s=20.018764 min_s=20.012622
+[MPI buckets] step=Exchange max_s=11.559079 median_s=11.524818 min_s=11.418017
+[MPI buckets] step=Sort max_s=1.073472 median_s=0.915839 min_s=0.897157
+[MPI buckets] step=Runs max_s=0.151308 median_s=0.123720 min_s=0.121172
+[MPI buckets] step=Labels max_s=1.428162 median_s=1.311989 min_s=1.224727
+[MPI buckets] step=Prune max_s=0.135507 median_s=0.128227 min_s=0.126131
+[MPI buckets] step=Spans max_s=0.335245 median_s=0.319979 min_s=0.298291
+[MPI buckets] step=Collect max_s=3.383660 median_s=3.345072 min_s=3.340039
+[MPI buckets] step=Fetch max_s=14.363108 median_s=13.951711 min_s=13.557728
+[MPI metrics] stage=Sketch work=200869242 max_work=13412871 max_batch_work=6250000 work_max_mean=1.068386 max_s=0.070448 median_s=0.070232 max_mpi_s=0.000319 sent_bytes=0 recv_bytes=0 max_sent_bytes=0 max_recv_bytes=0 rank0_work=13412871 rank0_sent_bytes=0 rank0_recv_bytes=0
+[MPI metrics] stage=Partition work=3664804798 max_work=229174876 max_batch_work=6289522 work_max_mean=1.000544 max_s=34.348302 median_s=34.345644 max_mpi_s=5.797149 sent_bytes=81708297320 recv_bytes=81708297320 max_sent_bytes=5657839776 max_recv_bytes=5131242888 rank0_work=229121201 rank0_sent_bytes=5657839776 rank0_recv_bytes=5071513352
+[MPI metrics] stage=Filter work=333600230 max_work=20858137 max_batch_work=628136 work_max_mean=1.000390 max_s=85.591221 median_s=82.967720 max_mpi_s=49.229204 sent_bytes=146663702300 recv_bytes=146663702300 max_sent_bytes=10150590528 max_recv_bytes=9211017736 rank0_work=20850868 rank0_sent_bytes=10150590528 rank0_recv_bytes=9177483832
+[MPI metrics] stage=LocalDP work=816116187 max_work=51444200 max_batch_work=1233772 work_max_mean=1.008566 max_s=197.692409 median_s=196.682756 max_mpi_s=0.000000 sent_bytes=0 recv_bytes=0 max_sent_bytes=0 max_recv_bytes=0 rank0_work=51056430 rank0_sent_bytes=0 rank0_recv_bytes=0
+[MPI metrics] stage=Commit work=112303734 max_work=7057231 max_batch_work=1809300 work_max_mean=1.005449 max_s=8.786366 median_s=7.978712 max_mpi_s=7.445421 sent_bytes=1263579000 recv_bytes=1263579000 max_sent_bytes=79403220 max_recv_bytes=79094076 rank0_work=7057231 rank0_sent_bytes=79403220 rank0_recv_bytes=78961680
+[MPI metrics] stage=Cascade work=100869242 max_work=7162871 max_batch_work=4460670 work_max_mean=1.136183 max_s=1.130987 median_s=1.128945 max_mpi_s=0.319033 sent_bytes=3021753816 recv_bytes=3021753816 max_sent_bytes=244409316 max_recv_bytes=244409316 rank0_work=7162871 rank0_sent_bytes=244409316 rank0_recv_bytes=244409316
+[MPI metrics] stage=Basin work=98116496 max_work=6132284 max_batch_work=2995248 work_max_mean=1.000000 max_s=49.238120 median_s=34.546792 max_mpi_s=46.666311 sent_bytes=5232822808 recv_bytes=5232822808 max_sent_bytes=444785992 max_recv_bytes=379729752 rank0_work=6132284 rank0_sent_bytes=444785992 rank0_recv_bytes=379729752
+[MPI metrics] stage=BasinSchedule work=17895294 max_work=2039986 max_batch_work=1337485 work_max_mean=1.823931 max_s=0.279616 median_s=0.258704 max_mpi_s=0.167053 sent_bytes=0 recv_bytes=0 max_sent_bytes=0 max_recv_bytes=0 rank0_work=2039986 rank0_sent_bytes=0 rank0_recv_bytes=0
+[MPI metrics] stage=BasinPrepare work=98116496 max_work=6132284 max_batch_work=2191309 work_max_mean=1.000000 max_s=5.523418 median_s=4.665275 max_mpi_s=0.000000 sent_bytes=0 recv_bytes=0 max_sent_bytes=0 max_recv_bytes=0 rank0_work=6132284 rank0_sent_bytes=0 rank0_recv_bytes=0
+[MPI metrics] stage=BasinCompute work=383196152 max_work=24401486 max_batch_work=10823439 work_max_mean=1.018861 max_s=228.011252 median_s=202.215738 max_mpi_s=0.000000 sent_bytes=0 recv_bytes=0 max_sent_bytes=0 max_recv_bytes=0 rank0_work=22936365 rank0_sent_bytes=0 rank0_recv_bytes=0
+[MPI metrics] stage=Refinement work=48983269 max_work=3206469 max_batch_work=3105515 work_max_mean=1.047368 max_s=56.678905 median_s=54.999261 max_mpi_s=0.152927 sent_bytes=285305040 recv_bytes=285305040 max_sent_bytes=18518336 max_recv_bytes=27129672 rank0_work=2838047 rank0_sent_bytes=16644108 rank0_recv_bytes=27129672
+[MPI metrics] stage=CommandWait work=0 max_work=0 max_batch_work=0 work_max_mean=0.000000 max_s=0.704118 median_s=0.680212 max_mpi_s=0.704074 sent_bytes=0 recv_bytes=0 max_sent_bytes=0 max_recv_bytes=0 rank0_work=0 rank0_sent_bytes=0 rank0_recv_bytes=0
+[MPI metrics] stage=Other work=0 max_work=0 max_batch_work=0 work_max_mean=0.000000 max_s=34.075398 median_s=30.504725 max_mpi_s=7.006980 sent_bytes=600325392 recv_bytes=600325392 max_sent_bytes=40173040 max_recv_bytes=56611936 rank0_work=0 rank0_sent_bytes=33123264 rank0_recv_bytes=56611936
+============= RabbitYClust v2 MPI Summary (16 ranks x 24 threads) =============
+Total Sequences      : 100000000 (64-bit GlobalSeqId)
+Total Clusters       : 24141048 (singletons: 17885119, max_size: 294893)
+SIMD Sketch Time     : 17.137 s
+LSH Grouping Time    : 321.765 s [Sort/Route=34.349s, Pull/Filter=89.068s, BandedSW=198.338s]
+Final Cluster Time   : 325.872 s [BasinGreedy=244.327s, BoundaryCheck=81.546s]
+POSIX Write Time     : 2.855 s
+Total Wall Time      : 656.024 s
+Alignment Telemetry  : Rounds=73 (early_stop) | LSH_diag_ok=47542140, LSH_diag_rej=890067226, LSH_SW=816116187, Greedy_SW=384788662
+--- Final-Stage Basin Long-Tail ---
+Non-Singleton Basins : 2973839 (19463484 seqs) | P50=2, P90=8, P99=61, Max=133945 | >1k=916, >10k=14, >100k=1 | Top5=[133945,82748,57669,53538,21143] (max_basin_time=35.55s)
+======================================================================

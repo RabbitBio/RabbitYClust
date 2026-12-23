@@ -152,6 +152,35 @@ the previous window's verification. The entry reductions measure time
 inside MPI, including transport and waiting. See the
 [NC-E timing definitions](p163-nce-100m/method.md).
 
+P18 adds two `[MPI Pull/Filter]` summaries to this opt-in report. Compare
+`rank0` with the LSH summary and use `rank_mean` for the average cost per
+rank. Each wave contributes `filter_s - dp_s - second_commit_s`. The outer
+LSH timer also covers command dispatch and wave setup and teardown.
+
+| Per-wave field | Time in seconds |
+|---|---|
+| `pull_local_s` | Remaining wall time outside measured MPI, including filtering, packing requests, thread scheduling, and local memory operations |
+| `pull_comm_s` | Exposed MPI time after subtracting estimated arrival skew, including request service and waits that the estimator cannot separate |
+| `pull_wait_s` | Estimated waiting from different arrival times at small full-grid collectives |
+| `fetch_mpi_s`, `fetch_hidden_mpi_s` | Requester calls for batched transfers and the subset concurrent with worker computation |
+| `select_mpi_s`, `cache_mpi_s` | Inclusive MPI time in deduplication and negative-cache publication |
+| `first_wait_s`, `select_wait_s`, `cache_wait_s` | Subsets of `pull_wait_s`. The first collective may itself be part of selection. |
+
+The first three fields sum to `pull_s`. Each rank measures MPI call
+durations locally. After the workers finish a window, subtract only the
+intersection of requester calls with worker execution. Owner threads run
+concurrently and do not add to these times. The small-message estimator
+starts after local verification and skips the aligned commit. It matches
+existing full-grid count exchanges and short reductions by wave and call
+order. Each rank's excess over the shortest duration of that call is an
+estimate of waiting. Transport jitter can contribute to this difference.
+No additional synchronization is needed inside a wave.
+
+Check `sync_matched` against `sync_calls`. Up to 128 calls per wave are
+retained. If counts disagree across ranks the whole wave is unmatched.
+Unmatched calls, payload exchanges and waits for packed replies stay in
+`pull_comm_s`. See the [8-node NR100M results](p18-pull-filter-100m-s50/README.md).
+
 Pruning uses up to two extra windows of scratch. Each needs one bucket
 item, one old root and one selection byte per input row, plus two
 32-bit counts per span. These vectors are outside the sequence cache
