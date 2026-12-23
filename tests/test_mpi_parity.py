@@ -1036,6 +1036,90 @@ def check_boundary_drift(args, root):
             raise RuntimeError("Expected singleton, micro and larger drift groups in {}".format(mpi))
 
 
+def check_megahub(args, root):
+    """Exercise both passes of MegaHub commit, including roots that must stay put."""
+    rng = random.Random(913895)
+    alphabet = "ACDEFGHIKLMNPQRSTVWY"
+    rows = []
+    families = 48
+
+    def mutate(sequence, positions):
+        residues = list(sequence)
+        for pos in positions:
+            residues[pos] = rng.choice(alphabet.replace(residues[pos], ""))
+        return "".join(residues)
+
+    for family in range(families):
+        hub = "".join(rng.choices(alphabet, k=128))
+        for copy in range(28):
+            rows.append(">h{}_{}\n{}\n".format(family, copy, hub))
+        # Some triplets miss LSH. Their representative may follow its two
+        # dependents to the hub only after both moves have been accounted for.
+        for variant, changes in enumerate((38, 42, 55)):
+            query = mutate(hub, rng.sample(range(len(hub)), changes))
+            for copy in range(3):
+                rows.append(">q{}_{}_{}\n{}\n".format(family, variant, copy, query))
+        # Both g copies can reach the hub at 65% identity. The d sequence
+        # can join g but falls short of the hub, pinning its representative.
+        positions = rng.sample(range(len(hub)), 56)
+        guard = mutate(hub, positions[:40])
+        for copy in range(2):
+            rows.append(">g{}_{}\n{}\n".format(family, copy, guard))
+        rows.append(">d{}_0\n{}\n".format(family, mutate(guard, positions[40:])))
+    rng.shuffle(rows)
+    fasta = root / "megahub.fa"
+    fasta.write_text("".join(rows))
+    cpu = root / "megahub-cpu"
+    reference = run(args, cpu, fasta, 0.65, 0, False)
+    pattern = (r"\[MegaHubRehome\] Indexed (\d+) mega-hubs; re-homed (\d+) "
+               r"small-cluster homologs \(banded_dp=(\d+)\)")
+    summary = re.findall(pattern, (cpu / "run.log").read_text())
+    if len(summary) != 1:
+        raise RuntimeError("Expected one successful MegaHub pass in {}".format(cpu))
+    hubs, moved, dp = map(int, summary[0])
+    assignments = dict(line.split("\t") for line in (cpu / "clusters.tsv").read_text().splitlines())
+    pinned = 0
+    for family in range(families):
+        a, b = ("g{}_{}".format(family, i) for i in range(2))
+        target = assignments["d{}_0".format(family)]
+        hub = assignments["h{}_0".format(family)]
+        if target in (a, b) and {assignments[a], assignments[b]} == {target, hub}:
+            pinned += 1
+    if (hubs != families or not 0 < pinned < moved < dp or len(assignments) != len(rows)
+            or any(assignments[rep] != rep for rep in assignments.values())):
+        raise RuntimeError("Missing dependent or complete MegaHub groups in {}".format(cpu))
+    # All non-hub families have at most three members and pass the length gate.
+    # Only queries actually committed to hubs leave this population.
+    remaining = sum(n for n in Counter(assignments.values()).values() if n < 16)
+
+    for ranks in (2, 3):
+        if ranks not in args.ranks:
+            continue
+        flags = ["--mpi-local-cc"]
+        if ranks == 3:
+            flags += ["--force-64bit", "--mpi-shm-size", "1", "--mpi-group-size", "2",
+                      "--mpi-sequence-packed", "--mpi-cache-mib", "1"]
+        mpi = root / "megahub-mpi-{}".format(ranks)
+        if run(args, mpi, fasta, 0.65, ranks, False, flags) != reference:
+            raise RuntimeError("MegaHub output differs from CPU in {}".format(mpi))
+        check_lsh(cpu, mpi)
+        text = (mpi / "run.log").read_text()
+        work = re.findall(r"\[MPI MegaHub\] owners=(\d+) queries=(\d+) hubs=(\d+) candidates=(\d+) "
+                          r"winners=(\d+) committed=(\d+) dp=(\d+) remote_records=(\d+) miss_bytes=(\d+)", text)
+        alignments = re.findall(r"MegaHub alignments on workers: (\d+) of (\d+)", text)
+        if re.findall(pattern, text) != summary or len(work) != 1 or len(alignments) != 1:
+            raise RuntimeError("Missing or inconsistent distributed MegaHub summary in {}".format(mpi))
+        owners, queries, indexed, candidates, winners, committed, calls, fetched, missed = map(int, work[0])
+        workers, total = map(int, alignments[0])
+        if ((owners, queries, indexed, committed, calls) != (ranks, len(rows), hubs, moved, dp)
+                or winners - committed != pinned or candidates != remaining + moved
+                or not 0 < workers < total or total != dp or winners > dp
+                or (ranks == 3 and ("across 3 MPI ranks on 3 SMP node(s)" not in text
+                                    or fetched != (ranks - 1) * hubs or missed))):
+            raise RuntimeError("Unexpected MegaHub owner or commit counters in {}: {} {}".format(
+                mpi, work, alignments))
+
+
 def check_shared_roots(args, root, database):
     """Check tagged full-pass buckets, partition boundaries and cascade refresh."""
     for i, (threshold, ranks, common, mpi_flags) in enumerate([
@@ -1229,6 +1313,8 @@ def main():
         check_resident_sketch(args, root, root / "input.aastore")
         check_shared_roots(args, root, root / "input.aastore")
         check_basin_execution(args, root, fasta)
+        if 2 in args.ranks or 3 in args.ranks:
+            check_megahub(args, root)
         if 3 in args.ranks:
             check_boundary_drift(args, root)
             check_push_cascade(args, root, fasta)

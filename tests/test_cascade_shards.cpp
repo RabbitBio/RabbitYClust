@@ -1,5 +1,6 @@
 #include "yclust/mpi/cascade_shards.hpp"
 #include "yclust/mpi/boundary_rehome.hpp"
+#include "yclust/mpi/mega_hub_shards.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -23,19 +24,23 @@ void require(bool ok, const char* message) {
     std::abort();
 }
 
-void fixture(const MpiGrid& grid, DistSeqStore& input) {
+void fixture(const MpiGrid& grid, DistSeqStore& input, bool uniform = false) {
     int pid = getpid();
     MPI_Bcast(&pid, 1, MPI_INT, 0, grid.comm());
     const auto path = std::filesystem::temp_directory_path() /
                       ("yclust-cascade-" + std::to_string(pid) + ".fa");
     if (!grid.rank()) {
-        // Four 75-byte ranges. Record 5 occupies the whole third range
-        // after its header, leaving rank 2 without a single input record.
         std::ofstream out(path);
-        const int lengths[] = {7, 8, 19, 13, 9, 12, 17, 11, 15};
-        for (int i = 0; i < 9; ++i)
-            out << '>' << i << ' ' << std::string(20 - lengths[i] + (i == 5 ? 75 : 0), 'x') << '\n'
-                << std::string(lengths[i], 'A') << '\n';
+        if (uniform) {
+            for (int i = 0; i < 340; ++i) out << '>' << 1000+i << "\nACDEFGHIKLMNPQRSTVWY\n";
+        } else {
+            // Four 75-byte ranges. Record 5 occupies the whole third range
+            // after its header, leaving rank 2 without a single input record.
+            const int lengths[] = {7, 8, 19, 13, 9, 12, 17, 11, 15};
+            for (int i = 0; i < 9; ++i)
+                out << '>' << i << ' ' << std::string(20 - lengths[i] + (i == 5 ? 75 : 0), 'x') << '\n'
+                    << std::string(lengths[i], 'A') << '\n';
+        }
         out.close();
         require(out.good(), "cannot create input");
     }
@@ -43,7 +48,9 @@ void fixture(const MpiGrid& grid, DistSeqStore& input) {
     DistIngestOptions opts;
     opts.verbose = opts.publish_shm = false;
     input.open_or_ingest(grid, path, opts);
-    require(input.shard_offsets() == std::vector<uint64_t>{0, 3, 6, 6, 9}, "unexpected input cuts");
+    const std::vector<uint64_t> cuts = uniform ? std::vector<uint64_t>{0, 85, 170, 255, 340}
+                                               : std::vector<uint64_t>{0, 3, 6, 6, 9};
+    require(input.shard_offsets() == cuts, "unexpected input cuts");
     grid.barrier();
     if (!grid.rank()) std::filesystem::remove(path);
 }
@@ -264,6 +271,91 @@ void check_boundary_rehome(const MpiGrid& grid, const DistSeqStore& input) {
 }
 
 template<class IdT>
+void check_mega_hub_counts(const MpiGrid& grid, const DistSeqStore& input) {
+    using namespace mega_hub_detail;
+    using Ids = std::vector<IdT>;
+    // Simulate large memberships with repeated ordinals. IDs 0 and 3
+    // reverse order when the singleton-only path saturates at UINT16_MAX.
+    // ID 6 belongs to rank 3, immediately after an empty input shard.
+    Ids ids;
+    if (grid.rank() == 0) {
+        ids.assign(65537, 3);
+        ids.insert(ids.end(), 15, 6);
+    } else if (grid.rank() == 1) {
+        ids.assign(65536, 0);
+        ids.insert(ids.end(), 15, 7);
+    } else if (grid.rank() == 3) {
+        ids.push_back(6);
+    }
+    const auto counts = count_by_owner(grid, input, ids, 2);
+    const size_t first = input.global_id_offset(), end = first + input.local_num_sequences();
+    const std::vector<uint32_t> expected{65536, 0, 0, 65537, 0, 0, 16, 15, 0};
+    require(counts == std::vector<uint32_t>(expected.begin()+first, expected.begin()+end),
+            "incorrect mega-hub membership counts");
+    const Ids assignments{0, 0, 0, 3, 3, 3, 6, 7, 7};
+    const Ids local(assignments.begin()+first, assignments.begin()+end);
+    for (bool capped : {false, true}) {
+        const auto hubs = top_hubs(grid, input, local, counts, capped);
+        require(hubs.size() == 3 && hubs[2].rep_id == 6 && hubs[2].sz == 16,
+                "incorrect mega-hub size cutoff");
+        require(hubs[0].rep_id == (capped ? 0u : 3u) && hubs[1].rep_id == (capped ? 3u : 0u) &&
+                hubs[0].sz == (capped ? 65535u : 65537u) && hubs[1].sz == (capped ? 65535u : 65536u),
+                "mega-hub ranking or saturation differs from OpenMP");
+    }
+}
+
+template<class IdT>
+void check_mega_hub_moves(const MpiGrid& grid, const DistSeqStore& input) {
+    using namespace mega_hub_detail;
+    using Ids = std::vector<IdT>;
+    // One root per rank. A and B have 15 and 63 dependents respectively,
+    // all owned by other ranks. All of these members can move directly to C.
+    constexpr IdT a = 0, b = 85, c = 170, singleton = 255;
+    ParentShards<IdT> parents(grid);
+    CascadeShards<IdT> state(grid, input, parents, 2, false, [](CascadeOp, size_t, uint64_t) {});
+    const auto first = input.global_id_offset();
+    Ids ids, reps;
+    for (IdT id = first; id < first + input.local_num_sequences(); ++id) {
+        ids.push_back(id);
+        if (id == a || (id > singleton && id <= singleton+15)) reps.push_back(a);
+        else if (id == b || (id > c && id <= c+63)) reps.push_back(b);
+        else reps.push_back(id == singleton ? singleton : c);
+    }
+    state.collect(ids, reps);
+    const auto counts = count_by_owner(grid, input, state.local(), 2);
+    const auto hubs = top_hubs(grid, input, state.local(), counts, false);
+    const auto sizes = state.member_sizes(counts);
+    for (size_t i = 0; i < ids.size(); ++i)
+        require(sizes[i] == (reps[i] == a ? 16 : reps[i] == b ? 64 : reps[i] == c ? 255 : 1),
+                "incorrect source sizes for mega-hub moves");
+    const std::vector<uint64_t> bits;
+    const yclust::MegaHubQueries<IdT> queries{hubs, state.local(), sizes, bits, first, ids.size(), false};
+    for (bool incoming : {false, true}) {
+        // With A -> B -> C, A moves first and pins B. Adding S -> A pins
+        // A instead, so B's proposed move to C must now succeed.
+        std::vector<yclust::MegaHubWinner<IdT>> winners;
+        for (size_t i = 0; i < ids.size(); ++i) {
+            if (ids[i] == a) winners.push_back({a, b});
+            else if (ids[i] == b || reps[i] == a || reps[i] == b) winners.push_back({ids[i], c});
+            else if (incoming && ids[i] == singleton) winners.push_back({singleton, a});
+        }
+        resolve_moves(grid, input, 2, queries, winners);
+        auto actual = reps;
+        for (const auto& w : winners) {
+            require(w.seq_id >= first && w.seq_id < first+ids.size(), "nonlocal mega-hub move");
+            actual[w.seq_id-first] = w.new_rep;
+        }
+        for (size_t i = 0; i < ids.size(); ++i) {
+            IdT expected = c;
+            if (ids[i] == a) expected = incoming ? a : b;
+            if (ids[i] == b) expected = incoming ? c : b;
+            if (ids[i] == singleton) expected = incoming ? a : singleton;
+            require(actual[i] == expected, "incoming mega-hub dependency was lost");
+        }
+    }
+}
+
+template<class IdT>
 void check_stats(const MpiGrid& grid, const DistSeqStore& input) {
     // Both senders contribute to every large basin. All counters belong to
     // the first shard. Include threshold ties and duplicated largest sizes.
@@ -324,6 +416,12 @@ int main(int argc, char** argv) {
     check_cascade<uint64_t>(grid, input);
     check_boundary_rehome<uint32_t>(grid, input);
     check_boundary_rehome<uint64_t>(grid, input);
+    check_mega_hub_counts<uint32_t>(grid, input);
+    check_mega_hub_counts<uint64_t>(grid, input);
+    DistSeqStore uniform;
+    fixture(grid, uniform, true);
+    check_mega_hub_moves<uint32_t>(grid, uniform);
+    check_mega_hub_moves<uint64_t>(grid, uniform);
     check_stats<uint32_t>(grid, input);
     check_stats<uint64_t>(grid, input);
     if (!grid.rank()) std::cout << "Distributed cascade state and statistics match.\n";
